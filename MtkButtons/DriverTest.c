@@ -92,6 +92,19 @@ static ULONG TestButtonsDebug(ULONG Component, ULONG Level, PCSTR Format, ...) {
 }
 #define DbgPrintEx TestButtonsDebug
 
+static PVOID TestDisplayPowerNotify;
+static NTSTATUS TestRegisterPowerSettingCallback(PDEVICE_OBJECT Device, LPCGUID SettingGuid,
+    PPOWER_SETTING_CALLBACK Callback, PVOID Context, PVOID *Handle) {
+  (void)Device;(void)SettingGuid;(void)Callback;
+  *Handle = (PVOID)&TestDisplayPowerNotify;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS TestUnregisterPowerSettingCallback(PVOID Handle) {
+  (void)Handle;
+  return STATUS_SUCCESS;
+}
+#define PoRegisterPowerSettingCallback TestRegisterPowerSettingCallback
+#define PoUnregisterPowerSettingCallback TestUnregisterPowerSettingCallback
 #include "Driver.c"
 
 __declspec(dllexport) uint32_t MtkButtonsAssertionCount;
@@ -2334,14 +2347,16 @@ static void TestPowerKeyPath(void) {
   PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
   Snapshots = mSnapshotReads;
   Run(100);
-  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt);
+  CHECK(mSnapshotReads == Snapshots + 1U && !mDevice.KeyInterrupt);
   SetKeys(MTK_BUTTON_STATE_POWER);
   mGroupStatus = MTK_BUTTON_POWER_EVENT_PRESSED;
-  Tick();
+  Run(BUTTONS_PMIC_RETRY_MS + BUTTONS_POLL_MS);
+    RunPendingWork();
+    CHECK(mPowerReports == 1);
   SetKeys(0);
   mGroupStatus = MTK_BUTTON_POWER_EVENT_RELEASED;
-  Tick();
-  CHECK(mPowerReports == 1 && !mDevice.KeyInterrupt && mDevice.Diag.KeyDrains == 0);
+  Run(BUTTONS_PMIC_RETRY_MS);
+  CHECK(!mDevice.KeyInterrupt && mDevice.Diag.KeyDrains == 0);
 
   /* Its first drained snapshot: from here no PMIC call between interrupts. */
   SetKeys(MTK_BUTTON_STATE_POWER);
@@ -2417,7 +2432,7 @@ static void TestPowerKeyPath(void) {
   RunPendingWork();
   Snapshots = mSnapshotReads;
   Run(100);
-  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt);
+  CHECK(mSnapshotReads == Snapshots + 1U && !mDevice.KeyInterrupt);
   mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
   Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
   RunPendingWork();

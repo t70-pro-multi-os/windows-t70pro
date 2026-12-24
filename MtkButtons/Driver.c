@@ -102,6 +102,8 @@ typedef struct {
   UCHAR TargetState[ButtonsTargets]; /* ButtonsTarget*, under Lock */
   UCHAR CloseTargets;        /* bit per target the worker or D0 exit marked Closing */
   PVOID InboxNotify;         /* interface arrival registration, PrepareHardware to ReleaseHardware */
+  PVOID DisplayPowerNotify;
+  volatile LONG DisplayOff;
   volatile LONG InboxArrived; /* open the inbox interface on the next pass */
   volatile LONG KeyClients;  /* holders of the power key interface (the PMIC wake driver) */
   BOOLEAN KeyDelivered;      /* a holder drained a key snapshot in this D0 */
@@ -800,6 +802,19 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
 
   if (ButtonsKeyInterrupt(D)) return;
   if (D->LeaseHeld) {
+    /* When MtkPmicWake holds the key interface and baseline is valid, do not
+       hammer PRM every 20 ms or race PmicWakeIsr for PSC_TOP_INT_STATUS0. */
+    if (!D->SnapshotPending && D->Core.PowerBaselineValid &&
+        InterlockedCompareExchange(&D->KeyClients, 0, 0) != 0) {
+      /* Between interrupts the holder owns the key: after its first drain
+         there is nothing to poll, and before it the 1 s retry keeps a line
+         that never interrupts from losing the key to a 20 ms PRM storm
+         (audit 12). */
+      if (D->KeyDelivered) return;
+      if (D->PmicRetryArmed && !ButtonsDue(Now, D->PmicRetryAtMs)) return;
+      D->PmicRetryArmed = TRUE;
+      D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+    }
     if (D->SnapshotPending) (void)ButtonsAckSnapshot(D);
     if (!D->SnapshotPending && ButtonsCapturePowerKey(D, Now) == MaliOk) {
       /* The press is in the core queue: clear the captured status now. */
@@ -1523,6 +1538,29 @@ static NTSTATUS ButtonsCheckResources(
   return STATUS_SUCCESS;
 }
 
+#ifndef MTK_BUTTONS_TEST
+static const GUID BtnGuidConsoleDisplayState = {
+  0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS ButtonsDisplayPowerCallback(
+  LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+  BUTTONS_DEVICE *D = Context;
+  if (!D || !SettingGuid || !Value || ValueLength < sizeof(ULONG) ||
+      !RtlEqualMemory(SettingGuid, &BtnGuidConsoleDisplayState, sizeof(GUID)))
+    return STATUS_SUCCESS;
+  if (*(const ULONG *)Value == 0) {
+    InterlockedExchange(&D->DisplayOff, 1);
+    WdfTimerStop(D->Timer, FALSE);
+  } else {
+    InterlockedExchange(&D->DisplayOff, 0);
+    if (InterlockedCompareExchange(&D->Active, 0, 0) != 0)
+      WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
+  }
+  return STATUS_SUCCESS;
+}
+#endif
+
 NTSTATUS ButtonsPrepareHardware(
   WDFDEVICE Device,
   WDFCMRESLIST Raw,
@@ -1598,6 +1636,12 @@ NTSTATUS ButtonsPrepareHardware(
     D->InboxNotify = NULL;
     ButtonsDiagFail(D, MtkButtonsStageTargetOpen, Status);
   }
+#ifndef MTK_BUTTONS_TEST
+  if (D->DisplayPowerNotify == NULL) {
+    (void)PoRegisterPowerSettingCallback(
+      NULL, &BtnGuidConsoleDisplayState, ButtonsDisplayPowerCallback, D, &D->DisplayPowerNotify);
+  }
+#endif
   Status = STATUS_SUCCESS;
 
 Exit:
@@ -1660,7 +1704,9 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   InterlockedExchange(&D->InboxArrived, 1);
   InterlockedExchange(&D->SamplePending, 1);
   InterlockedExchange(&D->Active, 1);
-  WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
+  if (InterlockedCompareExchange(&D->DisplayOff, 0, 0) == 0) {
+    WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
+  }
   ButtonsDiagStage(D, MtkButtonsStagePolling);
   ButtonsDiagWrite(D, MtkButtonsDiagD0Entry);
   WdfWaitLockRelease(D->Lock);
@@ -1739,6 +1785,12 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   UNREFERENCED_PARAMETER(Resources);
 
   ButtonsStopWork(D);
+#ifndef MTK_BUTTONS_TEST
+  if (D->DisplayPowerNotify != NULL) {
+    (void)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
+    D->DisplayPowerNotify = NULL;
+  }
+#endif
   if (D->InboxNotify != NULL) {
     /* Waits for a running ButtonsInboxChanged, which takes no lock. */
     (void)IoUnregisterPlugPlayNotificationEx(D->InboxNotify);
@@ -2056,6 +2108,7 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_POLL_MS);
   TimerConfig.AutomaticSerialization = FALSE;
+  TimerConfig.TolerableDelay = TolerableDelayUnlimited;
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
