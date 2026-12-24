@@ -8,8 +8,10 @@ $CounterNames = @(
  'BacklightEnable','BacklightOff','BacklightSets','BacklightRamps','AdapterPowerState','VsyncPeriod100ns',
  'TimingPixelRate','TdrCount','T_VisibleOff','T_VisibleOn','T_SourceVisible','T_FlipsInvisible',
  'T_FlipCopies','T_FlipCopySkips','T_FlipCopyUsAvg','T_FlipCopyUsMax','T_VsyncGapUsAvg',
- 'T_VsyncGapUsMax','T_BacklightOff','T_BacklightSets','T_BacklightRamps','T_BacklightDuty'
+ 'T_VsyncGapUsMax','T_BacklightOff','T_BacklightSets','T_BacklightRamps','T_BacklightDuty',
+ 'CommitRotation','UpdatePathRotation','Fail_UpdatePathRotation','T_Rotation','T_RotFlipCopies','T_RotPresents'
 )
+$RotationCounterNames = @('CommitRotation','UpdatePathRotation','Fail_UpdatePathRotation','T_Rotation','T_RotFlipCopies','T_RotPresents')
 $AllowedSteps = @(0x70,0x95,0xA9,0xC0,0xC7,0xB1,0xB2)
 
 function Get-T70DisplayCounters($Key) {
@@ -31,8 +33,11 @@ function Get-T70DisplayChanges([System.Collections.IDictionary]$Current,[System.
     foreach ($name in $CounterNames) {
         if (-not $Current -or -not $Current.Contains($name)) { continue }
         [uint32]$value = $Current[$name]
+        if ($null -eq $Previous -and $name -in $RotationCounterNames) { continue }
         if ($null -eq $Previous -or -not $Previous.Contains($name) -or [uint32]$Previous[$name] -ne $value) {
-            if ($name -eq 'ScanOutAtStart') {
+            if ($name -in @('CommitRotation','UpdatePathRotation','T_Rotation')) {
+                $changes.Add(('{0}={1}deg' -f $name,$value))
+            } elseif ($name -eq 'ScanOutAtStart') {
                 $changes.Add(('ScanOutAtStart=0x{0:X8} mode={1} reason={2}' -f $value,($value -band 255),($value -shr 8)))
             } else { $changes.Add(('{0}=0x{1:X8}' -f $name,$value)) }
         }
@@ -133,6 +138,230 @@ function Format-T70DisplayFailure($Event) {
         $Event.TimeCreated.ToUniversalTime().ToString('o'),$provider,$id,$level,$Event.RecordId
 }
 
+
+
+function ConvertFrom-T70HubStatus([byte[]]$Bytes) {
+    # ScpBootDxe T7SC revision 1. No device identifiers or physical addresses.
+    if ($null -eq $Bytes -or $Bytes.Length -ne 56 -or
+        [Text.Encoding]::ASCII.GetString($Bytes,0,4) -cne 'T7SC' -or
+        [BitConverter]::ToUInt32($Bytes,4) -ne 56 -or $Bytes[8] -ne 1 -or
+        [Text.Encoding]::ASCII.GetString($Bytes,10,14) -cne 'T70PROT70SCP01') {
+        throw 'Invalid T7SC header.'
+    }
+    $sum=0
+    foreach ($b in $Bytes) { $sum+=$b }
+    if ($sum -band 255) { throw 'Invalid T7SC checksum.' }
+    $step=[BitConverter]::ToUInt32($Bytes,36)
+    $status=[BitConverter]::ToInt32($Bytes,40)
+    $flags=[BitConverter]::ToUInt32($Bytes,44)
+    $names=@('none','map','table','image','calibration','resource','mpu','release','ready','sync','running','sleep','done','power')
+    $stage=if ($step -lt $names.Count) { $names[$step] } else { "unknown-$step" }
+    $handoff=($step -eq 12 -and $status -eq 0 -and ($flags -band 255) -eq 255)
+    return ('T7SC stage={0} status={1} flags=0x{2:X8} readyMs={3} smc=0x{4:X8} startupComplete={5}' -f
+        $stage,$status,$flags,[BitConverter]::ToUInt32($Bytes,48),[BitConverter]::ToUInt32($Bytes,52),$handoff)
+}
+
+function Get-T70HubStatus {
+    try {
+        if (-not ('T70.HubFirmware' -as [type])) {
+            Add-Type -Namespace T70 -Name HubFirmware -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint GetSystemFirmwareTable(uint provider, uint id,
+    [System.Runtime.InteropServices.Out] byte[] buffer, uint size);
+'@
+        }
+        # ACPI provider and little-endian table ID (GetSystemFirmwareTable).
+        $bytes=[byte[]]::new(56)
+        $length=[T70.HubFirmware]::GetSystemFirmwareTable(0x41435049,0x43533754,$bytes,56)
+        if ($length -eq 0) { return 'T7SC absent or inaccessible.' }
+        if ($length -ne $bytes.Length) { return 'Unexpected T7SC size.' }
+        return ConvertFrom-T70HubStatus $bytes
+    } catch { return 'T7SC unavailable or invalid.' }
+}
+
+function ConvertFrom-T70AutoRotationFlags([uint32]$State) {
+    if ($State -eq 0) { return 'AR_ENABLED' }
+    $flags = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in @(
+        [pscustomobject]@{Bit=0x01;Name='AR_DISABLED'},
+        [pscustomobject]@{Bit=0x02;Name='AR_SUPPRESSED'},
+        [pscustomobject]@{Bit=0x04;Name='AR_REMOTESESSION'},
+        [pscustomobject]@{Bit=0x08;Name='AR_MULTIMON'},
+        [pscustomobject]@{Bit=0x10;Name='AR_NOSENSOR'},
+        [pscustomobject]@{Bit=0x20;Name='AR_NOT_SUPPORTED'},
+        [pscustomobject]@{Bit=0x40;Name='AR_DOCKED'},
+        [pscustomobject]@{Bit=0x80;Name='AR_LAPTOP'}
+    )) {
+        if (($State -band [uint32]$entry.Bit) -ne 0) { $flags.Add($entry.Name) }
+    }
+    $unknown = $State -band [uint32]4294967040
+    if ($unknown -ne 0) { $flags.Add(('UNKNOWN_0x{0:X8}' -f $unknown)) }
+    return $flags -join '|'
+}
+
+function Get-T70AutoRotationState {
+    try {
+        if ($null -eq ('T70DisplayAutoRotationNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class T70DisplayAutoRotationNative {
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern bool GetAutoRotationState(out uint state);
+}
+'@ -ErrorAction Stop
+        }
+        [uint32]$state = 0
+        if ([T70DisplayAutoRotationNative]::GetAutoRotationState([ref]$state)) {
+            return [pscustomobject]@{Available=$true; State=$state; Flags=(ConvertFrom-T70AutoRotationFlags $state)}
+        }
+    } catch {}
+    return [pscustomobject]@{Available=$false; State=$null; Flags='unavailable'}
+}
+
+function Get-T70SimpleOrientation {
+    try {
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+        $null = [Windows.Devices.Sensors.SimpleOrientationSensor,Windows,ContentType=WindowsRuntime]
+        $sensor = [Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault()
+        if ($null -eq $sensor) { return 'not-present' }
+        return [string]$sensor.GetCurrentOrientation()
+    } catch {
+        return 'unavailable'
+    }
+}
+
+function Get-T70SensorPnpState {
+    $keyPath = 'SYSTEM\CurrentControlSet\Enum\ACPI\HANA67A0\0'
+    $enumerated = $false
+    $service = 'unknown'
+    $present = $null
+    $status = 'unavailable'
+    $problem = 'unknown'
+    $registry = $null
+    $deviceKey = $null
+    try {
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+        $deviceKey = $registry.OpenSubKey($keyPath,$false)
+        if ($deviceKey) {
+            $enumerated = $true
+            $serviceValue = $deviceKey.GetValue('Service',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -ne $serviceValue) { $service = [string]$serviceValue }
+        }
+    } catch {} finally {
+        if ($deviceKey) { $deviceKey.Close() }
+        if ($registry) { $registry.Close() }
+    }
+    try {
+        $device = @(Get-PnpDevice -PresentOnly -InstanceId 'ACPI\HANA67A0\0' -ErrorAction Stop)
+        if ($device.Count -gt 0) {
+            $present = $true
+            $status = [string]$device[0].Status
+            foreach ($propertyName in @('ConfigManagerErrorCode','ProblemCode','Problem')) {
+                $property = $device[0].PSObject.Properties[$propertyName]
+                if ($null -ne $property -and $null -ne $property.Value) {
+                    $problem = [string]$property.Value
+                    break
+                }
+            }
+        } elseif ($enumerated) {
+            $present = $false
+            $status = 'not-present'
+        } else {
+            $status = 'not-enumerated'
+        }
+    } catch {
+        if (-not $enumerated) { $status = 'unavailable' }
+    }
+    return [pscustomobject]@{Enumerated=$enumerated;Present=$present;Status=$status;Problem=$problem;Service=$service}
+}
+
+function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -lt 0xA0) { throw 'MtkSensorsDiag is truncated.' }
+    if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x44534E53) { throw 'MtkSensorsDiag magic is invalid.' }
+    $version = [BitConverter]::ToUInt16($Bytes,4)
+    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} default {throw 'MtkSensorsDiag version is unsupported.'} }
+    $declared = [BitConverter]::ToUInt16($Bytes,6)
+    if ($declared -ne $layout -or $Bytes.Length -lt $layout) { throw 'MtkSensorsDiag size is invalid or truncated.' }
+    $u32 = { param([int]$Offset) [BitConverter]::ToUInt32($Bytes,$Offset) }
+    $stages = @('none','resources mapped','interrupt created','READY answered','memory shared',
+        'time synchronised','sensor list read','calibration restored','sensors created','D0','left D0','released')
+    $stageCode = & $u32 0x0C
+    $failedCode = & $u32 0x14
+    $created = & $u32 0x28
+    $started = & $u32 0x2C
+    $enabled = & $u32 0x30
+    $list = & $u32 0x1C
+    $orientationBit = [uint32](1 -shl 11)
+    $stage = if ($stageCode -lt $stages.Count) { $stages[$stageCode] } else { 'unknown' }
+    $failed = if ($failedCode -eq 0) { 'none' } elseif ($failedCode -lt $stages.Count) { $stages[$failedCode] } else { 'unknown' }
+    return [pscustomobject]@{
+        Version=$version; Bytes=$declared; Writes=(& $u32 0x08)
+        Stage=$stage; StageCode=$stageCode; StageStatus=(& $u32 0x10)
+        FailedStage=$failed; FailedStageCode=$failedCode; FailedStatus=(& $u32 0x18)
+        ListCount=(& $u32 0x74); CreatedMask=$created; StartedMask=$started; EnabledMask=$enabled
+        AccelListed=(($list -band 2) -ne 0); OrientationListed=(($list -band (1 -shl 27)) -ne 0)
+        SimpleOrientationCreated=(($created -band $orientationBit) -ne 0)
+        SimpleOrientationStarted=(($started -band $orientationBit) -ne 0)
+        SimpleOrientationEnabled=(($enabled -band $orientationBit) -ne 0)
+        Interrupts=(& $u32 0x34); AckTimeouts=(& $u32 0x3C); Refused=(& $u32 0x40)
+        DataNotifies=(& $u32 0x48); RingCorrupt=(& $u32 0x54); Reports=(& $u32 0x5C)
+        ReadyWaitMs=(& $u32 0x68); D0Entries=(& $u32 0x6C); D0Exits=(& $u32 0x70)
+    }
+}
+
+function Get-T70SensorDiag {
+    $registry = $null
+    $key = $null
+    try {
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+        $key = $registry.OpenSubKey(
+            'SYSTEM\CurrentControlSet\Enum\ACPI\HANA67A0\0\Device Parameters\MtkSensors',$false)
+        if ($null -eq $key) { return $null }
+        $raw = [byte[]]$key.GetValue('MtkSensorsDiag',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw) { return $null }
+        return ConvertFrom-T70SensorDiag $raw
+    } catch {
+        return $null
+    } finally {
+        if ($key) { $key.Close() }
+        if ($registry) { $registry.Close() }
+    }
+}
+
+function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$Lines,[string]$Label) {
+    try {
+        $state = Get-T70AutoRotationState
+        if ($state.Available) {
+            $Lines.Add(('AutoRotation {0} GetAutoRotationState=0x{1:X8} flags={2}' -f $Label,$state.State,$state.Flags))
+        } else {
+            $Lines.Add(('AutoRotation {0} GetAutoRotationState=unavailable' -f $Label))
+        }
+    } catch { $Lines.Add(('AutoRotation {0} GetAutoRotationState=unavailable' -f $Label)) }
+    try {
+        $Lines.Add(('SimpleOrientationSensor {0} orientation={1}' -f $Label,(Get-T70SimpleOrientation)))
+    } catch { $Lines.Add(('SimpleOrientationSensor {0} orientation=unavailable' -f $Label)) }
+    try {
+        $pnp = Get-T70SensorPnpState
+        $presentText = if ($null -eq $pnp.Present) { 'unknown' } else { $pnp.Present.ToString().ToLowerInvariant() }
+        $Lines.Add(('HANA67A0 PnP {0} enumerated={1} present={2} status={3} problem={4} service={5}' -f
+            $Label,$pnp.Enumerated.ToString().ToLowerInvariant(),$presentText,$pnp.Status,$pnp.Problem,$pnp.Service))
+    } catch { $Lines.Add(('HANA67A0 PnP {0} unavailable' -f $Label)) }
+    try {
+        $diag = Get-T70SensorDiag
+        if ($null -eq $diag) {
+            $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label))
+        } else {
+            $Lines.Add(('MtkSensorsDiag {0} v={1} bytes={2} writes={3} stage={4}({5}) status=0x{6:X8} firstFailure={7}({8})/0x{9:X8} simpleOrientationCreated={10} simpleOrientationStarted={11} simpleOrientationEnabled={12} listCount={13} reports={14} dataNotifies={15} ackTimeouts={16} refused={17} ringCorrupt={18} d0Entries={19} d0Exits={20} accelListed={21} orientationListed={22}' -f
+                $Label,$diag.Version,$diag.Bytes,$diag.Writes,$diag.Stage,$diag.StageCode,$diag.StageStatus,
+                $diag.FailedStage,$diag.FailedStageCode,$diag.FailedStatus,$diag.SimpleOrientationCreated,
+                $diag.SimpleOrientationStarted,$diag.SimpleOrientationEnabled,$diag.ListCount,$diag.Reports,
+                $diag.DataNotifies,$diag.AckTimeouts,$diag.Refused,$diag.RingCorrupt,$diag.D0Entries,$diag.D0Exits,$diag.AccelListed,$diag.OrientationListed))
+        }
+    } catch { $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label)) }
+}
+
 function Get-T70DisplayBinding {
     $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
         [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
@@ -183,6 +412,7 @@ function Invoke-T70DisplayCollection {
     $lines.Add('T70 GPU display sample')
     $lines.Add('Window UTC start ' + $startUtc.ToString('o'))
     $lines.Add(('Target seconds {0}' -f $Seconds))
+    $lines.Add(('PowerShell version {0}' -f $PSVersionTable.PSVersion))
 
     $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
         [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
@@ -201,10 +431,27 @@ function Invoke-T70DisplayCollection {
         $lines.Add(('HANA678E present={0} status={1} problem={2} service={3} version={4}' -f
             $binding.Present,$binding.Status,$binding.Problem,$binding.Service,$binding.Version))
         if ($binding.Service -cne 'maliwddm') { $lines.Add('Current display service is not maliwddm.') }
+        $lines.Add((Get-T70HubStatus))
+        Add-T70AutoRotationSnapshot $lines 'before'
+        $lastOrientation=$null
+        $orientationSensor=$null
+        try {
+            $orientationSensor=[Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault()
+            if ($orientationSensor) { $lastOrientation=[string]$orientationSensor.GetCurrentOrientation() }
+        } catch { $orientationSensor=$null }
 
         Write-Host "Sampling display events for $Seconds seconds. Keep using the screen."
         $clock.Restart()
         do {
+            if ($orientationSensor) {
+                try {
+                    $orientation=[string]$orientationSensor.GetCurrentOrientation()
+                    if ($orientation -ne $lastOrientation) {
+                        $lines.Add(('Orientation UTC {0} {1}' -f [DateTime]::UtcNow.ToString('o'),$orientation))
+                        $lastOrientation=$orientation
+                    }
+                } catch { $orientationSensor=$null; $lines.Add('Orientation sampling unavailable.') }
+            }
             if ($mali) {
                 $current=Get-T70DisplayCounters $mali
                 foreach ($change in (Get-T70DisplayChanges $current $previous)) {
@@ -248,6 +495,7 @@ function Invoke-T70DisplayCollection {
         } while ($true)
         if ($readRing) { $lines.Add('During sample: ' + (Get-T70DisplaySummary $samples)) }
         else { $lines.Add('No readable T7RG session.') }
+        Add-T70AutoRotationSnapshot $lines 'after'
         $endUtc=[DateTime]::UtcNow
         $lines.Add('Window UTC end ' + $endUtc.ToString('o'))
         $lines.Add(('Observed seconds {0:N1}' -f $clock.Elapsed.TotalSeconds))

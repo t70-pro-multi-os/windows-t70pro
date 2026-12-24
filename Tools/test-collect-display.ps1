@@ -60,4 +60,103 @@ $line=Format-T70DisplayFailure $ev
 if ($line -notlike '*event=4101*' -or $line -like '*Private*') { throw 'Failure filtering failed.' }
 $ev.Id=123
 if (Format-T70DisplayFailure $ev) { throw 'Unexpected event.' }
-Write-Output 'Display record, counter and event filters passed.'
+
+if ((ConvertFrom-T70AutoRotationFlags 0) -ne 'AR_ENABLED') { throw 'Enabled auto-rotation flag decode failed.' }
+if ((ConvertFrom-T70AutoRotationFlags 0x11) -ne 'AR_DISABLED|AR_NOSENSOR') { throw 'Combined auto-rotation flag decode failed.' }
+if ((ConvertFrom-T70AutoRotationFlags 0x100) -ne 'UNKNOWN_0x00000100') { throw 'Unknown auto-rotation flag decode failed.' }
+
+$rotationInitial = [ordered]@{
+    CommitRotation=0; UpdatePathRotation=0; Fail_UpdatePathRotation=0
+    T_Rotation=0; T_RotFlipCopies=0; T_RotPresents=0
+}
+if (@(Get-T70DisplayChanges $rotationInitial $null).Count -ne 0) {
+    throw 'GPU rotation counters must not emit their baseline.'
+}
+$rotationAfter = [ordered]@{
+    CommitRotation=90; UpdatePathRotation=0; Fail_UpdatePathRotation=0
+    T_Rotation=90; T_RotFlipCopies=4; T_RotPresents=0; Private=77
+}
+$rotationDelta = @(Get-T70DisplayChanges $rotationAfter $rotationInitial)
+if ($rotationDelta.Count -ne 3 -or
+    ($rotationDelta -join ';') -notlike '*CommitRotation=90deg*' -or
+    ($rotationDelta -join ';') -notlike '*T_Rotation=90deg*' -or
+    ($rotationDelta -join ';') -notlike '*T_RotFlipCopies=0x00000004*' -or
+    ($rotationDelta -join ';') -like '*Private*') {
+    throw 'GPU rotation counter change filtering failed.'
+}
+
+function Put-SensorDiag32([byte[]]$Target,[int]$Offset,[uint32]$Value) {
+    [BitConverter]::GetBytes($Value).CopyTo($Target,$Offset)
+}
+function Put-SensorDiag16([byte[]]$Target,[int]$Offset,[uint16]$Value) {
+    [BitConverter]::GetBytes($Value).CopyTo($Target,$Offset)
+}
+$diagBytes = [byte[]]::new(0xB0)
+Put-SensorDiag32 $diagBytes 0x00 0x44534E53
+Put-SensorDiag16 $diagBytes 0x04 2
+Put-SensorDiag16 $diagBytes 0x06 0xB0
+Put-SensorDiag32 $diagBytes 0x08 12
+Put-SensorDiag32 $diagBytes 0x0C 8
+Put-SensorDiag32 $diagBytes 0x1C ((1 -shl 27) -bor 2)
+Put-SensorDiag32 $diagBytes 0x28 (1 -shl 11)
+Put-SensorDiag32 $diagBytes 0x2C (1 -shl 11)
+Put-SensorDiag32 $diagBytes 0x30 (1 -shl 11)
+Put-SensorDiag32 $diagBytes 0x34 23
+Put-SensorDiag32 $diagBytes 0x3C 1
+Put-SensorDiag32 $diagBytes 0x40 2
+Put-SensorDiag32 $diagBytes 0x48 9
+Put-SensorDiag32 $diagBytes 0x54 0
+Put-SensorDiag32 $diagBytes 0x5C 7
+Put-SensorDiag32 $diagBytes 0x68 10
+Put-SensorDiag32 $diagBytes 0x6C 5
+Put-SensorDiag32 $diagBytes 0x70 4
+Put-SensorDiag32 $diagBytes 0x74 13
+$sensorDiag = ConvertFrom-T70SensorDiag $diagBytes
+if ($sensorDiag.Version -ne 2 -or $sensorDiag.Stage -ne 'sensors created' -or
+    !$sensorDiag.AccelListed -or !$sensorDiag.OrientationListed -or
+    !$sensorDiag.SimpleOrientationCreated -or !$sensorDiag.SimpleOrientationStarted -or
+    !$sensorDiag.SimpleOrientationEnabled -or $sensorDiag.Reports -ne 7 -or
+    $sensorDiag.AckTimeouts -ne 1 -or $sensorDiag.Refused -ne 2) {
+    throw 'MtkSensorsDiag v2 decode failed.'
+}
+$diagV1 = [byte[]]::new(0xA0)
+[Array]::Copy($diagBytes,$diagV1,0xA0)
+Put-SensorDiag16 $diagV1 0x04 1
+Put-SensorDiag16 $diagV1 0x06 0xA0
+if ((ConvertFrom-T70SensorDiag $diagV1).Version -ne 1) { throw 'MtkSensorsDiag v1 decode failed.' }
+$badSensorDiag = $false
+try { ConvertFrom-T70SensorDiag ([byte[]]::new(0x9F)) } catch { $badSensorDiag = $true }
+if (!$badSensorDiag) { throw 'Truncated MtkSensorsDiag was accepted.' }
+$badSensorDiag = $false
+$diagV1[0] = 0
+try { ConvertFrom-T70SensorDiag $diagV1 } catch { $badSensorDiag = $true }
+if (!$badSensorDiag) { throw 'Invalid MtkSensorsDiag magic was accepted.' }
+
+Write-Output 'Display, auto-rotation and sensor diagnostic decoders passed.'
+
+$hub=[byte[]]::new(56)
+[Text.Encoding]::ASCII.GetBytes('T7SC').CopyTo($hub,0)
+$hub[4]=56
+$hub[8]=1
+[Text.Encoding]::ASCII.GetBytes('T70PROT70SCP01').CopyTo($hub,10)
+$hub[36]=13
+[BitConverter]::GetBytes([int]-5).CopyTo($hub,40)
+$hub[44]=5
+function Seal-HubTest {
+    $hub[9]=0
+    $s=0
+    foreach ($x in $hub) { $s+=$x }
+    $hub[9]=[byte]((-$s) -band 255)
+}
+Seal-HubTest
+if ((ConvertFrom-T70HubStatus $hub) -notlike '*stage=power status=-5*startupComplete=False') { throw 'SCP failure decode.' }
+$hub[36]=12
+[BitConverter]::GetBytes([int]0).CopyTo($hub,40)
+$hub[44]=255
+Seal-HubTest
+if ((ConvertFrom-T70HubStatus $hub) -notlike '*stage=done status=0*startupComplete=True') { throw 'SCP success decode.' }
+$hub[44]=0
+$rejected=$false
+try { ConvertFrom-T70HubStatus $hub } catch { $rejected=$true }
+if (!$rejected) { throw 'Bad SCP checksum was accepted.' }
+Write-Output 'SCP firmware status tests passed.'

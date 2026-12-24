@@ -10,6 +10,22 @@ Firmware (`Platforms/Teclast/t70proPkg/Drivers/ScpBootDxe`) starts the SCP
 the way stock Linux does and publishes a handoff record; `SNS0._STA` reports
 the device only when that record is complete.
 
+## Display rotation diagnostics
+
+Run the current `Collect-T70Display.cmd` from the update directory or
+`Windows/Tools` and turn the tablet during the sample. The report combines
+Windows [auto-rotation state](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ne-winuser-ar_state),
+the integrated simple orientation sensor, HANA67A0 PnP state, SCP list and
+stream bits, and the GPU's rotation counters. It leaves rotation settings
+unchanged. A locked display and an absent orientation sensor can coexist.
+
+On firmware with T7SC, the report also includes the stage, signed status,
+flags, READY time and first logged SMC result from ScpBootDxe. This works
+even when the firmware could not start the hub and SNS0 is absent. Older
+firmware has no T7SC. A successful firmware start still requires working
+SensorsCx enumeration and reports. Check the sensor list for hub types 1
+and 27 before interpreting the start and enable masks.
+
 ## Resources (SNS0 `_CRS`, in this order)
 
 1. SCP cfgreg page (`0x10724000`, 4 KiB); `+0x94` is written for every
