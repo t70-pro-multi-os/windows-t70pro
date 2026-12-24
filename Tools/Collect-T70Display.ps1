@@ -10,7 +10,7 @@ $CounterNames = @(
  'T_FlipCopies','T_FlipCopySkips','T_FlipCopyUsAvg','T_FlipCopyUsMax','T_VsyncGapUsAvg',
  'T_VsyncGapUsMax','T_BacklightOff','T_BacklightSets','T_BacklightRamps','T_BacklightDuty'
 )
-$AllowedSteps = @(0x70,0x95,0xA9,0xC7,0xB1,0xB2)
+$AllowedSteps = @(0x70,0x95,0xA9,0xC0,0xC7,0xB1,0xB2)
 
 function Get-T70DisplayCounters($Key) {
     $values = [ordered]@{}
@@ -90,11 +90,36 @@ function Format-T70DisplayRecord($Event) {
             $state = if ($value[0]) { 'D0' } else { 'leavingD0' }
             $details='SCAN_POWER state={0} mode={1} frameDone={2} why={3}' -f $state,$value[1],$value[2],$value[3]
         }
+        0xC0 { $details='RPM_DECLARE enabled={0} components={1} latencyUs={2} residencyMs={3}' -f $value[0],$value[1],$value[2],$value[3] }
         0xC7 { $details='RPM_TDR heldResets={0} node={1} gpuPowered={2}' -f $value[0],$value[1],$value[2] }
         0xB1 { $details='SCAN_VISIBILITY visible={0} on={1} off={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
         0xB2 { $details='SCAN_PAINT flags=0x{0:X8} kind={1} offscreenWrites={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
     }
     return $line + ' ' + $details
+}
+
+function Get-T70DisplaySummary($Records) {
+    $off=0; $on=0; $down=0; $wake=0; $blank=0; $show=0; $reset=0
+    foreach ($r in $Records) {
+        if ($r.Begin) { continue }
+        $v=$r.Values
+        switch ($r.Step) {
+            0x95 {
+                # PANEL_POWER is emitted after the request. Both old and new
+                # states must be PNL_LIT and the monitor child must be on.
+                if ($r.Status -eq 0 -and ($v[2] -band 2) -eq 0 -and $v[3] -eq 0) {
+                    if ($v[0] -eq 1 -and $v[1] -eq 0) { $down++ }
+                    if ($v[0] -eq 3) { $wake++ }
+                }
+                if (($v[0] -band 1) -eq 0) {
+                    if (($v[0] -band 2) -ne 0) { $on++ } else { $off++ }
+                }
+            }
+            0xB1 { if ($v[0]) { $show++ } else { $blank++ } }
+            0xC7 { $reset++ }
+        }
+    }
+    return "litAdapterIdle=$down litAdapterD0=$wake childOffRequests=$off childOnRequests=$on hide=$blank show=$show rpmTdr=$reset"
 }
 
 function Format-T70DisplayFailure($Event) {
@@ -167,6 +192,8 @@ function Invoke-T70DisplayCollection {
     $session=$null
     $after=[uint32]0
     $badRing=$false
+    $samples=New-Object 'System.Collections.Generic.List[object]'
+    $readRing=$false
     try {
         $parameters=$registry.OpenSubKey('SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters',$false)
         if ($parameters) { $mali=$parameters.OpenSubKey('maliwddm',$false) }
@@ -191,16 +218,21 @@ function Invoke-T70DisplayCollection {
                         'Mt6789Record',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                     if ($raw) {
                         $ring=ConvertFrom-T70DisplayRing $raw $after
+                        $readRing=$true
                         if ($null -eq $session -or $session -ne $ring.Session -or $ring.Next -lt $after) {
                             $session=$ring.Session
                             $lines.Add("Session $session. Previous entries through sequence $($ring.Next)")
                             $ring=ConvertFrom-T70DisplayRing $raw
+                            $lines.Add('Retained session history: ' + (Get-T70DisplaySummary $ring.Events))
                             foreach ($event in ($ring.Events | Select-Object -Last 24)) {
                                 $lines.Add('Baseline ' + (Format-T70DisplayRecord $event))
                             }
                         } else {
                             if (($ring.Next - $after) -gt 511) { $lines.Add('Ring wrapped between samples.') }
-                            foreach ($event in $ring.Events) { $lines.Add((Format-T70DisplayRecord $event)) }
+                            foreach ($event in $ring.Events) {
+                                $samples.Add($event)
+                                $lines.Add((Format-T70DisplayRecord $event))
+                            }
                         }
                         $after=$ring.Next
                     }
@@ -214,6 +246,8 @@ function Invoke-T70DisplayCollection {
             if ($clock.Elapsed.TotalSeconds -ge $Seconds) { break }
             Start-Sleep -Milliseconds 500
         } while ($true)
+        if ($readRing) { $lines.Add('During sample: ' + (Get-T70DisplaySummary $samples)) }
+        else { $lines.Add('No readable T7RG session.') }
         $endUtc=[DateTime]::UtcNow
         $lines.Add('Window UTC end ' + $endUtc.ToString('o'))
         $lines.Add(('Observed seconds {0:N1}' -f $clock.Elapsed.TotalSeconds))

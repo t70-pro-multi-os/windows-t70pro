@@ -35,6 +35,19 @@ updates to hidden or unselected primaries to the driver record.
 If the display is unstable, leave the graphics trial unconfirmed.
 Use `Use-BasicDisplay.cmd` and restart for the fallback described below.
 
+The report separates earlier events still in the driver's ring from the
+current sample. `litAdapterIdle` counts idle requests with the panel lit.
+`litAdapterD0` counts adapter returns with the panel still lit. These
+counters describe power notifications. They do not count observed flashes.
+
+## Checking CPU use
+
+Double-click `Collect-T70Cpu.cmd` and switch to the application within five
+seconds. The tool samples CPU set classes, parking and activity for 12
+seconds. Keep the workload running. Look for `T70Cpu-*.txt` on the desktop.
+For a background worker use `Collect-T70Cpu.ps1 -ProcessId <PID>`.
+The reported MHz is the controller setting. It cannot measure clock cycles.
+
 ## Mali framebuffer copy trial
 
 For full-screen flicker with maliwddm running on the T70 Pro, run

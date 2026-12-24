@@ -35,6 +35,18 @@ if ((ConvertFrom-T70DisplayRing $b 516).Events.Count) { throw 'Duplicate records
 if ((Format-T70DisplayRecord $events[1]) -notlike '*PANEL_POWER*childOff=1*') { throw 'Power decode failed.' }
 if ((Format-T70DisplayRecord $events[2]) -notlike '*SCAN_VISIBILITY visible=1*') { throw 'Visibility decode failed.' }
 if ((Format-T70DisplayRecord $events[3]) -notlike '*SCAN_PAINT flags=0x00000001*') { throw 'Paint decode failed.' }
+$history=@(
+    [pscustomobject]@{Step=0x95; Begin=$false; Status=0; Values=@(1,0,1,0)},
+    [pscustomobject]@{Step=0x95; Begin=$false; Status=0; Values=@(3,0,0,0)},
+    [pscustomobject]@{Step=0x95; Begin=$false; Status=0; Values=@(3,0,2,257)},
+    [pscustomobject]@{Step=0x95; Begin=$false; Status=0; Values=@(1,2,1,0)},
+    [pscustomobject]@{Step=0x95; Begin=$false; Status=0; Values=@(0,0,2,256)},
+    [pscustomobject]@{Step=0xB1; Begin=$false; Status=0; Values=@(0,0,1,12)}
+)
+$sum=Get-T70DisplaySummary $history
+if ($sum -ne 'litAdapterIdle=1 litAdapterD0=1 childOffRequests=1 childOnRequests=0 hide=1 show=0 rpmTdr=0') {
+    throw "Unexpected lit-panel count: $sum"
+}
 $b[0]=0
 $bad=$false
 try { ConvertFrom-T70DisplayRing $b } catch { $bad=$true }
