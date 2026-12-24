@@ -32,7 +32,7 @@ TASKS = {
     'Enable-T70Debug': 'Enable-T70Debug', 'Enable-T70Watchdog': 'Enable-T70Debug',
     'Disable-T70Debug': 'Disable-T70Debug', 'Collect-T70Debug': 'Collect-T70Debug',
     'Use-BasicDisplay': 'Set-T70Display', 'Restore-T70Gpu': 'Set-T70Display',
-    'Use-T70Work': 'Set-T70Cpu', 'Restore-T70Cpu': 'Set-T70Cpu',
+    'Restore-T70Cpu': 'Set-T70Cpu',
     'Use-T70Copy': 'Set-T70Display', 'Restore-T70ScanOut': 'Set-T70Display',
 }
 

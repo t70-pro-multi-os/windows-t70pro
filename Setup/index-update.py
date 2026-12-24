@@ -15,7 +15,7 @@ TEMPLATE = ("Start-T70Admin.ps1", "Install.cmd", "Confirm-Graphics.cmd", "README
             "Disable-T70Debug.cmd", "Disable-T70Debug.ps1",
             "Use-BasicDisplay.cmd", "Restore-T70Gpu.cmd", "Set-T70Display.ps1",
             "Use-T70Copy.cmd", "Restore-T70ScanOut.cmd",
-            "Use-T70Work.cmd", "Restore-T70Cpu.cmd", "Set-T70Cpu.ps1")
+            "Restore-T70Cpu.cmd", "Set-T70Cpu.ps1")
 
 
 BINDINGS = {

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Opt-in T70 work profile. No resident process, no firmware or thermal writes.
+# Opt-in T70 work profile: keep every core of both classes unparked. No
+# resident process, no firmware or thermal writes, no performance floors.
 [CmdletBinding()]
 param([ValidateSet('Work','Restore')][string]$Mode='Work')
 $ErrorActionPreference='Stop'
@@ -47,19 +48,13 @@ public static class T70WorkPolicy {
 }
 '@
 }
-# Processor settings from winnt.h. The suffix 1 selects the A76 class.
+# winnt.h core parking limits, both efficiency classes (suffix 1 = class 1).
+# Nothing else is rewritten: Windows and the PEP own the rest.
 $CpuKeys=[ordered]@{
-    CPMINCORES1='0cc5b647-c1df-4637-891a-dec35c318584'
-    PROCTHROTTLEMIN='893dee8e-2bef-41e0-89c6-b55d0929964c'
-    PROCTHROTTLEMIN1='893dee8e-2bef-41e0-89c6-b55d0929964d'
-    PERFINCTHRESHOLD='06cadf0e-64ed-448a-8927-ce7bf90eb35d'
-    PERFINCTHRESHOLD1='06cadf0e-64ed-448a-8927-ce7bf90eb35e'
-    SCHEDPOLICY='93b8b6dc-0698-4d1c-9ee4-0644e900c85d'
+    CPMAXCORES='ea062031-0e34-4ff1-9b6d-eb1059334028'
+    CPMINCORES='0cc5b647-c1df-4637-891a-dec35c318583'
     CPMAXCORES1='ea062031-0e34-4ff1-9b6d-eb1059334029'
-    PROCTHROTTLEMAX='bc5038f7-23e0-4960-96da-33abaf5935ec'
-    PROCTHROTTLEMAX1='bc5038f7-23e0-4960-96da-33abaf5935ed'
-    PERFDECTHRESHOLD='12a0ab44-fe28-4fa9-b3bd-4b64f44960a6'
-    PERFDECTHRESHOLD1='12a0ab44-fe28-4fa9-b3bd-4b64f44960a7'
+    CPMINCORES1='0cc5b647-c1df-4637-891a-dec35c318584'
 }
 function Read-PolicyValue($plan,$name,$source) {
     [T70WorkPolicy]::Read($plan,$CpuKeys[$name],($source -eq 'AC'))
@@ -83,30 +78,19 @@ function Save-Backup($plan,$json) {
 }
 function Get-Changes($plan) {
     foreach ($source in 'AC','DC') {
-        $old=@{}
-        foreach ($name in $CpuKeys.Keys) { $old[$name]=Read-PolicyValue $plan $name $source }
-        $wanted=@{}
-        # Work mode keeps both big cores eligible. Leave existing ceilings intact.
-        if ($old.CPMAXCORES1 -ge 0) { $wanted.CPMINCORES1=$old.CPMAXCORES1 }
-        if ($old.SCHEDPOLICY -eq 5) { $wanted.SCHEDPOLICY=2 }
-        foreach ($suffix in '','1') {
-            $floor='PROCTHROTTLEMIN'+$suffix
-            $ceiling=$old['PROCTHROTTLEMAX'+$suffix]
-            if ($ceiling -ge 0) { $wanted[$floor]=[Math]::Min(50,[int]$ceiling) }
-            $up='PERFINCTHRESHOLD'+$suffix
-            $down=$old['PERFDECTHRESHOLD'+$suffix]
-            if ($old[$up] -gt 60 -and $down -ge 0 -and $down -lt 60) { $wanted[$up]=60 }
-        }
-        foreach ($name in $wanted.Keys) {
-            if ($old[$name] -lt 0 -or $old[$name] -eq $wanted[$name]) { continue }
-            if ($name -match 'MIN' -and $old[$name] -gt $wanted[$name]) { continue }
-            [pscustomobject]@{Source=$source; Name=$name; Original=$old[$name]; Work=$wanted[$name]}
+        foreach ($class in '','1') {
+            $ceiling=Read-PolicyValue $plan ('CPMAXCORES'+$class) $source
+            $floor=Read-PolicyValue $plan ('CPMINCORES'+$class) $source
+            # Keep every core of both classes unparked; floors are only raised.
+            if ($ceiling -ge 0 -and $floor -ge 0 -and $floor -lt $ceiling) {
+                [pscustomobject]@{Source=$source; Name='CPMINCORES'+$class; Original=$floor; Work=$ceiling}
+            }
         }
     }
 }
 function Restore-Policy($plan,$items) {
     foreach ($i in $items) {
-        if ($i.Source -notin 'AC','DC' -or $i.Name -notin 'CPMINCORES1','PROCTHROTTLEMIN','PROCTHROTTLEMIN1','PERFINCTHRESHOLD','PERFINCTHRESHOLD1','SCHEDPOLICY' -or
+        if ($i.Source -notin 'AC','DC' -or $i.Name -notin 'CPMINCORES','CPMINCORES1' -or
             [int]$i.Original -lt 0 -or [int]$i.Original -gt 100) { throw 'Invalid CPU policy backup.' }
         $v=Read-PolicyValue $plan $i.Name $i.Source
         if ($v -eq $i.Work) { Write-PolicyValue $plan $i.Name $i.Source $i.Original }
