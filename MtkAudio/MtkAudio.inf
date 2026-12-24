@@ -50,7 +50,7 @@ MtkAudio.sys=1
 Include=ks.inf,wdmaudio.inf
 Needs=KS.Registration,WDMAUDIO.Registration
 CopyFiles=DriverCopy
-AddReg=FmName.Reg
+AddReg=FmName.Reg,PowerSettings.Reg
 [DriverCopy]
 MtkAudio.sys
 ;optional-acf aw882xx_acf.bin
@@ -114,6 +114,11 @@ HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF
 ; driver's software key where the audio stack looks it up first.
 [FmName.Reg]
 HKR,%MediaCategories%\%FmNameGuid%,Name,,%FmName%
+[PowerSettings.Reg]
+; PortCls runtime idle: allow D3 after 30 s idle on battery / in Modern Standby.
+HKR,PowerSettings,ConservationIdleTime,%REG_BINARY%,1e,00,00,00
+HKR,PowerSettings,PerformanceIdleTime,%REG_BINARY%,00,00,00,00
+HKR,PowerSettings,IdlePowerState,%REG_BINARY%,03,00,00,00
 [Install.NT.Services]
 AddService=MtkAudio,0x00000002,Service
 [Service]

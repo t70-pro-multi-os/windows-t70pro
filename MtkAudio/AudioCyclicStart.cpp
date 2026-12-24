@@ -541,12 +541,21 @@ public:
    Acquire(&OutputLock);
    Playing=false;
    const NTSTATUS Headphone=HeadphoneOff(this,true);
+   const NTSTATUS Speaker=SpeakerOff(this,true);
    Drop(&OutputLock);
-   MtkAudioTracePower(Previous,Next,MtkAudioPowerTraceHeadphoneOff,Headphone,0,0);
+   MtkAudioTracePower(Previous,Next,MtkAudioPowerTraceHeadphoneOff,
+    Headphone!=STATUS_SUCCESS?Headphone:Speaker,0,0);
    if(Capture)MtkAudioCaptureSuspend(Capture);
    if(Fm)MtkFmCaptureSuspend(Fm);
    auto &B=Board;
    const bool IrqSealAttempted=B.Started&&B.Irq.Initialized;
+   if(IrqSealAttempted&&B.Powered&&B.Mapping.Mapping.VirtualBase){
+    struct OffWork {MTK_AFE_FORMAT_IO Io;MTK_AFE_BRINGUP_RESULT Result;};
+    OffWork W={{&B.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},{}};
+    (void)MtkAfeIrqRecoveryExecute(&B.Irq,[](void *V)->NTSTATUS{
+     auto W=static_cast<OffWork *>(V);W->Result=MtkAfePowerOff(&W->Io,Stall,nullptr);return BringupStatus(W->Result);
+    },&W);
+   }
    const NTSTATUS IrqSeal=IrqSealAttempted?
     MtkAfeIrqRecoveryExecute(&B.Irq,SealQuietAccess,&B.Mapping.Mapping):STATUS_SUCCESS;
    const bool Fallback=!IrqSealAttempted||IrqSeal!=STATUS_SUCCESS;
