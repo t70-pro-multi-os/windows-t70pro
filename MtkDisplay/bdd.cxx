@@ -610,6 +610,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::PresentDisplayOnly(_In_ CONST DXGKARG_PRESENT_DIS
         pPresentDisplayOnly->Flags.Value & ~1U) return STATUS_INVALID_PARAMETER;
     CURRENT_BDD_MODE *m = &m_CurrentModes[0];
     const bool display = IsScanoutReady() && !m->Flags.SourceNotVisible;
+    if (display && m_BacklightLevelSaved && !m_BacklightInhibited) {
+        (VOID)RestoreBacklight();
+    }
     if (!m_PathBound || (!display && !m_Shadow)) {
         ++m_Dropped;
         return STATUS_SUCCESS;
