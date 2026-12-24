@@ -5249,6 +5249,37 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs) {
   Pump(Core);
 }
 
+/* Mirror the conditions that can make progress in Tick, AnswerDeviceCaps
+ * and Pump without waiting for another incoming CCIF message. InitPending
+ * stays set throughout initialization. An active operation owns its own
+ * deadline, so an old InitAt cannot make the caller spin. */
+uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
+  uint64_t Next = AtEngineNextDeadline(&Core->At);
+  if (Core->ReasmActive && Core->ReasmDeadline < Next)
+    Next = Core->ReasmDeadline;
+  if (Core->SubscriberAt && Core->SubscriberAt < Next)
+    Next = Core->SubscriberAt;
+  if (Core->SignalAt && Core->SignalAt < Next)
+    Next = Core->SignalAt;
+  for (uint32_t I = 0; I < Core->PendingCount; ++I) {
+    const MBIM_CORE_COMMAND *Cmd = &Core->Pending[I];
+    if (Cmd->Routine == RtDeviceCaps && Cmd->DueMs < Next)
+      Next = Cmd->DueMs;
+    if (Cmd->Routine != RtDeviceCaps && Core->Op.Routine == RtNone)
+      return 0;
+  }
+  if (Core->Op.Routine == RtNone) {
+    if (Core->ModemState == MbimModemReady && Core->InitPending &&
+        Core->InitAt < Next)
+      Next = Core->InitAt;
+    if (AtReady(Core) && (Core->TaskCount || Core->Jobs))
+      return 0;
+  } else if (!Core->Op.InFlight && Core->Op.WaitUntil < Next) {
+    Next = Core->Op.WaitUntil;
+  }
+  return Next <= Core->Now ? 0 : Next;
+}
+
 void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot) {
   uint32_t State;
   uint32_t Class;

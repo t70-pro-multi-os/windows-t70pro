@@ -88,6 +88,64 @@ static void CheckAt(void) {
   assert(Port.Completions == 2 && Port.Result == AtResultNoCarrier && Port.Urcs == 1);
 }
 
+static void Initialize(void);
+
+static void CheckDeadlines(void) {
+  Initialize();
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX);
+
+  MbimCoreSetModemState(&Core, MbimModemReady, Core.Now);
+  assert(Core.InitPending && MbimCoreNextDeadline(&Core) == Core.InitAt);
+  Core.InitPending = false;
+
+  const uint64_t Base = Core.Now;
+  Core.ReasmActive = true;
+  Core.ReasmDeadline = Base + 500U;
+  Core.SubscriberAt = Base + 200U;
+  Core.SignalAt = Base + 300U;
+  assert(MbimCoreNextDeadline(&Core) == Base + 200U);
+  Core.SubscriberAt = 0;
+  assert(MbimCoreNextDeadline(&Core) == Base + 300U);
+  Core.SignalAt = 0;
+  assert(MbimCoreNextDeadline(&Core) == Base + 500U);
+  Core.ReasmDeadline = Base;
+  assert(MbimCoreNextDeadline(&Core) == 0);
+  Core.ReasmActive = false;
+  Core.ReasmDeadline = Base + 500U;
+  Core.SubscriberAt = Base - 1U;
+  Core.SignalAt = Base + 300U;
+  assert(MbimCoreNextDeadline(&Core) == 0);
+  Core.SubscriberAt = 0;
+  Core.SignalAt = 0;
+  Core.ReasmDeadline = 0;
+
+  Core.Op.Routine = 1U;
+  Core.Op.InFlight = false;
+  Core.Op.WaitUntil = Base + 125U;
+  assert(MbimCoreNextDeadline(&Core) == Base + 125U);
+  Core.Op.WaitUntil = Base - 1U;
+  assert(MbimCoreNextDeadline(&Core) == 0);
+  Core.Op.WaitUntil = 0;
+  assert(MbimCoreNextDeadline(&Core) == 0);
+
+  /* An in-flight AT command is woken by its exact timeout. A stale
+   * operation wait must not turn that response wait into a busy loop. */
+  Core.Op.InFlight = true;
+  Core.At.Active = true;
+  Core.At.PendingFailure = false;
+  Core.At.Deadline = Base + 75U;
+  assert(MbimCoreNextDeadline(&Core) == Base + 75U);
+  Core.At.PendingFailure = true;
+  assert(MbimCoreNextDeadline(&Core) == 0);
+  Core.At.PendingFailure = false;
+  Core.At.Active = false;
+  Core.At.Draining = true;
+  Core.At.DrainUntil = Base + 90U;
+  assert(MbimCoreNextDeadline(&Core) == Base + 90U);
+  Core.At.Draining = false;
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX);
+}
+
 /* ---- host side ---- */
 
 static void Put32(uint8_t *P, uint32_t V) {
@@ -345,12 +403,14 @@ static void CheckDeviceCaps(void) {
   const uint8_t *Info;
   Initialize();
   Query(MBIM_CID_DEVICE_CAPS);
+  assert(MbimCoreNextDeadline(&Core) == Core.Pending[0].DueMs);
   assert(!Answer(MBIM_STATUS_SUCCESS));
   Query(MBIM_CID_SUBSCRIBER_READY_STATUS); /* overtakes it */
   Info = Answer(MBIM_STATUS_SUCCESS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
   Modem("+EIND: 128\r\n");
   MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  assert(Core.InitPending && Core.Op.InFlight && MbimCoreNextDeadline(&Core) > Now);
   --Tid;
   Handshake();
   Info = Answer(MBIM_STATUS_SUCCESS);
@@ -529,6 +589,13 @@ static void CheckConnect(void) {
   assert(Info && Get32(Info) == 0 && Get32(Info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED &&
          Get32(Info + 12) == MBIM_CONTEXT_IP_TYPE_IPV4 && !memcmp(Info + 16, Internet, 16) && Get32(Info + 32) == 0);
   assert(Port.LinkUp == 1 && Port.Session == 0 && Port.Ip.Interface == 3 && Port.Ip.V4.Mtu == 1450);
+  /* With a live bearer and no host request there is no periodic AT work.
+     The next unsolicited modem notification must reach the same session. */
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX);
+  const unsigned BeforeStandby = Port.Writes;
+  Tick(60000);
+  assert(Port.LinkUp == 1 && !Port.LinkDown && Port.Writes == BeforeStandby);
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATED);
 
   Command(Basic, MBIM_CID_IP_CONFIGURATION, MBIM_COMMAND_TYPE_QUERY, &Id, sizeof(Id));
   Info = Answer(MBIM_STATUS_SUCCESS);
@@ -1429,6 +1496,7 @@ static void CheckSms(void) {
 
 int main(void) {
   CheckAt();
+  CheckDeadlines();
   CheckFragments();
   CheckDeviceCaps();
   CheckSilentModem();

@@ -502,6 +502,10 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
 
 void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs);
 
+/* Absolute millisecond time for the next tick, or UINT64_MAX when idle.
+ * Returns zero when work is already due at Core->Now. */
+uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core);
+
 void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot);
 
 #endif

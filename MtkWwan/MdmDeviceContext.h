@@ -23,6 +23,8 @@ typedef struct {
     WDFWORKITEM Work;
     BOOLEAN Scheduled, StartPending, ProgressPending;
     ULONG SavedRadioWanted;
+    BOOLEAN RadioHeld;
+    NTSTATUS HoldStatus;
     ULONGLONG StartUptimeMs;
     MDM_DIAG Start;
     MBIM_CORE_SNAPSHOT Mbim;
@@ -35,6 +37,10 @@ typedef struct {
     HANDLE Thread; /* ModemThread, from D0 entry to D0 exit */
     WDFWORKITEM ServiceWork;
     WDFTIMER Timer;
+    uint64_t ServiceDueMs; /* 0 = unarmed. ObjectLock also closes the gate at stop. */
+    BOOLEAN RadioHeld;    /* ControlLock: one nonwaiting WDF S0 reference */
+    NTSTATUS RadioHoldStatus;
+    ULONG D0Entries, LastDx, LastPowerAction;
     WDFINTERRUPT Irqs[4];
     PDEVICE_OBJECT PowerPdo;
     MDM_VIEW Views[9];
@@ -49,6 +55,7 @@ typedef struct {
     NETADAPTER Adapters[MDM_MAX_SESSIONS];
     NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];
     volatile LONG Active, Ready, Response, SessionMask, LinkChanged;
+    volatile LONG TxProgress[MDM_MAX_SESSIONS];
     volatile LONG RxArmed[MDM_MAX_SESSIONS], TxArmed[MDM_MAX_SESSIONS];
 } MDM_DEVICE;
 

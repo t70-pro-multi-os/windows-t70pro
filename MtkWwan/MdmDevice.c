@@ -236,6 +236,11 @@ static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
     FIELD(L"LastValue", Trace->Exec.LastValue);
     FIELD(L"LastValueValidState", Trace->Exec.LastValueValid);
 #undef FIELD
+    WriteRegDword(Key, L"MtkMdmD0Entries", D->D0Entries);
+    if (Stop) {
+        WriteRegDword(Key, L"MtkMdmLastDx", D->LastDx);
+        WriteRegDword(Key, L"MtkMdmLastPowerAction", D->LastPowerAction);
+    }
     WriteRegQword(Key, Stop ? L"MtkMdmDpmaifStopUptimeDetail" : L"MtkMdmDpmaifStartUptimeDetail", UptimeMs);
     if (Stop) {
         WriteRegDword(Key, L"MtkMdmDataStopOriginalStatus", (uint32_t)Data);
@@ -287,7 +292,10 @@ static void RecordProgress(MDM_DEVICE *D)
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
     if (!D->Active || !RtlEqualMemory(&Mbim, &Log->Mbim, sizeof(Mbim)) ||
+        D->RadioHeld != Log->RadioHeld || D->RadioHoldStatus != Log->HoldStatus ||
         Data.Reached != Log->Data.Reached || Data.Connected != Log->Data.Connected) {
+        Log->RadioHeld = D->RadioHeld;
+        Log->HoldStatus = D->RadioHoldStatus;
         Log->Mbim = Mbim;
         Log->Data = Data;
         Log->ProgressPending = TRUE;
@@ -297,7 +305,8 @@ static void RecordProgress(MDM_DEVICE *D)
     WdfWaitLockRelease(D->ControlLock);
 }
 
-static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const MDM_DATA_SNAPSHOT *Data)
+static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const MDM_DATA_SNAPSHOT *Data,
+                          BOOLEAN Held, NTSTATUS HoldStatus)
 {
     HANDLE Key;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(WdfDeviceWdmGetPhysicalDevice(D->Device),
@@ -310,6 +319,8 @@ static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const M
         if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Off, sizeof(Off))))
             D->Diagnostics.SavedRadioWanted = Mbim->RadioWanted;
     }
+    WriteRegDword(Key, L"MtkMdmRadioHeld", Held);
+    WriteRegDword(Key, L"MtkMdmRadioHoldStatus", (ULONG)HoldStatus);
     RtlInitUnicodeString(&Name, L"MtkMdmMbimDiag");
     (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Mbim, sizeof(*Mbim));
     RtlInitUnicodeString(&Name, L"MtkMdmDataDiag");
@@ -331,6 +342,8 @@ static VOID DiagnosticsWork(WDFWORKITEM Item)
         }
         const BOOLEAN Start = Log->StartPending;
         const BOOLEAN Progress = Log->ProgressPending;
+        const BOOLEAN Held = Log->RadioHeld;
+        const NTSTATUS HoldStatus = Log->HoldStatus;
         const ULONGLONG UptimeMs = Log->StartUptimeMs;
         const MDM_DIAG Diag = Log->Start;
         const MBIM_CORE_SNAPSHOT Mbim = Log->Mbim;
@@ -343,13 +356,84 @@ static VOID DiagnosticsWork(WDFWORKITEM Item)
             MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &Diag);
         }
         if (Progress)
-            WriteProgress(D, &Mbim, &Data);
+            WriteProgress(D, &Mbim, &Data, Held, HoldStatus);
     }
 }
 
 static uint64_t NowMs(void)
 {
     return KeQueryInterruptTime() / 10000U;
+}
+
+/* MDM0 has no independent ACPI wake line. Keep the CCIF and DPMAIF
+ * interrupts connected while the user wants service, even without a PDP
+ * session. A nonwaiting reference only applies to device idle in S0.
+ * It does not veto system sleep, hibernate, removal or a directed stop.
+ * Called under ControlLock, after the first D0 entry. */
+static void UpdateRadioReference(MDM_DEVICE *D)
+{
+    const BOOLEAN Wanted = D->Active &&
+        (D->Mbim.DesiredRadioOn || D->Mbim.SwRadioOn || D->SessionMask != 0);
+    if (Wanted == D->RadioHeld)
+        return;
+    if (Wanted) {
+        D->RadioHoldStatus = WdfDeviceStopIdle(D->Device, FALSE);
+        D->RadioHeld = NT_SUCCESS(D->RadioHoldStatus);
+    } else {
+        D->RadioHeld = FALSE;
+        WdfDeviceResumeIdle(D->Device);
+    }
+}
+
+/* Shared-memory uplink completion has no guaranteed ACK interrupt.
+ * Schedule a single recheck without moving an already pending deadline.
+ * The stop closes the gate under the same lock before WdfTimerStop. */
+static void ArmServiceAt(MDM_DEVICE *D, uint64_t Due)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    if (D->Active && Due != UINT64_MAX && (!D->ServiceDueMs || Due < D->ServiceDueMs)) {
+        uint64_t Now = NowMs();
+        uint64_t Delay = Due > Now ? min(Due - Now, MAXULONG) : 1;
+        D->ServiceDueMs = Now + Delay;
+        WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(Delay));
+    }
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+}
+
+static void ArmServiceTimer(MDM_DEVICE *D)
+{
+    ArmServiceAt(D, NowMs() + MDM_POLL_MS);
+}
+
+static BOOLEAN UplinkOutstanding(MDM_DATA *Data)
+{
+    KIRQL Irql;
+    BOOLEAN Outstanding = FALSE;
+    KeAcquireSpinLock(&Data->Lock, &Irql);
+    for (unsigned I = 0; I < MDM_UL_QUEUES; ++I)
+        if (Data->Ul[I].Write != Data->Ul[I].Release)
+            Outstanding = TRUE;
+    KeReleaseSpinLock(&Data->Lock, Irql);
+    return Outstanding;
+}
+
+/* While the modem thread is booting or collecting a fault, ServiceWork
+ * maintains host MBIM deadlines. Once ready the thread owns them. */
+static void ControlChanged(MDM_DEVICE *D)
+{
+    if (D->Ready)
+        KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+    else
+        ArmServiceTimer(D);
+}
+
+static VOID CoolingChanged(PVOID Context, ULONG Percentage)
+{
+    MDM_DEVICE *D = Context;
+    MdmPassiveCooling(Context, Percentage);
+    if (D && D->Ready && Percentage <= 100U)
+        KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
 }
 
 static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
@@ -455,11 +539,15 @@ static void NotifyQueues(MDM_DEVICE *D, ULONG Rx, BOOLEAN Tx)
         KeAcquireSpinLock(&D->ObjectLock, &Irql);
         NETPACKETQUEUE RxQueue = (Rx & (1U << Session)) && InterlockedExchange(&D->RxArmed[Session], 0) ?
                                  D->RxQueues[Session] : NULL;
+        if (Tx)
+            InterlockedExchange(&D->TxProgress[Session], 1);
         NETPACKETQUEUE TxQueue = Tx && InterlockedExchange(&D->TxArmed[Session], 0) ? D->TxQueues[Session] : NULL;
         if (RxQueue)
             WdfObjectReference(RxQueue);
-        if (TxQueue)
+        if (TxQueue) {
+            InterlockedExchange(&D->TxProgress[Session], 0);
             WdfObjectReference(TxQueue);
+        }
         KeReleaseSpinLock(&D->ObjectLock, Irql);
         if (RxQueue) {
             NetRxQueueNotifyMoreReceivedPacketsAvailable(RxQueue);
@@ -479,7 +567,9 @@ static VOID SendFragment(WDFDEVICE Device, MBBREQUEST Request)
     const void *Buffer = MbbRequestGetBuffer(Request, &Bytes);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MBIM_CORE_RESULT Result = MbimCoreSubmitFragment(&D->Mbim, Buffer, Bytes, NowMs());
+    UpdateRadioReference(D);
     WdfWaitLockRelease(D->ControlLock);
+    ControlChanged(D);
     MbbRequestComplete(Request, Result == MbimCoreOk ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER);
     Publish(D);
 }
@@ -493,6 +583,7 @@ static VOID ReceiveFragment(WDFDEVICE Device, MBBREQUEST Request)
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MBIM_CORE_RESULT Result = MbimCoreFetchResponse(&D->Mbim, Buffer, Capacity, &Bytes, &More);
     WdfWaitLockRelease(D->ControlLock);
+    ControlChanged(D);
     NTSTATUS Status = Result == MbimCoreOk ? STATUS_SUCCESS :
                       Result == MbimCoreBufferTooSmall ? STATUS_BUFFER_TOO_SMALL : STATUS_NO_MORE_ENTRIES;
     MbbRequestCompleteWithInformation(Request, Status, Result == MbimCoreOk ? Bytes : 0);
@@ -513,13 +604,21 @@ static VOID TxAdvance(NETPACKETQUEUE Object)
     MDM_QUEUE *Q = ModemQueue(Object);
     NET_RING *Packets = NetRingCollectionGetPacketRing(Q->Rings);
     NET_RING *Fragments = NetRingCollectionGetFragmentRing(Q->Rings);
+    MDM_ADAPTER *A = Q->Adapter;
+    BOOLEAN Submitted = FALSE;
+    InterlockedExchange(&A->Device->TxProgress[A->Session], 0);
     while (Packets->NextIndex != Packets->EndIndex) {
         const NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
         ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Q->VirtualAddress, Q->TxFrame, sizeof(Q->TxFrame));
-        if (Bytes && !MdmDataSend(&Q->Adapter->Device->Data, Q->Adapter->Session, Q->TxFrame, Bytes))
-            break;
+        if (Bytes) {
+            Submitted = TRUE;
+            if (!MdmDataSend(&A->Device->Data, A->Session, Q->TxFrame, Bytes))
+                break;
+        }
         T70ReturnTxPacket(Packets, Fragments, Packet);
     }
+    if (Submitted)
+        ArmServiceTimer(A->Device);
 }
 
 static VOID RxAdvance(NETPACKETQUEUE Object)
@@ -556,7 +655,15 @@ static VOID RxAdvance(NETPACKETQUEUE Object)
 static VOID TxNotify(NETPACKETQUEUE Object, BOOLEAN Enabled)
 {
     MDM_ADAPTER *A = ModemQueue(Object)->Adapter;
-    InterlockedExchange(&A->Device->TxArmed[A->Session], Enabled);
+    MDM_DEVICE *D = A->Device;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    /* A descriptor release between Advance and enable must not get lost. */
+    BOOLEAN Notify = Enabled && InterlockedExchange(&D->TxProgress[A->Session], 0);
+    InterlockedExchange(&D->TxArmed[A->Session], Enabled && !Notify);
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    if (Notify)
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(Object);
 }
 
 static VOID RxNotify(NETPACKETQUEUE Object, BOOLEAN Enabled)
@@ -606,8 +713,15 @@ static VOID QueueCleanup(WDFOBJECT Object)
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
     NETPACKETQUEUE *Slot = Q->Rx ? &D->RxQueues[Session] : &D->TxQueues[Session];
-    if (*Slot == (NETPACKETQUEUE)Object)
+    if (*Slot == (NETPACKETQUEUE)Object) {
         *Slot = NULL;
+        if (Q->Rx)
+            InterlockedExchange(&D->RxArmed[Session], 0);
+        else {
+            InterlockedExchange(&D->TxArmed[Session], 0);
+            InterlockedExchange(&D->TxProgress[Session], 0);
+        }
+    }
     KeReleaseSpinLock(&D->ObjectLock, Irql);
 }
 
@@ -757,7 +871,12 @@ static void FenceInterrupts(void *Context)
 static VOID PollTimer(WDFTIMER Timer)
 {
     MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfTimerGetParentObject(Timer));
-    if (D->Active)
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    D->ServiceDueMs = 0;
+    BOOLEAN Active = D->Active != 0;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    if (Active)
         WdfWorkItemEnqueue(D->ServiceWork);
 }
 
@@ -899,9 +1018,40 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
+/* CCIF receive notifications wake the modem thread. A full outgoing
+ * ring, in contrast, can drain without generating a new incoming packet. */
+static uint64_t ControlDeadline(MDM_DEVICE *D, uint64_t Now)
+{
+    const MDM_CONTROL *C = &D->Control;
+    uint64_t Due = MbimCoreNextDeadline(&D->Mbim);
+    if (D->CoolingRetryMs && D->CoolingRetryMs < Due)
+        Due = D->CoolingRetryMs;
+    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested;
+    for (unsigned I = 0; !Retry && I < MTK_FS_SLOTS; ++I)
+        Retry = C->Fs.Slots[I].ReplyOffset < C->Fs.Slots[I].ReplyBytes;
+    if (Retry && Due > Now + MDM_POLL_MS)
+        Due = Now + MDM_POLL_MS;
+    return Due;
+}
+
+static void WaitForControl(MDM_DEVICE *D, uint64_t Due)
+{
+    LARGE_INTEGER Interval;
+    if (Due != UINT64_MAX) {
+        const uint64_t Now = NowMs();
+        if (Due <= Now)
+            return;
+        Interval.QuadPart = -(LONGLONG)min(Due - Now, MAXULONG) * 10000;
+    }
+    /* SynchronizationEvent retains a signal arriving between service and
+     * this wait. A stop signals the same event before joining the thread. */
+    (void)KeWaitForSingleObject(&D->Control.Wake, Executive, KernelMode, FALSE,
+                                Due == UINT64_MAX ? NULL : &Interval);
+}
+
 /* One pass of the control plane, the modem's file requests included. FALSE: the
  * modem or the data path has failed. */
-static BOOLEAN ServiceModem(MDM_DEVICE *D)
+static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
 {
     WdfWaitLockAcquire(D->ControlLock, NULL);
     const BOOLEAN Good = !D->Data.Failed && MdmControlService(&D->Control);
@@ -909,6 +1059,8 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D)
     if (Good) {
         MbimCoreTick(&D->Mbim, Now);
         ServiceCooling(D, Now);
+        UpdateRadioReference(D);
+        *Due = ControlDeadline(D, Now);
     } else {
         InterlockedExchange(&D->Ready, 0);
         MbimCoreSetModemState(&D->Mbim, MbimModemFailed, Now);
@@ -954,10 +1106,14 @@ static void RunModem(MDM_DEVICE *D)
     /* Linux services its CCCI ports as soon as HS2 arrives. Keep slow
      * SYSTEM writes off the thread that drains those ports. */
     QueueReadyRecord(D, NowMs());
-    LARGE_INTEGER Poll = {.QuadPart = -(LONGLONG)MDM_POLL_MS * 10000};
-    while (D->Active && ServiceModem(D)) {
+    /* An RX interrupt might have arrived before READY, when the worker
+     * only handled MBIM. Drain the ring once before relying on interrupts. */
+    WdfWorkItemEnqueue(D->ServiceWork);
+    uint64_t Due = UINT64_MAX;
+    while (D->Active && ServiceModem(D, &Due)) {
         RecordProgress(D);
-        (void)KeWaitForSingleObject(&D->Control.Wake, Executive, KernelMode, FALSE, &Poll);
+        if (D->Active)
+            WaitForControl(D, Due);
     }
     if (!D->Active)
         return;
@@ -995,14 +1151,24 @@ static VOID ServiceWork(WDFWORKITEM Item)
     if (D->Ready) {
         BOOLEAN Tx = FALSE;
         const ULONG Rx = MdmDataService(&D->Data, &Tx);
-        /* Room can return between TxAdvance and TxNotify, so every pass wakes an
-         * armed TX queue. */
-        NotifyQueues(D, Rx, Tx || D->Ready);
+        NotifyQueues(D, Rx, Tx);
+        if (D->Data.Failed)
+            KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+        else if (UplinkOutstanding(&D->Data))
+            ArmServiceTimer(D);
         return;
     }
     WdfWaitLockAcquire(D->ControlLock, NULL);
+    if (!D->Active || D->Ready) {
+        WdfWaitLockRelease(D->ControlLock);
+        return;
+    }
     MbimCoreTick(&D->Mbim, NowMs());
+    UpdateRadioReference(D);
+    uint64_t Due = MbimCoreNextDeadline(&D->Mbim);
     WdfWaitLockRelease(D->ControlLock);
+    if (Due != UINT64_MAX)
+        ArmServiceAt(D, Due);
     Publish(D);
     RecordProgress(D);
 }
@@ -1024,7 +1190,10 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     WdfWaitLockAcquire(D->ControlLock, NULL);
     RtlZeroMemory(&D->Cooling, sizeof(D->Cooling));
     D->CoolingRetryMs = 0;
+    ++D->D0Entries;
+    D->RadioHoldStatus = STATUS_SUCCESS;
     MbimCoreSetModemState(&D->Mbim, MbimModemBooting, NowMs());
+    UpdateRadioReference(D);
     WdfWaitLockRelease(D->ControlLock);
     OBJECT_ATTRIBUTES Attributes;
     InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1032,18 +1201,26 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     if (!NT_SUCCESS(Status)) {
         D->Thread = NULL;
         InterlockedExchange(&D->Active, 0);
+        WdfWaitLockAcquire(D->ControlLock, NULL);
+        UpdateRadioReference(D);
+        WdfWaitLockRelease(D->ControlLock);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
-    WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(MDM_POLL_MS));
+    ArmServiceTimer(D);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     T70_TRACE_POWER(TargetState);
-    UNREFERENCED_PARAMETER(TargetState);
     MDM_DEVICE *D = ModemDevice(Device);
+    D->LastDx = (ULONG)TargetState;
+    D->LastPowerAction = (ULONG)WdfDeviceGetSystemPowerAction(Device);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
     InterlockedExchange(&D->Active, 0);
+    D->ServiceDueMs = 0;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
     MdmControlCancel(&D->Control);
     WdfTimerStop(D->Timer, TRUE);
     FenceInterrupts(D);
@@ -1054,6 +1231,9 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     }
     WdfWorkItemFlush(D->ServiceWork);
     InterlockedExchange(&D->Ready, 0); /* not earlier: the thread sets it */
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    UpdateRadioReference(D);
+    WdfWaitLockRelease(D->ControlLock);
     RecordProgress(D);
     WdfWorkItemFlush(D->Diagnostics.Work);
     WdfWaitLockAcquire(D->ControlLock, NULL);
@@ -1195,9 +1375,9 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         Status = WdfWorkItemCreate(&Work, &Attr, &D->Diagnostics.Work);
     }
     WDF_TIMER_CONFIG Timer;
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, PollTimer, MDM_POLL_MS);
+    WDF_TIMER_CONFIG_INIT(&Timer, PollTimer);
     Timer.AutomaticSerialization = FALSE;
-    // PollTimer queues the PASSIVE-level service work item from a periodic DPC.
+    // One shot, only when work needs a recheck.
     Attr.ExecutionLevel = WdfExecutionLevelDispatch;
     if (NT_SUCCESS(Status))
         Status = WdfTimerCreate(&Timer, &Attr, &D->Timer);
@@ -1211,7 +1391,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Cooling.Context = D;
     Cooling.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
     Cooling.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
-    Cooling.PassiveCooling = MdmPassiveCooling;
+    Cooling.PassiveCooling = CoolingChanged;
     WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Cooling, &GUID_THERMAL_COOLING_INTERFACE, NULL);
     Status = WdfDeviceAddQueryInterface(Device, &Query);
     if (!NT_SUCCESS(Status))

@@ -178,6 +178,9 @@
   },
   "12/24/2026,0.1.5.30": {
    "MtkMdm.sys": "edcc5aa659c0f1a07af15bdffb3f8d9fcf82c5e7f1a803494cdf71a09d3f1b89"
+  },
+  "12/24/2026,0.1.5.31": {
+   "MtkMdm.sys": "72451d59b41ae842960ca60b4d747ce37231d6f0ec4122baf4681de985f1a525"
   }
  },
  "MtkPmicWake": {

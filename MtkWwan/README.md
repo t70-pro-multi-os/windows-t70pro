@@ -24,6 +24,38 @@ and host exercises with synthetic modem traffic. Hardware qualification
 covers cold boot, SIM and carrier registration, data in both directions, and
 restart after a Windows power transition.
 
+## Screen-off operation in S0
+
+With LTE requested, RF still on, or a data session up, MtkMdm holds
+one [nonblocking WDF power reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nf-wdfdevice-wdfdevicestopidle).
+A registered phone needs unsolicited CCIF messages even with no IP bearer.
+A confirmed radio-off with all sessions down releases the reference. The
+driver respects Windows radio requests. A failed acquisition is recorded,
+and only successful requests (including STATUS_PENDING) are released.
+
+The Linux references are eccci/fsm/modem_sys1.c and the noirq callbacks in
+eccci/hif/ccci_hif_ccif.c and ccci_dpmaif_com.c. Ordinary suspend preserves
+the modem. Linux also programs wake IRQs and can restore DPMAIF registers
+after power loss. The current Windows MDM0 resources have no documented
+Dx wake interrupt. The T70 keeps the paths accessible in D0. It does not
+advertise packet filtering, protocol offload or wake from D3. D0 retention
+may cost more standby power and limit deep idle. A system S4, removal or
+directed D0 exit still drains DMA, drops sessions and powers off the modem.
+
+At rest the control thread waits on CCIF, host activity, cooling, faults
+or a real MBIM deadline. The data worker runs on DPMAIF interrupts, with
+one initial drain after HS2. Only outstanding shared uplink descriptors
+or blocked control replies need 10 ms rechecks. A TX credit arriving
+between Advance and notification enable remains pending. The first
+D0 work item and pre-READY MBIM requests use the same one-shot timer.
+
+Run `Collect-T70Cellular.cmd` before screen-off and after resume. Compare
+`D0Entries` within the same device lifetime, `RadioHeld` and
+`RadioHoldStatus`. LastDx and LastPowerAction retain the most recent exit,
+possibly from a previous start. PowerActionNone by itself cannot distinguish
+ordinary runtime idle from screen-off S0. A held reference shows a WDF
+request. Network registration and power draw need separate device testing.
+
 ## Services the modem needs while it starts
 
 Between the handshakes the modem already calls the AP. A missing or wrong

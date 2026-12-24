@@ -46,6 +46,37 @@ static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
 static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
 static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
 
+static unsigned Holds, Releases, TxNotices;
+static NTSTATUS RefStatus;
+static uint64_t DueAt = UINT64_MAX;
+static POWER_ACTION Action;
+
+static NTSTATUS RefIdle(PVOID G, WDFDEVICE Device, BOOLEAN WaitForD0, PVOID Tag, LONG Line, PCCH File)
+{
+    (void)G; (void)Tag; (void)Line; (void)File;
+    MUST(Locked && !WaitForD0 && Device == DEVICE && Model.Active && Holds == Releases);
+    if (NT_SUCCESS(RefStatus)) ++Holds;
+    return RefStatus;
+}
+static VOID UnrefIdle(PVOID G, WDFDEVICE Device, PVOID Tag, LONG Line, PCCH File)
+{
+    (void)G; (void)Tag; (void)Line; (void)File;
+    MUST(Locked && Device == DEVICE && Holds == Releases + 1);
+    ++Releases;
+}
+static POWER_ACTION PowerAction(PVOID G, WDFDEVICE Device)
+{
+    (void)G;
+    MUST(Device == DEVICE);
+    return Action;
+}
+static VOID TxNotice(PVOID G, NETPACKETQUEUE Queue)
+{
+    (void)G;
+    MUST(Queue == TEST_PACKET_QUEUE && !Model.ObjectLock);
+    ++TxNotices;
+}
+
 static void Step(char What)
 {
     if (Steps < sizeof(Order) - 1 && (!Steps || Order[Steps - 1] != What))
@@ -93,8 +124,10 @@ static void Elsewhere(void)
 {
     const BOOLEAN Outer = OnThread;
     OnThread = FALSE;
-    if (TimerOn)
+    if (TimerOn) {
+        TimerOn = FALSE;
         Tick(TIMER);
+    }
     while (Queued || (DiagQueued && !HoldDiagnostics)) {
         if (Queued) {
             Queued = FALSE;
@@ -160,8 +193,12 @@ static NTSTATUS Wait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BO
 {
     (void)Reason; (void)Mode;
     MUST(OnThread && !Locked && !Alertable && Object == &Model.Control.Wake);
-    MUST(Timeout && Timeout->QuadPart == -100000);
-    Clock += 100000;
+    if (DueAt == UINT64_MAX)
+        MUST(!Timeout); /* no periodic wake in connected idle */
+    else {
+        MUST(Timeout && Timeout->QuadPart < 0);
+        if (Timeout) Clock -= Timeout->QuadPart;
+    }
     if (++Waits > 1000)
         StopBegins(); /* a loop that nothing ends */
     OnWait();
@@ -350,7 +387,7 @@ static WDFOBJECT ParentOf(PVOID G, WDFOBJECT Object) { (void)G; (void)Object; re
 static NTSTATUS TimerCreate(PVOID G, PWDF_TIMER_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes, WDFTIMER *Timer)
 {
     (void)G;
-    MUST(Config->Period == 10 && Attributes->ParentObject == DEVICE);
+    MUST(Config->Period == 0 && Attributes->ParentObject == DEVICE);
     Tick = Config->EvtTimerFunc;
     *Timer = TIMER;
     return STATUS_SUCCESS;
@@ -358,8 +395,9 @@ static NTSTATUS TimerCreate(PVOID G, PWDF_TIMER_CONFIG Config, PWDF_OBJECT_ATTRI
 static BOOLEAN TimerStart(PVOID G, WDFTIMER Timer, LONGLONG Due)
 {
     (void)G;
-    MUST(Timer == TIMER && Due < 0 && !TimerOn);
-    Step('S');
+    MUST(Timer == TIMER && Due < 0 && Model.Active);
+    MUST(Model.ServiceDueMs == Clock / 10000 + (uint64_t)(-Due / 10000));
+    if (!OnThread && Modem == MbimModemBooting) Step('S');
     TimerOn = TRUE;
     return FALSE;
 }
@@ -431,6 +469,8 @@ static void Bind(void)
         ENTRY(InterruptCreate, LineCreate), ENTRY(InterruptSynchronize, LineFence),
         ENTRY(InterruptQueueDpcForIsr, LineDpc), ENTRY(InterruptGetDevice, LineDevice),
         ENTRY(DeviceWdmGetPhysicalDevice, PdoOf), ENTRY(IoTargetWdmGetTargetPhysicalDevice, ProviderOf),
+        ENTRY(DeviceStopIdleActual, RefIdle), ENTRY(DeviceResumeIdleActual, UnrefIdle),
+        ENTRY(DeviceGetSystemPowerAction, PowerAction),
         ENTRY(DeviceSetFailed, SetFailed), ENTRY(ObjectDelete, Delete),
     };
 #undef ENTRY
@@ -442,6 +482,7 @@ static void Bind(void)
         NetFunctions[I] = (NETFUNC)(PVOID)Unexpected;
     for (unsigned I = 0; I < RTL_NUMBER_OF(MbbFunctions); ++I)
         MbbFunctions[I] = (MBBFUNC)(PVOID)Unexpected;
+    NetFunctions[NetTxQueueNotifyMoreCompletedPacketsAvailableTableIndex] = (NETFUNC)(PVOID)TxNotice;
     NetFunctions[NetDeviceInitConfigTableIndex] = (NETFUNC)(PVOID)Succeed;
     MbbFunctions[MbbDeviceInitConfigTableIndex] = MbbFunctions[MbbDeviceInitializeTableIndex] =
         MbbFunctions[MbbDeviceSetMbimParametersTableIndex] = (MBBFUNC)(PVOID)Succeed;
@@ -509,6 +550,7 @@ void MdmControlException(MDM_CONTROL *C)
     Step('X');
     C->Exception.Reason = C->Fault;
     const unsigned Before = Ticks;
+    ControlChanged(&Model); /* MBIM host fragment during the exception */
     Elsewhere();
     MUST(Ticks == Before + 1); /* the host's requests still time out */
     OnException();
@@ -583,6 +625,11 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t Now)
     (void)Core; (void)Now;
     MUST(Locked && Modem != MbimModemOff);
     ++Ticks;
+}
+uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core)
+{
+    MUST(Core == &Model.Mbim && Locked);
+    return DueAt;
 }
 void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot)
 {
@@ -677,6 +724,15 @@ static int TxPackets(void)
     TxAdvance(TEST_PACKET_QUEUE);
     CHECK(!Sent && Packets->BeginIndex == 0 && Packets->NextIndex == 0);
     CHECK(Fragments->BeginIndex == 3 && Fragments->NextIndex == 3);
+    /* No timer/artificial completion for a quiet TX queue. The modem
+     * read index can advance just before the framework arms the queue. */
+    NotifyQueues(&Model, 0, TRUE);
+    TxNotify(TEST_PACKET_QUEUE, TRUE);
+    CHECK(TxNotices == 1 && !Model.TxArmed[1]);
+    TxNotify(TEST_PACKET_QUEUE, TRUE);
+    NotifyQueues(&Model, 0, FALSE);
+    CHECK(TxNotices == 1 && Model.TxArmed[1]);
+    TxNotify(TEST_PACKET_QUEUE, FALSE);
     TxRoom = TRUE;
     TxAdvance(TEST_PACKET_QUEUE);
     CHECK(Sent == 1 && Packets->NextIndex == 1 && Packets->BeginIndex == 1);
@@ -793,10 +849,11 @@ static void Interrupts(void)
 {
     for (unsigned Slot = 0; Slot < 4; ++Slot) {
         const unsigned Before = Wakes;
-        Dpc = Queued = FALSE;
+        const BOOLEAN BeforeQueue = Queued;
+        Dpc = FALSE;
         MUST(Irq[Slot].Isr(LINE(Slot), 0) && Dpc);
         Irq[Slot].Dpc(LINE(Slot), DEVICE);
-        MUST(Queued == (Slot == 2) && Wakes == Before + (Slot != 2));
+        MUST(Queued == (BeforeQueue || Slot == 2) && Wakes == Before + (Slot != 2));
     }
 }
 
@@ -847,6 +904,104 @@ static int DeferredDiagnostics(void)
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageReady);
     CHECK(Recorded(L"MtkMdmMbimDiag") == sizeof(MBIM_CORE_SNAPSHOT));
     CHECK(NT_SUCCESS(Exit()));
+    (void)Saw("");
+    return Broken;
+}
+
+/* No user traffic for a minute. Both interrupt paths are still live,
+ * without periodic Control.Wake timeouts or polling the receive ring. */
+static void WhileConnected(void)
+{
+    MUST(Model.RadioHeld && Model.Ready && !TimerOn && !Queued);
+    if (Waits == 1) {
+        const unsigned Before = DataPasses, BeforeTicks = Ticks;
+        Clock += 60000ULL * 10000;
+        Elsewhere();
+        MUST(DataPasses == Before && Ticks == BeforeTicks);
+        Interrupts();
+        Elsewhere();
+        MUST(DataPasses == Before + 1 && Model.Ready && Modem == MbimModemReady);
+        /* A real outstanding UL descriptor re-arms one timer. Clearing
+         * the last one lets the timer expire with no further service. */
+        Model.Data.Ul[0].Write = 2;
+        ArmServiceAt(&Model, NowMs() + 5000);
+        ArmServiceTimer(&Model);
+        MUST(TimerOn && Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
+        ArmServiceAt(&Model, NowMs() + 1000);
+        MUST(Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
+        Elsewhere();
+        MUST(TimerOn);
+        Model.Data.Ul[0].Release = 2;
+        Elsewhere();
+        MUST(!TimerOn && !Model.ServiceDueMs);
+        const unsigned BeforeWake = Wakes;
+        CoolingChanged(&Model, 60);
+        MUST(Wakes == BeforeWake + 1 && Model.CoolingReduction == 40);
+        DueAt = NowMs() + 120;
+    } else {
+        MUST(Waits == 2 && NowMs() == DueAt);
+        DueAt = UINT64_MAX;
+        StopBegins();
+    }
+}
+
+static int ConnectedIdle(void)
+{
+    const unsigned Before = Starts;
+    Model.Mbim.DesiredRadioOn = true;
+    RefStatus = STATUS_PENDING; /* nonblocking, release it just once */
+    CHECK(NT_SUCCESS(Enter()) && Model.RadioHeld && Holds == Releases + 1);
+    Waits = Services = 0;
+    OnWait = WhileConnected;
+    RunThread();
+    CHECK(Starts == Before + 1 && Waits == 2 && Services == 2 && Recorded(L"MtkMdmRadioHeld") == 1);
+    CHECK(!TimerOn);
+    Action = PowerActionHibernate;
+    CHECK(NT_SUCCESS(Exit()) && Holds == Releases && !Model.RadioHeld && !Model.Data.Armed);
+    CHECK(Recorded(L"MtkMdmLastPowerAction") == PowerActionHibernate);
+    CHECK(Recorded(L"MtkMdmRadioHeld") == 0);
+    CHECK(Recorded(L"MtkMdmLastDx") == WdfPowerDeviceD3);
+    Action = PowerActionNone;
+    OnWait = Nothing;
+    (void)Saw("");
+    RefStatus = STATUS_SUCCESS;
+    CHECK(NT_SUCCESS(Enter()) && Model.RadioHeld);
+    /* A user radio-off operation releases only after RF and sessions are down. */
+    Locked = TRUE;
+    Model.Mbim.DesiredRadioOn = false;
+    Model.Mbim.SwRadioOn = true;
+    UpdateRadioReference(&Model);
+    CHECK(Model.RadioHeld);
+    Model.Mbim.SwRadioOn = false;
+    Model.SessionMask = 1;
+    UpdateRadioReference(&Model);
+    CHECK(Model.RadioHeld);
+    Model.SessionMask = 0;
+    UpdateRadioReference(&Model);
+    CHECK(!Model.RadioHeld && Holds == Releases);
+    RefStatus = STATUS_INVALID_DEVICE_STATE;
+    Model.Mbim.DesiredRadioOn = true;
+    UpdateRadioReference(&Model);
+    CHECK(!Model.RadioHeld && Model.RadioHoldStatus == STATUS_INVALID_DEVICE_STATE);
+    Model.Mbim.DesiredRadioOn = false;
+    UpdateRadioReference(&Model);
+    RefStatus = STATUS_SUCCESS;
+    CHECK(Holds == Releases);
+    /* Only a blocked reply or cooling retry warrants a timer. */
+    CHECK(ControlDeadline(&Model, 123) == UINT64_MAX);
+    Model.Control.Fs.Slots[0].ReplyBytes = 16;
+    CHECK(ControlDeadline(&Model, 123) == 123 + MDM_POLL_MS);
+    Model.Control.Fs.Slots[0].ReplyBytes = 0;
+    Model.Control.RpcReplyBytes = 16;
+    CHECK(ControlDeadline(&Model, 123) == 123 + MDM_POLL_MS);
+    Model.Control.RpcReplyBytes = 0;
+    Model.CoolingRetryMs = 222;
+    CHECK(ControlDeadline(&Model, 123) == 222);
+    Model.CoolingRetryMs = 0;
+    Locked = FALSE;
+    CHECK(NT_SUCCESS(Exit()));
+    ArmServiceTimer(&Model);
+    CHECK(!TimerOn && !Model.ServiceDueMs);
     (void)Saw("");
     return Broken;
 }
@@ -966,7 +1121,9 @@ static int NoThread(void)
 {
     ThreadResult = STATUS_INSUFFICIENT_RESOURCES;
     Thread = NULL;
+    Model.Mbim.DesiredRadioOn = true;
     CHECK(Enter() == STATUS_INSUFFICIENT_RESOURCES && Saw("") && !Model.Active && !TimerOn);
+    CHECK(!Model.RadioHeld && Holds == Releases);
     CHECK(NT_SUCCESS(Exit()) && Saw("ctfwgdpg"));
     CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(DEVICE, NULL)));
     CHECK(!Mapped && !Lines && !References && !Model.Irqs[0] && !Model.PowerPdo);
@@ -982,6 +1139,7 @@ int TestMain(void)
     RUN(RxPackets());
     RUN(Normal());
     RUN(DeferredDiagnostics());
+    RUN(ConnectedIdle());
     RUN(EarlyStop());
     RUN(FailedStart());
     RUN(Faults());
