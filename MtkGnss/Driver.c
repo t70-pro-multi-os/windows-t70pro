@@ -22,8 +22,8 @@
  *   Gate        wait lock; DDI state. Holders never block on I/O.
  *   FixLock     spin lock; the NMEA assembler fed by engine threads.
  *
- * The engine runs while a session needs it and for GN_ENGINE_LINGER_MS
- * after, so back-to-back single-shot sessions keep the receiver warm.
+ * This single-shot provider has no offloaded sessions. The final
+ * result stays cached independently of power to the receiver.
  */
 #define WIN32_NO_STATUS
 #include <windows.h>
@@ -58,8 +58,6 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP GnDeviceCleanup;
 #define GN_FIX_MAX_AGE_MS 5000U
 #define GN_MAX_PENDING_FIX_REQUESTS 8U
 #define GN_MAX_PENDING_LISTENERS 4U
-/* Keep the receiver warm for the adapter's repeated single-shot requests. */
-#define GN_ENGINE_LINGER_MS 5000U
 /* Stock mnld's timer_start (0xa0840), timer_stop (0x59280) and
  * timer_nmea_monitor (0xa0844). */
 #define GN_ENGINE_START_MS 35000U
@@ -93,7 +91,7 @@ typedef struct {
   BOOLEAN DrainPending, ListenDrainPending, EngineUp, WaitLower, HaveFix, L5Active;
   NTSTATUS DrainStatus, ListenDrainStatus, SessionStatus, FaultStatus;
   ULONG AgnssWant, Sessions, Fixes, FinalFixes, AgnssRequests;
-  ULONGLONG Lease, LastClock, EventClock, StartClock, IdleSince, LowerPollClock;
+  ULONGLONG Lease, LastClock, EventClock, StartClock, LowerPollClock;
   GNSS_FIXSESSION_PARAM Session;
   GNSS_EVENT_2 Event;
   GN_FIX Fix;
@@ -292,24 +290,21 @@ static VOID GnClear(GN_DEVICE *D) {
   GnDiscardEvent(D); D->FinalSeen=FALSE; D->HaveFix=FALSE; D->SessionStatus=STATUS_SUCCESS;
   RtlSecureZeroMemory(&D->Fix,sizeof(D->Fix));
 }
-/* A session that needs a fix, or an engine that ran for a session ended
- * less than GN_ENGINE_LINGER_MS ago. A failed start does not linger. */
-static BOOLEAN GnWantEngine(const GN_DEVICE *D,ULONGLONG Now) {
-  if (!D->Ready || !D->Enabled || D->Faulted) return FALSE;
-  if (D->Active && !D->FinalSeen) return TRUE;
-  return D->EngineUp && D->IdleSince && Now>=D->IdleSince && Now-D->IdleSince<GN_ENGINE_LINGER_MS;
+/* IOCTL_GNSS_STOP_FIXSESSION: with no other sessions the engine
+ * should be cold. Recheck under Gate before the worker stops it. */
+static BOOLEAN GnWantEngine(const GN_DEVICE *D) {
+  return D->Ready && D->Enabled && !D->Faulted && D->Active && !D->FinalSeen;
 }
 /* The session ends with Status; its pending and later GETs get Status. */
 static VOID GnSessionFail(GN_DEVICE *D,NTSTATUS Status) {
   if (!D->Active || D->FinalSeen) return;
-  GnDiscardEvent(D); D->FinalSeen=TRUE; D->SessionStatus=Status; D->IdleSince=GetTickCount64();
+  GnDiscardEvent(D); D->FinalSeen=TRUE; D->SessionStatus=Status;
   GnQueueDrain(D,Status);
 }
 static VOID GnFault(GN_DEVICE *D,NTSTATUS Status) {
   D->Faulted=TRUE; D->FaultStatus=Status; GnSessionFail(D,Status);
 }
 static VOID GnEndSession(GN_DEVICE *D,NTSTATUS Pending) {
-  if (D->Active) D->IdleSince=GetTickCount64();
   D->Active=FALSE; GnClear(D); GnQueueDrain(D,Pending);
 }
 static BOOLEAN GnCachedFresh(const GN_DEVICE *D,ULONGLONG Now) {
@@ -657,7 +652,7 @@ static VOID GnEngineLost(GN_DEVICE *D) {
 }
 /* One step towards the wanted state; TRUE when another step may follow. */
 static BOOLEAN GnReconcile(GN_DEVICE *D) {
-  ULONGLONG Now=GetTickCount64(); BOOLEAN Want,Trouble,Asserted,ConnAssert,Restart,Silent,Reset,Permanent; NTSTATUS S;
+  BOOLEAN Want,Trouble,Asserted,ConnAssert,Restart,Silent,Reset,Permanent; NTSTATUS S;
   if (D->Poisoned) return FALSE;
   WdfSpinLockAcquire(D->FixLock);
   Trouble=D->Trouble; Asserted=D->Asserted; ConnAssert=D->ConnAssert; Restart=D->EngineRestart; Silent=D->Silent;
@@ -675,7 +670,7 @@ static BOOLEAN GnReconcile(GN_DEVICE *D) {
       Trouble?GN_DETAIL_RESET_NEEDED:GN_DETAIL_LOWER_RESET);
     return !D->Poisoned;
   }
-  WdfWaitLockAcquire(D->Gate,NULL); Want=GnWantEngine(D,Now); WdfWaitLockRelease(D->Gate);
+  WdfWaitLockAcquire(D->Gate,NULL); Want=GnWantEngine(D); WdfWaitLockRelease(D->Gate);
   if (Want && !D->Running) {
     S=GnEngineStart(D,&Permanent);
     if (S==STATUS_PENDING || NT_SUCCESS(S)) return FALSE;
@@ -701,7 +696,7 @@ VOID GnWork(WDFWORKITEM Item) {
   GnDrainPending(D);
 }
 
-/* ---- Timer: fixes, freshness, linger and lower polling ---- */
+/* ---- Timer: fixes, freshness and lower polling ---- */
 VOID GnPoll(WDFTIMER Timer) {
   GN_DEVICE *D=GnContext(WdfTimerGetParentObject(Timer)); ULONGLONG Now=GetTickCount64();
   WDFREQUEST Complete=NULL; NTSTATUS CompleteStatus=STATUS_SUCCESS; ULONG_PTR CompleteBytes=0; BOOLEAN Took,Kick=FALSE;
@@ -727,13 +722,13 @@ VOID GnPoll(WDFTIMER Timer) {
     if (D->HaveEvent && NT_SUCCESS(WdfIoQueueRetrieveNextRequest(D->Waiters,&Complete)))
       CompleteStatus=GnDeliver(D,Complete,&CompleteBytes);
     /* One fix satisfies one GET; after the final fix no later fix can. */
-    if (D->FinalSeen) { GnQueueDrain(D,STATUS_NO_MORE_ENTRIES); D->IdleSince=Now; Kick=TRUE; }
+    if (D->FinalSeen) { GnQueueDrain(D,STATUS_NO_MORE_ENTRIES); Kick=TRUE; }
   }
   if ((D->WaitLower || (D->EngineUp && !GnLowerWatching(&D->Lower))) && Now-D->LowerPollClock>=GN_LOWER_POLL_MS) {
     /* Re-query a resetting supplier; re-arm a WAIT_EVENT that failed. */
     D->LowerPollClock=Now; Kick=TRUE;
   }
-  if (D->EngineUp && !GnWantEngine(D,Now)) Kick=TRUE;
+  if (D->EngineUp && !GnWantEngine(D)) Kick=TRUE;
   if (D->EngineUp) {
     /* Like mnld's monitor: armed by every epoch, never before the first. */
     WdfSpinLockAcquire(D->FixLock);
@@ -779,7 +774,7 @@ static NTSTATUS GnStartSession(GN_DEVICE *D,const GNSS_FIXSESSION_PARAM *P,BOOLE
   D->Lease++;
   GnClear(D);
   RtlCopyMemory(&D->Session,P,sizeof(D->Session));
-  D->Active=TRUE; D->StartClock=D->LastClock=GetTickCount64(); D->IdleSince=0; D->Sessions++;
+  D->Active=TRUE; D->StartClock=D->LastClock=GetTickCount64(); D->Sessions++;
   WdfSpinLockAcquire(D->FixLock);
   GnNmeaReset(&D->Nmea,D->Lease);
   WdfSpinLockRelease(D->FixLock);
@@ -794,7 +789,7 @@ static NTSTATUS GnLocationCommand(GN_DEVICE *D,const GNSS_DRIVERCOMMAND_PARAM *P
   if (Enable!=FALSE && Enable!=TRUE) return STATUS_INVALID_PARAMETER;
   if (Enable && D->Faulted) return STATUS_DEVICE_NOT_READY;
   D->Enabled=(BOOLEAN)Enable;
-  if (!Enable) { GnEndSession(D,STATUS_CANCELLED); D->IdleSince=0; }
+  if (!Enable) { GnEndSession(D,STATUS_CANCELLED); }
   return STATUS_SUCCESS;
 }
 static BOOLEAN GnOwned(GN_DEVICE *D,WDFREQUEST R) {
@@ -808,7 +803,7 @@ static NTSTATUS GnEngineCommand(GN_DEVICE *D,WDFREQUEST R,const GNSS_DRIVERCOMMA
   if (!GnOwned(D,R)) S=STATUS_DEVICE_NOT_READY;
   else if (!D->PlatformKnown) S=STATUS_INVALID_DEVICE_STATE;
   else if (P->CommandType==GNSS_ClearAgnssData && D->Faulted) S=STATUS_DEVICE_NOT_READY;
-  else if (P->CommandType==GNSS_ResetEngine) { GnEndSession(D,STATUS_CANCELLED); D->IdleSince=0; }
+  else if (P->CommandType==GNSS_ResetEngine) { GnEndSession(D,STATUS_CANCELLED); }
   WdfWaitLockRelease(D->Gate);
   if (!NT_SUCCESS(S)) return S;
   if (P->CommandType==GNSS_ResetEngine) {
@@ -1090,7 +1085,7 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
   GN_DEVICE *D=GnContext(Device); int R=MNL_OK;
   WdfWaitLockAcquire(D->Gate,NULL);
-  D->Ready=FALSE; GnEndSession(D,STATUS_POWER_STATE_INVALID); D->IdleSince=0; D->WaitLower=FALSE;
+  D->Ready=FALSE; GnEndSession(D,STATUS_POWER_STATE_INVALID); D->WaitLower=FALSE;
   D->AgnssWant=0; GnListenDrain(D,STATUS_POWER_STATE_INVALID);
   WdfWaitLockRelease(D->Gate);
   WdfTimerStop(D->Timer,TRUE);
@@ -1126,7 +1121,7 @@ VOID GnRemoved(WDFDEVICE Device) {
   GN_DEVICE *D=GnContext(Device);
   WdfWaitLockAcquire(D->Gate,NULL);
   D->Ready=FALSE; D->Faulted=TRUE; D->FaultStatus=STATUS_DEVICE_REMOVED;
-  GnEndSession(D,STATUS_DEVICE_REMOVED); D->IdleSince=0; D->AgnssWant=0;
+  GnEndSession(D,STATUS_DEVICE_REMOVED); D->AgnssWant=0;
   GnListenDrain(D,STATUS_DEVICE_REMOVED);
   WdfWaitLockRelease(D->Gate);
   WdfTimerStop(D->Timer,TRUE);
@@ -1145,7 +1140,7 @@ VOID GnFileCleanup(WDFFILEOBJECT File) {
   GN_DEVICE *D=GnContext(WdfFileObjectGetDevice(File)); BOOLEAN Kick=FALSE;
   WdfWaitLockAcquire(D->Gate,NULL);
   if (D->Owner==File) {
-    D->Enabled=FALSE; GnEndSession(D,STATUS_CANCELLED); D->IdleSince=0;
+    D->Enabled=FALSE; GnEndSession(D,STATUS_CANCELLED);
     D->AgnssWant=0; GnListenDrain(D,STATUS_CANCELLED);
     D->Owner=NULL; D->PlatformKnown=FALSE; D->AgnssPlatform=FALSE; Kick=TRUE;
   }

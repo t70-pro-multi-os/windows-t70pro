@@ -143,8 +143,10 @@ The CONN bus owner offers this as the radio channel interface
     normal); a fix is final once that radius meets the requested accuracy
     at the requested confidence, or at the response time. A deadline without
     a fresh position yields a final event with STATUS_IO_TIMEOUT and no fix
-    details, including while waiting for CONN. The engine stays warm for five
-    seconds between single-shot requests;
+    details, including while waiting for CONN. After a final fix or the last
+    stop, the worker releases GPS and L5 unless another session needs them.
+    The final event remains available until consumed or expired. See
+    [IOCTL_GNSS_STOP_FIXSESSION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/gnssdriver/ni-gnssdriver-ioctl_gnss_stop_fixsession).
   - SetLocationServiceEnabled (no engine until the platform enables
     location), ResetEngine (rebuilds the engine host) and ClearAgnssData
     (deletes the engine's aiding data; the next start is cold);

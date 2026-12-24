@@ -765,9 +765,9 @@ static VOID SessionTest(void) {
   CHECK(G2->Complete==1 && G2->Status==STATUS_SUCCESS && EventOf(G2)->FixData2.IsFinalFix &&
         Near(EventOf(G2)->FixData2.AccuracyData.HorizontalAccuracy,4.864386927019884,1e-9));
   CHECK(Get(6)->Status==STATUS_NO_MORE_ENTRIES && Device.Fixes==2 && Device.FinalFixes==1);
-  /* The engine lingers for a following session, then stops. */
-  Advance(GN_ENGINE_LINGER_MS-1000); CHECK(Me.Running && !Me.Stops);
-  Advance(1400);
+  /* The final fix releases both GPS channels on the same work pass. */
+  CHECK(!Me.Running && Me.Stops==1);
+  Advance(GN_POLL_MS);
   CHECK(!Me.Running && Me.Stops==1 && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open && !Mc.Fn[MTK_RADIO_FUNCTION_GPS_L5].Open && !Device.EngineUp);
   CHECK(Reg.Stage==GN_STAGE_ENGINE_STOP && !TimerArmed && !L3->Complete);
   CHECK(Stop(43)==STATUS_INVALID_PARAMETER && Stop(FIX_ID)==STATUS_SUCCESS && !Device.Active && Stop(FIX_ID)==STATUS_INVALID_PARAMETER);
@@ -789,7 +789,7 @@ static VOID SessionTest(void) {
   CHECK(GetId(0,FIX_ID,sizeof(GNSS_EVENT_2)-1)->Status==STATUS_BUFFER_TOO_SMALL && GetId(0,43,sizeof(GNSS_EVENT_2))->Status==STATUS_INVALID_DEVICE_STATE);
   CHECK(Issue(0,FILE1,IOCTL_GNSS_LISTEN_ERROR,NULL,0,64)->Status==STATUS_NOT_SUPPORTED);
   CHECK(Issue(0,FILE1,IOCTL_GNSS_GET_DEVICE_CAPABILITY,&I,sizeof(I),sizeof(Capability))->Status==STATUS_INVALID_PARAMETER);
-  /* Location off ends the session; the engine stops without lingering. */
+  /* Location off cancels a new request before it can restart the receiver. */
   CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS);
   G1=Get(4); CHECK(!G1->Complete);
   CHECK(Enable(FALSE)==STATUS_SUCCESS && !Device.Active && G1->Status==STATUS_CANCELLED);
@@ -839,10 +839,9 @@ static VOID NoFixDeadlineTest(void) {
         !Fix->FixLevelOfDetails && !Fix->FixTimeStamp.dwLowDateTime &&
         !Fix->FixTimeStamp.dwHighDateTime);
   CHECK(Other->Complete==1 && Other->Status==STATUS_NO_MORE_ENTRIES && !Device.FinalFixes);
-  Advance(4000);
-  CHECK(Me.Running);
-  Advance(1200);
-  CHECK(!Me.Running && Me.Stops==1 && !TimerArmed);
+  CHECK(!Me.Running && Me.Stops==1);
+  Advance(GN_POLL_MS);
+  CHECK(!TimerArmed && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open);
   CHECK(Stop(FIX_ID)==STATUS_SUCCESS);
 
   /* A late supplier does not outlive the location request. */
@@ -891,7 +890,7 @@ static VOID L1OnlyTest(void) {
         (GN_DIAG_L5_ENABLED|GN_DIAG_HOST_L5|GN_DIAG_L5_RUNNING));
   /* Built with the flag, but the engine kept function 6 closed (libmnl
    * reports no L5): reported as L1. */
-  Me.NoL5=TRUE; CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_ENGINE_LINGER_MS+1000);
+  Me.NoL5=TRUE; CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_POLL_MS);
   CHECK(!Me.Running && Me.Stops==1 && !Device.L5Running && !(Record()->Flags&GN_DIAG_L5_RUNNING));
   CHECK(Start(10,95,0)==STATUS_SUCCESS); Advance(0);
   CHECK(Me.Starts==2 && Me.Running && Me.Creates==1 && Mc.Opens[MTK_RADIO_FUNCTION_GPS_L5]==1 && Device.HostL5 && !Device.L5Running);
@@ -912,7 +911,7 @@ static VOID L1OnlyTest(void) {
   CHECK((Record()->Flags&(GN_DIAG_L5_DISABLED|GN_DIAG_L5_RUNNING))==GN_DIAG_L5_DISABLED && Hardware(Chipset(),L"MT6789 GNSS L1"));
   G=Get(4); Epoch(19,"3.0"); Advance(500); CHECK(G->Complete==1 && EventOf(G)->FixData2.IsFinalFix);
   /* The next start rebuilds for L1; ResetEngine tries L5 again. */
-  CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_ENGINE_LINGER_MS+1000); CHECK(!Me.Running);
+  CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_POLL_MS); CHECK(!Me.Running);
   CHECK(Start(10,95,0)==STATUS_SUCCESS); Advance(0);
   CHECK(Me.Creates==2 && Me.CreateFlags[1]==0 && Me.Destroys==1 && Mc.Opens[MTK_RADIO_FUNCTION_GPS_L5]==1 && !Device.HostL5 && Me.Running);
   CHECK(Command(GNSS_ResetEngine,NULL,0)->Status==STATUS_SUCCESS && !Device.L5Disabled && !Device.Host && Me.Destroys==2 && !Device.Active);
@@ -936,7 +935,7 @@ static VOID NoGpsTest(void) {
   CHECK(Reg.Stage==GN_STAGE_LOWER_QUERY && Reg.Status==(ULONG)STATUS_NOT_SUPPORTED && Reg.Detail==GN_DETAIL_NO_GPS_FUNCTION);
   CHECK(G->Complete==1 && G->Status==STATUS_NOT_SUPPORTED && !Me.Creates && Get(5)->Status==STATUS_NOT_SUPPORTED);
   CHECK(Record()->Functions==0x20 && Record()->LowerState==MTK_RADIO_STATE_READY && !Device.Faulted);
-  Advance(GN_ENGINE_LINGER_MS); CHECK(!Me.Creates && Mc.Calls[0]==2 && !TimerArmed);
+  Advance(5000); CHECK(!Me.Creates && Mc.Calls[0]==2 && !TimerArmed);
 }
 
 /* Generation 0 at start: the session waits on QUERY_INFO, with or without
@@ -1071,10 +1070,10 @@ static VOID SilenceTest(void) {
 static VOID PoisonTest(void) {
   REQUEST *G;
   Running(0x04,FALSE);
-  G=Get(4); Epoch(19,"3.0"); Advance(500); CHECK(G->Complete==1);
-  /* The engine threads do not stop: the device fails and restarts in a new host. */
+  /* Inject the failed stop before the final fix schedules immediate release. */
   Me.StopResult=MNL_E_POISONED;
-  Advance(GN_ENGINE_LINGER_MS+1000);
+  G=Get(4); Epoch(19,"3.0"); Advance(500); CHECK(G->Complete==1);
+  Advance(GN_POLL_MS);
   CHECK(Me.Poisoned && Device.Poisoned && Device.Faulted && FailedCalls==1 && FailedAction==WdfDeviceFailedAttemptRestart);
   CHECK(Reg.HavePoison && Reg.Poison==1 && Device.EngineState==GN_ENGINE_POISONED && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open && Device.Lower.AbortReads);
   CHECK(Record()->EngineState==GN_ENGINE_POISONED && (Record()->Flags&GN_DIAG_FAULTED));
@@ -1094,7 +1093,7 @@ static VOID PoisonTest(void) {
   Blank(); Reg.HavePoison=TRUE; Reg.Poison=2; McAttach(0x04); AddDevice();
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && OpenHandle(FILE1)==STATUS_SUCCESS);
   CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS);
-  Advance(0); CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_ENGINE_LINGER_MS+1000);
+  Advance(0); CHECK(Stop(FIX_ID)==STATUS_SUCCESS); Advance(GN_POLL_MS);
   CHECK(Me.Stops==1 && Reg.Poison==0 && !FailedCalls);
 }
 
@@ -1119,7 +1118,7 @@ static VOID FailureTest(void) {
   G=Get(4); Advance(0);
   CHECK(G->Status==STATUS_IO_TIMEOUT && !Device.Faulted && Me.Starts==1 && Me.Stops==1 && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open);
   CHECK(Device.StartFailures==1 && !Device.EngineUp && Get(5)->Status==STATUS_IO_TIMEOUT);
-  Advance(GN_ENGINE_LINGER_MS); CHECK(Me.Starts==1);
+  Advance(5000); CHECK(Me.Starts==1);
   Me.StartResult=MNL_OK;
   CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS); Advance(0); CHECK(Me.Starts==2 && Me.Running);
   /* Waits for the engine lock are bounded. */
