@@ -219,6 +219,8 @@ def write_update_files(root, name, *details):
     templates = Path(__file__).resolve().parent / "WoaUpdate"
     for file in TEMPLATE:
         shutil.copyfile(templates / file, root / file)
+    for file in ("Collect-T70Display.cmd", "Collect-T70Display.ps1"):
+        shutil.copyfile(templates.parents[1] / "Tools" / file, root / file)
     write_set(root, name, *details)
     (root / "Remove.txt").write_bytes(b"# No automatic driver removal.\r\n")
     data, count = build_index(root)

@@ -24,6 +24,17 @@ is 0 on success and 1223 when you cancel the Windows prompt.
 `Logs\install-<time>.log` in the same folder keeps all of this and ends with a
 line that names the set and the result.
 
+## Checking full-screen flashes
+
+While Windows is running, double-click `Collect-T70Display.cmd`. Keep using
+the tablet during the 15-second sample. The collector writes a
+`T70Display-*.txt` report to the desktop. It records the graphics driver
+version and available counters, display power events, and recent graphics
+errors. It captures no screen image. Build 97 adds visibility requests and
+updates to hidden or unselected primaries to the driver record.
+If the display is unstable, leave the graphics trial unconfirmed.
+Use `Use-BasicDisplay.cmd` and restart for the fallback described below.
+
 ## Mali framebuffer copy trial
 
 For full-screen flicker with maliwddm running on the T70 Pro, run

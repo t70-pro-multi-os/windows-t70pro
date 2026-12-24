@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[CmdletBinding()]
+param([ValidateRange(1,60)][int]$Seconds = 15)
+$ErrorActionPreference = 'Stop'
+$CounterNames = @(
+ 'Build','ScanOutAtStart','ScanOutSetting','ScanOutSoc','ScanOutIommu','Mt6789Resources','Mt6789Guard',
+ 'PanelDepth','PanelLevelFirmware','PanelBrightnessInterface','PanelState','Backlight','BacklightDuty',
+ 'BacklightEnable','BacklightOff','BacklightSets','BacklightRamps','AdapterPowerState','VsyncPeriod100ns',
+ 'TimingPixelRate','TdrCount','T_VisibleOff','T_VisibleOn','T_SourceVisible','T_FlipsInvisible',
+ 'T_FlipCopies','T_FlipCopySkips','T_FlipCopyUsAvg','T_FlipCopyUsMax','T_VsyncGapUsAvg',
+ 'T_VsyncGapUsMax','T_BacklightOff','T_BacklightSets','T_BacklightRamps','T_BacklightDuty'
+)
+$AllowedSteps = @(0x70,0x95,0xA9,0xC7,0xB1,0xB2)
+
+function Get-T70DisplayCounters($Key) {
+    $values = [ordered]@{}
+    if ($null -eq $Key) { return $values }
+    foreach ($name in $CounterNames) {
+        try {
+            $value = $Key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($value -is [int] -or $value -is [uint32]) {
+                $values[$name] = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$value),0)
+            }
+        } catch {}
+    }
+    return $values
+}
+
+function Get-T70DisplayChanges([System.Collections.IDictionary]$Current,[System.Collections.IDictionary]$Previous) {
+    $changes = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $CounterNames) {
+        if (-not $Current -or -not $Current.Contains($name)) { continue }
+        [uint32]$value = $Current[$name]
+        if ($null -eq $Previous -or -not $Previous.Contains($name) -or [uint32]$Previous[$name] -ne $value) {
+            if ($name -eq 'ScanOutAtStart') {
+                $changes.Add(('ScanOutAtStart=0x{0:X8} mode={1} reason={2}' -f $value,($value -band 255),($value -shr 8)))
+            } else { $changes.Add(('{0}=0x{1:X8}' -f $name,$value)) }
+        }
+    }
+    return $changes.ToArray()
+}
+
+function ConvertFrom-T70DisplayRing([byte[]]$Bytes,[uint32]$After = 0) {
+    if ($null -eq $Bytes -or $Bytes.Length -ne 16384) { throw 'Mt6789Record is not 16384 bytes.' }
+    if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x47523754 -or
+        [BitConverter]::ToUInt16($Bytes,4) -ne 1 -or [BitConverter]::ToUInt16($Bytes,6) -ne 32 -or
+        [BitConverter]::ToUInt16($Bytes,8) -ne 32 -or [BitConverter]::ToUInt16($Bytes,10) -ne 511) {
+        throw 'Mt6789Record is not T7RG version 1.'
+    }
+    $next = [BitConverter]::ToUInt32($Bytes,12)
+    $session = [BitConverter]::ToUInt32($Bytes,16)
+    $events = New-Object 'System.Collections.Generic.List[object]'
+    for ($slot = 0; $slot -lt 511; $slot++) {
+        $offset = 32 + ($slot * 32)
+        $sequence = [BitConverter]::ToUInt32($Bytes,$offset)
+        if ($sequence -eq 0 -or $sequence -le $After -or $sequence -gt $next -or
+            (($sequence - 1) % 511) -ne $slot -or $Bytes[$offset+5] -ne ($session -band 255)) { continue }
+        $rawStep = [BitConverter]::ToUInt16($Bytes,$offset+6)
+        $step = $rawStep -band 0x7FFF
+        if ($Bytes[$offset+4] -ne 87 -or $step -notin $AllowedSteps) { continue }
+        $values = @(
+            [BitConverter]::ToUInt32($Bytes,$offset+16),
+            [BitConverter]::ToUInt32($Bytes,$offset+20),
+            [BitConverter]::ToUInt32($Bytes,$offset+24),
+            [BitConverter]::ToUInt32($Bytes,$offset+28)
+        )
+        $events.Add([pscustomobject]@{
+            Sequence=$sequence; Step=$step; Begin=(($rawStep -band 0x8000) -ne 0)
+            Status=[BitConverter]::ToUInt32($Bytes,$offset+8)
+            BootMs=[BitConverter]::ToUInt32($Bytes,$offset+12); Values=$values
+        })
+    }
+    return [pscustomobject]@{ Next=$next; Session=$session; Events=@($events | Sort-Object Sequence) }
+}
+
+function Format-T70DisplayRecord($Event) {
+    $value = $Event.Values
+    $begin = if ($Event.Begin) { ' begin' } else { '' }
+    $line = 'GPU seq={0} step=0x{1:X2}{2} status=0x{3:X8} bootMs={4}' -f
+        $Event.Sequence,$Event.Step,$begin,$Event.Status,$Event.BootMs
+    switch ($Event.Step) {
+        0x70 { $details='DSTATE from={0} to={1} gpuUp={2} gpuPowered={3}' -f $value[0],$value[1],$value[2],$value[3] }
+        0x95 {
+            $target = if ($value[0] -band 1) { 'adapter' } else { 'child' }
+            $state = if ($value[0] -band 2) { 'D0' } else { 'off' }
+            $details='PANEL_POWER target={0} request={1} action={2} adapterOff={3} childOff={4} before={5} after={6}' -f
+                $target,$state,$value[1],($value[2] -band 1),(($value[2] -shr 1) -band 1),($value[3] -band 255),($value[3] -shr 8)
+        }
+        0xA9 {
+            $state = if ($value[0]) { 'D0' } else { 'leavingD0' }
+            $details='SCAN_POWER state={0} mode={1} frameDone={2} why={3}' -f $state,$value[1],$value[2],$value[3]
+        }
+        0xC7 { $details='RPM_TDR heldResets={0} node={1} gpuPowered={2}' -f $value[0],$value[1],$value[2] }
+        0xB1 { $details='SCAN_VISIBILITY visible={0} on={1} off={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
+        0xB2 { $details='SCAN_PAINT flags=0x{0:X8} kind={1} offscreenWrites={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
+    }
+    return $line + ' ' + $details
+}
+
+function Format-T70DisplayFailure($Event) {
+    $provider = [string]$Event.ProviderName
+    $id = [int]$Event.Id
+    $level = [int]$Event.Level
+    $allowed = ($provider -ceq 'Display' -and $id -eq 4101) -or
+        ($provider -cin @('Microsoft-Windows-Dwm-Core','Microsoft-Windows-DxgKrnl') -and $level -ge 1 -and $level -le 3)
+    if (-not $allowed) { return $null }
+    return '{0} provider={1} event={2} level={3} record={4}' -f
+        $Event.TimeCreated.ToUniversalTime().ToString('o'),$provider,$id,$level,$Event.RecordId
+}
+
+function Get-T70DisplayBinding {
+    $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+    $service = $null
+    $version = $null
+    try {
+        $device = $registry.OpenSubKey('SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0',$false)
+        if ($device) {
+            try {
+                $service = [string]$device.GetValue('Service')
+                $reference = [string]$device.GetValue('Driver')
+                if ($reference -match '\A\{[0-9A-Fa-f-]{36}\}\\[0-9]+\z') {
+                    $class = $registry.OpenSubKey(('SYSTEM\CurrentControlSet\Control\Class\' + $reference),$false)
+                    if ($class) { try { $version=[string]$class.GetValue('DriverVersion') } finally { $class.Close() } }
+                }
+            } finally { $device.Close() }
+        }
+    } finally { $registry.Close() }
+    $present = $false
+    $status = 'Unavailable'
+    $problem = $null
+    try {
+        $device = Get-PnpDevice -PresentOnly -InstanceId 'ACPI\HANA678E\0' -ErrorAction Stop
+        if ($null -ne $device) {
+            $present = $true
+            $status = [string]$device.Status
+            if ($null -ne $device.ConfigManagerErrorCode) { $problem=[uint32]$device.ConfigManagerErrorCode }
+        }
+    } catch {}
+    return [pscustomobject]@{ Present=$present; Status=$status; Problem=$problem; Service=$service; Version=$version }
+}
+
+function Get-T70DisplayReportPath {
+    $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
+    if ([string]::IsNullOrWhiteSpace($folder) -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
+        $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+    }
+    if ([string]::IsNullOrWhiteSpace($folder) -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
+        $folder = $env:TEMP
+    }
+    return Join-Path $folder ('T70Display-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+}
+
+function Invoke-T70DisplayCollection {
+    $startUtc = [DateTime]::UtcNow
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    $lines.Add('T70 GPU display sample')
+    $lines.Add('Window UTC start ' + $startUtc.ToString('o'))
+    $lines.Add(('Target seconds {0}' -f $Seconds))
+
+    $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+    $parameters=$null
+    $mali=$null
+    $previous=$null
+    $session=$null
+    $after=[uint32]0
+    $badRing=$false
+    try {
+        $parameters=$registry.OpenSubKey('SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters',$false)
+        if ($parameters) { $mali=$parameters.OpenSubKey('maliwddm',$false) }
+        $binding=Get-T70DisplayBinding
+        $lines.Add(('HANA678E present={0} status={1} problem={2} service={3} version={4}' -f
+            $binding.Present,$binding.Status,$binding.Problem,$binding.Service,$binding.Version))
+        if ($binding.Service -cne 'maliwddm') { $lines.Add('Current display service is not maliwddm.') }
+
+        Write-Host "Sampling display events for $Seconds seconds. Keep using the screen."
+        $clock.Restart()
+        do {
+            if ($mali) {
+                $current=Get-T70DisplayCounters $mali
+                foreach ($change in (Get-T70DisplayChanges $current $previous)) {
+                    $lines.Add(('Counter UTC {0} {1}' -f [DateTime]::UtcNow.ToString('o'),$change))
+                }
+                $previous=$current
+            }
+            if ($parameters) {
+                try {
+                    $raw=[byte[]]$parameters.GetValue(
+                        'Mt6789Record',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    if ($raw) {
+                        $ring=ConvertFrom-T70DisplayRing $raw $after
+                        if ($null -eq $session -or $session -ne $ring.Session -or $ring.Next -lt $after) {
+                            $session=$ring.Session
+                            $lines.Add("Session $session. Previous entries through sequence $($ring.Next)")
+                            $ring=ConvertFrom-T70DisplayRing $raw
+                            foreach ($event in ($ring.Events | Select-Object -Last 24)) {
+                                $lines.Add('Baseline ' + (Format-T70DisplayRecord $event))
+                            }
+                        } else {
+                            if (($ring.Next - $after) -gt 511) { $lines.Add('Ring wrapped between samples.') }
+                            foreach ($event in $ring.Events) { $lines.Add((Format-T70DisplayRecord $event)) }
+                        }
+                        $after=$ring.Next
+                    }
+                } catch {
+                    if (-not $badRing) {
+                        $lines.Add('T7RG unavailable or invalid. Raw record not included.')
+                        $badRing=$true
+                    }
+                }
+            }
+            if ($clock.Elapsed.TotalSeconds -ge $Seconds) { break }
+            Start-Sleep -Milliseconds 500
+        } while ($true)
+        $endUtc=[DateTime]::UtcNow
+        $lines.Add('Window UTC end ' + $endUtc.ToString('o'))
+        $lines.Add(('Observed seconds {0:N1}' -f $clock.Elapsed.TotalSeconds))
+    } finally {
+        if ($mali) { $mali.Close() }
+        if ($parameters) { $parameters.Close() }
+        $registry.Close()
+    }
+
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($provider in @('Display','Microsoft-Windows-Dwm-Core','Microsoft-Windows-DxgKrnl')) {
+        try {
+            $filter=@{LogName='System';ProviderName=$provider;StartTime=$startUtc;EndTime=$endUtc}
+            foreach ($event in (Get-WinEvent -FilterHashtable $filter -MaxEvents 256 -ErrorAction Stop)) {
+                $line=Format-T70DisplayFailure $event
+                if ($null -ne $line) { $failures.Add($line) }
+            }
+        } catch {}
+    }
+    try {
+        $filter=@{LogName='Microsoft-Windows-Dwm-Core/Operational';StartTime=$startUtc;EndTime=$endUtc;Level=@(1,2,3)}
+        foreach ($event in (Get-WinEvent -FilterHashtable $filter -MaxEvents 256 -ErrorAction Stop)) {
+            $line=Format-T70DisplayFailure $event
+            if ($null -ne $line) { $failures.Add($line) }
+        }
+    } catch {}
+    $lines.Add('System display/DWM failure event IDs and timestamps:')
+    if ($failures.Count -eq 0) { $lines.Add('  none returned or event log unavailable') }
+    else { foreach ($line in ($failures | Sort-Object -Unique)) { $lines.Add('  '+$line) } }
+
+    $path=Get-T70DisplayReportPath
+    $encoding=New-Object System.Text.UTF8Encoding($false)
+    $bytes=$encoding.GetBytes(($lines -join [Environment]::NewLine)+[Environment]::NewLine)
+    $stream=New-Object System.IO.FileStream($path,[System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write,[System.IO.FileShare]::None)
+    try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
+    Write-Host ('Display sample saved: '+$path)
+}
+
+if ($MyInvocation.InvocationName -ne '.') { Invoke-T70DisplayCollection }
