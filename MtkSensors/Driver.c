@@ -83,6 +83,7 @@ typedef struct {
     BOOLEAN Enabled;
     BOOLEAN WakeRequested;
     BOOLEAN IdleReference;
+    BOOLEAN TimingDirty;
     SENSOROBJECT Object;
     MTK_REPORT_STATE Report;
     ULONG BatchLatencyMs; /* Requested SensorsCx policy, including across D0. */
@@ -143,6 +144,7 @@ struct _SNS_DEVICE {
     BOOLEAN ListSeen;
     BOOLEAN Masked;
     BOOLEAN RestartPending; /* the SCP restarted and is not set up again yet */
+    BOOLEAN HibernateExit;  /* set in D0Exit for S4/Fast Startup resume */
     uint32_t ListWrite;
     SNS_NOTIFICATION Events[2]; /* ordinary and super rings, independent cursors */
     int LastAckStatus;
@@ -1209,11 +1211,19 @@ static NTSTATUS SnsResume(SNS_DEVICE *D)
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
         NTSTATUS Operation;
-        if (SnsWanted(S) == S->Enabled) continue;
+        if (SnsWanted(S) == S->Enabled) {
+            if (S->Enabled && S->TimingDirty) {
+                Operation = SnsEnable(D, S);
+                if (NT_SUCCESS(Operation)) S->TimingDirty = FALSE;
+                if (NT_SUCCESS(Status)) Status = Operation;
+            }
+            continue;
+        }
         if (S->Enabled) Operation = SnsDisable(D, S);
         else {
             MtkReportRestart(&S->Report);
             Operation = SnsEnable(D, S);
+            if (NT_SUCCESS(Operation)) S->TimingDirty = FALSE;
         }
         if (NT_SUCCESS(Status)) Status = Operation;
     }
@@ -1610,18 +1620,25 @@ static NTSTATUS SnsSetTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLatency
 
     S->Report.IntervalMs = IntervalMs;
     S->BatchLatencyMs = BatchLatencyMs;
-    if (!S->Enabled || !SnsCanConfigure(D) ||
+    if (!S->Enabled ||
         (OldLatency == SnsBatchLatency(S) &&
          MtkReportHubPeriodNs(S->Kind, OldInterval) == MtkReportHubPeriodNs(S->Kind, IntervalMs)))
         return STATUS_SUCCESS;
+    if (!SnsCanConfigure(D)) {
+        S->TimingDirty = TRUE;
+        return STATUS_SUCCESS;
+    }
 
     NTSTATUS Status = SnsEnable(D, S);
     if (!NT_SUCCESS(Status)) {
         S->Report.IntervalMs = OldInterval;
         S->BatchLatencyMs = OldBatch;
-    } else if (OldLatency) {
-        /* Deliver what was buffered under the old latency. */
-        (VOID)SnsControl(D, S->HubType, MtkHubFlush, NULL, 0);
+    } else {
+        S->TimingDirty = FALSE;
+        if (OldLatency) {
+            /* Deliver what was buffered under the old latency. */
+            (VOID)SnsControl(D, S->HubType, MtkHubFlush, NULL, 0);
+        }
     }
     /* Capture a notification whose shared SPM latch the ACK clear dropped. */
     (VOID)SnsPoll(D);
@@ -1980,13 +1997,20 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         }
     }
     /* Hibernation and fast startup end in a firmware boot with a new SCP,
-     * which waits for READY and has no shared memory (ready.c:77-85). */
-    if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
-        D->Running = FALSE;
-        /* SnsD0Ready continues a start that was still pending. */
-        if (!NT_SUCCESS(SnsRequestReady(D))) D->HubUp = FALSE;
-        D->Running = D->RestartPending = D->HubUp;
-        D->StartupPending = !D->HubUp;
+     * which waits for READY and has no shared memory (ready.c:77-85).
+     * WdfDeviceGetSystemPowerAction returns PowerActionNone on S4 resume in
+     * D0Entry, so combine it with HibernateExit latched during D0Exit. */
+    {
+        BOOLEAN FromHibernate = D->HibernateExit ||
+            WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate;
+        D->HibernateExit = FALSE;
+        if (FromHibernate) {
+            D->Running = FALSE;
+            /* SnsD0Ready continues a start that was still pending. */
+            if (!NT_SUCCESS(SnsRequestReady(D))) D->HubUp = FALSE;
+            D->Running = D->RestartPending = D->HubUp;
+            D->StartupPending = !D->HubUp;
+        }
     }
     if (D->HubUp) {
         /* A control ACK clears the shared SPM latch. Capture a pending wake
@@ -2023,6 +2047,7 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     SnsStopService(D);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.D0Exits++;
+    D->HibernateExit = (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
     if (D->HubUp) {
         if (Target != WdfPowerDeviceD3 || !D->WakeArmed) {
             Status = SnsQuiesceStreams(D, FALSE);
