@@ -101,7 +101,11 @@ alone: `MtkMdmExDataTimeDetail`, `MtkMdmExDataStep` (`MdmDataFault*` in
 
 A later start does not touch the `MtkMdmEx*` values. After a runtime fault
 Windows restarts the device; in stock, `muxreport` resets the modem through
-`libtrm.so`. A failed start stays failed until the device is restarted.
+`libtrm.so`. A missing HS1 or HS2 during startup also requests a
+[KMDF restart](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)
+after exception handling. The framework limits consecutive failures. The 30 s
+handshake deadline and stop checks for DMA and modem power still apply. An
+explicit stop cancels recovery. Other startup failures require a device restart.
 
 A stop at `Stage` 7, `Substep` 18 means that LK's tables lack a CCISM ring or
 place it outside the mapped memory. `MtkMdmSmemReason` names the region

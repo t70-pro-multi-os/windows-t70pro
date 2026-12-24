@@ -41,6 +41,7 @@ static BOOLEAN DiagQueued, HoldDiagnostics, InDiagnosticsWork;
 static unsigned Lines, Mapped, References, Waits, Starts, Services, DataPasses, Ticks, Wakes, FaultAt, Values;
 static unsigned RegistryWrites;
 static MBIM_CORE_MODEM_STATE Modem;
+static MTK_MD_BOOT_RESULT StartBootResult;
 static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
 static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
 static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
@@ -471,7 +472,14 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     MUST(!C->StartData(C->Context));
     C->Boot.State = NT_SUCCESS(StartResult) ? MtkMdBootReady : MtkMdBootException;
     C->Fault = NT_SUCCESS(StartResult) ? MtkMdEeNone : MtkMdEeException;
+    C->Diag.BootResult = (uint32_t)StartBootResult;
     C->Diag.Stage = NT_SUCCESS(StartResult) ? MdmDiagStageReady : MdmDiagStageBootWaitHs2;
+    if (StartBootResult == MtkMdBootHs1Timeout) {
+        C->Diag.Stage = MdmDiagStageBootWaitHs1;
+        C->Fault = MtkMdEeHs1Timeout;
+    } else if (StartBootResult == MtkMdBootHs2Timeout) {
+        C->Fault = MtkMdEeHs2Timeout;
+    }
     if (!NT_SUCCESS(StartResult))
         (void)Saw(""); /* the order from the failure on */
     return StartResult;
@@ -864,12 +872,24 @@ static int FailedStart(void)
     CHECK(Saw("XgN") && Modem == MbimModemFailed && !Model.Ready);
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageBootWaitHs2 && Recorded(L"MtkMdmExReason") == MtkMdEeException);
     CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    /* A missing handshake is recoverable through PnP. Complete the power
+     * and DMA teardown before starting the next simulated device. */
+    for (unsigned I = 0; I < 2; ++I) {
+        StartBootResult = I ? MtkMdBootHs2Timeout : MtkMdBootHs1Timeout;
+        CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
+        RunThread();
+        CHECK(Saw("XgF") && Modem == MbimModemFailed && !Model.Ready);
+        CHECK(Recorded(L"MtkMdmBootResult") == (ULONG)StartBootResult);
+        CHECK(Recorded(L"MtkMdmStage") == (I ? MdmDiagStageBootWaitHs2 : MdmDiagStageBootWaitHs1));
+        CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && !Model.Data.Armed);
+    }
     /* A stop ends the exception flow; the device has not failed then. */
     CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
     OnException = StopBegins;
     RunThread();
     OnException = Nothing;
     CHECK(Saw("Xgcg") && NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    StartBootResult = MtkMdBootOk;
     StartResult = STATUS_SUCCESS;
     return Broken;
 }

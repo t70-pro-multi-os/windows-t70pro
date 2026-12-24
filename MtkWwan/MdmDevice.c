@@ -940,8 +940,14 @@ static void RunModem(MDM_DEVICE *D)
         MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
         MdmRecordException(D);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkMdm: modem startup %#lx\n", Status);
-        if (D->Active)
-            WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+        /* A missing HS1/HS2 is a modem boot timeout. After recording the
+         * exception, let PnP run the same D0 teardown and re-enumeration
+         * as a runtime fault. KMDF bounds repeated restart attempts.
+         * Never retry device configuration, power or file import errors. */
+        const uint32_t Result = D->Control.Diag.BootResult;
+        const BOOLEAN Timeout = Result == MtkMdBootHs1Timeout || Result == MtkMdBootHs2Timeout;
+        if (D->Active && !D->Control.Stopping)
+            WdfDeviceSetFailed(D->Device, Timeout ? WdfDeviceFailedAttemptRestart : WdfDeviceFailedNoRestart);
         return;
     }
 
