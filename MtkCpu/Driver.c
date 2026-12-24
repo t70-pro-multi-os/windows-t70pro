@@ -38,6 +38,9 @@ typedef struct {
     ULONG Uid;
     POHANDLE KernelHandle;
     BOOLEAN Registered;
+    /* The processor's own PERF_SET window, composed into its domain. */
+    BOOLEAN Requested;
+    ULONG Minimum, Desired, Maximum;
 } CPU_PPM_PROCESSOR;
 
 // Stock DT cpu@*: performance-domains and capacity-dmips-mhz. The range is
@@ -284,7 +287,7 @@ static ULONG CpuDvfsReadKhz(const CPU_DVFS_DOMAIN *Dvfs) {
 
 // Suppress duplicate requests only while the hardware still selects that rate.
 static VOID CpuDvfsApplyLocked(CPU_DVFS_DOMAIN *Dvfs, BOOLEAN Restore) {
-    ULONG Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Desired, Dvfs->Maximum);
+    ULONG Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Minimum, Dvfs->Desired, Dvfs->Maximum);
     ULONG Target = CpuDvfsByFrequency ? Dvfs->Table.FrequencyKhz[Index] : Index;
     if (!CpuDvfsReady(READ_REGISTER_ULONG(Dvfs->Registers + CPU_STATE / sizeof(ULONG)))) return;
     // After a power cycle the controller needs the saved policy replayed.
@@ -633,10 +636,27 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
     case PEP_NOTIFY_PPM_PERF_SET: {
         // DISPATCH_LEVEL. CpuDvfsStart applies a request that comes before D0.
         PPEP_PPM_PERF_SET Set = (PPEP_PPM_PERF_SET)Data;
+        ULONG Minimum = 0, Desired = 0, Maximum = 0;
+        Processor->Minimum = Set->MinimumPerformance;
+        Processor->Desired = Set->DesiredPerformance;
+        Processor->Maximum = Set->MaximumPerformance;
+        Processor->Requested = TRUE;
         Dvfs->Requests++;
-        Dvfs->Minimum = Set->MinimumPerformance;
-        Dvfs->Desired = Set->DesiredPerformance;
-        Dvfs->Maximum = Set->MaximumPerformance;
+        /* The window is per processor and the clock domain is shared: compose
+         * the outstanding member windows so an idle or parked member cannot
+         * clamp a busy one to the lowest OPP (MSDN PEP_PPM_PERF_SET, Platform
+         * Performance Thresholds). */
+        for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
+            const CPU_PPM_PROCESSOR *Member = &CpuPpmProcessors[Uid];
+            if (!Member->Registered || !Member->Requested ||
+                MTK_CPU_PPM_DOMAIN_OF(Member->Uid) != Domain) continue;
+            if (Member->Minimum > Minimum) Minimum = Member->Minimum;
+            if (Member->Desired > Desired) Desired = Member->Desired;
+            if (Member->Maximum > Maximum) Maximum = Member->Maximum;
+        }
+        Dvfs->Minimum = Minimum;
+        Dvfs->Desired = Desired;
+        Dvfs->Maximum = Maximum;
         Dvfs->Requested = TRUE;
         if (Dvfs->Registers != NULL) CpuDvfsApplyLocked(Dvfs, FALSE);
         Accepted = TRUE;
@@ -662,8 +682,11 @@ typedef struct {
         ULONG Requests, Minimum, Desired, Maximum;
         ULONG TargetKhz, SelectedKhz, Highest, Lowest;
     } Domain[MTK_CPU_PPM_DOMAINS];
+    struct {
+        ULONG Minimum, Desired, Maximum;    // last PERF_SET, zero when none
+    } Member[CPU_PPM_PROCESSOR_COUNT];
 } CPU_SAMPLE;
-C_ASSERT(sizeof(CPU_SAMPLE) == 72);
+C_ASSERT(sizeof(CPU_SAMPLE) == 168);
 C_ASSERT(CPU_READ_SAMPLE == 0x226280);
 
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL CpuSampleRequest;
@@ -680,9 +703,16 @@ static VOID CpuSampleRequest(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBy
         return;
     }
     RtlZeroMemory(Out, sizeof(*Out));
-    Out->Version = 1;
+    Out->Version = 2;
     KIRQL OldIrql;
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
+        const CPU_PPM_PROCESSOR *P = &CpuPpmProcessors[Uid];
+        if (!P->Requested) continue;
+        Out->Member[Uid].Minimum = P->Minimum;
+        Out->Member[Uid].Desired = P->Desired;
+        Out->Member[Uid].Maximum = P->Maximum;
+    }
     for (ULONG I = 0; I < MTK_CPU_PPM_DOMAINS; ++I) {
         const CPU_DVFS_DOMAIN *D = &CpuDvfsDomains[I];
         Out->Domain[I].Requests = D->Requests;
@@ -695,7 +725,7 @@ static VOID CpuSampleRequest(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBy
             continue;
         Out->Present |= 1U << I;
         if (D->Requested) {
-            ULONG Index = MtkCpuPpmSelect(&D->Table, D->Desired, D->Maximum);
+            ULONG Index = MtkCpuPpmSelect(&D->Table, D->Minimum, D->Desired, D->Maximum);
             Out->Domain[I].TargetKhz = D->Table.FrequencyKhz[Index];
         }
         Out->Domain[I].SelectedKhz = CpuDvfsReadKhz(D);

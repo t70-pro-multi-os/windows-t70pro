@@ -22,16 +22,23 @@ static uint32_t StockIndex(const MTK_CPU_PPM_DOMAIN *D,uint32_t Target) {
 static void CheckSelect(const MTK_CPU_PPM_DOMAIN *D) {
   uint32_t Highest=D->Performance[0],Lowest=D->Performance[D->Count-1U];
   for(uint32_t Desired=0;Desired<=Highest+2U;Desired++) {
-    CHECK(MtkCpuPpmSelect(D,Desired,Highest)==StockIndex(D,Desired));
+    CHECK(MtkCpuPpmSelect(D,0,Desired,Highest)==StockIndex(D,Desired));
     for(uint32_t Step=0;Step<4U;Step++) {
-      uint32_t Maximum=Desired+Step*37U,Index=MtkCpuPpmSelect(D,Desired,Maximum);
+      uint32_t Maximum=Desired+Step*37U,Index=MtkCpuPpmSelect(D,0,Desired,Maximum);
       CHECK(Index<D->Count&&(D->Performance[Index]<=Maximum||Index==D->Count-1U));
       /* The limit is the only reason to miss the request. */
       CHECK(D->Performance[Index]>=Desired||!Index||D->Performance[Index-1U]>Maximum);
       CHECK(D->Performance[Index]<=Desired||Index==D->Count-1U||D->Performance[Index+1U]<Desired);
     }
   }
-  CHECK(MtkCpuPpmSelect(D,Highest,Lowest)==D->Count-1U&&MtkCpuPpmSelect(D,0,0)==D->Count-1U);
+  CHECK(MtkCpuPpmSelect(D,0,Highest,Lowest)==D->Count-1U&&MtkCpuPpmSelect(D,0,0,0)==D->Count-1U);
+  /* MinimumPerformance is an absolute floor (MSDN PEP_PPM_PERF_SET): a request
+   * below it selects the floor, and the floor beats an incompatible ceiling. */
+  for(uint32_t Minimum=0;Minimum<=Highest;Minimum+=37U)
+    for(uint32_t Desired=0;Desired<=Highest+2U;Desired++)
+      CHECK(MtkCpuPpmSelect(D,Minimum,Desired,Highest)==StockIndex(D,Desired>Minimum?Desired:Minimum));
+  CHECK(MtkCpuPpmSelect(D,Highest,0,Lowest)==0&&
+        MtkCpuPpmSelect(D,(Lowest+Highest)/2U,Lowest,Lowest)==StockIndex(D,(Lowest+Highest)/2U));
 }
 
 int main(void) {

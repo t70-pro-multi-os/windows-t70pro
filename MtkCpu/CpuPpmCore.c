@@ -23,10 +23,16 @@ int MtkCpuPpmBuild(const uint32_t *FrequenciesKhz, uint32_t Count,
   return 1;
 }
 
-uint32_t MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain, uint32_t Desired, uint32_t Maximum) {
+uint32_t MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain, uint32_t Minimum,
+                         uint32_t Desired, uint32_t Maximum) {
+  uint32_t Target = Desired > Minimum ? Desired : Minimum;
+  /* An unachievable wish clamps to the ceiling; a real floor (Minimum above
+   * it) still wins (MSDN PEP_PPM_PERF_SET absolute bounds). */
+  if (Target > Maximum) Target = Minimum > Maximum ? Minimum : Maximum;
   uint32_t Index = 0;
   while (Index + 1U < Domain->Count &&
-         (Domain->Performance[Index] > Maximum || Domain->Performance[Index + 1U] >= Desired))
+         (Domain->Performance[Index + 1U] >= Target ||
+          (Target <= Maximum && Domain->Performance[Index] > Maximum)))
     ++Index;
   return Index;
 }

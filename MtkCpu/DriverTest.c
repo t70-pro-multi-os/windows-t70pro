@@ -331,9 +331,12 @@ static VOID CheckDomains(const INBOX_PERF *Perf) {
     }
 }
 
-static BOOLEAN Set(ULONG Uid, ULONG Desired, ULONG Maximum) {
-    PEP_PPM_PERF_SET_V2 Request = {0, Maximum, Desired, 0, 0, 0};
+static BOOLEAN SetWindow(ULONG Uid, ULONG Minimum, ULONG Desired, ULONG Maximum) {
+    PEP_PPM_PERF_SET_V2 Request = {Minimum, Maximum, Desired, 0, 0, 0};
     return CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_PERF_SET, &Request);
+}
+static BOOLEAN Set(ULONG Uid, ULONG Desired, ULONG Maximum) {
+    return SetWindow(Uid, 0, Desired, Maximum);
 }
 static ULONG64 Feedback(ULONG Uid, BOOLEAN Expected) {
     const ULONG64 Sentinel = 0x5A5A5A5A5A5A5A5AULL;
@@ -450,14 +453,32 @@ static VOID TestSample(VOID) {
     Registers[1][CPU_PERFORMANCE / 4] = 2;
     ULONG Before = Writes;
     CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
-    CHECK(SampleStatus == STATUS_SUCCESS && Sample.Version == 1 && Sample.Present == 3);
+    CHECK(SampleStatus == STATUS_SUCCESS && Sample.Version == 2 && Sample.Present == 3);
     CHECK(!Sample.Domain[0].Requests && !Sample.Domain[0].TargetKhz);
     CHECK(Sample.Domain[1].Requests == 1 && Sample.Domain[1].Desired == 2200 &&
           Sample.Domain[1].TargetKhz == 2200000 && Sample.Domain[1].SelectedKhz == 725000 && Before == Writes);
+    /* One clock answers both members: CPU7's lower window must not lower
+     * what CPU6 asked for (PEP_PPM_PERF_SET is per processor). */
     CHECK(Set(7, 1700, 2200));
     CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
-    CHECK(Sample.Domain[1].Requests == 2 && Sample.Domain[1].TargetKhz == 1700000 &&
-          Sample.Domain[1].SelectedKhz == 1700000);
+    CHECK(Sample.Domain[1].Requests == 2 && Sample.Domain[1].TargetKhz == 2200000 &&
+          Sample.Domain[1].SelectedKhz == 2200000);
+    CHECK(Sample.Member[6].Minimum == 0 && Sample.Member[6].Desired == 2200 && Sample.Member[6].Maximum == 2200);
+    CHECK(Sample.Member[7].Minimum == 0 && Sample.Member[7].Desired == 1700 && Sample.Member[7].Maximum == 2200);
+    /* A parked-style window (lowest only) leaves the busy request standing. */
+    CHECK(SetWindow(7, 725, 725, 725));
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(Sample.Domain[1].Minimum == 725 && Sample.Domain[1].Desired == 2200 &&
+          Sample.Domain[1].Maximum == 2200 && Sample.Domain[1].TargetKhz == 2200000 && Speed(6) == 2200);
+    /* The floor beats the desire and the parked member's ceiling. */
+    CHECK(SetWindow(6, 1700, 725, 725));
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(Sample.Domain[1].Minimum == 1700 && Sample.Domain[1].Desired == 725 &&
+          Sample.Domain[1].Maximum == 725 && Sample.Domain[1].TargetKhz == 1700000);
+    /* The last idle window returns the cluster to the lowest OPP. */
+    CHECK(SetWindow(6, 725, 725, 725));
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(Sample.Domain[1].TargetKhz == 725000 && Speed(6) == 725 && Speed(7) == 725);
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Before = Reads;
     CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
@@ -488,7 +509,8 @@ static VOID TestDvfs(VOID) {
     CheckDomains(Perf);
     CHECK(Set(0, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0 && Speed(5) == 1900);
 
-    // The usual order. An OPP is the slowest one that reaches the request.
+    // The usual order. An OPP is the slowest one that reaches the request,
+    // and the domain follows only its strongest member window.
     ResetFixture();
     RegisterProcessors();
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
@@ -497,13 +519,16 @@ static VOID TestDvfs(VOID) {
     CheckDomains(Perf);
     CHECK(Set(6, 2200, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0 && Speed(7) == 2200);
     CHECK(Set(7, 1701, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
-    CHECK(Set(7, 1700, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 1 && Speed(6) == 1700);
-    CHECK(Set(7, 726, 2200) && Writes == 2 && Registers[1][CPU_PERFORMANCE / 4] == 1);
-    CHECK(Set(7, 725, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 2);
-    // A thermal limit between two OPPs takes the slower one.
-    CHECK(Set(6, 2199, 2199) && Registers[1][CPU_PERFORMANCE / 4] == 1);
-    CHECK(Set(6, 1699, 1699) && Registers[1][CPU_PERFORMANCE / 4] == 2);
-    CHECK(Set(6, 1, 1) && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    CHECK(Set(7, 1700, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(Set(7, 725, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    // A thermal limit between two OPPs takes the slower one. Windows caps the
+    // whole domain, so both members carry the limit before it can bind.
+    CHECK(Set(6, 2199, 2199) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(Set(7, 2199, 2199) && Registers[1][CPU_PERFORMANCE / 4] == 1 && Speed(6) == 1700);
+    CHECK(Set(6, 1699, 1699) && Writes == 2 && Registers[1][CPU_PERFORMANCE / 4] == 1);
+    CHECK(Set(7, 1699, 1699) && Registers[1][CPU_PERFORMANCE / 4] == 2 && Speed(6) == 725);
+    CHECK(Set(7, 1, 1) && Writes == 3 && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    CHECK(Set(6, 1, 1) && Writes == 3 && Registers[1][CPU_PERFORMANCE / 4] == 2);
     CHECK(Registers[0][CPU_PERFORMANCE / 4] == 1 && Set(3, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0);
     ULONG DomainWrites = Writes;
     CHECK(Set(5, 748, 748) && Writes == DomainWrites && Speed(3) == 2000 && Speed(6) == 725);

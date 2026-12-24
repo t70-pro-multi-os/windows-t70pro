@@ -18,10 +18,12 @@ typedef struct {
 
 int MtkCpuPpmBuild(const uint32_t *FrequenciesKhz, uint32_t Count,
   uint32_t CapacityDmipsMhz, MTK_CPU_PPM_DOMAIN *Output);
-/* Index of the slowest OPP that reaches Desired, like the stock
- * cpufreq_table_find_index_dl, but never above Maximum while a slower OPP
- * exists: MaximumPerformance is absolute (MSDN PEP_PPM_PERF_SET). */
-uint32_t MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain, uint32_t Desired, uint32_t Maximum);
+/* Index of the slowest OPP that reaches Desired within [Minimum, Maximum],
+ * like the stock cpufreq_table_find_index_dl. MinimumPerformance is the
+ * absolute floor (MSDN PEP_PPM_PERF_SET): when it exceeds the ceiling, the
+ * floor wins. */
+uint32_t MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain, uint32_t Minimum,
+                         uint32_t Desired, uint32_t Maximum);
 /* ACPI0007 UID and the explicit CPU0..CPU7 namespace paths map to logical IDs. */
 int MtkCpuPpmUidFromDeviceId(const uint16_t *DeviceId,uint32_t Characters,uint32_t *Uid);
 #endif
