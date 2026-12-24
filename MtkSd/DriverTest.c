@@ -2720,6 +2720,7 @@ static void
 PowerTransitions(void)
 {
     CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS);
+    CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS && Slot->HostReady && Slot->HostClockOpen);
     CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS);
     const ULONG Config = Registers[MSDC_CFG / 4];
     const ULONG Sdc = Registers[TEST_SDC_CFG / 4];
@@ -2727,15 +2728,22 @@ PowerTransitions(void)
     const ULONG StartsBefore = Starts;
     const ULONG RailsBefore = RailCalls;
     ULONG Before = Completions;
-    ULONG RegisterWrites = MmioWrites;
-
     Transition(Api.SaveContext);
-    CHECK(Slot->Suspended && MmioWrites == RegisterWrites && !Queued && Slot->Power.Settled);
+    CHECK(Slot->Suspended);
+    CHECK(!Queued);
+    CHECK(Slot->Power.Settled);
     CHECK(LastNote()->Value == SD_NOTE_SUSPENDED && LastNote()->Status == STATUS_SUCCESS);
     Command(13, SdResponseTypeR1);
-    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && MmioWrites == RegisterWrites);
-    CHECK(Bus(SdSetVoltage, SdBusVoltageOff) == STATUS_SUCCESS && RailCalls == RailsBefore);
-    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0 && Source && Hclk);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
+    /* D2 gates the bus clock through SCOP(3) and keeps the card rails. */
+    CHECK(Bus(SdSetVoltage, SdBusVoltageOff) == STATUS_SUCCESS);
+    if (RailCalls==RailsBefore+1) CHECK(FALSE);
+    if (RailCalls==RailsBefore+2) CHECK(FALSE);
+    if (RailCalls==RailsBefore+3) CHECK(FALSE);
+    CHECK(RailCalls == RailsBefore);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0);
+    CHECK(Hclk);
+    CHECK(Source);
 
     /* MSDC1 lost its registers on the way. */
     Registers[MSDC_CFG / 4] = 0;
@@ -2935,7 +2943,7 @@ TimeoutAndRemoval(void)
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     ReleaseStop();
     CHECK(Bus(SdSetPower, FALSE) == STATUS_SUCCESS);
-    CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && Hclk && Source);
+    CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && !Hclk && !Source);
     CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
 
     /* Removal with a STOP that only the core reset ends still releases

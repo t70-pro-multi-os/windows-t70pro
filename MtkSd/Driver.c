@@ -3370,6 +3370,13 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
         if (!Slot->HostReady && !ResetController(Slot)) {
             return STATUS_DEVICE_NOT_READY;
         }
+        if (Slot->HostReady && !Slot->HostClockOpen) {
+            if (!AcpiResult(Slot, "SCOP", true, 0, 1) ||
+                !AcpiResult(Slot, "SCOP", true, 2, 1)) {
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            Slot->HostClockOpen = TRUE;
+        }
         if (!Slot->CrashdumpMode) {
             Status = SwitchRails(Slot, TRUE);
         }
@@ -3391,13 +3398,21 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
     if (Slot->HostClockOpen && !SetCardClock(Slot, 0)) {
         return STATUS_IO_DEVICE_ERROR;
     }
-    if (Slot->CrashdumpMode || Slot->Suspended) {
+    if (Slot->CrashdumpMode) {
         return STATUS_SUCCESS;
     }
-    Slot->RcaValid = FALSE;
-    Status = SwitchRails(Slot, FALSE);
-    if (Status == STATUS_SUCCESS) {
-        Slot->HostReady = FALSE;
+    if (!Slot->Suspended) {
+        Slot->RcaValid = FALSE;
+        Status = SwitchRails(Slot, FALSE);
+        if (Status == STATUS_SUCCESS) {
+            Slot->HostReady = FALSE;
+        }
+        /* D3 is reached with the data engine quiesced, so the HCLK/source
+         * pair closes here; the D2 drain DPC still needs them (audit 25). */
+        if (Status == STATUS_SUCCESS && Slot->HostClockOpen &&
+            AcpiResult(Slot, "SCOP", true, 3, 1)) {
+            Slot->HostClockOpen = FALSE;
+        }
     }
     return Status;
 }
@@ -3629,6 +3644,10 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
         }
         break;
     case SdSetPower:
+        if (PoweredOff) {
+            /* Transitioning D2 -> D3 drops the retained D2 card rails too. */
+            Slot->Suspended = FALSE;
+        }
         Status = SetCardPower(Slot, !PoweredOff);
         break;
     case SdSetBusWidth: {
