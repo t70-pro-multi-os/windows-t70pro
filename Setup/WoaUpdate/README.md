@@ -58,13 +58,38 @@ same boot. `RadioHeld=1` means MtkMdm holds a D0 reference for the radio.
 An increased `D0Entries` count means the device re-entered D0. A full
 hibernate (S4) still powers off the modem and requires a fresh connection.
 
+## CPU work mode
+
+Run `Use-T70Work.cmd` for sustained interactive work. This opt-in profile
+stays in effect for the active power plan on battery and AC until you run
+`Restore-T70Cpu.cmd` on the same plan. Installation leaves it off.
+
+It requests both A76 cores unparked within the existing parking ceiling,
+prefers performance cores for long threads if scheduling was automatic,
+and raises the minimum requested performance of both classes to 50%
+within their existing limits. The T70 reference ranges are 0.5 to 2.0 GHz
+and 0.725 to 2.2 GHz. A percentage is a policy request. It cannot guarantee
+a clock or override thermal constraints. The battery performance increase
+threshold uses the 60% AC target from the Windows Balanced profile when the
+previous threshold was higher. The profile can consume more battery.
+The restore command preserves subsequent changes to individual settings.
+
+See [CPMinCores](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/options-for-core-parking-cpmincores),
+[SchedulingPolicy](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-schedulingpolicy)
+and [PerfIncreaseThreshold](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/options-for-perf-state-engine-perfincreasethreshold).
+
 ## Checking CPU use
 
 Double-click `Collect-T70Cpu.cmd` and switch to the application within five
 seconds. The tool samples CPU set classes, parking and activity for 12
 seconds. Keep the workload running. Look for `T70Cpu-*.txt` on the desktop.
 For a background worker use `Collect-T70Cpu.ps1 -ProcessId <PID>`.
-The reported MHz is the controller setting. It cannot measure clock cycles.
+With MtkCpu 0.1.5.9 this tool requests administrator access and reads
+the controller once per sample. The CPFM rows give the last Windows
+performance request (platform units), the target OPP and the selected
+frequency in kHz. A question mark indicates an unavailable value.
+CPUs 6 and 7 share the A76 frequency selector. Their parked flags are
+individual. The selector does not measure clock cycles.
 
 ## Mali framebuffer copy trial
 

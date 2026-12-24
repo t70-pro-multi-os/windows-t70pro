@@ -32,6 +32,7 @@ TASKS = {
     'Enable-T70Debug': 'Enable-T70Debug', 'Enable-T70Watchdog': 'Enable-T70Debug',
     'Disable-T70Debug': 'Disable-T70Debug', 'Collect-T70Debug': 'Collect-T70Debug',
     'Use-BasicDisplay': 'Set-T70Display', 'Restore-T70Gpu': 'Set-T70Display',
+    'Use-T70Work': 'Set-T70Cpu', 'Restore-T70Cpu': 'Set-T70Cpu',
     'Use-T70Copy': 'Set-T70Display', 'Restore-T70ScanOut': 'Set-T70Display',
 }
 
@@ -84,6 +85,7 @@ class Admin(unittest.TestCase):
     def test_consent_keeps_modes_and_paths(self):
         for tool, args in [('Stage-Set', []), ('Stage-Set', ['-RepairRadios']),
                            ('Stage-Set', ['-ConfirmGraphics']), ('Stage-Set', ['-Check', '-Report', str(self.ran)]),
+                           ('Set-T70Cpu', ['-Mode', 'Work']),
                            ('Set-T70Display', ['-Mode', 'RestoreCopy']), ('Enable-T70Debug', ['-Watchdog']),
                            ('Disable-T70Debug', []), ('Collect-T70Debug', []),
                            ('Remove-Old', ['-ListFile', str(self.ran), '-Log', str(self.calls)])]:

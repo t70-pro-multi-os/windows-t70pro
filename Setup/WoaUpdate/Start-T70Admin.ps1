@@ -4,11 +4,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Stage-Set','Set-T70Display','Enable-T70Debug','Disable-T70Debug','Collect-T70Debug','Remove-Old')]
+    [ValidateSet('Stage-Set','Set-T70Cpu','Set-T70Display','Enable-T70Debug','Disable-T70Debug','Collect-T70Debug','Remove-Old')]
     [string]$Tool,
     [switch]$Check, [switch]$RepairRadios, [switch]$ConfirmGraphics,
     [switch]$Watchdog, [switch]$WithGraphics,
-    [ValidateSet('Basic','Restore','Copy','RestoreCopy')][string]$Mode,
+    [ValidateSet('Basic','Restore','Copy','RestoreCopy','Work')][string]$Mode,
     [string]$Report, [string]$ListFile, [string]$Log,
     [switch]$WaitForKey, [switch]$Relaunched, [switch]$IfNeeded
 )
@@ -34,6 +34,7 @@ function Get-T70ToolArguments($Bound) {
     $allowed = switch ($Tool) {
         'Stage-Set'       { 'Check','RepairRadios','ConfirmGraphics','Report' }
         'Set-T70Display'  { 'Mode' }
+        'Set-T70Cpu'      { 'Mode' }
         'Enable-T70Debug' { 'Watchdog' }
         'Remove-Old'      { 'ListFile','Log','WithGraphics' }
     }
