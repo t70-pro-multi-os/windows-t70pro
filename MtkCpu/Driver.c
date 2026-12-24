@@ -58,8 +58,6 @@ typedef struct {
     BOOLEAN Reported;          // Windows has the three values above
     BOOLEAN Requested;
     ULONG Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
-    ULONG ProgrammedOpp;       // the last OPP written in this D0 session
-    volatile LONG Mhz;         // the OPP in force, for PEP_NOTIFY_PPM_FEEDBACK_READ
 } CPU_DVFS_DOMAIN;
 
 // Parameters\DvfsRecord, written at every D0 entry.
@@ -75,6 +73,7 @@ static KSPIN_LOCK CpuPpmLock;
 static CPU_PPM_PROCESSOR CpuPpmProcessors[CPU_PPM_PROCESSOR_COUNT];
 static CPU_DVFS_DOMAIN CpuDvfsDomains[MTK_CPU_PPM_DOMAINS];
 static BOOLEAN CpuDvfsByFrequency;
+static EX_RUNDOWN_REF CpuFeedbackRundown[MTK_CPU_PPM_DOMAINS];
 static PEP_KERNEL_INFORMATION CpuPpmKernelInformation;
 
 /* Deep idle (Docs/CPU-DEEP-IDLE.md). The PEP offers WFI, cpuoff, clusteroff
@@ -165,10 +164,12 @@ static VOID CpuInitializePpm(VOID) {
     RtlZeroMemory(CpuDvfsDomains, sizeof(CpuDvfsDomains));
     for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
         MTK_CPU_PPM_DOMAIN Table;
+        // Capabilities exist before CPFM starts. A live frequency does not.
+        ExInitializeRundownProtection(&CpuFeedbackRundown[Domain]);
+        ExWaitForRundownProtectionRelease(&CpuFeedbackRundown[Domain]);
         (VOID)MtkCpuPpmBuild(CpuDomains[Domain].RangeKhz, ARRAYSIZE(CpuDomains[Domain].RangeKhz),
             CpuDomains[Domain].CapacityDmipsMhz, &Table);
         CpuDvfsSetTable(&CpuDvfsDomains[Domain], &Table);
-        CpuDvfsDomains[Domain].Mhz = (LONG)CpuDvfsDomains[Domain].NominalMhz;
     }
     RtlZeroMemory(&CpuPpmKernelInformation, sizeof(CpuPpmKernelInformation));
 }
@@ -207,8 +208,24 @@ NTSTATUS CpuPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare complete",ARRAYSIZE(CpuResources),STATUS_SUCCESS));
 }
 
+/* KMDF serializes the power callbacks for the one CPFM controller.
+ * Stop new feedback reads and drain existing ones at PASSIVE_LEVEL.
+ * PERF_SET is serialized by CpuPpmLock. Never hold it while waiting. */
+static VOID CpuDvfsDisconnect(VOID) {
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
+        KIRQL OldIrql;
+        CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
+        if (Dvfs->Registers == NULL) continue;
+        ExWaitForRundownProtectionRelease(&CpuFeedbackRundown[Domain]);
+        KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
+        Dvfs->Registers = NULL;
+        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
+    }
+}
+
 NTSTATUS CpuRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
     UNREFERENCED_PARAMETER(Translated);
+    CpuDvfsDisconnect();
     CpuUnmap(CpuDevice(Handle));
     return CpuLifecycleStatus("release",0,STATUS_SUCCESS);
 }
@@ -249,15 +266,30 @@ static NTSTATUS CpuWriteValue(HANDLE Key, PCWSTR Name, ULONG Type, const VOID *D
     return ZwSetValueKey(Key, &Value, 0, Type, (PVOID)Data, Bytes);
 }
 
-// Stock mtk_cpufreq_hw_target_index: an OPP index, or kHz with frequency scaling.
-static VOID CpuDvfsApplyLocked(CPU_DVFS_DOMAIN *Dvfs) {
-    uint32_t Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Desired, Dvfs->Maximum);
-    // Requests from processors sharing this PEP domain use one selector.
-    if (Index == Dvfs->ProgrammedOpp) return;
-    WRITE_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG),
-        CpuDvfsByFrequency ? Dvfs->Table.FrequencyKhz[Index] : Index);
-    Dvfs->ProgrammedOpp = Index;
-    WriteNoFence(&Dvfs->Mhz, (LONG)(Dvfs->Table.FrequencyKhz[Index] / 1000));
+static BOOLEAN CpuDvfsReady(ULONG State) {
+    return State != MAXULONG && (State & CPU_STATE_CPUFREQ) != 0;
+}
+
+/* Linux mtk_cpufreq_hw_get accepts either encoding on read, irrespective
+ * of the encoding for writes. The selected rate can differ from measured cycles.
+ * The caller holds CpuPpmLock or a rundown reference on the live table. */
+static ULONG CpuDvfsReadKhz(const CPU_DVFS_DOMAIN *Dvfs) {
+    const MTK_CPU_PPM_DOMAIN *Table = &Dvfs->Table;
+    ULONG Value = READ_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG));
+    if (Value < MTK_CPU_PPM_MAX_OPPS)
+        return Value < Table->Count ? Table->FrequencyKhz[Value] : 0;
+    if (Value >= Table->FrequencyKhz[Table->Count - 1U] && Value <= Table->FrequencyKhz[0]) return Value;
+    return 0;
+}
+
+// Suppress duplicate requests only while the hardware still selects that rate.
+static VOID CpuDvfsApplyLocked(CPU_DVFS_DOMAIN *Dvfs, BOOLEAN Restore) {
+    ULONG Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Desired, Dvfs->Maximum);
+    ULONG Target = CpuDvfsByFrequency ? Dvfs->Table.FrequencyKhz[Index] : Index;
+    if (!CpuDvfsReady(READ_REGISTER_ULONG(Dvfs->Registers + CPU_STATE / sizeof(ULONG)))) return;
+    // After a power cycle the controller needs the saved policy replayed.
+    if (!Restore && READ_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG)) == Target) return;
+    WRITE_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG), Target);
 }
 
 /* Stock mtk_cpu_create_freq_table (mediatek-cpufreq-hw_main.c:373-389), then
@@ -269,7 +301,7 @@ static NTSTATUS CpuDvfsStart(ULONG Domain, PULONG Registers, ULONG Mask, PULONG 
     MTK_CPU_PPM_DOMAIN Table;
     LARGE_INTEGER Poll = {.QuadPart = -10000};
     const ULONG Ready = CPU_STATE_CPUFREQ | CPU_STATE_SVS;
-    ULONG Count, Value;
+    ULONG Count;
     KIRQL OldIrql;
 
     for (Count = 0; Count < MTK_CPU_PPM_MAX_OPPS; ++Count) {
@@ -283,23 +315,21 @@ static NTSTATUS CpuDvfsStart(ULONG Domain, PULONG Registers, ULONG Mask, PULONG 
     while (((*State = READ_REGISTER_ULONG(Registers + CPU_STATE / sizeof(ULONG))) & Ready) != Ready &&
            KeQueryInterruptTime() < End)
         KeDelayExecutionThread(KernelMode, FALSE, &Poll);
-    if (!(*State & CPU_STATE_CPUFREQ)) return STATUS_DEVICE_NOT_READY;
+    if (!CpuDvfsReady(*State)) return STATUS_DEVICE_NOT_READY;
 
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
     CpuDvfsSetTable(Dvfs, &Table);
     Dvfs->Registers = Registers;
-    Dvfs->ProgrammedOpp = MTK_CPU_PPM_MAX_OPPS;
-    // mtk_cpufreq_hw_get: up to 31 is an index, more is kHz.
-    Value = READ_REGISTER_ULONG(Registers + CPU_PERFORMANCE / sizeof(ULONG));
-    if (Value < Count) Value = Khz[Value];
-    if (Value >= Khz[Count - 1] && Value <= Khz[0]) WriteNoFence(&Dvfs->Mhz, (LONG)(Value / 1000));
-    if (Dvfs->Requested) CpuDvfsApplyLocked(Dvfs);
+    if (Dvfs->Requested) CpuDvfsApplyLocked(Dvfs, TRUE);
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
+    // Reopen only this domain, before waiting for the other cluster or any registry I/O.
+    ExReInitializeRundownProtection(&CpuFeedbackRundown[Domain]);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS CpuD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE PreviousState) {
     T70_TRACE_POWER(PreviousState);
+    CpuDvfsDisconnect();
     CPU_DEVICE *Device = CpuDevice(Handle);
     CPU_DVFS_RECORD Record = {0};
     HANDLE Key;
@@ -324,10 +354,7 @@ NTSTATUS CpuD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE PreviousState) {
 NTSTATUS CpuD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE TargetState) {
     UNREFERENCED_PARAMETER(Handle);
     T70_TRACE_POWER(TargetState);
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) CpuDvfsDomains[Domain].Registers = NULL;
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
+    CpuDvfsDisconnect();
     return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 exit",(ULONG)TargetState,STATUS_SUCCESS));
 }
 
@@ -494,10 +521,25 @@ static BOOLEAN CpuPpmNotifyAnyIrql(PEPHANDLE Handle, ULONG Notification, PVOID D
         return TRUE;
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ Read = (PPEP_PPM_FEEDBACK_READ)Data;
-        CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Handle);
-        *Accepted = Processor != NULL && Read->CounterIndex == 0;
-        if (*Accepted)
-            Read->InstantaneousValue = (ULONG64)ReadNoFence(&CpuDvfsDomains[MTK_CPU_PPM_DOMAIN_OF(Processor->Uid)].Mhz);
+        CPU_PPM_PROCESSOR *Processor;
+        ULONG Domain;
+        *Accepted = FALSE;
+        /* PoFx can call at DISPATCH_LEVEL. Rundown and the two MMIO reads
+           are the complete lock-free path; no PPM lock, wait, or stale cache. */
+        if (KeGetCurrentIrql() > DISPATCH_LEVEL || Read->CounterIndex != 0) return TRUE;
+        Processor = CpuPpmProcessorFromHandle(Handle);
+        if (Processor == NULL) return TRUE;
+        Domain = MTK_CPU_PPM_DOMAIN_OF(Processor->Uid);
+        if (!ExAcquireRundownProtection(&CpuFeedbackRundown[Domain])) return TRUE;
+        const CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
+        if (CpuDvfsReady(READ_REGISTER_ULONG(Dvfs->Registers + CPU_STATE / sizeof(ULONG)))) {
+            ULONG Khz = CpuDvfsReadKhz(Dvfs);
+            if (Khz != 0) {
+                Read->InstantaneousValue = Khz / 1000U;
+                *Accepted = TRUE;
+            }
+        }
+        ExReleaseRundownProtection(&CpuFeedbackRundown[Domain]);
         return TRUE;
     }
     default:
@@ -594,7 +636,7 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
         Dvfs->Desired = Set->DesiredPerformance;
         Dvfs->Maximum = Set->MaximumPerformance;
         Dvfs->Requested = TRUE;
-        if (Dvfs->Registers != NULL) CpuDvfsApplyLocked(Dvfs);
+        if (Dvfs->Registers != NULL) CpuDvfsApplyLocked(Dvfs, FALSE);
         Accepted = TRUE;
         break;
     }

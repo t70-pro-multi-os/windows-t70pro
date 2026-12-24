@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
 #include <wdf.h>
+#include "CpuPpmCore.h"
 
 static ULONG TestRead(PULONG Address);
 static VOID TestWrite(PULONG Address, ULONG Value);
 static PVOID TestMap(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection);
 static VOID TestUnmap(PVOID Address, SIZE_T Bytes);
 static ULONG SpinLockCalls;
+static KIRQL TestIrql;
+static BOOLEAN DropNextOpp;
+static BOOLEAN RundownInitialized[MTK_CPU_PPM_DOMAINS];
+static BOOLEAN RundownOpen[MTK_CPU_PPM_DOMAINS];
+static ULONG RundownReferences[MTK_CPU_PPM_DOMAINS];
+static ULONG RundownInitializes, RundownReinitializes, RundownWaits, RundownAcquires, RundownReleases;
+static VOID TestInitializeRundown(PEX_RUNDOWN_REF Ref);
+static VOID TestReinitializeRundown(PEX_RUNDOWN_REF Ref);
+static VOID TestWaitRundown(PEX_RUNDOWN_REF Ref);
+static BOOLEAN TestAcquireRundown(PEX_RUNDOWN_REF Ref);
+static VOID TestReleaseRundown(PEX_RUNDOWN_REF Ref);
 static VOID TestInitializeSpinLock(PKSPIN_LOCK Lock) { *Lock = 0; }
 static VOID TestAcquireSpinLock(PKSPIN_LOCK Lock, PKIRQL OldIrql) {
     UNREFERENCED_PARAMETER(Lock); ++SpinLockCalls; *OldIrql = 0;
@@ -27,6 +39,16 @@ static VOID TestReleaseSpinLock(PKSPIN_LOCK Lock, KIRQL OldIrql) {
 #define KeInitializeSpinLock TestInitializeSpinLock
 #define KeAcquireSpinLock TestAcquireSpinLock
 #define KeReleaseSpinLock TestReleaseSpinLock
+#undef ExInitializeRundownProtection
+#undef ExReInitializeRundownProtection
+#undef ExWaitForRundownProtectionRelease
+#undef ExAcquireRundownProtection
+#undef ExReleaseRundownProtection
+#define ExInitializeRundownProtection TestInitializeRundown
+#define ExReInitializeRundownProtection TestReinitializeRundown
+#define ExWaitForRundownProtectionRelease TestWaitRundown
+#define ExAcquireRundownProtection TestAcquireRundown
+#define ExReleaseRundownProtection TestReleaseRundown
 static ULONG64 TestNow;
 static ULONG TestDelays;
 static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
@@ -69,7 +91,7 @@ static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
 }
 #define DbgPrintEx MockLifecycleDebug
 #undef KeGetCurrentIrql
-#define KeGetCurrentIrql() (PASSIVE_LEVEL)
+#define KeGetCurrentIrql() TestIrql
 #include "Driver.c"
 #undef KeGetCurrentIrql
 #undef DbgPrintEx
@@ -96,6 +118,45 @@ static CPU_DVFS_RECORD Record;
 __declspec(dllexport) volatile ULONG MtkCpuAssertionCount;
 static int Failure;
 
+static ULONG RundownIndex(PEX_RUNDOWN_REF Ref) {
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain)
+        if (Ref == &CpuFeedbackRundown[Domain]) return Domain;
+    CHECK(FALSE);
+    return 0;
+}
+static VOID TestInitializeRundown(PEX_RUNDOWN_REF Ref) {
+    ULONG Domain = RundownIndex(Ref);
+    CHECK(RundownReferences[Domain] == 0);
+    RundownOpen[Domain] = TRUE;
+    RundownInitialized[Domain] = TRUE;
+    ++RundownInitializes;
+}
+static VOID TestReinitializeRundown(PEX_RUNDOWN_REF Ref) {
+    ULONG Domain = RundownIndex(Ref);
+    CHECK(RundownInitialized[Domain] && !RundownOpen[Domain] && RundownReferences[Domain] == 0);
+    RundownOpen[Domain] = TRUE;
+    ++RundownReinitializes;
+}
+static VOID TestWaitRundown(PEX_RUNDOWN_REF Ref) {
+    ULONG Domain = RundownIndex(Ref);
+    CHECK(RundownInitialized[Domain] && RundownOpen[Domain] && RundownReferences[Domain] == 0);
+    RundownOpen[Domain] = FALSE;
+    ++RundownWaits;
+}
+static BOOLEAN TestAcquireRundown(PEX_RUNDOWN_REF Ref) {
+    ULONG Domain = RundownIndex(Ref);
+    ++RundownAcquires;
+    if (!RundownOpen[Domain]) return FALSE;
+    RundownReferences[Domain]++;
+    return TRUE;
+}
+static VOID TestReleaseRundown(PEX_RUNDOWN_REF Ref) {
+    ULONG Domain = RundownIndex(Ref);
+    ++RundownReleases;
+    CHECK(RundownOpen[Domain] && RundownReferences[Domain] > 0);
+    if (RundownReferences[Domain]) RundownReferences[Domain]--;
+}
+
 static ULONG TestRead(PULONG Address) {
     ++Reads;
     if (Address == &Version || Address == &ScalingMode) return *Address;
@@ -121,6 +182,7 @@ static VOID TestWrite(PULONG Address, ULONG Value) {
             CHECK(ScalingMode ? Value == Registers[Domain][0] * 1000 || Value == Registers[Domain][1] * 1000 ||
                 Value == Registers[Domain][2] * 1000 : Value < 3);
             ++Writes;
+            if (DropNextOpp) { DropNextOpp = FALSE; return; }
         } else continue;
         *Address = Value;
         return;
@@ -148,6 +210,8 @@ static PVOID TestMap(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection) {
 }
 
 static VOID TestUnmap(PVOID Address, SIZE_T Bytes) {
+    CHECK(!RundownOpen[0] && !RundownOpen[1] && !RundownReferences[0] && !RundownReferences[1]);
+    CHECK(!CpuDvfsDomains[0].Registers && !CpuDvfsDomains[1].Registers);
     ULONG Index = Unmaps++;
     CHECK(Index < ARRAYSIZE(CpuResources) && Bytes == CpuResources[Index].Length);
     PULONG Regions[] = {Registers[0], Registers[1], &Version, &ScalingMode};
@@ -170,6 +234,8 @@ static PCM_PARTIAL_RESOURCE_DESCRIPTOR TestDescriptor(PWDF_DRIVER_GLOBALS Global
     return &Descriptors[List == TEST_TRANSLATED][Index];
 }
 static VOID ResetFixture(VOID) {
+    TestIrql = PASSIVE_LEVEL;
+    DropNextOpp = FALSE;
     CpuInitializePpm();
     RtlZeroMemory(&Device, sizeof(Device));
     RtlZeroMemory(Registers, sizeof(Registers));
@@ -269,12 +335,82 @@ static BOOLEAN Set(ULONG Uid, ULONG Desired, ULONG Maximum) {
     PEP_PPM_PERF_SET_V2 Request = {0, Maximum, Desired, 0, 0, 0};
     return CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_PERF_SET, &Request);
 }
-static ULONG64 Speed(ULONG Uid) {
-    PEP_PPM_FEEDBACK_READ Read = {0};
-    ULONG Locks = SpinLockCalls, BeforeReads = Reads;
-    CHECK(CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_FEEDBACK_READ, &Read));
-    CHECK(SpinLockCalls == Locks && Reads == BeforeReads); // Interrupts may be off.
+static ULONG64 Feedback(ULONG Uid, BOOLEAN Expected) {
+    const ULONG64 Sentinel = 0x5A5A5A5A5A5A5A5AULL;
+    PEP_PPM_FEEDBACK_READ Read = {.InstantaneousValue = Sentinel};
+    ULONG Locks = SpinLockCalls, BeforeReads = Reads, Acquires = RundownAcquires;
+    ULONG Domain = MTK_CPU_PPM_DOMAIN_OF(Uid);
+    BOOLEAN Accepted = CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_FEEDBACK_READ, &Read);
+    CHECK(SpinLockCalls == Locks && Accepted == Expected);
+    CHECK(RundownReferences[Domain] == 0);
+    if (TestIrql > DISPATCH_LEVEL) CHECK(RundownAcquires == Acquires);
+    if (!RundownOpen[Domain] || TestIrql > DISPATCH_LEVEL) CHECK(Reads == BeforeReads);
+    if (Accepted) CHECK(Reads == BeforeReads + 2 && Read.InstantaneousValue != Sentinel);
+    else CHECK(Read.InstantaneousValue == Sentinel);
     return Read.InstantaneousValue;
+}
+
+static ULONG64 Speed(ULONG Uid) {
+    return Feedback(Uid, TRUE);
+}
+
+static VOID TestFeedback(VOID) {
+    RtlInitUnicodeString(&CpuIdleParameters, L"\\Registry\\Machine\\System\\MtkCpuTest");
+    for (ULONG Mode = 0; Mode < 2; ++Mode) {
+        ResetFixture();
+        RegisterProcessors();
+        ScalingMode = Mode;
+        (VOID)Feedback(6, FALSE);
+        CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+        Registers[1][CPU_PERFORMANCE / 4] = MAXULONG;
+        CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+        (VOID)Feedback(6, FALSE);
+        CHECK(Speed(0) == 1500);
+        TestIrql = DISPATCH_LEVEL;
+        // Hardware may expose an index or kHz regardless of the write format.
+        Registers[1][CPU_PERFORMANCE / 4] = 2;
+        CHECK(Speed(7) == 725);
+        Registers[1][CPU_PERFORMANCE / 4] = 1478000;
+        CHECK(Speed(6) == 1478);
+        const ULONG Invalid[] = {3, 31, 32, 724999, 2200001, MAXULONG};
+        for (ULONG i = 0; i < ARRAYSIZE(Invalid); ++i) {
+            Registers[1][CPU_PERFORMANCE / 4] = Invalid[i];
+            (VOID)Feedback(6, FALSE);
+        }
+        Registers[1][CPU_PERFORMANCE / 4] = Mode ? 725000 : 2;
+        DropNextOpp = TRUE;
+        CHECK(Set(6, 2200, 2200) && Writes == 1 && Speed(7) == 725);
+        CHECK(Set(7, 2200, 2200) && Writes == 2 && Speed(6) == 2200);
+        CHECK(Set(6, 2200, 2200) && Writes == 2);
+        Registers[1][CPU_PERFORMANCE / 4] = Mode ? 1700000 : 1;
+        CHECK(Speed(6) == 1700 && Set(7, 2200, 2200) && Writes == 3);
+        Registers[1][CPU_STATE / 4] = 0;
+        (VOID)Feedback(7, FALSE);
+        CHECK(Set(6, 725, 2200) && Writes == 3);
+        Registers[1][CPU_STATE / 4] = MAXULONG;
+        (VOID)Feedback(6, FALSE);
+        CHECK(Set(7, 725, 2200) && Writes == 3);
+        Registers[1][CPU_STATE / 4] = 3;
+        TestIrql = HIGH_LEVEL;
+        (VOID)Feedback(7, FALSE);
+        TestIrql = PASSIVE_LEVEL;
+        CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        (VOID)Feedback(6, FALSE);
+        Registers[1][CPU_STATE / 4] = MAXULONG;
+        ULONG RecordsBefore = RecordWrites;
+        CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        CHECK(RecordWrites == RecordsBefore + 1 && Record.Domain[1].Status == STATUS_DEVICE_NOT_READY && !RundownOpen[1]);
+        CHECK(Speed(0) == 1500);
+        (VOID)Feedback(6, FALSE);
+        CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+        Registers[1][CPU_STATE / 4] = 3;
+        CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Speed(7) == 725);
+        // Release must also be safe without a preceding D0Exit.
+        CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+        (VOID)Feedback(7, FALSE);
+        (VOID)Feedback(0, FALSE);
+    }
+    CpuIdleParameters.Buffer = NULL;
 }
 
 static VOID TestDvfs(VOID) {
@@ -286,7 +422,7 @@ static VOID TestDvfs(VOID) {
     // Processors that start before the controller and after it are one domain.
     ResetFixture();
     RegisterProcessors();
-    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; Uid += 2) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; Uid += 2) CHECK(!InboxStart(Processors[Uid], &Perf[Uid]));
     CHECK(!Reads && !CpuPpmNotify(Processors[0], PEP_NOTIFY_PPM_FEEDBACK_READ, &Read));
     CHECK(Set(6, 725, 2200) && !Writes);
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
@@ -296,7 +432,7 @@ static VOID TestDvfs(VOID) {
     CHECK(Speed(6) == 725 && Speed(0) == 1500);
     CHECK(RecordWrites == 1 && Record.Domain[0].Status == STATUS_SUCCESS && Record.Domain[0].HardwareState == 3 &&
         Record.Domain[0].Opps == 3 && Record.Domain[0].HighestMhz == 1900 && Record.Domain[1].HighestMhz == 2200);
-    for (ULONG Uid = 1; Uid < CPU_PPM_PROCESSOR_COUNT; Uid += 2) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
     CheckDomains(Perf);
     CHECK(Set(0, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0 && Speed(5) == 1900);
 
@@ -340,7 +476,9 @@ static VOID TestDvfs(VOID) {
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(TestDelays == 40 && EnableWrites == 2 && Writes == 1 && Registers[0][CPU_PERFORMANCE / 4] == 0);
-    CHECK(!CpuDvfsDomains[1].Registers && Speed(6) == 2200 && InboxStart(Processors[6], &Perf[6]));
+    CHECK(!CpuDvfsDomains[1].Registers && !InboxStart(Processors[6], &Perf[6]));
+    (VOID)Feedback(6, FALSE);
+    CHECK(Record.Domain[1].Status == STATUS_DEVICE_NOT_READY && Speed(0) == 2000);
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     TestDelays = 0;
     ReadyAfterDelays[1] = 23;
@@ -778,8 +916,10 @@ int TestMain(VOID) {
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && !Reads);
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
     TestDvfs();
+    TestFeedback();
     TestPpm();
     TestDeepIdle();
     CHECK(SpinLockCalls > 0);
+    CHECK(RundownReleases && RundownAcquires > RundownReleases && RundownWaits >= RundownInitializes && RundownReinitializes);
     return Failure;
 }
