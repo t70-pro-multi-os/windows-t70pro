@@ -59,6 +59,9 @@
   },
   "12/23/2026,1.0.9.14": {
    "MtkBtif.sys": "506126c203a50b483b3ca47f2fb424b7f8a70def99474252d52f7394db4a323d"
+  },
+  "12/24/2026,1.0.9.15": {
+   "MtkBtif.sys": "42f973b268ab5acc0ae8e90005e0cb82445a9f7d424dc9d72aadb6bc45e07e27"
   }
  },
  "MtkButtons": {
@@ -116,6 +119,9 @@
   },
   "12/24/2026,0.1.5.8": {
    "MtkCpu.sys": "49643e1ae349703aa4662da310e7b527d0b111e9d53bd3ca48067a4729c89494"
+  },
+  "12/24/2026,0.1.5.9": {
+   "MtkCpu.sys": "ae7846311fe034525ffb75d3210ddec1531e4dc8530786466effe621f607d3e5"
   }
  },
  "MtkFm": {
@@ -124,12 +130,18 @@
   },
   "12/22/2026,0.1.0.4": {
    "MtkFm.dll": "405e43bf7fd2f9361861463ceaa13aa64cc7df03b9aafcb431d887d7fcfce39b"
+  },
+  "12/24/2026,0.1.0.5": {
+   "MtkFm.dll": "93ecb98bb5c902821783674962370ae69a14d6c8c66a5b931fc0f6d4e964e5c3"
   }
  },
  "MtkGnss": {
   "12/16/2026,0.2.0.2": {},
   "12/22/2026,0.2.0.4": {
    "MtkGnss.dll": "2c45ceb31cc8a080343bcb2d16832765b3377bbe0f0bffdeb45bc6d76f0fa642"
+  },
+  "12/24/2026,0.2.0.5": {
+   "MtkGnss.dll": "2b6bbabb09fe438069888486e4d5fa2d7584dc0dc195f8d65cfb4d2198aecbb6"
   }
  },
  "MtkGpio": {
@@ -338,6 +350,9 @@
   },
   "12/23/2026,0.1.0.22": {
    "MtkWlan.sys": "422950210a915c0446fa9996bf10da936df5a9d0ab117232f54d959f5baf816d"
+  },
+  "12/24/2026,0.1.0.23": {
+   "MtkWlan.sys": "cc871be15c31b7045d06e1359c2846537d24b5af76c5b70679c01da163dee39b"
   }
  },
  "MtkWwan": {
