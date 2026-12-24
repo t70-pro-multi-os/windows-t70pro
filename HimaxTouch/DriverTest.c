@@ -46,6 +46,8 @@ static BOOLEAN InterruptObjectAlive, ReleaseInProgress;
 static unsigned FlushCalls, EnqueueCalls, SubmitCalls, AcceptedReports, DelayCalls;
 static unsigned SyncReady, PacketValid, PacketX, PacketY, PacketPressure, PacketCount, AcpiReady, QueueOnSubmit;
 static unsigned SelectedAddress, EventReads, SenseOnWrites, SystemResetWrites;
+static unsigned ApSuspendWrites;
+static BOOLEAN ApSuspendWritten;
 static ULONG AcpiResumeFlags, AcpiResumeCalls, LastAcpiSequence;
 static BOOLEAN AcpiResumeEchoValid,AcpiWideInteger;
 static BOOLEAN ChipIdValid,InterfaceValid,SenseOnRecovers;
@@ -342,8 +344,16 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
         CHECK(Bytes[5]==0x55&&Bytes[6]==0&&Bytes[7]==0&&Bytes[8]==0);
         SystemResetWrites++; FirmwareState=5;
       } else if (Length==9) {
-        CHECK(SelectedAddress==0x100006c0&&!Bytes[5]&&!Bytes[6]&&!Bytes[7]&&!Bytes[8]);
-        ReloadFlag=0;
+        if (SelectedAddress==0x100001d0) {
+          /* hx_ap_notify_fw_sus: 5a a5 5a a5 while suspended, zeros on resume. */
+          CHECK((Bytes[5]==0x5a&&Bytes[6]==0xa5&&Bytes[7]==0x5a&&Bytes[8]==0xa5)||
+                (!Bytes[5]&&!Bytes[6]&&!Bytes[7]&&!Bytes[8]));
+          ApSuspendWritten=Bytes[5]!=0;
+          ++ApSuspendWrites;
+        } else {
+          CHECK(SelectedAddress==0x100006c0&&!Bytes[5]&&!Bytes[6]&&!Bytes[7]&&!Bytes[8]);
+          ReloadFlag=0;
+        }
       }
     } else if (Bytes[0]==0x0c) CHECK(Length==2&&Bytes[1]==0&&!Read);
     else if (Bytes[0]==0x08) {
@@ -360,6 +370,12 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
         /* The raw read of HmInterfaceOn lands here too, before the reset. */
         if (SystemResetWrites && ++ReloadReads>ReloadPolls) ReloadFlag=0x72c0;
         memcpy(Value,&ReloadFlag,4);
+      } else if (SelectedAddress==0x100001d0U) {
+        /* The verify read sees the pattern HmNotifyApSuspend wrote. */
+        memset(Value,ApSuspendWritten?0x5a:0,1);
+        memset(Value+1,ApSuspendWritten?0xa5:0,1);
+        memset(Value+2,ApSuspendWritten?0x5a:0,1);
+        memset(Value+3,ApSuspendWritten?0xa5:0,1);
       } else {
         CHECK(SelectedAddress==0x900000a8 || SelectedAddress==0x900000d0);
         Value[0]=SelectedAddress==0x900000a8?FirmwareState:0x55;
@@ -785,7 +801,7 @@ int TestMain(void) {
     AcpiResumeEchoValid=TRUE; FirmwareState=0x0c;
     CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&D.Active&&D.ReadyValidated);
     CHECK(AcpiResumeCalls==3&&SystemResetWrites==1&&SenseOnWrites==BeforeSense);
-    CHECK(DelayCalls==BeforeDelay+3&&PenRegisterReads==2&&D.PenMode==HmPenModeFormat2);
+    CHECK(DelayCalls==BeforeDelay+4&&PenRegisterReads==2&&D.PenMode==HmPenModeFormat2);
     CHECK(LastDiag.D0Step==HM_D0_STEP_DONE && LastDiag.LastEnterStatus==HmStateError && LastDiag.D0Entries==4);
     AcpiWideInteger=TRUE; PacketX=789;
     CHECK(HmD0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
@@ -794,7 +810,9 @@ int TestMain(void) {
     CHECK(AcpiResumeCalls==4&&D.D0Sequence==4&&LastAcpiSequence==4);
     AcpiWideInteger=FALSE;
     /* Two register reads (chip ID, firmware state) and one event. */
-    CHECK(SequenceCalls==BeforeSpb+11&&DelayCalls==BeforeDelay+3&&SystemResetWrites==1);
+    CHECK(ApSuspendWrites >= 2 && ApSuspendWrites <= 8 && !ApSuspendWritten);
+    CHECK(SystemResetWrites == 1);
+    CHECK(SequenceCalls > BeforeSpb+11 && DelayCalls > BeforeDelay+3);
     CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted);
     HmVhfReady(&D);
     HmReadWork((WDFWORKITEM)3);

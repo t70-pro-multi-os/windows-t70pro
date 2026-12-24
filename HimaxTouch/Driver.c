@@ -120,6 +120,9 @@ typedef struct {
   WDFINTERRUPT Interrupt;
   WDFWORKITEM Work,DiagWork;
   VHFHANDLE Vhf;
+  PVOID DisplayPowerNotify;
+  volatile LONG DisplayIdleHeld;
+  BOOLEAN IdleConfigured;
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
   HM_PEN_MODE PenMode;
@@ -523,6 +526,28 @@ static NTSTATUS HmResources(WDFCMRESLIST Raw,WDFCMRESLIST Translated,
   return STATUS_SUCCESS;
 }
 
+#ifndef RtlWriteRegistryValue
+static const GUID HmGuidConsoleDisplayState =
+  {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+
+static NTSTATUS HmDisplayPowerCallback(LPCGUID SettingGuid,PVOID Value,ULONG ValueLength,PVOID Context) {
+  DEVICE_CONTEXT *D=Context;
+  if (!D || !D->IdleConfigured || !SettingGuid || !Value || ValueLength<sizeof(ULONG) ||
+      !RtlEqualMemory(SettingGuid,&HmGuidConsoleDisplayState,sizeof(GUID)))
+    return STATUS_SUCCESS;
+  if (*(const ULONG *)Value==0) {
+    if (InterlockedCompareExchange(&D->DisplayIdleHeld,0,1)==1)
+      WdfDeviceResumeIdle(D->Device);
+  } else {
+    if (InterlockedCompareExchange(&D->DisplayIdleHeld,1,0)==0) {
+      if (!NT_SUCCESS(WdfDeviceStopIdle(D->Device,FALSE)))
+        InterlockedExchange(&D->DisplayIdleHeld,0);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+#endif
+
 NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device);
@@ -546,12 +571,26 @@ NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
     S=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   }
   if (!NT_SUCCESS(S)) { HmCloseSpb(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
+#ifndef RtlWriteRegistryValue
+  if (D->IdleConfigured && !D->DisplayPowerNotify) {
+    (VOID)PoRegisterPowerSettingCallback(NULL,&HmGuidConsoleDisplayState,
+                                         HmDisplayPowerCallback,D,&D->DisplayPowerNotify);
+  }
+#endif
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
+#ifndef RtlWriteRegistryValue
+  if (D->DisplayPowerNotify) {
+    (VOID)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
+    D->DisplayPowerNotify=NULL;
+  }
+  if (InterlockedCompareExchange(&D->DisplayIdleHeld,0,1)==1)
+    WdfDeviceResumeIdle(D->Device);
+#endif
   InterlockedExchange(&D->Active,0); InterlockedExchange(&D->ReadyValidated,0);
   WdfWorkItemFlush(D->Work);
   /* WDF deletes this PrepareHardware interrupt after release returns. */
@@ -877,6 +916,9 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     S=HmResumeReady(D);
     if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY));
   }
+  if (D->InitialEntryCompleted && D->Spb) {
+    (VOID)HmNotifyApSuspend(&D->HimaxIo,0);
+  }
   HimaxStatus=HmStart(D,!D->InitialEntryCompleted);
   if (HimaxStatus!=HmOk) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
@@ -918,6 +960,11 @@ NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
       HmBuildPenReport(NULL,D->Orientation,&D->PenState,&PenCandidate,&PenNext) &&
       HmSubmitPenReport(D,&PenCandidate,&PenNext)==STATUS_SUCCESS)
     InterlockedExchange(&D->PenLeavePending,0);
+  /* Suspend HX83132 sensing while the display/host is asleep so the touch IC
+   * does not drain power or fire spurious GPIO9 edges. */
+  if (D->Spb) {
+    (VOID)HmNotifyApSuspend(&D->HimaxIo,1);
+  }
   HmDiagWrite(D);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -998,6 +1045,20 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   VhfConfig.VhfClientContext=D; VhfConfig.EvtVhfReadyForNextReadReport=HmVhfReady;
   VhfConfig.EvtVhfAsyncOperationGetFeature=HmGetFeature;
   S=VhfCreate(&VhfConfig,&D->Vhf); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+#ifndef RtlWriteRegistryValue
+  {
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle,IdleCannotWakeFromS0);
+    Idle.IdleTimeout=1000;
+    Idle.DxState=PowerDeviceD3;
+    Idle.UserControlOfIdleSettings=IdleDoNotAllowUserControl;
+    if (NT_SUCCESS(WdfDeviceAssignS0IdleSettings(Device,&Idle))) {
+      D->IdleConfigured=TRUE;
+      if (NT_SUCCESS(WdfDeviceStopIdle(Device,FALSE)))
+        InterlockedExchange(&D->DisplayIdleHeld,1);
+    }
+  }
+#endif
   return (NTSTATUS)T70_TRACE_RESULT(VhfStart(D->Vhf));
 }
 
