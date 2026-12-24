@@ -57,7 +57,7 @@ typedef struct {
     ULONG Highest, Lowest, NominalMhz;
     BOOLEAN Reported;          // Windows has the three values above
     BOOLEAN Requested;
-    ULONG Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
+    ULONG Requests, Minimum, Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
 } CPU_DVFS_DOMAIN;
 
 // Parameters\DvfsRecord, written at every D0 entry.
@@ -633,6 +633,8 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
     case PEP_NOTIFY_PPM_PERF_SET: {
         // DISPATCH_LEVEL. CpuDvfsStart applies a request that comes before D0.
         PPEP_PPM_PERF_SET Set = (PPEP_PPM_PERF_SET)Data;
+        Dvfs->Requests++;
+        Dvfs->Minimum = Set->MinimumPerformance;
         Dvfs->Desired = Set->DesiredPerformance;
         Dvfs->Maximum = Set->MaximumPerformance;
         Dvfs->Requested = TRUE;
@@ -648,6 +650,60 @@ Done:
     return Accepted;
 }
 
+/* On-demand read only. The interface belongs to the CPFM PnP device,
+ * whose INF restricts access to SYSTEM and administrators. No user-supplied
+ * index, address or power setting is accepted. Sampling adds no timer. */
+static const GUID CpuSampleInterface =
+    {0xda65500a,0x83a6,0x40ef,{0x8d,0x97,0x85,0x72,0x14,0x63,0x70,0x99}};
+#define CPU_READ_SAMPLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8A0, METHOD_BUFFERED, FILE_READ_DATA)
+typedef struct {
+    ULONG Version, Present;
+    struct {
+        ULONG Requests, Minimum, Desired, Maximum;
+        ULONG TargetKhz, SelectedKhz, Highest, Lowest;
+    } Domain[MTK_CPU_PPM_DOMAINS];
+} CPU_SAMPLE;
+C_ASSERT(sizeof(CPU_SAMPLE) == 72);
+C_ASSERT(CPU_READ_SAMPLE == 0x226280);
+
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL CpuSampleRequest;
+static VOID CpuSampleRequest(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBytes,
+                             size_t InputBytes, ULONG Code) {
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(OutputBytes);
+    CPU_SAMPLE *Out = NULL;
+    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
+    if (Code == CPU_READ_SAMPLE && !InputBytes)
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*Out), (PVOID *)&Out, NULL);
+    if (!NT_SUCCESS(Status)) {
+        WdfRequestCompleteWithInformation(Request, Status, 0);
+        return;
+    }
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->Version = 1;
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
+    for (ULONG I = 0; I < MTK_CPU_PPM_DOMAINS; ++I) {
+        const CPU_DVFS_DOMAIN *D = &CpuDvfsDomains[I];
+        Out->Domain[I].Requests = D->Requests;
+        Out->Domain[I].Minimum = D->Minimum;
+        Out->Domain[I].Desired = D->Desired;
+        Out->Domain[I].Maximum = D->Maximum;
+        Out->Domain[I].Highest = D->Highest;
+        Out->Domain[I].Lowest = D->Lowest;
+        if (!D->Registers || !CpuDvfsReady(READ_REGISTER_ULONG(D->Registers + CPU_STATE / sizeof(ULONG))))
+            continue;
+        Out->Present |= 1U << I;
+        if (D->Requested) {
+            ULONG Index = MtkCpuPpmSelect(&D->Table, D->Desired, D->Maximum);
+            Out->Domain[I].TargetKhz = D->Table.FrequencyKhz[Index];
+        }
+        Out->Domain[I].SelectedKhz = CpuDvfsReadKhz(D);
+    }
+    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*Out));
+}
+
 NTSTATUS CpuAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     UNREFERENCED_PARAMETER(Driver);
     WDF_PNPPOWER_EVENT_CALLBACKS Power;
@@ -661,7 +717,18 @@ NTSTATUS CpuAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, CPU_DEVICE);
     WDFDEVICE Device;
-    return WdfDeviceCreate(&Init, &Attributes, &Device);
+    NTSTATUS Status = WdfDeviceCreate(&Init, &Attributes, &Device);
+    if (!NT_SUCCESS(Status)) return Status;
+    WDF_IO_QUEUE_CONFIG Queue;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchSequential);
+    Queue.PowerManaged = WdfTrue;
+    Queue.EvtIoDeviceControl = CpuSampleRequest;
+    Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (NT_SUCCESS(Status))
+        Status = WdfDeviceCreateDeviceInterface(Device, &CpuSampleInterface, NULL);
+    // Failure to expose diagnostics must not take processor power management down.
+    if (!NT_SUCCESS(Status)) (VOID)CpuLifecycleStatus("sample interface", 0, Status);
+    return STATUS_SUCCESS;
 }
 
 /* PoFx has no PEP-unregister API, so once the PEP is registered this image

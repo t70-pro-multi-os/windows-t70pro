@@ -413,6 +413,58 @@ static VOID TestFeedback(VOID) {
     CpuIdleParameters.Buffer = NULL;
 }
 
+static CPU_SAMPLE Sample;
+static ULONG SampleBytes, SampleCalls;
+static NTSTATUS SampleStatus;
+static NTSTATUS SampleBuffer(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, size_t Size, PVOID *Data, size_t *Length) {
+    (void)Globals; (void)Request; (void)Length;
+    CHECK(Size == sizeof(Sample));
+    if (SampleBytes < Size) return STATUS_BUFFER_TOO_SMALL;
+    *Data = &Sample;
+    return STATUS_SUCCESS;
+}
+static VOID SampleComplete(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, NTSTATUS Status, ULONG_PTR Info) {
+    (void)Globals; (void)Request;
+    CHECK(Info == (NT_SUCCESS(Status) ? sizeof(Sample) : 0));
+    ++SampleCalls;
+    SampleStatus = Status;
+}
+static VOID TestSample(VOID) {
+    TestWdf[WdfRequestRetrieveOutputBufferTableIndex] = (WDFFUNC)SampleBuffer;
+    TestWdf[WdfRequestCompleteWithInformationTableIndex] = (WDFFUNC)SampleComplete;
+    ResetFixture();
+    RegisterProcessors();
+    SampleBytes = sizeof(Sample) - 1U;
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(SampleStatus == STATUS_BUFFER_TOO_SMALL && !Reads);
+    ++SampleBytes;
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE + 4U);
+    CHECK(SampleStatus == STATUS_INVALID_DEVICE_REQUEST && !Reads);
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 1, CPU_READ_SAMPLE);
+    CHECK(SampleStatus == STATUS_INVALID_DEVICE_REQUEST && SampleCalls == 3 && !Reads);
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(!Sample.Present && !Reads && !Writes);
+    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Set(6, 2200, 2200));
+    Registers[1][CPU_PERFORMANCE / 4] = 2;
+    ULONG Before = Writes;
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(SampleStatus == STATUS_SUCCESS && Sample.Version == 1 && Sample.Present == 3);
+    CHECK(!Sample.Domain[0].Requests && !Sample.Domain[0].TargetKhz);
+    CHECK(Sample.Domain[1].Requests == 1 && Sample.Domain[1].Desired == 2200 &&
+          Sample.Domain[1].TargetKhz == 2200000 && Sample.Domain[1].SelectedKhz == 725000 && Before == Writes);
+    CHECK(Set(7, 1700, 2200));
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(Sample.Domain[1].Requests == 2 && Sample.Domain[1].TargetKhz == 1700000 &&
+          Sample.Domain[1].SelectedKhz == 1700000);
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    Before = Reads;
+    CpuSampleRequest(NULL, (WDFREQUEST)TEST_DEVICE, SampleBytes, 0, CPU_READ_SAMPLE);
+    CHECK(Reads == Before && !Sample.Present && !Sample.Domain[1].SelectedKhz && !Sample.Domain[1].TargetKhz);
+    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+}
+
 static VOID TestDvfs(VOID) {
     INBOX_PERF Perf[CPU_PPM_PROCESSOR_COUNT];
     PEP_PPM_FEEDBACK_READ Read = {.CounterIndex = 1};
@@ -917,6 +969,7 @@ int TestMain(VOID) {
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
     TestDvfs();
     TestFeedback();
+    TestSample();
     TestPpm();
     TestDeepIdle();
     CHECK(SpinLockCalls > 0);

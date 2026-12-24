@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Read-only T70 CPU sample. Windows PowerShell 5.1, native ARM64.
 [CmdletBinding()]
-param([ValidateRange(0,2147483647)][int]$ProcessId=0, [ValidateRange(2,60)][int]$Seconds=12)
+param([ValidateRange(0,2147483647)][int]$ProcessId=0, [ValidateRange(2,60)][int]$Seconds=12, [switch]$Relaunched)
 $ErrorActionPreference='Stop'
 if (-not ('T70CpuView' -as [type])) {
 Add-Type -TypeDefinition @'
@@ -28,6 +28,47 @@ public static class T70CpuView {
     [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid group, ref Guid id, out uint value);
     [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid group, ref Guid id, out uint value);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+
+    // Read the two fixed-size CPFM records only while this collector runs.
+    [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern uint CM_Get_Device_Interface_List_SizeW(out uint size, ref Guid cls, string instance, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern uint CM_Get_Device_Interface_ListW(ref Guid cls, string instance, [Out] char[] paths, uint size, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint create, uint attrs, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code, IntPtr input, uint inputSize, [Out] byte[] output, uint bytes, out uint used, IntPtr overlapped);
+    public static byte[] Controller() {
+        Guid cls=new Guid("da65500a-83a6-40ef-8d97-857214637099");
+        uint size, used;
+        if (CM_Get_Device_Interface_List_SizeW(out size, ref cls, null, 0)!=0 || size<2 || size>32768) return null;
+        char[] paths=new char[size];
+        if (CM_Get_Device_Interface_ListW(ref cls, null, paths, size, 0)!=0) return null;
+        string[] ids=new string(paths).Split(new char[]{'\0'}, StringSplitOptions.RemoveEmptyEntries);
+        if (ids.Length!=1) return null;
+        using (var handle=CreateFileW(ids[0],0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            byte[] data=new byte[72];
+            if (!DeviceIoControl(handle,0x226280,IntPtr.Zero,0,data,(uint)data.Length,out used,IntPtr.Zero) || used!=data.Length) return null;
+            return data;
+        }
+    }
+    public static string[] FormatController(byte[] data) {
+        if (data==null || data.Length!=72 || BitConverter.ToUInt32(data,0)!=1 || BitConverter.ToUInt32(data,4)>3)
+            return new string[] { "CPFM live sample unavailable" };
+        string[] text=new string[2];
+        for (int i=0;i<2;i++) {
+            int p=8+i*32;
+            uint[] values=new uint[8];
+            Buffer.BlockCopy(data,p,values,0,32);
+            bool live=(BitConverter.ToUInt32(data,4)&(1U<<i))!=0;
+            string target=(live && values[4]!=0) ? values[4].ToString() : "?";
+            string actual=(live && values[5]!=0) ? values[5].ToString() : "?";
+            text[i]=String.Format("CPFM domain={0} LP={1} requests={2} min={3} desired={4} max={5} targetKHz={6} selectedKHz={7} highest={8} lowest={9}",
+                                 i,i==0 ? "0-5" : "6-7",values[0],values[1],values[2],values[3],target,actual,values[6],values[7]);
+        }
+        return text;
+    }
 
     public static uint ForegroundId() {
         uint id;
@@ -127,6 +168,21 @@ function Get-T70CpuSample {
     }
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
+# The CPFM device ACL grants read access to administrators. Keep this
+# adjustment local to the collector so a standalone copy also works.
+$who=[Security.Principal.WindowsIdentity]::GetCurrent()
+try { $admin=([Security.Principal.WindowsPrincipal]$who).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+finally { $who.Dispose() }
+if (!$admin) {
+    $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path "$env:SystemRoot\Sysnative\WindowsPowerShell\v1.0\powershell.exe") {
+        $exe=Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $line='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ProcessId {1} -Seconds {2} -Relaunched' -f $PSCommandPath,$ProcessId,$Seconds
+    if ($Relaunched) { throw 'Administrator access was not granted.' }
+    $result=Start-Process -FilePath $exe -Verb RunAs -ArgumentList $line -Wait -PassThru
+    exit $result.ExitCode
+}
 $settings=[ordered]@{
     SCHEDPOLICY='93b8b6dc-0698-4d1c-9ee4-0644e900c85d'
     SHORTSCHEDPOLICY='bae08b81-2d5e-4688-ad6a-13243356654b'
@@ -135,6 +191,11 @@ $settings=[ordered]@{
     CPMAXCORES1='ea062031-0e34-4ff1-9b6d-eb1059334029'
     CPMINCORES='0cc5b647-c1df-4637-891a-dec35c318583'
     CPMINCORES1='0cc5b647-c1df-4637-891a-dec35c318584'
+    PROCTHROTTLEMIN='893dee8e-2bef-41e0-89c6-b55d0929964c'
+    PROCTHROTTLEMIN1='893dee8e-2bef-41e0-89c6-b55d0929964d'
+    PERFINCTHRESHOLD='06cadf0e-64ed-448a-8927-ce7bf90eb35d'
+    PERFINCTHRESHOLD1='06cadf0e-64ed-448a-8927-ce7bf90eb35e'
+    LATENCYHINTUNPARK1='616cdaa5-695e-4545-97ad-97dc2d1bdd89'
     PROCTHROTTLEMAX='bc5038f7-23e0-4960-96da-33abaf5935ec'
     PROCTHROTTLEMAX1='bc5038f7-23e0-4960-96da-33abaf5935ed'
     PERFEPP='36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
@@ -162,6 +223,10 @@ $rows = New-Object 'System.Collections.Generic.List[object]'
 do {
     $sample=@(Get-T70CpuSample)
     $time=[DateTime]::UtcNow.ToString('o')
+    try {
+        $snapshot=[T70CpuView]::Controller()
+        foreach ($row in [T70CpuView]::FormatController($snapshot)) { $lines.Add("$time $row") }
+    } catch { $lines.Add("$time CPFM read unavailable") }
     foreach ($cpu in $sample) {
         $rows.Add($cpu)
         $lines.Add(('{0} LP={1} set={2} core={3} class={4} parked={5} allocated={6} busy={7} utility={8} reportedMHz={9} limit={10}' -f
