@@ -615,6 +615,7 @@ static NTSTATUS NTAPI HubQuery(PVOID Context, ULONG Slot, MTK_CAMERA_SENSOR_INFO
   ULONG I;
   if (!Info || Slot >= MTK_CAMERA_SLOTS || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   RtlZeroMemory(Info, sizeof(*Info));
+  if (!NT_SUCCESS(WdfDeviceStopIdle(D->Device, TRUE))) return STATUS_DEVICE_NOT_READY;
   WdfWaitLockAcquire(D->Control, NULL);
   if (!D->CoreReady) Status = STATUS_DEVICE_NOT_READY;
   else if (MtkCamHubMode(&D->Hub, Slot, &W, &H, &Stride, &Bytes) != MtkHubOk) Status = STATUS_NO_SUCH_DEVICE;
@@ -641,6 +642,7 @@ static NTSTATUS NTAPI HubQuery(PVOID Context, ULONG Slot, MTK_CAMERA_SENSOR_INFO
     Info->FlashMaxMs = Info->HasFlash ? HUB_FLASH_MAX_MS : 0;
   }
   WdfWaitLockRelease(D->Control);
+  WdfDeviceResumeIdle(D->Device);
   return Status;
 }
 
@@ -651,6 +653,7 @@ static NTSTATUS NTAPI HubOpen(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY 
   NTSTATUS Status = STATUS_SUCCESS;
   if (!Client || Slot >= MTK_CAMERA_SLOTS || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   *Client = NULL;
+  if (!NT_SUCCESS(WdfDeviceStopIdle(D->Device, TRUE))) return STATUS_DEVICE_NOT_READY;
   WdfWaitLockAcquire(D->Control, NULL);
   if (!D->CoreReady) Status = STATUS_DEVICE_NOT_READY;
   else if (MtkCamHubMode(&D->Hub, Slot, &W, &H, &Stride, &Bytes) != MtkHubOk || Bytes > D->BufferBytes)
@@ -667,6 +670,7 @@ static NTSTATUS NTAPI HubOpen(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY 
   HubDiagEvent(D, MtkCameraHubEventOpen, (UCHAR)Slot, 0, Status, 0);
   HubDiagWrite(D, MtkCameraHubDiagInterface, TRUE);
   WdfWaitLockRelease(D->Control);
+  if (!NT_SUCCESS(Status)) WdfDeviceResumeIdle(D->Device);
   return Status;
 }
 
@@ -955,6 +959,7 @@ static VOID NTAPI HubClose(PMTK_CAMERA_CLIENT Client) {
   if (D->CoreReady)
     for (I = 0; I < D->Hub.BufferCount; ++I)
       if (MtkCamHubRelease(&D->Hub, Client->Slot, I) == MtkHubOk) ++Held;
+  BOOLEAN WasOpen = Client->Open;
   Client->Open = FALSE;
   Client->Ready = NULL;
   Client->ReadyContext = NULL;
@@ -962,6 +967,7 @@ static VOID NTAPI HubClose(PMTK_CAMERA_CLIENT Client) {
   HubDiagEvent(D, MtkCameraHubEventClose, (UCHAR)Client->Slot, 0, STATUS_SUCCESS, Held);
   HubDiagWrite(D, MtkCameraHubDiagInterface, TRUE);
   WdfWaitLockRelease(D->Control);
+  if (WasOpen) WdfDeviceResumeIdle(D->Device);
 }
 
 /* ---- SPM CAM lease ---------------------------------------------------------- */
@@ -1433,6 +1439,15 @@ static NTSTATUS HubDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   Status = WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_CAMERA_HUB, NULL);
   if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+  {
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle, IdleCannotWakeFromS0);
+    Idle.IdleTimeout = 2000;
+    Idle.DxState = PowerDeviceD3;
+    Idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+    Status = WdfDeviceAssignS0IdleSettings(Device, &Idle);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+  }
   HubDiagStage(D, MtkCameraHubStageDeviceAdd);
   HubDiagWrite(D, MtkCameraHubDiagDeviceAdd, TRUE);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);

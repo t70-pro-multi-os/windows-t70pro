@@ -293,6 +293,20 @@ NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE D, const GUID *G, PUNICODE_STR
     DevInterface = 1;
     return STATUS_SUCCESS;
 }
+static unsigned StopIdleCalls, ResumeIdleCalls;
+NTSTATUS WdfDeviceAssignS0IdleSettings(WDFDEVICE D, PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS S)
+{
+    CHECK(D == Dev && S && S->IdleType == IdleCannotWakeFromS0 && S->DxState == PowerDeviceD3);
+    return STATUS_SUCCESS;
+}
+NTSTATUS WdfDeviceStopIdle(WDFDEVICE D, BOOLEAN Wait)
+{
+    (void)Wait;
+    CHECK(D == Dev);
+    ++StopIdleCalls;
+    return STATUS_SUCCESS;
+}
+VOID WdfDeviceResumeIdle(WDFDEVICE D) { CHECK(D == Dev); ++ResumeIdleCalls; }
 PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE D) { CHECK(D == Dev); return (PDEVICE_OBJECT)&RegistryKey; }
 WDFIOTARGET WdfDeviceGetIoTarget(WDFDEVICE D) { CHECK(D == Dev); return D; }
 NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *A, WDFWAITLOCK *Out)

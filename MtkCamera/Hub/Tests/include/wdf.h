@@ -5,7 +5,7 @@
 
 typedef void *WDFOBJECT, *WDFDRIVER, *WDFDEVICE, *WDFIOTARGET, *WDFWAITLOCK, *WDFINTERRUPT, *WDFTIMER,
              *WDFWORKITEM, *WDFREQUEST, *WDFCMRESLIST, *PWDFDEVICE_INIT, *WDFCONTEXT;
-typedef enum { WdfPowerDeviceD0 = 1, WdfPowerDeviceD3 = 4, WdfPowerDeviceD3Final = 5 } WDF_POWER_DEVICE_STATE;
+typedef enum { WdfPowerDeviceD0 = 1, WdfPowerDeviceD3 = 4, PowerDeviceD3 = 4, WdfPowerDeviceD3Final = 5 } WDF_POWER_DEVICE_STATE;
 typedef NTSTATUS DRIVER_INITIALIZE(PDRIVER_OBJECT, PUNICODE_STRING);
 typedef NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(WDFDRIVER, PWDFDEVICE_INIT);
 typedef NTSTATUS EVT_WDF_DEVICE_PREPARE_HARDWARE(WDFDEVICE, WDFCMRESLIST, WDFCMRESLIST);
@@ -106,4 +106,26 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET, WDFREQUEST, ULONG, WDF_M
                                            WDF_MEMORY_DESCRIPTOR *, WDF_REQUEST_SEND_OPTIONS *, PULONG_PTR);
 VOID WdfObjectDelete(WDFOBJECT);
 
+typedef enum _WDF_POWER_POLICY_S0_IDLE_USER_CONTROL {
+    IdleDoNotAllowUserControl = 0,
+    IdleAllowUserControl = 1,
+} WDF_POWER_POLICY_S0_IDLE_USER_CONTROL;
+typedef enum _WDF_POWER_POLICY_S0_IDLE_TYPE {
+    IdleCannotWakeFromS0 = 0,
+    IdleCanWakeFromS0 = 1,
+    IdleSystemManaged = 2,
+} WDF_POWER_POLICY_S0_IDLE_TYPE;
+typedef struct _WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS {
+    ULONG Size;
+    WDF_POWER_POLICY_S0_IDLE_TYPE IdleType;
+    WDF_POWER_POLICY_S0_IDLE_USER_CONTROL UserControlOfIdleSettings;
+    BOOLEAN Enabled;
+    ULONG IdleTimeout;
+    ULONG IdleTimeoutType;
+    WDF_POWER_DEVICE_STATE DxState;
+} WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS, *PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS;
+#define WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(P, T)     do { memset((P), 0, sizeof(*(P))); (P)->Size = sizeof(*(P)); (P)->IdleType = (T);          (P)->DxState = PowerDeviceD3; } while (0)
+NTSTATUS WdfDeviceAssignS0IdleSettings(WDFDEVICE, PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS);
+NTSTATUS WdfDeviceStopIdle(WDFDEVICE, BOOLEAN);
+VOID WdfDeviceResumeIdle(WDFDEVICE);
 #endif
