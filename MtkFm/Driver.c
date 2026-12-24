@@ -482,7 +482,12 @@ static void FmLinkStage(void *Context, FM_STAGE Stage)
 
 static VOID FmArm(FM_DEVICE *D)
 {
-    if (D->Core.Powered && D->Started) WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(FM_POLL_MS));
+    if (D->Core.Powered && D->Started) {
+        /* With RDS disabled only the signal monitor needs a periodic
+         * receive pass. Tune and seek still wait for their own replies. */
+        ULONG Period = D->Core.RdsOn ? FM_POLL_MS : FM_SIGNAL_MS;
+        WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(Period));
+    }
 }
 
 static VOID FmLost(FM_DEVICE *D)

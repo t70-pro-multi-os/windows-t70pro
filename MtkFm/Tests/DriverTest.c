@@ -414,7 +414,7 @@ static WDF_IO_QUEUE_STATE MockQueueState(PWDF_DRIVER_GLOBALS G, WDFQUEUE Q, PULO
 }
 static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS G, WDFTIMER T, LONGLONG Due)
 {
-    (void)G; CHECK(T == T_TIMER && Due == WDF_REL_TIMEOUT_IN_MS(FM_POLL_MS) && Depth == 1);
+    (void)G; CHECK(T == T_TIMER && Due == WDF_REL_TIMEOUT_IN_MS(Device.Core.RdsOn ? 150U : 1000U) && Depth == 1);
     TimerStarts++; Armed = TRUE;
     return FALSE;
 }
