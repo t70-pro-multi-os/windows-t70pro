@@ -40,6 +40,19 @@ current sample. `litAdapterIdle` counts idle requests with the panel lit.
 `litAdapterD0` counts adapter returns with the panel still lit. These
 counters describe power notifications. They do not count observed flashes.
 
+The same report includes GPU power-up latency, operating point records
+and available copy and wait time counters. The driver samples power
+events. It publishes the T_ counters on an explicit statistics query,
+so an absent or unchanged counter cannot rule out a bottleneck.
+
+## Checking a missing Cellular menu
+
+Run `Collect-T70Cellular.cmd` while the menu is missing. The report checks
+the HANA67B8 device, the mobile broadband service and the modem startup
+stage. It leaves the radio state and the network configuration unchanged.
+The driver asks Windows to restart the device if HS1 or HS2 times out.
+No device restart is requested for an explicit stop or a configuration failure.
+
 ## Checking CPU use
 
 Double-click `Collect-T70Cpu.cmd` and switch to the application within five

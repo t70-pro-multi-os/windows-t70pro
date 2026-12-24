@@ -7,12 +7,14 @@ $CounterNames = @(
  'PanelDepth','PanelLevelFirmware','PanelBrightnessInterface','PanelState','Backlight','BacklightDuty',
  'BacklightEnable','BacklightOff','BacklightSets','BacklightRamps','AdapterPowerState','VsyncPeriod100ns',
  'TimingPixelRate','TdrCount','T_VisibleOff','T_VisibleOn','T_SourceVisible','T_FlipsInvisible',
+ 'T_Flips','T_FlipsScanned','T_Presents','T_PresentBltUsAvg','T_PresentBltMB',
+ 'T_FlipWaitUsAvg','T_FlipWaitUsMax','T_FlipCopyMsTotal','T_CopyDeferred',
  'T_FlipCopies','T_FlipCopySkips','T_FlipCopyUsAvg','T_FlipCopyUsMax','T_VsyncGapUsAvg',
  'T_VsyncGapUsMax','T_BacklightOff','T_BacklightSets','T_BacklightRamps','T_BacklightDuty',
  'CommitRotation','UpdatePathRotation','Fail_UpdatePathRotation','T_Rotation','T_RotFlipCopies','T_RotPresents'
 )
 $RotationCounterNames = @('CommitRotation','UpdatePathRotation','Fail_UpdatePathRotation','T_Rotation','T_RotFlipCopies','T_RotPresents')
-$AllowedSteps = @(0x70,0x95,0xA9,0xC0,0xC7,0xB1,0xB2)
+$AllowedSteps = @(0x70,0x95,0xA9,0xC0,0xC1,0xC2,0xC3,0xC6,0xC7,0xAF,0xD0,0xD1,0xD4,0xB1,0xB2)
 
 function Get-T70DisplayCounters($Key) {
     $values = [ordered]@{}
@@ -96,6 +98,20 @@ function Format-T70DisplayRecord($Event) {
             $details='SCAN_POWER state={0} mode={1} frameDone={2} why={3}' -f $state,$value[1],$value[2],$value[3]
         }
         0xC0 { $details='RPM_DECLARE enabled={0} components={1} latencyUs={2} residencyMs={3}' -f $value[0],$value[1],$value[2],$value[3] }
+        0xAF { $details='SCAN_IOMMU event={0}' -f $value[0] }
+        0xC1 { $details='RPM_F component={0} from={1} to={2} request={3} sinceAskUs={4}' -f
+            ($value[0] -band 255),(($value[0] -shr 8) -band 255),(($value[0] -shr 16) -band 255),$value[2],$value[3] }
+        0xC2 { $details='RPM_OFF reason={0} count={1} offUs={2} longestUs={3}' -f
+            ($value[0] -band 255),$value[1],$value[2],$value[3] }
+        0xC3 { $details='RPM_ON reason={0} count={1} onUs={2} sinceAskUs={3}' -f
+            ($value[0] -band 255),$value[1],$value[2],$value[3] }
+        0xC6 { $details='RPM_SLOW actualUs={0} declaredUs={1} count={2}' -f $value[0],$value[1],$value[2] }
+        0xD0 { $details='DVFS_START requested={0} active={1} topRow={2}' -f
+            ($value[0] -band 255),(($value[0] -shr 8) -band 255),$value[1] }
+        0xD1 { $details='OPP from={0} to={1} shadow={2} waitUs={3}' -f
+            ($value[0] -band 255),(($value[0] -shr 8) -band 255),[bool]($value[0] -band 0x800000),$value[3] }
+        0xD4 { $details='OPP_SUMMARY changes={0} row={1} ceiling={2} loadPct={3} samples={4} periodMs={5}' -f
+            $value[0],(($value[1] -shr 16) -band 255),($value[1] -shr 24),($value[2] -band 255),($value[2] -shr 16),$value[3] }
         0xC7 { $details='RPM_TDR heldResets={0} node={1} gpuPowered={2}' -f $value[0],$value[1],$value[2] }
         0xB1 { $details='SCAN_VISIBILITY visible={0} on={1} off={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
         0xB2 { $details='SCAN_PAINT flags=0x{0:X8} kind={1} offscreenWrites={2} flips={3}' -f $value[0],$value[1],$value[2],$value[3] }
@@ -410,6 +426,8 @@ function Invoke-T70DisplayCollection {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $lines = New-Object 'System.Collections.Generic.List[string]'
     $lines.Add('T70 GPU display sample')
+    $lines.Add('T_ values are snapshots from prior graphics statistics queries. Missing values are unknown.')
+    $lines.Add('Power and DVFS records are sampled by the driver. Counts need not include every transition.')
     $lines.Add('Window UTC start ' + $startUtc.ToString('o'))
     $lines.Add(('Target seconds {0}' -f $Seconds))
     $lines.Add(('PowerShell version {0}' -f $PSVersionTable.PSVersion))

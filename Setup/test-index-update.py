@@ -223,7 +223,8 @@ class SetTests(unittest.TestCase):
         self.assertEqual({p.name for p in templates.iterdir()}, set(INDEX['TEMPLATE']))
         for name in INDEX['TEMPLATE']:
             self.assertEqual((self.root / name).read_bytes(), (templates / name).read_bytes())
-        for name in ('Collect-T70Display.cmd', 'Collect-T70Display.ps1', 'Collect-T70Cpu.cmd', 'Collect-T70Cpu.ps1'):
+        for name in ('Collect-T70Display.cmd', 'Collect-T70Display.ps1', 'Collect-T70Cpu.cmd', 'Collect-T70Cpu.ps1',
+                     'Collect-T70Cellular.cmd', 'Collect-T70Cellular.ps1'):
             self.assertEqual((self.root / name).read_bytes(), (templates.parents[1] / 'Tools' / name).read_bytes())
         # Every script an update launcher starts is in the folder.
         for launcher in templates.glob('*.cmd'):

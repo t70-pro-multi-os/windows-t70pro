@@ -160,3 +160,11 @@ $rejected=$false
 try { ConvertFrom-T70HubStatus $hub } catch { $rejected=$true }
 if (!$rejected) { throw 'Bad SCP checksum was accepted.' }
 Write-Output 'SCP firmware status tests passed.'
+
+$power=[pscustomobject]@{Step=0xC3; Begin=$false; Sequence=97; BootMs=300; Status=0; Values=@(3,10,2550,4500)}
+if ((Format-T70DisplayRecord $power) -notlike '*RPM_ON reason=3 count=10 onUs=2550 sinceAskUs=4500') {throw 'GPU wake latency.'}
+$power.Step=0xD4
+$power.Values=@(11,0x01050201,0x01230141,1234)
+if ((Format-T70DisplayRecord $power) -notlike '*OPP_SUMMARY changes=11 row=5 ceiling=1 loadPct=65 samples=291 periodMs=1234') {
+    throw 'GPU operating point summary.'
+}
