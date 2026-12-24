@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 <#
 Make an MT6789 Windows install stick from the official Windows 11 ARM64 ISO,
-on Windows. Start make-usb.cmd from an administrator terminal:
+on Windows. Start make-usb.cmd from Explorer or a normal terminal. It requests administrator approval when needed:
 
     make-usb.cmd -Iso C:\Users\me\Downloads\Win11_arm64.iso -Disk 3
 
@@ -23,12 +23,48 @@ Everything written is read back and compared at the end.
 param(
     [string]$Iso,
     [int]$Disk = -1,
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$Relaunched
 )
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Label = 'WOAWIN'
 $Fat32Max = 4GB - 1
+
+function Quote-WindowsArgument([string]$Value) {
+    # Start-Process joins ArgumentList entries. These paths are quoted for the
+    # native Windows parser; reject characters that cannot be quoted safely.
+    if ($Value.Contains('"') -or $Value.Contains([char]13) -or $Value.Contains([char]10) -or $Value.EndsWith('\') -or $Value.EndsWith('/')) {
+        throw 'A file path cannot contain a quote, a line break, or a trailing slash.'
+    }
+    return '"' + $Value + '"'
+}
+
+function New-ElevatedUsbArguments([string]$ScriptPath,
+                                  [System.Collections.IDictionary]$BoundParameters) {
+    $arguments = [System.Collections.Generic.List[string]]::new()
+    $arguments.Add('-NoProfile')
+    $arguments.Add('-ExecutionPolicy')
+    $arguments.Add('Bypass')
+    $arguments.Add('-File')
+    $arguments.Add((Quote-WindowsArgument $ScriptPath))
+    $arguments.Add('-Relaunched')
+
+    if ($BoundParameters.Contains('Iso')) {
+        $isoPath = (Resolve-Path -LiteralPath ([string]$BoundParameters['Iso']) -ErrorAction Stop).ProviderPath
+        $arguments.Add('-Iso')
+        $arguments.Add((Quote-WindowsArgument $isoPath))
+    }
+    if ($BoundParameters.Contains('Disk')) {
+        $arguments.Add('-Disk')
+        $arguments.Add(([int]$BoundParameters['Disk']).ToString(
+            [Globalization.CultureInfo]::InvariantCulture))
+    }
+    if ($BoundParameters.Contains('Yes') -and [bool]$BoundParameters['Yes']) {
+        $arguments.Add('-Yes')
+    }
+    return $arguments.ToArray()
+}
 
 function Die([string]$Message) {
     Write-Host "make-usb: $Message" -ForegroundColor Red
@@ -39,7 +75,39 @@ function Hash([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Pat
 
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Die 'run make-usb.cmd from an administrator terminal'
+    if ($Relaunched) { Die 'administrator approval did not provide an elevated process; the USB was not changed' }
+    $workingDirectory = (Get-Location).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($workingDirectory)) {
+        Die 'run make-usb from a file-system directory'
+    }
+
+    $arguments = New-ElevatedUsbArguments -ScriptPath $PSCommandPath -BoundParameters $PSBoundParameters
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($env:PROCESSOR_ARCHITEW6432) {
+        $nativePowerShell = Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+        if (Test-Path -LiteralPath $nativePowerShell -PathType Leaf) { $windowsPowerShell = $nativePowerShell }
+    }
+    if (-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)) {
+        Die 'Windows PowerShell 5.1 was not found.'
+    }
+
+    try {
+        $elevated = Start-Process -FilePath $windowsPowerShell -ArgumentList $arguments -WorkingDirectory $workingDirectory -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        if ($null -eq $elevated -or $null -eq $elevated.ExitCode) {
+            Die 'Could not read the process exit code. Check the USB drive before retrying.'
+        }
+        exit [int]$elevated.ExitCode
+    } catch {
+        $exception = $_.Exception
+        while ($null -ne $exception) {
+            if ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 1223) {
+                Write-Host 'Administrator approval was cancelled. No disk was changed.'
+                exit 1223
+            }
+            $exception = $exception.InnerException
+        }
+        Die ('could not start with administrator rights: ' + $_.Exception.Message)
+    }
 }
 
 # The kit must be complete and unchanged.

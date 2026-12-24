@@ -15,15 +15,14 @@ ISO는 받은 그대로 쓰며, 언어도 받은 ISO를 따릅니다. 한국어 
 ### Windows
 
 1. USB를 꽂습니다.
-2. 시작 메뉴에서 "터미널"을 오른쪽 클릭하고 "관리자 권한으로 실행"을 고릅니다.
-3. 키트 폴더에서 아래를 실행합니다.
+2. 키트 폴더에서 `make-usb.cmd`를 더블클릭하거나 터미널에서 다음 명령을 실행합니다.
 
 ```
 .\make-usb.cmd
 ```
 
-ISO 경로와 USB 디스크 번호를 물어봅니다. 미리 지정하려면 `.\make-usb.cmd -Iso C:\경로\Win11_arm64.iso -Disk 3` 처럼 실행합니다.
-따로 설치할 프로그램은 없습니다.
+관리자 권한이 필요하면 Windows가 관리자 권한 요청을 표시합니다. 승인한 뒤 ISO 경로와 USB 디스크 번호를 입력합니다. 미리 지정하려면 `.\make-usb.cmd -Iso C:\경로\Win11_arm64.iso -Disk 3` 처럼 실행합니다.
+기존 디스크 확인 문구는 그대로 표시되며, `-Yes`를 명시했을 때만 그 입력을 생략합니다.
 
 ### macOS
 
@@ -85,7 +84,7 @@ USB나 이동식이 아닌 디스크, 또는 지금 시스템이 쓰는 디스�
    - 하드웨어 시계를 UTC로 읽게 하는 설정(`RealTimeIsUniversal`)도 함께 넣습니다. 마이크로소프트가 공식 지원한다고 밝힌 설정은 아니지만, 이것이 없으면 시계가 시간대만큼 어긋납니다.
    - USB를 뽑을 필요는 없습니다. 펌웨어가 내부 저장소를 먼저 부팅합니다(내부 우선 부팅이 들어간 펌웨어 기준).
    - 키트에 프로그램이 있으면 이때 `Program Files`에 복사합니다. 첫 로그인 전, Windows가 Setup 끝에 SYSTEM 권한으로 한 번 실행하는 `SetupComplete.cmd`가 프로그램마다 `<이름>.exe /register /quiet`를 실행해 시작 메뉴(모든 사용자)와 "설치된 앱" 목록에 올립니다. 기록은 `C:\Windows\Setup\Scripts\WoaApps.log`에 남습니다.
-   - 마이크로소프트 문서에 따르면 OEM 제품 키로 설치하면(Enterprise 제외) `SetupComplete.cmd`가 실행되지 않습니다. 시작 메뉴에 프로그램이 없으면 관리자 권한 터미널에서 `& "C:\Program Files\FmRadio\FmRadio.exe" /register`처럼 직접 등록합니다.
+   - 마이크로소프트 문서에 따르면 OEM 제품 키로 설치하면(Enterprise 제외) `SetupComplete.cmd`가 실행되지 않습니다. 시작 메뉴에 프로그램이 없으면 PowerShell에서 `& "C:\Program Files\FmRadio\FmRadio.exe" /register`처럼 직접 등록합니다. 앱이 필요한 경우 관리자 권한을 요청합니다.
    - 프로그램은 "설정 > 앱 > 설치된 앱"에서 지웁니다.
 5. 첫 설정 화면부터는 일반 Windows와 같습니다.
    - 화면 오른쪽 아래의 "테스트 모드" 표시는 시험 서명 드라이버 때문이며 정상입니다.
