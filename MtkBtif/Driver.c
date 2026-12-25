@@ -1989,7 +1989,12 @@ NTSTATUS BtifChildD0Entry(WDFDEVICE Child, WDF_POWER_DEVICE_STATE PreviousState)
     UNREFERENCED_PARAMETER(PreviousState);
     BTIF_OWNER *Owner = BtifContext(WdfPdoGetParent(Child));
     LARGE_INTEGER Timeout = { .QuadPart = -10000LL * BTIF_START_WAIT_MS };
-    (void)KeWaitForSingleObject(&Owner->Settled, Executive, KernelMode, FALSE, &Timeout);
+    // A timed-out wait means the transport never settled after S4 resume;
+    // failing D0 makes the stack retry once the transport is back instead
+    // of initializing over a dead link and forcing reset storms (audit 26).
+    if (KeWaitForSingleObject(&Owner->Settled, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     WdfWaitLockAcquire(Owner->Lock, NULL);
     Owner->Child = Child;
     if (Owner->VendorReady) MtkBtHciFlush(&Owner->Hci);
