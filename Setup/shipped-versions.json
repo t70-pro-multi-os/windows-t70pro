@@ -314,6 +314,9 @@
   },
   "12/25/2026,0.1.6.8": {
    "MtkThermal.sys": "d5dd3acd435e56db8731495c9bcabd006f9e1a670ce4dd4e320d9c489195c2f2"
+  },
+  "12/26/2026,0.1.6.9": {
+   "MtkThermal.sys": "b3d99c80d606ff923194d1407c78e9e38617877393a38c09ece6f9fa91be6aa0"
   }
  },
  "MtkUfs": {

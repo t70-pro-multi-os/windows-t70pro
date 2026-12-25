@@ -38,28 +38,38 @@ C_ASSERT(MTK_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 /* The INFRACFG_AO gate words belong to the SPM0 page. NTC0 does not claim
  * them; \_SB.NTC0.CKST returns them instead (DWORD 0 = +0x94 bank 1 with the
  * AUXADC gate, DWORD 1 = +0x90 bank 0 with the LVTS gate, both bit 10). */
-typedef enum {
-    AdcRegisters, Calibration, LvtsRegisters, LvtsCalibration, LvtsRcCalibration,
-    ResourceCount
-} NTC_RESOURCE;
+typedef enum { AdcRegisters, LvtsRegisters, ResourceCount } NTC_RESOURCE;
 static const struct {
     ULONG Address;
     ULONG Length;
-    USHORT Access;
 } NtcResources[ResourceCount] = {
-    {0x11001000, 0x1000, CM_RESOURCE_MEMORY_READ_WRITE},
-    {0x11c10198, 4, CM_RESOURCE_MEMORY_READ_ONLY},
-    {0x1100b000, 0x1000, CM_RESOURCE_MEMORY_READ_WRITE},
-    {0x11c101b4, 0x2c, CM_RESOURCE_MEMORY_READ_ONLY},
-    {0x11c102f8, 8, CM_RESOURCE_MEMORY_READ_ONLY},
+    {0x11001000, 0x1000},
+    {0x1100b000, 0x1000},
 };
+
+/* The factory trim. The stock nvmem provider "mediatek,devinfo" is not the
+ * efuse block at 0x11c10000: it serves offset R as word R / 4 of the array LK
+ * passed in /chosen atag,devinfo (mtk-devinfo.c mtk_reg_read). LK fills that
+ * array from its own address table (stock LK 0xb2100), which has word 109 at
+ * 0x11c101a4 and word 113 at 0x11c101b4. The firmware republishes the array
+ * unchanged, a count and then the words, and \_SB.NTC0.DVIN returns it. */
+#define DEVINFO_WORDS 220u
+#define DEVINFO_AUXADC (0x198u / 4)     // auxadc mediatek,cali-efuse-reg-offset
+#define DEVINFO_LVTS_DATA1 (0x1b4u / 4) // lvts e_data1, 11 words
+#define DEVINFO_LVTS_DATA2 (0x2f8u / 4) // lvts e_data2, the first of its 2 words
+C_ASSERT(DEVINFO_LVTS_DATA1 + MTK_LVTS_EFUSE_DATA1_WORDS <= DEVINFO_WORDS && DEVINFO_LVTS_DATA2 < DEVINFO_WORDS);
+#define NTC_DEVINFO_BYTES ((1u + DEVINFO_WORDS) * (ULONG)sizeof(ULONG))
 #define NTC_GATE_BYTES 8u
-C_ASSERT(FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + NTC_GATE_BYTES >=
-         sizeof(ACPI_EVAL_OUTPUT_BUFFER));
+#define NTC_EVAL_BYTES(Bytes) (FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + (Bytes))
+C_ASSERT(NTC_EVAL_BYTES(NTC_GATE_BYTES) >= sizeof(ACPI_EVAL_OUTPUT_BUFFER));
 
 typedef struct {
     WDFDEVICE Handle;
     PULONG Region[ResourceCount];
+    /* LK's trim words, or zeros: those of a chip without calibration. */
+    BOOLEAN TrimFromLk;
+    ULONG AdcTrim;
+    unsigned int LvtsTrim[MTK_LVTS_EFUSE_WORDS];
     LONG Gain;
     LONG Offset;
     BOOLEAN EnabledPower;
@@ -98,42 +108,74 @@ EVT_WDF_DEVICE_D0_EXIT NtcD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL NtcIoControl;
 EVT_WDF_TIMER NtcThermalPoll;
 
-/* Evaluate CKST on this device's ACPI stack. Only callable at PASSIVE_LEVEL;
- * any IRQL, transport or format failure is reported as an error. Both gates
- * are checked at D0 entry and then stay open: the AUXADC gate is the _PR0
- * power resource of NTC0, and nothing closes the LVTS gate. */
-static NTSTATUS NtcReadGates(const NTC_DEVICE *Device, PULONG AuxadcStatus, PULONG LvtsStatus) {
+/* Evaluate a method of this device that returns one buffer of Bytes bytes.
+ * Output has room for it. Only callable at PASSIVE_LEVEL; any IRQL, transport
+ * or format failure is reported as an error. */
+static NTSTATUS NtcEvalBuffer(const NTC_DEVICE *Device, const char Name[4],
+                              ACPI_EVAL_OUTPUT_BUFFER *Output, ULONG Bytes) {
     ACPI_EVAL_INPUT_BUFFER Input = {0};
-    union {
-        ACPI_EVAL_OUTPUT_BUFFER Header;
-        UCHAR Bytes[FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + NTC_GATE_BYTES];
-    } Output = {0};
     WDF_MEMORY_DESCRIPTOR InputMemory, OutputMemory;
     WDF_REQUEST_SEND_OPTIONS Options;
     ULONG_PTR Returned = 0;
-    const UCHAR *Data;
     NTSTATUS Status;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->Handle) return STATUS_INVALID_DEVICE_STATE;
     Input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
-    Input.MethodName[0] = 'C'; Input.MethodName[1] = 'K';
-    Input.MethodName[2] = 'S'; Input.MethodName[3] = 'T';
+    RtlCopyMemory(Input.MethodName, Name, sizeof(Input.MethodName));
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&InputMemory, &Input, sizeof(Input));
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&OutputMemory, &Output, sizeof(Output));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&OutputMemory, Output, NTC_EVAL_BYTES(Bytes));
     WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
     Status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device->Handle), NULL,
         IOCTL_ACPI_EVAL_METHOD, &InputMemory, &OutputMemory, &Options, &Returned);
     if (!NT_SUCCESS(Status)) return Status;
-    if (Returned != sizeof(Output) || Output.Header.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
-        Output.Header.Length != sizeof(Output) || Output.Header.Count != 1 ||
-        Output.Header.Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-        Output.Header.Argument[0].DataLength != NTC_GATE_BYTES)
+    if (Returned != NTC_EVAL_BYTES(Bytes) || Output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+        Output->Length != NTC_EVAL_BYTES(Bytes) || Output->Count != 1 ||
+        Output->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER || Output->Argument[0].DataLength != Bytes)
         return STATUS_DEVICE_DATA_ERROR;
-    Data = Output.Header.Argument[0].Data;
-    *AuxadcStatus = (ULONG)Data[0] | ((ULONG)Data[1] << 8) | ((ULONG)Data[2] << 16) | ((ULONG)Data[3] << 24);
-    *LvtsStatus = (ULONG)Data[4] | ((ULONG)Data[5] << 8) | ((ULONG)Data[6] << 16) | ((ULONG)Data[7] << 24);
     return STATUS_SUCCESS;
+}
+
+static ULONG NtcWord(const UCHAR *Data, ULONG Index) {
+    Data += Index * sizeof(ULONG);
+    return (ULONG)Data[0] | ((ULONG)Data[1] << 8) | ((ULONG)Data[2] << 16) | ((ULONG)Data[3] << 24);
+}
+
+/* CKST. Both gates are checked at D0 entry and then stay open: the AUXADC gate
+ * is the _PR0 power resource of NTC0, and nothing closes the LVTS gate. */
+static NTSTATUS NtcReadGates(const NTC_DEVICE *Device, PULONG AuxadcStatus, PULONG LvtsStatus) {
+    union {
+        ACPI_EVAL_OUTPUT_BUFFER Header;
+        UCHAR Bytes[NTC_EVAL_BYTES(NTC_GATE_BYTES)];
+    } Output = {0};
+    NTSTATUS Status = NtcEvalBuffer(Device, "CKST", &Output.Header, NTC_GATE_BYTES);
+
+    if (!NT_SUCCESS(Status)) return Status;
+    *AuxadcStatus = NtcWord(Output.Header.Argument[0].Data, 0);
+    *LvtsStatus = NtcWord(Output.Header.Argument[0].Data, 1);
+    return STATUS_SUCCESS;
+}
+
+/* DVIN, once per start: fuses do not change. Without LK's words (firmware from
+ * before 12/26/2026 has no NTC0.DVIN, and without LK's property it returns an
+ * empty buffer) the trim stays zero, and the stock rule for a blank chip
+ * applies: AUXADC uncorrected, LVTS golden 60 and the default counts. */
+static VOID NtcReadTrim(NTC_DEVICE *Device) {
+    union {
+        ACPI_EVAL_OUTPUT_BUFFER Header;
+        UCHAR Bytes[NTC_EVAL_BYTES(NTC_DEVINFO_BYTES)];
+    } Output = {0};
+    const UCHAR *Count = Output.Header.Argument[0].Data, *Words = Count + sizeof(ULONG);
+
+    Device->AdcTrim = 0;
+    RtlZeroMemory(Device->LvtsTrim, sizeof(Device->LvtsTrim));
+    Device->TrimFromLk = NT_SUCCESS(NtcEvalBuffer(Device, "DVIN", &Output.Header, NTC_DEVINFO_BYTES)) &&
+        NtcWord(Count, 0) == DEVINFO_WORDS;
+    if (!Device->TrimFromLk) return;
+    Device->AdcTrim = NtcWord(Words, DEVINFO_AUXADC);
+    for (ULONG Index = 0; Index < MTK_LVTS_EFUSE_DATA1_WORDS; Index++)
+        Device->LvtsTrim[Index] = NtcWord(Words, DEVINFO_LVTS_DATA1 + Index);
+    Device->LvtsTrim[MTK_LVTS_EFUSE_DATA1_WORDS] = NtcWord(Words, DEVINFO_LVTS_DATA2);
 }
 
 /* Evaluate an integer object (for example \_SB.TSKN.CHAN) on this device's
@@ -197,7 +239,7 @@ static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, UL
     return Descriptor && Descriptor->Type == CmResourceTypeMemory &&
         Descriptor->u.Memory.Start.QuadPart == NtcResources[Index].Address &&
         Descriptor->u.Memory.Length == NtcResources[Index].Length &&
-        (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == NtcResources[Index].Access;
+        (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == CM_RESOURCE_MEMORY_READ_WRITE;
 }
 
 static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST Raw,
@@ -225,22 +267,23 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 
     if (Device->Sensor) return (NTSTATUS)T70_TRACE_RESULT(SensorPrepare(Device, Handle, Raw, Translated));
 
-    if (Device->Region[AdcRegisters] || WdfCmResourceListGetCount(Raw) != ResourceCount ||
-        WdfCmResourceListGetCount(Translated) != ResourceCount)
+    // _CRS also lists efuse ranges for the drivers that took the trim from there.
+    ULONG Count = WdfCmResourceListGetCount(Raw);
+    if (Device->Region[AdcRegisters] || WdfCmResourceListGetCount(Translated) != Count)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     for (ULONG Index = 0; Index < ResourceCount; Index++) {
-        if (!NtcResourceMatches(WdfCmResourceListGetDescriptor(Raw, Index), Index) ||
-            !NtcResourceMatches(WdfCmResourceListGetDescriptor(Translated, Index), Index))
+        ULONG At = 0;
+        while (At < Count && !NtcResourceMatches(WdfCmResourceListGetDescriptor(Raw, At), Index)) At++;
+        if (At == Count || !NtcResourceMatches(WdfCmResourceListGetDescriptor(Translated, At), Index))
             return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     }
 
     Device->Handle = Handle;
+    NtcReadTrim(Device);
     for (ULONG Index = 0; Index < ResourceCount; Index++) {
         PHYSICAL_ADDRESS Address;
-        ULONG Protection = NtcResources[Index].Access == CM_RESOURCE_MEMORY_READ_WRITE ?
-            PAGE_READWRITE : PAGE_READONLY;
         Address.QuadPart = NtcResources[Index].Address;
-        Device->Region[Index] = MmMapIoSpaceEx(Address, NtcResources[Index].Length, Protection | PAGE_NOCACHE);
+        Device->Region[Index] = MmMapIoSpaceEx(Address, NtcResources[Index].Length, PAGE_READWRITE | PAGE_NOCACHE);
         if (!Device->Region[Index]) {
             NtcUnmap(Device);
             return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
@@ -283,7 +326,7 @@ static NTSTATUS NtcRecordPower(WDFDEVICE Handle, const NTC_DEVICE *Device,
     Record.CleanupStatus = (ULONG)CleanupStatus;
     Record.Flags = (Device->Sensor ? 1u : 0u) | (Device->Online ? 2u : 0u) |
         (Device->LvtsStarted ? 8u : 0u) | (Device->LvtsResetPending ? 16u : 0u) |
-        (Device->EnabledPower ? 32u : 0u);
+        (Device->EnabledPower ? 32u : 0u) | (Device->TrimFromLk ? 64u : 0u);
     KeQuerySystemTime(&Time);
     Record.SystemTime = (ULONGLONG)Time.QuadPart;
     ULONGLONG Counter;
@@ -368,15 +411,6 @@ static int LvtsInitReset(void *Context) {
     return NT_SUCCESS(NtcEvalInteger(Device, "LVRS", &Reset)) && Reset == 1 && LvtsClockReady(Device);
 }
 
-static BOOLEAN LvtsReadCalibration(const NTC_DEVICE *Device, MTK_LVTS_CALIBRATION *Trim) {
-    unsigned int Words[MTK_LVTS_EFUSE_WORDS];
-    for (ULONG Index = 0; Index < MTK_LVTS_EFUSE_DATA1_WORDS; Index++) {
-        Words[Index] = READ_REGISTER_ULONG(Device->Region[LvtsCalibration] + Index);
-    }
-    Words[MTK_LVTS_EFUSE_DATA1_WORDS] = READ_REGISTER_ULONG(Device->Region[LvtsRcCalibration]);
-    return MtkThermalLvtsCalibration(Words, Trim) != 0;
-}
-
 static ULONG LvtsBankRead(const NTC_DEVICE *Device, ULONG Bank, ULONG Offset) {
     return READ_REGISTER_ULONG(Device->Region[LvtsRegisters] + (Bank * LVTS_BANK_BYTES + Offset) / sizeof(ULONG));
 }
@@ -427,7 +461,7 @@ static BOOLEAN LvtsStart(NTC_DEVICE *Device) {
     (VOID)WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device->Handle), NULL,
         IOCTL_ACPI_EVAL_METHOD, &Buffer, NULL, &Options, NULL);
 
-    if (!LvtsClockReady(Device) || !LvtsReadCalibration(Device, &Trim)) return FALSE;
+    if (!LvtsClockReady(Device) || !MtkThermalLvtsCalibration(Device->LvtsTrim, &Trim)) return FALSE;
     Device->LvtsGolden = Trim.Golden;
     Started = MtkThermalLvtsInitialize(&Io, &Trim) != 0;
     LvtsRecord(Device, &Trim);
@@ -447,7 +481,7 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
     NTC_DEVICE *Device = NtcDevice(Handle);
     PULONG Misc;
-    ULONG Fuse, Value, Auxadc, Lvts, Stage;
+    ULONG Value, Auxadc, Lvts, Stage;
     NTSTATUS Status = STATUS_SUCCESS, Detail = STATUS_SUCCESS, Cleanup = STATUS_SUCCESS;
 
     if (Device->Sensor) {
@@ -466,13 +500,12 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
         goto Done;
     }
     Stage = ThermalCalibration;
-    Fuse = READ_REGISTER_ULONG(Device->Region[Calibration]);
-    if (Fuse == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; goto Done; }
+    if (Device->AdcTrim == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; goto Done; }
     Device->Gain = 0;
     Device->Offset = 0;
-    if (Fuse & (1u << 20)) {
-        Device->Gain = (LONG)((Fuse >> 10) & 0x3ffu) - 512;
-        Device->Offset = (LONG)(Fuse & 0x3ffu) - 512;
+    if (Device->AdcTrim & (1u << 20)) {
+        Device->Gain = (LONG)((Device->AdcTrim >> 10) & 0x3ffu) - 512;
+        Device->Offset = (LONG)(Device->AdcTrim & 0x3ffu) - 512;
     }
 
     Stage = ThermalControl;
