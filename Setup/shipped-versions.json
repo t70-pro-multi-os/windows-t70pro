@@ -11,6 +11,9 @@
   },
   "12/22/2026,0.1.12.6": {
    "HimaxTouch.sys": "242f5ff98da83ef919a8550b2aa11bf652ad048624516803046d8376933c5a58"
+  },
+  "12/25/2026,0.1.12.7": {
+   "HimaxTouch.sys": "71653e4f5fa1e7d4f9f16abe75d4bb9effa1ab560f8d9654bb18d2cf936458c4"
   }
  },
  "MtkAudio": {
@@ -25,6 +28,9 @@
   },
   "12/22/2026,0.3.3.18": {
    "MtkAudio.sys": "3e86791a3ab454621ee2bf48b18322b1f55882a0ec2c4cbb979e364a42f48c75"
+  },
+  "12/25/2026,0.3.3.19": {
+   "MtkAudio.sys": "053477785fc0b8ec9f72f3e15bad4417f71e89d4f2eedb7764104f5b41b56132"
   }
  },
  "MtkBattery": {
@@ -33,6 +39,9 @@
   },
   "12/22/2026,0.1.6.26": {
    "MtkBattery.sys": "52dec7fe1300228efc01b0c39681354b93f91b27133a10be5d8f823371bdc1b9"
+  },
+  "12/25/2026,0.1.6.27": {
+   "MtkBattery.sys": "f585ce00fe02e164bdd9755c9cadcb10e485078deff40ab8e066efd514e6aa7e"
   }
  },
  "MtkBtif": {
@@ -62,6 +71,9 @@
   },
   "12/24/2026,1.0.9.15": {
    "MtkBtif.sys": "42f973b268ab5acc0ae8e90005e0cb82445a9f7d424dc9d72aadb6bc45e07e27"
+  },
+  "12/25/2026,1.0.9.16": {
+   "MtkBtif.sys": "a2bfa8803760a8c4efabcded9d56133c00f526f6470092e876915b6d354cb65b"
   }
  },
  "MtkButtons": {
@@ -70,6 +82,9 @@
   },
   "12/22/2026,0.1.5.17": {
    "MtkButtons.sys": "fc1b1ef375f07ad70299564537e366477428bb3aae3191c8fd95052fec0f4316"
+  },
+  "12/25/2026,0.1.5.18": {
+   "MtkButtons.sys": "b827e8b7c56dc1fe8407a2c274570b693cf636ebb47f498d77da9032bf34132c"
   }
  },
  "MtkCamera": {
@@ -87,6 +102,9 @@
   },
   "12/22/2026,0.1.3.4": {
    "MtkCameraHub.sys": "ebdebb0c27740d21fc14eab3003ef8798163cc27623b9bb3861a24edd983b705"
+  },
+  "12/25/2026,0.1.3.5": {
+   "MtkCameraHub.sys": "6b5a507f3d52deb6afb88366fa0af96968c12fc1f7d5eaac55191efe697ce632"
   }
  },
  "MtkConn": {
@@ -153,6 +171,9 @@
   },
   "12/22/2026,0.1.7.13": {
    "MtkGpio.sys": "9aaeb31de127dc8bb57afe3e3f39450eb2827a1a0cd5042d9b00fc90ce209845"
+  },
+  "12/25/2026,0.1.7.14": {
+   "MtkGpio.sys": "98769fceb56bf22431865d2a61ed5ada4bfa3ef3310e501292055774bcd205a7"
   }
  },
  "MtkI2c": {
@@ -164,6 +185,9 @@
   },
   "12/22/2026,0.1.4.9": {
    "MtkI2c.sys": "4128b8624a11c23d3a0132d79210ed84f368bca71f0ced20fefdb0c28a311dfa"
+  },
+  "12/25/2026,0.1.4.10": {
+   "MtkI2c.sys": "82c6b23920fdec54d792e098177d9bb8630461d298bd584090826b8ba5b8430e"
   }
  },
  "MtkMdm": {
@@ -196,6 +220,9 @@
   },
   "12/24/2026,0.1.5.31": {
    "MtkMdm.sys": "72451d59b41ae842960ca60b4d747ce37231d6f0ec4122baf4681de985f1a525"
+  },
+  "12/25/2026,0.1.5.32": {
+   "MtkMdm.sys": "084b8434256aacff2d47b7d6005946677db5d5c8401336db86bd8063f56e1bef"
   }
  },
  "MtkPmicWake": {
@@ -204,6 +231,9 @@
   },
   "12/22/2026,0.1.0.8": {
    "MtkPmicWake.sys": "849e4ce90da7fd59d3febc2c71a72dd0905d6c22bdc90e92a3d2ae679208cf35"
+  },
+  "12/25/2026,0.1.0.9": {
+   "MtkPmicWake.sys": "3a46eec5db8522701868047b2e8fd17c428d1edafbea451020cd309ddd4508d6"
   }
  },
  "MtkSd": {
@@ -218,6 +248,9 @@
   },
   "12/24/2026,0.2.15.12": {
    "MtkSd.sys": "58a1f2d71c878f470c21d89f303b4a43566e0c06b4d0e29d173770841e1c89fa"
+  },
+  "12/25/2026,0.2.15.13": {
+   "MtkSd.sys": "25c7d4bec754a2def59a6057232dd620bda976b37cd41f51e60de45ec3cf9005"
   }
  },
  "MtkSensors": {
@@ -226,6 +259,9 @@
   },
   "12/22/2026,0.2.4.11": {
    "MtkSensors.dll": "6a9e14f5a9f1430c38a359a0ba49abc79ffd0bcccb0324aa996ad3269112bf2f"
+  },
+  "12/25/2026,0.2.4.12": {
+   "MtkSensors.dll": "64ed34c1600b68830419203d7aa23fcda7cd22913fb2042158ee3573402c19ac"
   }
  },
  "MtkSpm": {
@@ -243,6 +279,9 @@
   },
   "12/24/2026,0.1.2.18": {
    "MtkSpm.sys": "8985517b7e1a7cb4aa070ebc60561f08c18266a6b68ddb8d745142fcb2ecbe81"
+  },
+  "12/25/2026,0.1.2.19": {
+   "MtkSpm.sys": "359c324930382e9a7815cb402ff431a464af23f9ea07c0a558297bef1816dfb3"
   }
  },
  "MtkThermal": {
@@ -251,6 +290,9 @@
   },
   "12/22/2026,0.1.6.6": {
    "MtkThermal.sys": "880d388f2e81067d7cfc705d6deaf12704011f863aadd80927b5b0cd0fc4e28b"
+  },
+  "12/25/2026,0.1.6.7": {
+   "MtkThermal.sys": "aab2a9c1cf876fd7afedeedb685f1dce9f3d45d6b81b16e212c947d76bf307d9"
   }
  },
  "MtkUfs": {
@@ -259,6 +301,9 @@
   },
   "12/22/2026,0.3.4.6": {
    "MtkUfs.sys": "b49c342d0b4cd03437acb994c4900c1d478e0203444f4f2dc90fe997fb42823f"
+  },
+  "12/25/2026,0.3.4.7": {
+   "MtkUfs.sys": "68d09033c582341ae387b154fac059a57a139e2b014cc8d1619e389a2140f74a"
   }
  },
  "MtkUfsPower": {
