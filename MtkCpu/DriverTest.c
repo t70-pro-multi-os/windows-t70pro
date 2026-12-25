@@ -642,6 +642,47 @@ static VOID TestPpm(VOID) {
     CHECK(!Reads && !Writes);
 }
 
+static VOID TestDomainCoordination(VOID) {
+    PEP_PPM_QUERY_DOMAIN_INFO Info = {0};
+    ResetFixture();
+    RegisterProcessors();
+    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+
+    /* Reject mismatched domain IDs without flipping coordination state. */
+    Info.DomainId = 1;
+    CHECK(!CpuPpmNotify(Processors[0], PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO, &Info));
+    CHECK(!CpuDvfsDomains[0].DomainCoordinated && !CpuDvfsDomains[1].DomainCoordinated);
+    Info.DomainId = 0;
+    CHECK(!CpuPpmNotify(Processors[6], PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO, &Info));
+    CHECK(!CpuDvfsDomains[0].DomainCoordinated && !CpuDvfsDomains[1].DomainCoordinated);
+
+    /* Accept matching domain IDs with SW_ANY and non-affinitized PERF_SET. */
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
+        PEPHANDLE Member = Processors[Domain ? 7 : 5];
+        RtlFillMemory(&Info, sizeof(Info), 0xA5);
+        Info.DomainId = Domain;
+        CHECK(CpuPpmNotify(Member, PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO, &Info));
+        CHECK(Info.DomainId == Domain &&
+              Info.CoordinationType == PROCESSOR_DOMAIN_COORDIANTION_SW_ANY &&
+              !Info.IdleProcessorsDiscounted &&
+              !Info.SchedulerDirectedTransitionsSupported &&
+              !Info.AffinitizePerfSet &&
+              Info.WorstCaseTransitionLatency == 0 &&
+              Info.WorstCaseTransitionOverhead == 0);
+        CHECK(CpuDvfsDomains[Domain].DomainCoordinated);
+    }
+
+    /* Under SW_ANY, any member's PERF_SET applies to the whole domain without
+     * stale sibling windows holding the clock high. */
+    CHECK(Set(6, 2200, 2200) && Speed(6) == 2200 && Speed(7) == 2200);
+    CHECK(Set(7, 725, 2200) && Speed(6) == 725 && Speed(7) == 725);
+    CHECK(Set(0, 748, 748) && Speed(0) == 2000 && Speed(5) == 2000);
+    CHECK(Set(3, 187, 748) && Speed(0) == 500 && Speed(5) == 500);
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+}
+
 static ULONG ControlAllocs, ControlCreates, ControlFrees, ControlFinishes;
 static BOOLEAN ControlAllocFails;
 static NTSTATUS ControlCreateStatus;
@@ -993,6 +1034,7 @@ int TestMain(VOID) {
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && !Reads);
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
     TestDvfs();
+    TestDomainCoordination();
     TestFeedback();
     TestSample();
     TestPpm();

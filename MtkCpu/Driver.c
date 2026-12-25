@@ -59,6 +59,7 @@ typedef struct {
     MTK_CPU_PPM_DOMAIN Table;
     ULONG Highest, Lowest, NominalMhz;
     BOOLEAN Reported;          // Windows has the three values above
+    BOOLEAN DomainCoordinated; // Windows queried SW_ANY domain coordination
     BOOLEAN Requested;
     ULONG Requests, Minimum, Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
 } CPU_DVFS_DOMAIN;
@@ -624,6 +625,20 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
         Dvfs->Reported = Accepted = TRUE;
         break;
     }
+    case PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO: {
+        // One CSRAM selector per cluster, writable from any CPU: SW_ANY, non-affinitized.
+        PPEP_PPM_QUERY_DOMAIN_INFO Info = (PPEP_PPM_QUERY_DOMAIN_INFO)Data;
+        if (Info->DomainId != Domain) break;
+        Info->CoordinationType = PROCESSOR_DOMAIN_COORDIANTION_SW_ANY;
+        Info->IdleProcessorsDiscounted = FALSE;
+        Info->SchedulerDirectedTransitionsSupported = FALSE;
+        Info->AffinitizePerfSet = FALSE;
+        Info->WorstCaseTransitionLatency = 0;
+        Info->WorstCaseTransitionOverhead = 0;
+        Dvfs->DomainCoordinated = TRUE;
+        Accepted = TRUE;
+        break;
+    }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
         // No limit. The level must lie in [lowest, nominal] (MSDN, Platform
         // Performance Thresholds); fxppm drops the performance states otherwise.
@@ -636,27 +651,32 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
     case PEP_NOTIFY_PPM_PERF_SET: {
         // DISPATCH_LEVEL. CpuDvfsStart applies a request that comes before D0.
         PPEP_PPM_PERF_SET Set = (PPEP_PPM_PERF_SET)Data;
-        ULONG Minimum = 0, Desired = 0, Maximum = 0;
         Processor->Minimum = Set->MinimumPerformance;
         Processor->Desired = Set->DesiredPerformance;
         Processor->Maximum = Set->MaximumPerformance;
         Processor->Requested = TRUE;
         Dvfs->Requests++;
-        /* The window is per processor and the clock domain is shared: compose
-         * the outstanding member windows so an idle or parked member cannot
-         * clamp a busy one to the lowest OPP (MSDN PEP_PPM_PERF_SET, Platform
-         * Performance Thresholds). */
-        for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
-            const CPU_PPM_PROCESSOR *Member = &CpuPpmProcessors[Uid];
-            if (!Member->Registered || !Member->Requested ||
-                MTK_CPU_PPM_DOMAIN_OF(Member->Uid) != Domain) continue;
-            if (Member->Minimum > Minimum) Minimum = Member->Minimum;
-            if (Member->Desired > Desired) Desired = Member->Desired;
-            if (Member->Maximum > Maximum) Maximum = Member->Maximum;
+        if (Dvfs->DomainCoordinated) {
+            /* SW_ANY: the kernel already aggregated all members of the domain. */
+            Dvfs->Minimum = Set->MinimumPerformance;
+            Dvfs->Desired = Set->DesiredPerformance;
+            Dvfs->Maximum = Set->MaximumPerformance;
+        } else {
+            /* Uncoordinated fallback: compose outstanding member windows so an
+             * idle or parked member cannot clamp a busy sibling to lowest OPP. */
+            ULONG Minimum = 0, Desired = 0, Maximum = 0;
+            for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
+                const CPU_PPM_PROCESSOR *Member = &CpuPpmProcessors[Uid];
+                if (!Member->Registered || !Member->Requested ||
+                    MTK_CPU_PPM_DOMAIN_OF(Member->Uid) != Domain) continue;
+                if (Member->Minimum > Minimum) Minimum = Member->Minimum;
+                if (Member->Desired > Desired) Desired = Member->Desired;
+                if (Member->Maximum > Maximum) Maximum = Member->Maximum;
+            }
+            Dvfs->Minimum = Minimum;
+            Dvfs->Desired = Desired;
+            Dvfs->Maximum = Maximum;
         }
-        Dvfs->Minimum = Minimum;
-        Dvfs->Desired = Desired;
-        Dvfs->Maximum = Maximum;
         Dvfs->Requested = TRUE;
         if (Dvfs->Registers != NULL) CpuDvfsApplyLocked(Dvfs, FALSE);
         Accepted = TRUE;

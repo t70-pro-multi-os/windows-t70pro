@@ -581,15 +581,6 @@ NTSTATUS DeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   S=SpbDeviceInitialize(Device,&C); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,TARGET_CONTEXT); SpbControllerSetTargetAttributes(Device,&A);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,REQUEST_CONTEXT); SpbControllerSetRequestAttributes(Device,&A);
-  {
-    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
-    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle,IdleCannotWakeFromS0);
-    Idle.IdleTimeout=2000;
-    Idle.DxState=PowerDeviceD3;
-    Idle.UserControlOfIdleSettings=IdleDoNotAllowUserControl;
-    S=WdfDeviceAssignS0IdleSettings(Device,&Idle);
-    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
-  }
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
