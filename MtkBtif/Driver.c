@@ -73,6 +73,7 @@ typedef struct {
     MTK_BT_HCI_TRANSPORT Hci;
     ULONG HciEpoch;
     WDFDEVICE Child;      // the Bluetooth child in D0, whose requests are served
+    BOOLEAN ChildLate;    // its D0 entry failed: the bring-up took longer than its wait
     BOOLEAN Reading[2];   // a thread completes HCI event or ACL reads
     WDFINTERRUPT Interrupts[2];  // APDMA TX, RX
     WDFDMAENABLER DmaEnabler;
@@ -1597,11 +1598,15 @@ static BOOLEAN BtifBringUp(WDFDEVICE Device)
         if (Status == STATUS_SUCCESS && Owner->ResetRequested) Status = STATUS_DEVICE_RESET_REQUIRED;
         const BOOLEAN Aborted = Owner->Removed || Owner->Stopped;
         Owner->Online = Status == STATUS_SUCCESS && !Aborted;
+        const BOOLEAN Late = Owner->Online && Owner->ChildLate;
+        if (Late) Owner->ChildLate = FALSE;
         BtifBindSharedRadio(Owner);
         WdfWaitLockRelease(Owner->Lock);
         if (Status == STATUS_SUCCESS && !Aborted) {
             Owner->FaultRecorded = FALSE;
             BtifFinish(Device, Bluetooth, Detail);
+            // A radio whose D0 entry failed stays failed: enumerate it again.
+            if (Late) (void)BtifReportChild(Device, FALSE);
             Status = BtifReportChild(Device, Bluetooth == STATUS_SUCCESS);
             if (Bluetooth == STATUS_SUCCESS && !NT_SUCCESS(Status))
                 BtifRecordStart(Device, MtkBtifStageChild, Status, 0);
@@ -1989,13 +1994,16 @@ NTSTATUS BtifChildD0Entry(WDFDEVICE Child, WDF_POWER_DEVICE_STATE PreviousState)
     UNREFERENCED_PARAMETER(PreviousState);
     BTIF_OWNER *Owner = BtifContext(WdfPdoGetParent(Child));
     LARGE_INTEGER Timeout = { .QuadPart = -10000LL * BTIF_START_WAIT_MS };
-    // A timed-out wait means the transport never settled after S4 resume;
-    // failing D0 makes the stack retry once the transport is back instead
-    // of initializing over a dead link and forcing reset storms (audit 26).
-    if (KeWaitForSingleObject(&Owner->Settled, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS) {
+    // A timed-out wait means the transport never settled after S4 resume.
+    // Failing D0 keeps the stack from initializing over a dead link and forcing
+    // reset storms (audit 26); the end of the bring-up enumerates the radio again.
+    const NTSTATUS Waited = KeWaitForSingleObject(&Owner->Settled, Executive, KernelMode, FALSE, &Timeout);
+    WdfWaitLockAcquire(Owner->Lock, NULL);
+    if (Waited != STATUS_SUCCESS && !Owner->Online) {
+        Owner->ChildLate = TRUE;
+        WdfWaitLockRelease(Owner->Lock);
         return STATUS_DEVICE_NOT_READY;
     }
-    WdfWaitLockAcquire(Owner->Lock, NULL);
     Owner->Child = Child;
     if (Owner->VendorReady) MtkBtHciFlush(&Owner->Hci);
     WdfWaitLockRelease(Owner->Lock);

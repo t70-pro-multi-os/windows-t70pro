@@ -320,9 +320,18 @@ static UCHAR *VffFor(unsigned Region)
 static void PeerByte(UCHAR Value);
 static BOOLEAN Interrupt(void);
 
+// APDMA TX threshold (LEFT >= VFF - 7, at most seven bytes remain): the channel
+// raises the flag and clears INT_EN by itself ("HW auto set to 0 when left size
+// >= threshold", mtk-uart-apdma.c:173).
+static void TxThreshold(void)
+{
+    if (!(REG(1, R_INT_EN) & 1) || VffUsed(1) > 7) return;
+    REG(1, R_FLAG) |= 1;
+    REG(1, R_INT_EN) &= ~1U;
+}
+
 // APDMA TX: the channel moves 8-byte bursts from the VFF to BTIF; a tail of
-// fewer than eight bytes waits for FLUSH. The threshold flag (LEFT >= VFF - 7)
-// is raised whenever at most seven bytes remain.
+// fewer than eight bytes waits for FLUSH.
 static void TxConsume(BOOLEAN All)
 {
     if (!(REG(1, R_EN) & 1) || !(REG(0, 0x4c) & 2) || S.TxHold) return;
@@ -334,7 +343,7 @@ static void TxConsume(BOOLEAN All)
         REG(1, R_RPT) = Advance(Read, 1);
         ++S.TxDmaBytes;
     }
-    if (VffUsed(1) <= 7) REG(1, R_FLAG) |= 1;
+    TxThreshold();
 }
 
 /* Let the modeled APDMA finish an asynchronous TX flush between IRQ/poll
@@ -411,6 +420,10 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
     case R_FLAG:
         // TX acknowledges by clearing bit 0; RX flags are write-one-to-clear.
         *Target = Region == 1 ? Value : *Target & ~(Value & 3U);
+        break;
+    case R_INT_EN:
+        *Target = Value;
+        if (Region == 1) TxThreshold();
         break;
     case R_EN:
         if (Value & 1) (void)VffFor(Region);
@@ -1500,10 +1513,12 @@ static void ChildPower(BOOLEAN On)
         S.Canceled += Radio->Queues[Index].Count;
         Radio->Queues[Index].Count = 0;
     }
+    // The power-up fails if the bring-up outlasts its wait.
+    const BOOLEAN Late = On && S.WorkHeld;
     CHECK((On ? ChildCallbacks.EvtDeviceD0Entry : ChildCallbacks.EvtDeviceD0Exit)(Radio, WdfPowerDeviceD3) ==
-          STATUS_SUCCESS);
-    Radio->InD0 = On;
-    CHECK(Owner.Child == (On ? Radio : NULL));
+          (Late ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS));
+    Radio->InD0 = On && !Late;
+    CHECK(Owner.Child == (Radio->InD0 ? Radio : NULL));
 }
 
 /* PnP looks at the bus: a device whose description went is removed, and a new
@@ -1784,7 +1799,8 @@ static void FireAckTimer(void);
 static BOOLEAN Halted(void)
 {
     return !Owner.Dma.Live && !Owner.Dma.Running && !(REG(0, 0x4c) & 3) &&
-           !(REG(1, R_EN) & 1) && !(REG(2, R_EN) & 1) && !REG(1, R_INT_EN) && !REG(2, R_INT_EN);
+           !(REG(1, R_EN) & 1) && !(REG(2, R_EN) & 1) && !REG(1, R_INT_EN) && !REG(2, R_INT_EN) &&
+           !REG(1, R_FLAG) && !REG(2, R_FLAG);
 }
 
 static unsigned FindLog(unsigned From, TEST_WRITE Write)
@@ -1864,11 +1880,12 @@ static BOOLEAN Isr(unsigned Index)
     return IrqConfigs[Index].EvtInterruptIsr(Irqs[Index], 0);
 }
 
-// Line state as the GIC sees it: a source flag gated by its enable.
+// Line state as the GIC sees it: the TX flag alone, as INT_EN is already clear
+// when it is raised; an RX flag gated by its enable.
 static BOOLEAN Asserted(unsigned Index)
 {
     if (Index == 2) RxPump();
-    return (REG(Index, R_FLAG) & REG(Index, R_INT_EN) & (Index == 1 ? 1U : 3U)) != 0;
+    return Index == 1 ? REG(1, R_FLAG) & 1 : (REG(2, R_FLAG) & REG(2, R_INT_EN) & 3) != 0;
 }
 
 // One delivery round: each asserted level line runs its passive ISR, which
@@ -2219,12 +2236,13 @@ static void TestInterrupt(void)
           S.Log[Send + 2].Offset == R_WPT && S.Log[Send + 3].Offset == R_FLUSH &&
           S.Log[Send + 4].Offset == R_INT_EN && S.Log[Send + 4].Value == 1);
     CHECK(S.Acks == Acks + 1 && !TestPeer.TxLength && !Owner.Fifo.Count && VffUsed(1) == 0);
-    // hal_tx_dma_irq_handler with an empty VFF: clear the flag, disable the IER.
+    // hal_tx_dma_irq_handler with an empty VFF: disable the IER, which the channel
+    // has already done, and clear the flag. One interrupt leaves the line quiet.
     S.LogOn = 1;
     S.LogCount = 0;
     CHECK(Asserted(1) && Isr(1));
     S.LogOn = 0;
-    const TEST_WRITE TxDone[] = {{1, R_FLAG, 0}, {1, R_INT_EN, 0}};
+    const TEST_WRITE TxDone[] = {{1, R_INT_EN, 0}, {1, R_FLAG, 0}};
     ExpectLog(0, TxDone, RTL_NUMBER_OF(TxDone));
     CHECK(!Interrupt() && !S.Failed && !Owner.Work.Signaled);
     ULONGLONG Token = S.Token;
@@ -2238,7 +2256,7 @@ static void TestInterrupt(void)
     // btif_close (mtk_btif.c:1587) restores no other control.
     const TEST_WRITE StopHead[] = {
         {1, R_INT_EN, 0}, {2, R_INT_EN, 0}, {1, R_STOP, 1}, {2, R_STOP, 1},
-        {0, 0x4c, 5}, {0, 0x4c, 4}, {0, 4, 0},
+        {1, R_FLAG, 0}, {2, R_FLAG, 3}, {0, 0x4c, 5}, {0, 0x4c, 4}, {0, 4, 0},
     };
     ExpectLog(S.LogCount - RTL_NUMBER_OF(StopHead), StopHead, RTL_NUMBER_OF(StopHead));
     CHECK(Halted() && !Owner.VendorReady && !Owner.HciEpoch && S.Listed);
@@ -2337,7 +2355,7 @@ static void TestFaults(void)
     WdfWaitLockAcquire(Owner.Lock, NULL);
     BtifFault(&Owner, STATUS_DATA_ERROR);
     WdfWaitLockRelease(Owner.Lock);
-    REG(1, R_FLAG) = REG(1, R_INT_EN) = 1;
+    REG(1, R_FLAG) = 1;
     CHECK(Asserted(1) && Isr(1));
     Recovers(STATUS_DATA_ERROR);
     CHECK(Stop() == STATUS_SUCCESS && Halted());
@@ -2356,10 +2374,10 @@ static void TestFaults(void)
     CHECK(S.Access == Access + 1 && S.DirectWrites == Direct);
     REG(1, R_INT_EN) = 0;
     CHECK(!Interrupt());
-    // A flag left behind an IER that is already masked is acknowledged and
-    // claimed as well. With nothing enabled or flagged the line is not claimed.
+    // A TX flag raises the line with INT_EN clear: acknowledged and claimed.
+    // With nothing enabled or flagged the line is not claimed.
     REG(1, R_FLAG) |= 1;
-    CHECK(!Asserted(1) && Isr(1) && !(REG(1, R_FLAG) & 1));
+    CHECK(Asserted(1) && Isr(1) && !Asserted(1));
     CHECK(!Isr(1) && !Isr(2));
     // Leaving D0 before the recovery ran: the next start resets the MCU. The
     // radio was in D3 meanwhile, so the stack initializes it anyway.
@@ -2432,7 +2450,7 @@ static void TestDmaTx(void)
     CHECK(S.Completions == Completed + 1 && Written == 3 && VffUsed(1) == 2);
     Stalled = S.StallUs;
     for (unsigned Repeat = 1; Repeat < 512; ++Repeat)
-        CHECK(Asserted(1) && Interrupt() && (REG(1, R_INT_EN) & 1) && Owner.Dma.TxRepeats == Repeat);
+        CHECK(Asserted(1) && Interrupt() && Owner.Dma.TxRepeats == Repeat);
     CHECK(Asserted(1) && Interrupt() && Owner.Dma.TxRepeats == 512 && !(REG(1, R_INT_EN) & 1) &&
           !(REG(1, R_FLAG) & 1) && S.StallUs == Stalled);
     CHECK(!Interrupt() && !Owner.Faulted && TimerDue);
@@ -2464,7 +2482,7 @@ static void TestDmaTx(void)
     S.FlushClearUs = 30;
     ChipAck();
     CHECK(Asserted(2) && Isr(2) && NextWritten == 3 && VffUsed(1) == 2);
-    CHECK(Asserted(1) && Isr(1) && Owner.Dma.TxRepeats == 1 && (REG(1, R_INT_EN) & 1));
+    CHECK(Asserted(1) && Isr(1) && Owner.Dma.TxRepeats == 1 && Asserted(1));
     Settle();
     CHECK(S.DataFrames == 2 && !VffUsed(1));
     AckLink();
@@ -2491,7 +2509,7 @@ static void TestDmaTx(void)
     CHECK(REG(1, R_WPT) == Advance(OldWpt, (unsigned)sizeof(Tail)) &&
           REG(1, R_RPT) == OldRpt && VffUsed(1) == sizeof(Tail));
     CHECK(Asserted(1) && Isr(1));
-    CHECK(Owner.Dma.TxRepeats == 1 && (REG(1, R_INT_EN) & 1));
+    CHECK(Owner.Dma.TxRepeats == 1 && Asserted(1));
 
     // Once BTIF accepts bytes, the tail drains and the empty-VFF IRQ masks.
     S.Silent = 1;
@@ -2859,6 +2877,7 @@ static void TestDmaRepeats(void)
     CHECK(Written == 3 && VffUsed(1) == 10 && (REG(1, R_INT_EN) & 1) && !Asserted(1));
     for (unsigned Repeat = 1; Repeat < 512; ++Repeat) {
         REG(1, R_FLAG) |= 1;
+        REG(1, R_INT_EN) = 0;
         CHECK(Asserted(1) && Isr(1) && !Asserted(1) && (REG(1, R_INT_EN) & 1));
     }
     REG(1, R_FLAG) |= 1;
@@ -3110,7 +3129,8 @@ static void LeaveWmtTail(void)
     S.DeferWmtTxBurst = FALSE;
     TxConsume(FALSE);
     CHECK(REG(1, R_RPT) == 24U && VffUsed(1) == 2U);
-    REG(1, R_INT_EN) &= ~1U;
+    CHECK(Asserted(1) && !(REG(1, R_INT_EN) & 1));
+    REG(1, R_FLAG) = 0; // only the poll is left to flush the tail
     S.LogOn = 1;
     S.FlushClearUs = 1000U;
 }
@@ -3436,14 +3456,6 @@ static void TestAssertText(void)
     Release();
 }
 
-static const TEST_CHILD *ResetChild;
-static void ResetWhileSwitching(void)
-{
-    if (Owner.Stage != MtkBtifStageRadio) return;
-    S.OnDelay = NULL;
-    CHECK(HostReset((TEST_CHILD *)ResetChild, PlatformLevelDeviceReset) == STATUS_SUCCESS);
-}
-
 /* The wait of the radio's D0 entry ends while an interrupt has queued an event
  * of the vendor script. */
 static void EnterWhileConfiguring(void)
@@ -3454,7 +3466,6 @@ static void EnterWhileConfiguring(void)
     S.OnDelay = NULL;
     S.StartLock = 0;
     S.WorkHeld = TRUE;
-    ChildPower(FALSE);
     ChildPower(TRUE);
     S.WorkHeld = FALSE;
     S.StartLock = StartLock;
@@ -3483,48 +3494,36 @@ static void TestHostReset(void)
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1);
     Release();
 
-    // After a resume the bring-up outlasts the wait of the child, and the stack
-    // gives up on the radio before or while it runs.
+    // After a resume the bring-up outlasts the wait of the child, before it runs
+    // or while it configures the radio. That radio stays failed; the end of the
+    // bring-up enumerates a new one, which works.
     for (unsigned During = 0; During < 2; ++During) {
         ULONG Written = 0;
         StartRunning();
         CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1);
-        ResetChild = Old = Radio;
+        Old = Radio;
         const ULONGLONG Now = S.NowMs;
         S.WorkHeld = TRUE;
-        CHECK(StartOwner() == STATUS_SUCCESS && S.NowMs == Now + 18500U && Old->InD0 && Owner.Child == Old);
-        WriteCommand(REQUEST(711), &Written);
-        CHECK(!S.Completions && Old->Queues[WriteQueue].Count == 1);
-        if (During) S.OnDelay = ResetWhileSwitching;
-        else CHECK(HostReset(Old, PlatformLevelDeviceReset) == STATUS_SUCCESS);
+        CHECK(StartOwner() == STATUS_SUCCESS && S.NowMs == Now + 18500U && !Old->InD0 && !Owner.Child);
+        // The stack resets a radio that already went: nothing changes.
+        CHECK(HostReset(Old, PlatformLevelDeviceReset) == STATUS_SUCCESS && !Owner.ResetRequested);
         S.WorkHeld = FALSE;
-        CHECK(RunWork() && !S.OnDelay && Owner.Online && !S.Completions);
-        CHECK(S.ChildDrops == 1 && S.ChildAdds == 2 && S.Boots == 1 + During && Reg.Faults == During);
+        if (During) S.OnDelay = EnterWhileConfiguring;
+        CHECK(RunWork() && !S.OnDelay && Owner.Online && Owner.VendorReady && !Owner.Child);
+        CHECK(S.ChildDrops == 1 && S.ChildAdds == 2 && S.Boots == 1 && !Reg.Faults);
         Enumerate();
-        CHECK(Radio && Radio != Old && Owner.Child == Radio && S.Canceled == 1);
+        CHECK(Radio && Radio != Old && Owner.Child == Radio);
         Settle();
+        WriteCommand(REQUEST(711), &Written);
+        CHECK(Written == 3 && S.Completions == 1);
+        AckLink();
         CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 2);
+        // The next resume is in time and keeps the radio.
+        CHECK(Start() == STATUS_SUCCESS && S.ChildDrops == 1 && S.ChildAdds == 2 && Radio->InD0);
+        Settle();
+        CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 3);
         Release();
     }
-
-    // Without that reset the request is served as soon as the bring-up ends.
-    ULONG Written = 0;
-    StartRunning();
-    CHECK(Stop() == STATUS_SUCCESS);
-    S.WorkHeld = TRUE;
-    CHECK(StartOwner() == STATUS_SUCCESS);
-    WriteCommand(REQUEST(712), &Written);
-    S.WorkHeld = FALSE;
-    CHECK(!Written && RunWork() && Written == 3 && S.Completions == 1 && !S.ChildDrops);
-    AckLink();
-    CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 2);
-    S.WorkHeld = TRUE;
-    CHECK(StartOwner() == STATUS_SUCCESS);
-    S.WorkHeld = FALSE;
-    S.OnDelay = EnterWhileConfiguring;
-    CHECK(RunWork() && !S.OnDelay && Owner.VendorReady && Owner.Child == Radio && !Reg.Faults && !S.ChildDrops);
-    CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 3);
-    Release();
 }
 
 /* PnP cannot create the child: WMT stays up for the other radios. */

@@ -222,10 +222,14 @@ static NTSTATUS TxFlush(MTK_BTIF_DMA *Dma)
     return Stop ? STATUS_SUCCESS : Modify(Dma, REGION_TX, DMA_FLUSH, 0, DMA_FLUSH_BIT);
 }
 
+/* The TX flag alone drives the line: the channel clears INT_EN by itself when it
+ * raises the flag ("HW auto set to 0 when left size >= threshold",
+ * mtk-uart-apdma.c:173). INT_EN first, so that the flag is not raised again, then
+ * the flag, as in mtk_uart_apdma_terminate_all. */
 static NTSTATUS TxMask(MTK_BTIF_DMA *Dma)
 {
-    NTSTATUS Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0);
-    return Status == STATUS_SUCCESS ? Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0) : Status;
+    NTSTATUS Status = Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0);
+    return Status == STATUS_SUCCESS ? Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0) : Status;
 }
 
 /* hal_dma_send_data and hal_tx_dma_irq_handler flush a partial burst.
@@ -240,15 +244,15 @@ static NTSTATUS TxPoll(MTK_BTIF_DMA *Dma)
     return Flush & DMA_FLUSH_BIT ? STATUS_SUCCESS : TxFlush(Dma);
 }
 
-/* hal_tx_dma_irq_handler (btif_dma_plat.c:756). */
+/* hal_tx_dma_irq_handler (btif_dma_plat.c:756), which never looks at INT_EN: it
+ * reads zero for every interrupt of this channel (see TxMask). */
 static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
-    unsigned Flag, Enable, Length, Valid, Left, Read;
+    unsigned Flag, Length, Valid, Left, Read;
     NTSTATUS Status;
-    if (!Rd(Dma, REGION_TX, DMA_INT_FLAG, &Flag) || !Rd(Dma, REGION_TX, DMA_INT_EN, &Enable))
-        return STATUS_IO_DEVICE_ERROR;
-    *Claimed = (Flag & Enable & TX_DMA_INT_FLAG_MASK) != 0;
-    if (!(Enable & TX_DMA_INTEN_BIT)) return STATUS_SUCCESS;
+    if (!Rd(Dma, REGION_TX, DMA_INT_FLAG, &Flag)) return STATUS_IO_DEVICE_ERROR;
+    *Claimed = (Flag & TX_DMA_INT_FLAG_MASK) != 0;
+    if (!*Claimed) return STATUS_SUCCESS;
     if (!Rd(Dma, REGION_TX, DMA_VFF_LEN, &Length) ||
         !Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid) ||
         !Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left) ||
@@ -266,12 +270,13 @@ static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
         Dma->TxRepeats = 0;
         return TxMask(Dma);
     } else {
-        /* Stock logs a spurious IRQ and leaves a set flag asserting the line.
-         * A flag left from before the last WPT update is acknowledged instead;
-         * the threshold sets it again once the VFF drains. */
-        if (!*Claimed) return STATUS_SUCCESS;
+        /* Stock logs a spurious IRQ and leaves the flag asserting the line until
+         * the VFF drains. A flag left from before the last WPT update is
+         * acknowledged instead, and INT_EN lets the threshold set it again. */
         if ((Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0)) != STATUS_SUCCESS)
             return Status;
+        if (Dma->Masked) return STATUS_SUCCESS;
+        if ((Status = Modify(Dma, REGION_TX, DMA_INT_EN, 0, TX_DMA_INTEN_BIT)) != STATUS_SUCCESS) return Status;
     }
     /* BTIF accepts nothing for now: quiet the line until the next send. The
      * bytes stay in the VFF and the STP or WMT timeout decides. */
@@ -574,14 +579,18 @@ static NTSTATUS StopChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 
 static NTSTATUS Disable(MTK_BTIF_DMA *Dma, BOOLEAN Force)
 {
-    static const struct { unsigned Region, Offset, Clear; } Steps[] = {
-        {REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT},
-        {REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS},
-        {REGION_TX, DMA_STOP, 0},
-        {REGION_RX, DMA_STOP, 0},
+    static const struct { unsigned Region, Offset, Clear, Set; } Steps[] = {
+        {REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0},
+        {REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS, 0},
+        {REGION_TX, DMA_STOP, 0, 0},
+        {REGION_RX, DMA_STOP, 0, 0},
+        /* mtk_uart_apdma_terminate_all: a flag left set would hold its line after
+         * the lease is gone, when nobody can reach the channel any more. */
+        {REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0},
+        {REGION_RX, DMA_INT_FLAG, 0, RX_DMA_INT_BITS},
         /* hal_btif_{tx,rx}_mode_ctrl(BTIF_MODE_PIO). */
-        {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_TX},
-        {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_RX},
+        {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_TX, 0},
+        {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_RX, 0},
     };
     NTSTATUS First = STATUS_SUCCESS;
     Dma->Masked = TRUE;
@@ -589,7 +598,7 @@ static NTSTATUS Disable(MTK_BTIF_DMA *Dma, BOOLEAN Force)
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(Steps); ++Index) {
         NTSTATUS Status = Steps[Index].Offset == DMA_STOP ?
             StopChannel(Dma, Steps[Index].Region) :
-            Modify(Dma, Steps[Index].Region, Steps[Index].Offset, Steps[Index].Clear, 0);
+            Modify(Dma, Steps[Index].Region, Steps[Index].Offset, Steps[Index].Clear, Steps[Index].Set);
         if (Status != STATUS_SUCCESS) {
             if (First == STATUS_SUCCESS) First = Status;
             if (!Force) return Fail(Dma, First);

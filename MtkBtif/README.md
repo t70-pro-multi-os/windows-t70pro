@@ -33,11 +33,19 @@ connected, and nothing touches the BTIF IER while DMA runs. GSIV 217 runs the
 head of `hal_rx_dma_irq_handler` (mask IER, write-one-clear both flags), then
 bounded passes of at most 256 bytes advance RPT and the IER is re-enabled.
 GSIV 216 runs `hal_tx_dma_irq_handler`: a tail of fewer than eight bytes is
-flushed, an empty VFF clears the flag and masks the IER, and a stale flag is
-acknowledged. An advance of the DMA read pointer clears the repeat count.
-After 512 returns without progress (stock `MAX_CONTINUOUS_TIMES`), the TX IER
-is masked until the next send. Polling can flush a short tail
-while the IER is masked and leaves the interrupt flags and retry counter alone.
+flushed, an empty VFF masks the IER and clears the flag, and a stale flag is
+acknowledged. The TX channel clears `INT_EN` by itself when it raises the flag
+("HW auto set to 0 when left size >= threshold", Linux `mtk-uart-apdma.c`), so
+the flag alone drives the line and `INT_EN` reads zero in every TX interrupt.
+Stock does not look at it there. Until 1.0.9.16 the handler returned on a zero
+`INT_EN` with the flag still set: from the first sent frame on, the tablet took
+about 58,000 interrupts a second, which kept CPU 0 and one big core busy and
+both clusters at their highest frequency (measured 12/26/2026).
+
+An advance of the DMA read pointer clears the repeat count. After 512 returns
+without progress (stock `MAX_CONTINUOUS_TIMES`), the TX IER is masked until the
+next send. Polling can flush a short tail while the IER is masked and leaves the
+interrupt flags and retry counter alone.
 TX moves the `MtkBtifCore` queue into the VFF as `hal_dma_send_data` does,
 including the one retry while a flush runs.
 
@@ -50,7 +58,8 @@ shows nothing enabled or flagged, or when the lease is not held.
 
 D0 exit switches Bluetooth off at WMT, then stops cleanly only after
 `btif_is_tx_complete`/`btif_is_rx_complete` (TX drain waited at most 5 ms):
-`DMA_CTRL_DISABLE` for both channels (STOP polled at most 10 ms each), BTIF PIO
+`DMA_CTRL_DISABLE` for both channels (STOP polled at most 10 ms each), both
+interrupt flags cleared as in Linux `mtk_uart_apdma_terminate_all`, BTIF PIO
 mode, BTIF IRQs masked. A channel whose EN is still set after STOP gets the
 reset that begins the next stock start. As `btif_close` (`mtk_btif.c:1587`),
 nothing else is restored; the next start writes the whole controller setup of
@@ -80,7 +89,8 @@ The bring-up
 
 A clean D0 exit and entry in the same MCU session keeps the STP sequence
 numbers and skips step 3. A child that resumes waits in its own D0 entry for the
-bring-up, at most the 18.5 s of `MAX_FUNC_ON_TIME` (`wmt_lib.h:86`). As in
+bring-up, at most the 18.5 s of `MAX_FUNC_ON_TIME` (`wmt_lib.h:86`). After that
+its D0 entry fails, and the end of the bring-up enumerates the radio again. As in
 stock, a rejected function-on or a failed script in step 5 leaves WMT up for
 WLAN, FM and GPS; Bluetooth is tried again at the next bring-up.
 
