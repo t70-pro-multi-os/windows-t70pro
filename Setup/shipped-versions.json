@@ -80,6 +80,9 @@
   },
   "12/25/2026,1.0.9.16": {
    "MtkBtif.sys": "a2bfa8803760a8c4efabcded9d56133c00f526f6470092e876915b6d354cb65b"
+  },
+  "12/26/2026,1.0.9.17": {
+   "MtkBtif.sys": "e3c2307cc24fd3b2a14bb455b3b4d582d7a6d7c030e2761516fcddafe90d06a6"
   }
  },
  "MtkButtons": {
