@@ -48,9 +48,9 @@ class Routes(unittest.TestCase):
                 self.assertIn('Install.cmd" /confirm-graphics', cmd)
                 continue
             if name == 'Install':
-                head = cmd.split('#__T70_PS_START__', 1)[0]
+                head = cmd.split('#__PS__', 1)[0]
                 self.assertIn('Sysnative', head)
-                self.assertIn('Test-T70Admin', cmd)
+                self.assertIn('WindowsPrincipal', cmd)
                 self.assertIn('-Verb RunAs', cmd)
                 self.assertNotIn('Start-T70Admin.ps1', cmd)
                 continue

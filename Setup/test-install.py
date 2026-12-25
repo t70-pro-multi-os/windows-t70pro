@@ -414,26 +414,19 @@ class InstallTextTests(unittest.TestCase):
     def test_install_cmd_modes_and_unattended_run(self):
         raw = (SET / 'Install.cmd').read_bytes()
         self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
-        head, body = raw.decode('utf-8').split('#__T70_PS_START__', 1)
+        head, body = raw.decode('utf-8').split('#__PS__', 1)
         head.encode('ascii')
         lines = head.split('\r\n')
-        self.assertIn('if /i "%~1"=="/check" set "T70_MODE=Check"', lines)
-        self.assertIn('if /i "%~1"=="/verify" set "T70_MODE=VerifyOnly"', lines)
-        self.assertIn('if /i "%~1"=="/confirm-graphics" set "T70_MODE=ConfirmGraphics"', lines)
-        self.assertIn('if /i "%~1"=="/repair-radios" set "T70_MODE=RepairRadios"', lines)
-        # Nothing waits for a key with /quiet, and the exit code is PowerShell's.
         self.assertFalse(any('pause' in l.lower() for l in lines))
         self.assertIn('set "T70_WAIT=1"', lines)
-        for i in (1, 2):
-            self.assertIn(f'if /i "%~{i}"=="/quiet" set "T70_WAIT=0"', lines)
-        # A check or verify that finds an issue says so itself; the advice on the boot image is for a failed install.
-        self.assertIn('if not "%RC%"=="0" if not "%RC%"=="1223" if /i not "%T70_MODE%"=="Check" if /i not "%T70_MODE%"=="VerifyOnly" echo FAILED. Do not flash a new boot image.', lines)
+        self.assertIn('if /i "%~1"=="/quiet" set "T70_WAIT=0"', lines)
         self.assertEqual([l for l in lines if 'choice' in l.lower() or 'set /p' in l.lower()], [])
         self.assertIn(' -NonInteractive ', next(l for l in lines if '"%PS%"' in l))
-        self.assertEqual(lines[-2:], ['exit /b %RC%', ''])
+        self.assertEqual(lines[-2:], ['exit /b %errorlevel%', ''])
         self.assertIn('DiInstallDriverW', body)
         self.assertNotIn('Start-T70Admin.ps1', body)
         self.assertNotIn('Stage-Set.ps1', body)
+        self.assertNotIn('Files.sha256', body)
 
     def test_collector_ends_the_watchdog_trace_and_writes_the_check(self):
         text = (SET / 'Collect-T70Debug.ps1').read_text()

@@ -226,7 +226,7 @@ class SetTests(unittest.TestCase):
         # Standalone Install.cmd must not rely on external helper scripts and must have no UTF-8 BOM.
         install_bytes = (self.root / 'Install.cmd').read_bytes()
         self.assertFalse(install_bytes.startswith(b'\xef\xbb\xbf'))
-        self.assertEqual(install_bytes.count(b'#__T70_PS_START__'), 1)
+        self.assertEqual(install_bytes.count(b'#__PS__'), 1)
         self.assertNotIn(b'Start-T70Admin.ps1', install_bytes)
         self.assertNotIn(b'Stage-Set.ps1', install_bytes)
         self.assertNotIn(b'Set-T70Cpu.ps1', install_bytes)

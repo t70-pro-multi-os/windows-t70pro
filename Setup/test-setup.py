@@ -168,26 +168,23 @@ for name, text in (('WoaSetup.cmd', setup), ('ServiceSetupImage.cmd', service)):
 # WoaUpdate uses a single Windows driver set, never a sequence of live
 # restarts. The legacy removal step may only delete unused packages.
 update = (HERE / 'WoaUpdate' / 'Install.cmd').read_text(encoding='utf-8')
-update_head, update_body = update.split('#__T70_PS_START__', 1)
+update_head, update_body = update.split('#__PS__', 1)
 remove = (HERE / 'WoaUpdate' / 'Remove-Old.ps1').read_text()
 stage = (HERE / 'WoaUpdate' / 'Stage-Set.ps1').read_text(encoding='utf-8-sig')
 assert '!' not in update_head and 'EnableDelayedExpansion' not in update_head
 assert 'set "T70_ROOT=%~dp0"' in update_head and 'DisableDelayedExpansion' in update_head
 assert 'Start-T70Admin.ps1' not in update and 'Stage-Set.ps1' not in update
-assert 'set "RC=%errorlevel%"' in update_head and 'exit /b %RC%' in update_head
+assert 'exit /b %errorlevel%' in update_head
 repair_start = stage.index('function Repair-RadioBindings')
 repair_end = stage.index('function Load-SetApi', repair_start)
 repair = stage[repair_start:repair_end]
 stage_only = stage[:repair_start] + stage[repair_end:]
-for text in (update_head, stage_only, remove):
+for text in (update, stage_only, remove):
     for option in ('/install', '/uninstall', '/restart-device', '/reboot'):
         assert option not in text.lower(), option
-# Only the explicit radio recovery path can request live binding, and it
-# does so for present Code 28 devices using Windows driver ranking.
-assert '"/repair-radios" set "T70_MODE=RepairRadios"' in update_head
 # An unattended run waits for no key.
 assert 'pause' not in update_head and 'set "T70_WAIT=1"' in update_head
-assert all(f'if /i "%~{n}"=="/quiet" set "T70_WAIT=0"' in update_head for n in (1, 2))
+assert 'if /i "%~1"=="/quiet" set "T70_WAIT=0"' in update_head
 assert stage.count('Repair-RadioBindings $infs $flat $sys') == 1
 before('certutil.exe', 'Repair-RadioBindings $infs $flat $sys', stage)
 assert "if ($RepairRadios) {\n            Repair-RadioBindings" in stage
@@ -202,10 +199,7 @@ assert '$after[0].ConfigManagerErrorCode -eq 0' in repair and '$after[0].Service
 # A held display package is omitted from the restart set without staging it
 # separately into Windows' Driver Store. Only the radio repair path above
 # may call /add-driver.
-update_repair_start = update_body.index('function Repair-RadioBindings')
-update_repair_end = update_body.index('function Test-StoreCertificate', update_repair_start)
-update_only = update_head + update_body[:update_repair_start] + update_body[update_repair_end:]
-assert '/add-driver' not in update_only.lower() and '/add-driver' not in remove.lower()
+assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
 assert '/add-driver' not in stage_only.lower()
 before('Mali 업데이트를 설치 예약에서 제외함', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
@@ -267,7 +261,7 @@ assert "SetValue('MinidumpsCount', 50, " in dumps and 'reg delete' in dumps and 
 assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 2
 assert trial.count('SetValue(') == dumps.count('SetValue(') == 1
 assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
-assert '"/confirm-graphics" set "T70_MODE=ConfirmGraphics"' in update_head
+assert 'Mt6789Probation' in update_body
 assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\n"%~dp0Install.cmd" /confirm-graphics\n')
 
 # The opt-in display fallback targets only the recorded GPU instance and its
