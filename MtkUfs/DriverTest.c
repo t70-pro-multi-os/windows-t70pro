@@ -46,6 +46,13 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&TestPerformanceCounter),
 #define StorPortGetDeviceBase TestMap
 #define StorPortFreeDeviceBase TestUnmap
 #define StorPortGetUncachedExtension TestDma
+#define StorPortInitializePoFxPower TestInitializePoFxPower
+static ULONG TestInitializePoFxPower(PVOID Extension,PSTOR_ADDRESS Address,
+                                     PSTOR_POFX_DEVICE Device,PBOOLEAN D3ColdEnabled) {
+  (void)Extension;(void)Address;(void)Device;
+  *D3ColdEnabled=FALSE;
+  return STOR_STATUS_SUCCESS;
+}
 #define StorPortGetPhysicalAddress TestPhysical
 #undef StorPortReadRegisterUlong
 #undef StorPortWriteRegisterUlong

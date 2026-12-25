@@ -251,8 +251,14 @@ typedef struct _UFS_DEVICE {
   BOOLEAN DumpReady, DumpRefused, DumpPoweredDown;
   UCHAR DumpRecoveries, DumpSenseLength;
   UCHAR DumpSense[18];
-  /* Last: the dump copy's extension ends before it (UFS_DUMP_EXTENSION_BYTES). */
+  /* Last dump-live field: the dump copy's extension ends before it
+   * (UFS_DUMP_EXTENSION_BYTES). */
   UCHAR GptWrite[MTK_UFS_DATA_BYTES];
+  /* Modern Standby: storport PoFx runtime idle for the adapter (audit 11).
+   * Registered once in UfsFind; the idle transition drives the existing
+   * ScsiStopAdapter detach. */
+  STOR_POFX_DEVICE_V2 PoFxConfig;
+  BOOLEAN PoFxRegistered, D3ColdEnabled;
 } UFS_DEVICE;
 /* dumpstorport carves the dump copy's extension, its own context and the LU
  * and SRB extensions out of one 64 KiB block; dump mode never writes GPT
@@ -734,6 +740,30 @@ ULONG UfsFind(PVOID Extension,PVOID Context,PVOID BusInfo,PCHAR Arguments,
    * whether the host is still powered, and a DMA area of the same size. */
   D->DumpSignature=UFS_DUMP_SIGNATURE; D->DumpBytes=sizeof(*D); D->DumpSelf=D;
   Config->MiniportDumpData=D; Config->RequestedDumpBufferSize=UFS_DUMP_REGION_BYTES;
+  {
+    /* Modern Standby requires the boot UFS to runtime-idle: one adapter
+     * component whose idle transition drives the existing ScsiStopAdapter
+     * detach; the boot disk never goes to D3Cold (audit 11). */
+    BOOLEAN D3Cold=FALSE;
+    memset(&D->PoFxConfig,0,sizeof(D->PoFxConfig));
+    D->PoFxConfig.Version=STOR_POFX_DEVICE_VERSION_V2;
+    D->PoFxConfig.Size=STOR_POFX_DEVICE_V2_SIZE+sizeof(STOR_POFX_COMPONENT_V2);
+    D->PoFxConfig.ComponentCount=1;
+    D->PoFxConfig.Components[0].Version=1;
+    D->PoFxConfig.Components[0].Size=STOR_POFX_COMPONENT_V2_SIZE+sizeof(STOR_POFX_COMPONENT_IDLE_STATE);
+    D->PoFxConfig.Components[0].Id=STORPORT_POFX_ADAPTER_GUID;
+    D->PoFxConfig.Components[0].FStateCount=1;
+    D->PoFxConfig.Components[0].FStates[0].Version=1;
+    D->PoFxConfig.Components[0].FStates[0].Size=sizeof(STOR_POFX_COMPONENT_IDLE_STATE);
+    D->PoFxConfig.Components[0].FStates[0].TransitionLatency=10;
+    D->PoFxConfig.Components[0].FStates[0].ResidencyRequirement=100;
+    D->PoFxConfig.Components[0].FStates[0].NominalPower=5000;
+    if(StorPortInitializePoFxPower(D,NULL,(PSTOR_POFX_DEVICE)&D->PoFxConfig,&D3Cold)
+       ==STOR_STATUS_SUCCESS) {
+      D->PoFxRegistered=TRUE;
+      D->D3ColdEnabled=D3Cold;
+    }
+  }
   return UfsFindRecord(D,Config,UfsFindOk,SP_RETURN_FOUND);
 Fail:
   if(D->Transport.Attached) UfsStop(D,SRB_STATUS_ERROR);
@@ -1601,17 +1631,7 @@ static void UfsPowerService(UFS_DEVICE *D) {
        * not executed and the UA clears on the next command, so drive the
        * restart sequence forward instead of failing into the DMA quarantine
        * and isolating the boot disk (audit 22). */
-      if((D->MiniPowerPhase==UfsPowerPhaseRestartNop ||
-          D->MiniPowerPhase==UfsPowerPhaseRestartLiveActive ||
-          D->MiniPowerPhase==UfsPowerPhaseRestartActive) &&
-         UfsCapacityRetryable(&Result)) {
-        /* Advance exactly like the success path: the UA consumes this
-         * command and the next one clears it. */
-        (void)UfsPowerBeginScsi(D,MtkUfsTransportPowerActive(&D->Transport),
-                                D->MiniPowerPhase==UfsPowerPhaseRestartActive
-                                  ?UfsPowerPhaseRestartActive:UfsPowerPhaseRestartCapacity);
-        return;
-      }
+
       UfsPowerFail(D,MtkUfsPowerIoError); return;
     }
     if(D->MiniPowerPhase==UfsPowerPhaseRestartNop) {
