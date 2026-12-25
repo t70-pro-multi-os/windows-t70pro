@@ -35,6 +35,8 @@ static LONG_PTR MockObjectDereference(void *);
 static NTSTATUS MockCall(PDEVICE_OBJECT,PIRP);
 static NTSTATUS MockPower(PDEVICE_OBJECT,PIRP);
 static POWER_STATE MockSetPower(PDEVICE_OBJECT,POWER_STATE_TYPE,POWER_STATE);
+static void MockStartNextPower(PIRP);
+static NTSTATUS MockRequestPowerIrp(PDEVICE_OBJECT,UCHAR,POWER_STATE,PREQUEST_POWER_COMPLETE,PVOID,PIRP *);
 static void MockComplete(PIRP,CCHAR);
 static void MockEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
 static LONG MockSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
@@ -85,6 +87,8 @@ static void MockFreeUnicode(PUNICODE_STRING);
 #define IoCallDriver MockCall
 #define PoCallDriver MockPower
 #define PoSetPowerState MockSetPower
+#define PoStartNextPowerIrp MockStartNextPower
+#define PoRequestPowerIrp MockRequestPowerIrp
 #undef IoCompleteRequest
 #define IoCompleteRequest MockComplete
 #define KeInitializeEvent MockEvent
@@ -561,18 +565,36 @@ static NTSTATUS MockCall(PDEVICE_OBJECT Target,PIRP Irp) {
         CHECK(Stack->CompletionRoutine(&Device,Irp,Stack->Context)==STATUS_MORE_PROCESSING_REQUIRED);
         return LowerResult;
     }
-    /* Pass-through: remove-lock release in the completion, then normal completion. */
+    /* Pass-through or async wake completion: remove-lock release in the completion, then normal completion. */
     CHECK(Stack->Context==Store);
     Irp->PendingReturned=FALSE;
-    CHECK(Stack->CompletionRoutine(&Device,Irp,Stack->Context)==STATUS_CONTINUE_COMPLETION);
+    NTSTATUS R=Stack->CompletionRoutine(&Device,Irp,Stack->Context);
+    CHECK(R==STATUS_CONTINUE_COMPLETION || R==STATUS_MORE_PROCESSING_REQUIRED);
     return LowerResult;
 }
 static NTSTATUS MockPower(PDEVICE_OBJECT Target,PIRP Irp) {++PowerCalls;return MockCall(Target,Irp);}
 static void MockComplete(PIRP Irp,CCHAR Increment) {CHECK(Irp && !Increment);++Completed;}
+static void MockStartNextPower(PIRP Irp) {CHECK(Irp);}
+static NTSTATUS MockRequestPowerIrp(PDEVICE_OBJECT Target,UCHAR Minor,POWER_STATE State,
+                                    PREQUEST_POWER_COMPLETE Completion,PVOID Context,PIRP *Irp) {
+    IRP DevIrp;IO_STACK_LOCATION DevStacks[2];IO_STATUS_BLOCK IoStatus={0};
+    CHECK(Target==&Pdo && Minor==IRP_MN_SET_POWER && !Irp && Store);
+    RtlZeroMemory(&DevIrp,sizeof(DevIrp));RtlZeroMemory(DevStacks,sizeof(DevStacks));
+    DevIrp.Tail.Overlay.CurrentStackLocation=&DevStacks[1];DevIrp.CurrentLocation=2;DevIrp.StackCount=2;
+    DevStacks[1].MajorFunction=IRP_MJ_POWER;DevStacks[1].MinorFunction=IRP_MN_SET_POWER;
+    DevStacks[1].Parameters.Power.Type=DevicePowerState;DevStacks[1].Parameters.Power.State=State;
+    IoStatus.Status=MtkSpmHostDispatch(&Device,&DevIrp);
+    if(Completion)Completion(Target,Minor,State,Context,&IoStatus);
+    return STATUS_PENDING;
+}
 static POWER_STATE MockSetPower(PDEVICE_OBJECT Target,POWER_STATE_TYPE Type,POWER_STATE State) {
-    CHECK(Target==&Device && Type==DevicePowerState && Store &&
-        ((State.DeviceState==PowerDeviceD0 && !Store->Spm.Suspended) ||
-         (State.DeviceState==PowerDeviceD3 && Store->Spm.Suspended)));
+    CHECK(Target==&Device && Store);
+    if(Type==DevicePowerState) {
+        CHECK((State.DeviceState==PowerDeviceD0 && !Store->Spm.Suspended) ||
+              (State.DeviceState==PowerDeviceD3 && Store->Spm.Suspended));
+    } else {
+        CHECK(Type==SystemPowerState);
+    }
     return State;
 }
 
@@ -2165,8 +2187,41 @@ static void MfgHop(void) {
     RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
 }
 
+static void SystemPowerTransitions(void) {
+    MTK_PMIC_INTERFACE Interface={0};
+    MTK_PMIC_REQUEST Request={.Operation=MtkPmicQueryKey};
+    ResetAll();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Query(&GUID_MTK_PMIC_INTERFACE_V1,1,sizeof(Interface),(PINTERFACE)&Interface)==STATUS_SUCCESS);
+    CHECK(Store->DevicePowerState==PowerDeviceD0 && !Store->Spm.Suspended);
+    /* S4 sleep: asynchronously requests D3, suspends SPM & gates PMIC, forwards S-IRP. */
+    RtlZeroMemory(&PassIrp,sizeof(PassIrp));RtlZeroMemory(PassStacks,sizeof(PassStacks));
+    PassIrp.Tail.Overlay.CurrentStackLocation=&PassStacks[1];PassIrp.CurrentLocation=2;PassIrp.StackCount=2;
+    PassStacks[1].MajorFunction=IRP_MJ_POWER;PassStacks[1].MinorFunction=IRP_MN_SET_POWER;
+    PassStacks[1].Parameters.Power.Type=SystemPowerState;PassStacks[1].Parameters.Power.State.SystemState=PowerSystemHibernate;
+    LowerPending=FALSE;LowerResult=STATUS_SUCCESS;CurrentEvent=0;
+    CHECK(MtkSpmHostDispatch(&Device,&PassIrp)==STATUS_PENDING);
+    CHECK(Store->DevicePowerState==PowerDeviceD3 && Store->Spm.Suspended && LockCount==1 && !Store->SystemPowerIrp);
+    ServiceCalls=0;
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOffline && ServiceCalls==0);
+    /* S0 wake: forwards S-IRP, asynchronously requests D0, resumes SPM & ungates PMIC. */
+    RtlZeroMemory(&PassIrp,sizeof(PassIrp));RtlZeroMemory(PassStacks,sizeof(PassStacks));
+    PassIrp.Tail.Overlay.CurrentStackLocation=&PassStacks[1];PassIrp.CurrentLocation=2;PassIrp.StackCount=2;
+    PassStacks[1].MajorFunction=IRP_MJ_POWER;PassStacks[1].MinorFunction=IRP_MN_SET_POWER;
+    PassStacks[1].Parameters.Power.Type=SystemPowerState;PassStacks[1].Parameters.Power.State.SystemState=PowerSystemWorking;
+    LowerPending=FALSE;LowerResult=STATUS_SUCCESS;CurrentEvent=0;
+    CHECK(MtkSpmHostDispatch(&Device,&PassIrp)==STATUS_PENDING);
+    CHECK(Store->DevicePowerState==PowerDeviceD0 && !Store->Spm.Suspended && LockCount==1 && !Store->SystemPowerIrp);
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOk && ServiceCalls==1);
+    Interface.Header.InterfaceDereference(Interface.Header.Context);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+}
+
 int TestMain(void) {
     PmicInterfaceLifecycle();if(Failure)return (int)Failure;
+    SystemPowerTransitions();if(Failure)return (int)Failure;
     RetainedPrmKeepsProvider();if(Failure)return (int)Failure;
     HostLifecycle();if(Failure)return (int)Failure;
     PnpPassThrough();if(Failure)return (int)Failure;

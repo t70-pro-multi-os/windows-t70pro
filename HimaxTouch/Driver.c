@@ -546,6 +546,31 @@ static NTSTATUS HmDisplayPowerCallback(LPCGUID SettingGuid,PVOID Value,ULONG Val
   }
   return STATUS_SUCCESS;
 }
+
+static NTSTATUS HmSelfManagedIoInit(WDFDEVICE Device) {
+  DEVICE_CONTEXT *D=DeviceContext(Device);
+  if (D->IdleConfigured) {
+    if (InterlockedCompareExchange(&D->DisplayIdleHeld,1,0)==0) {
+      if (!NT_SUCCESS(WdfDeviceStopIdle(Device,FALSE)))
+        InterlockedExchange(&D->DisplayIdleHeld,0);
+    }
+    if (!D->DisplayPowerNotify) {
+      (VOID)PoRegisterPowerSettingCallback(NULL,&HmGuidConsoleDisplayState,
+                                           HmDisplayPowerCallback,D,&D->DisplayPowerNotify);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+static VOID HmSelfManagedIoCleanup(WDFDEVICE Device) {
+  DEVICE_CONTEXT *D=DeviceContext(Device);
+  if (D->DisplayPowerNotify) {
+    (VOID)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
+    D->DisplayPowerNotify=NULL;
+  }
+  if (InterlockedCompareExchange(&D->DisplayIdleHeld,0,1)==1)
+    WdfDeviceResumeIdle(Device);
+}
 #endif
 
 NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
@@ -571,26 +596,12 @@ NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
     S=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   }
   if (!NT_SUCCESS(S)) { HmCloseSpb(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
-#ifndef RtlWriteRegistryValue
-  if (D->IdleConfigured && !D->DisplayPowerNotify) {
-    (VOID)PoRegisterPowerSettingCallback(NULL,&HmGuidConsoleDisplayState,
-                                         HmDisplayPowerCallback,D,&D->DisplayPowerNotify);
-  }
-#endif
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
-#ifndef RtlWriteRegistryValue
-  if (D->DisplayPowerNotify) {
-    (VOID)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
-    D->DisplayPowerNotify=NULL;
-  }
-  if (InterlockedCompareExchange(&D->DisplayIdleHeld,0,1)==1)
-    WdfDeviceResumeIdle(D->Device);
-#endif
   InterlockedExchange(&D->Active,0); InterlockedExchange(&D->ReadyValidated,0);
   WdfWorkItemFlush(D->Work);
   /* WDF deletes this PrepareHardware interrupt after release returns. */
@@ -1021,6 +1032,10 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
   Pnp.EvtDevicePrepareHardware=HmPrepare; Pnp.EvtDeviceReleaseHardware=HmRelease;
   Pnp.EvtDeviceD0Entry=HmD0Entry; Pnp.EvtDeviceD0Exit=HmD0Exit;
+#ifndef RtlWriteRegistryValue
+  Pnp.EvtDeviceSelfManagedIoInit=HmSelfManagedIoInit;
+  Pnp.EvtDeviceSelfManagedIoCleanup=HmSelfManagedIoCleanup;
+#endif
   WdfDeviceInitSetPnpPowerEventCallbacks(Init,&Pnp);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,DEVICE_CONTEXT);
   A.EvtCleanupCallback=HmCleanup; A.ExecutionLevel=WdfExecutionLevelPassive;
@@ -1054,8 +1069,6 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     Idle.UserControlOfIdleSettings=IdleDoNotAllowUserControl;
     if (NT_SUCCESS(WdfDeviceAssignS0IdleSettings(Device,&Idle))) {
       D->IdleConfigured=TRUE;
-      if (NT_SUCCESS(WdfDeviceStopIdle(Device,FALSE)))
-        InterlockedExchange(&D->DisplayIdleHeld,1);
     }
   }
 #endif

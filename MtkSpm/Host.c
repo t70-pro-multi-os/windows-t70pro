@@ -16,6 +16,7 @@ typedef struct {
     UNICODE_STRING ConnLink,MfgLink,CamLink,VcodecLink,MdLink;
     ULONG SpmInitialized,Quarantined;
     DEVICE_POWER_STATE DevicePowerState;
+    PIRP SystemPowerIrp;
     NTSTATUS CleanupStatus;
     MTK_SPM_PROVIDER Spm;
 } MTK_SPM_HOST;
@@ -346,46 +347,73 @@ static NTSTATUS ShPowerComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
     (void)Device;(void)Irp;KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
-static VOID ShSystemDevicePowerDone(PDEVICE_OBJECT Device,UCHAR Minor,POWER_STATE State,
-                                    PVOID Context,PIO_STATUS_BLOCK IoStatus) {
-    (void)Device;(void)Minor;(void)State;(void)IoStatus;
-    KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
+static NTSTATUS ShPowerPassComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
+    MTK_SPM_HOST *H=Context;(void)Device;
+    if(Irp->PendingReturned)IoMarkIrpPending(Irp);
+    PoStartNextPowerIrp(Irp);
+    IoReleaseRemoveLock(&H->RemoveLock,Irp);
+    return STATUS_CONTINUE_COMPLETION;
 }
-static NTSTATUS ShRequestDevicePower(MTK_SPM_HOST *H,DEVICE_POWER_STATE Target) {
-    POWER_STATE DevPower;
-    KEVENT Event;
-    NTSTATUS Status;
-    if(H->DevicePowerState==Target)return STATUS_SUCCESS;
-    DevPower.DeviceState=Target;
-    KeInitializeEvent(&Event,NotificationEvent,FALSE);
-    Status=PoRequestPowerIrp(H->Pdo,IRP_MN_SET_POWER,DevPower,ShSystemDevicePowerDone,&Event,NULL);
-    if(Status==STATUS_PENDING) {
-        KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,NULL);
-        Status=STATUS_SUCCESS;
+static VOID ShSystemSleepDeviceDone(PDEVICE_OBJECT Device,UCHAR Minor,POWER_STATE State,
+                                    PVOID Context,PIO_STATUS_BLOCK IoStatus) {
+    MTK_SPM_HOST *H=Context;
+    PIRP Irp=(PIRP)InterlockedExchangePointer((PVOID *)&H->SystemPowerIrp,NULL);
+    (void)Device;(void)Minor;(void)State;(void)IoStatus;
+    if(!Irp)return;
+    PoSetPowerState(H->Device,SystemPowerState,IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp,ShPowerPassComplete,H,TRUE,TRUE,TRUE);
+    (void)PoCallDriver(H->Lower,Irp);
+}
+static VOID ShSystemWakeDeviceDone(PDEVICE_OBJECT Device,UCHAR Minor,POWER_STATE State,
+                                   PVOID Context,PIO_STATUS_BLOCK IoStatus) {
+    MTK_SPM_HOST *H=Context;
+    PIRP Irp=(PIRP)InterlockedExchangePointer((PVOID *)&H->SystemPowerIrp,NULL);
+    (void)Device;(void)Minor;(void)State;(void)IoStatus;
+    if(!Irp)return;
+    PoStartNextPowerIrp(Irp);
+    IoReleaseRemoveLock(&H->RemoveLock,Irp);
+    IoCompleteRequest(Irp,IO_NO_INCREMENT);
+}
+static NTSTATUS ShSystemWakeComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
+    MTK_SPM_HOST *H=Context;(void)Device;
+    if(NT_SUCCESS(Irp->IoStatus.Status)) {
+        PoSetPowerState(H->Device,SystemPowerState,IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
+        if(H->DevicePowerState!=PowerDeviceD0) {
+            POWER_STATE DevPower;DevPower.DeviceState=PowerDeviceD0;
+            H->SystemPowerIrp=Irp;
+            NTSTATUS R=PoRequestPowerIrp(H->Pdo,IRP_MN_SET_POWER,DevPower,ShSystemWakeDeviceDone,H,NULL);
+            if(R==STATUS_PENDING || R==STATUS_SUCCESS)return STATUS_MORE_PROCESSING_REQUIRED;
+            (void)InterlockedExchangePointer((PVOID *)&H->SystemPowerIrp,NULL);
+        }
     }
-    return Status;
+    if(Irp->PendingReturned)IoMarkIrpPending(Irp);
+    PoStartNextPowerIrp(Irp);
+    IoReleaseRemoveLock(&H->RemoveLock,Irp);
+    return STATUS_CONTINUE_COMPLETION;
 }
 static NTSTATUS ShSystemPower(MTK_SPM_HOST *H,PIRP Irp) {
     PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);
     SYSTEM_POWER_STATE Sys=Stack->Parameters.Power.State.SystemState;
-    DEVICE_POWER_STATE Target=Sys==PowerSystemWorking?PowerDeviceD0:PowerDeviceD3;
-    KEVENT Event;
-    NTSTATUS S;
+    IoMarkIrpPending(Irp);
     if(Sys!=PowerSystemWorking) {
-        (void)ShRequestDevicePower(H,Target);
+        if(H->DevicePowerState!=PowerDeviceD3) {
+            POWER_STATE DevPower;DevPower.DeviceState=PowerDeviceD3;
+            H->SystemPowerIrp=Irp;
+            NTSTATUS R=PoRequestPowerIrp(H->Pdo,IRP_MN_SET_POWER,DevPower,ShSystemSleepDeviceDone,H,NULL);
+            if(R==STATUS_PENDING || R==STATUS_SUCCESS)return STATUS_PENDING;
+            if(!InterlockedExchangePointer((PVOID *)&H->SystemPowerIrp,NULL))return STATUS_PENDING;
+        }
         PoSetPowerState(H->Device,SystemPowerState,Stack->Parameters.Power.State);
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp,ShPowerPassComplete,H,TRUE,TRUE,TRUE);
+        (void)PoCallDriver(H->Lower,Irp);
+        return STATUS_PENDING;
     }
-    KeInitializeEvent(&Event,NotificationEvent,FALSE);
     IoCopyCurrentIrpStackLocationToNext(Irp);
-    IoSetCompletionRoutine(Irp,ShPowerComplete,&Event,TRUE,TRUE,TRUE);
+    IoSetCompletionRoutine(Irp,ShSystemWakeComplete,H,TRUE,TRUE,TRUE);
     (void)PoCallDriver(H->Lower,Irp);
-    KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,0);
-    S=ShExact(Irp->IoStatus.Status);
-    if(Sys==PowerSystemWorking && NT_SUCCESS(S)) {
-        PoSetPowerState(H->Device,SystemPowerState,Stack->Parameters.Power.State);
-        (void)ShRequestDevicePower(H,Target);
-    }
-    return S;
+    return STATUS_PENDING;
 }
 static NTSTATUS ShPower(MTK_SPM_HOST *H,PIRP Irp) {
     PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);
@@ -505,23 +533,28 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
         IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
     if(InterlockedCompareExchange(&H->Removing,0,0)) {
-        S=STATUS_DEVICE_REMOVED;IoReleaseRemoveLock(&H->RemoveLock,Irp);
+        S=STATUS_DEVICE_REMOVED;
+        if(Stack->MajorFunction==IRP_MJ_POWER)PoStartNextPowerIrp(Irp);
+        IoReleaseRemoveLock(&H->RemoveLock,Irp);
         Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
     if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER) {
         if(Stack->Parameters.Power.Type==DevicePowerState) {
             S=ShPower(H,Irp);Irp->IoStatus.Status=S;
+            PoStartNextPowerIrp(Irp);
             IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
         }
         if(Stack->Parameters.Power.Type==SystemPowerState) {
-            S=ShSystemPower(H,Irp);Irp->IoStatus.Status=S;
-            IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+            return ShSystemPower(H,Irp);
         }
     }
 Forward:
     IoCopyCurrentIrpStackLocationToNext(Irp);
+    if(Stack->MajorFunction==IRP_MJ_POWER) {
+        IoSetCompletionRoutine(Irp,ShPowerPassComplete,H,TRUE,TRUE,TRUE);
+        return PoCallDriver(H->Lower,Irp);
+    }
     IoSetCompletionRoutine(Irp,ShPassComplete,H,TRUE,TRUE,TRUE);
-    if(Stack->MajorFunction==IRP_MJ_POWER)return PoCallDriver(H->Lower,Irp);
     return IoCallDriver(H->Lower,Irp);
 }
 NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {

@@ -1336,17 +1336,6 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (!NT_SUCCESS(Status))
         return (NTSTATUS)T70_TRACE_RESULT(Status);
 
-    {
-        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
-        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle, IdleCannotWakeFromS0);
-        Idle.IdleTimeout = 2000;
-        Idle.DxState = PowerDeviceD3;
-        Idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
-        Status = WdfDeviceAssignS0IdleSettings(Device, &Idle);
-        if (!NT_SUCCESS(Status))
-            return (NTSTATUS)T70_TRACE_RESULT(Status);
-    }
-
     MDM_DEVICE *D = ModemDevice(Device);
     D->Device = Device;
     KeInitializeSpinLock(&D->ObjectLock);
@@ -1410,7 +1399,18 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 
     MBB_DEVICE_CONFIG Mbb;
     MBB_DEVICE_CONFIG_INIT(&Mbb, SendFragment, ReceiveFragment, SendService, CreateAdapter);
-    return (NTSTATUS)T70_TRACE_RESULT(MbbDeviceInitialize(Device, &Mbb));
+    Status = MbbDeviceInitialize(Device, &Mbb);
+    if (!NT_SUCCESS(Status))
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
+    {
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle, IdleCannotWakeFromS0);
+        Idle.IdleTimeout = 2000;
+        Idle.DxState = PowerDeviceD3;
+        Idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+        Status = WdfDeviceAssignS0IdleSettings(Device, &Idle);
+    }
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
