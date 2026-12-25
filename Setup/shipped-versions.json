@@ -14,6 +14,9 @@
   },
   "12/25/2026,0.1.12.7": {
    "HimaxTouch.sys": "71653e4f5fa1e7d4f9f16abe75d4bb9effa1ab560f8d9654bb18d2cf936458c4"
+  },
+  "12/25/2026,0.1.12.8": {
+   "HimaxTouch.sys": "735e7e93d9b04fd43bf9a59efd2879b97fa62c6795aa19cab4f4338c59f35446"
   }
  },
  "MtkAudio": {
@@ -42,6 +45,9 @@
   },
   "12/25/2026,0.1.6.27": {
    "MtkBattery.sys": "f585ce00fe02e164bdd9755c9cadcb10e485078deff40ab8e066efd514e6aa7e"
+  },
+  "12/25/2026,0.1.6.28": {
+   "MtkBattery.sys": "7bc718eb1e6a3d418759ab3bc6b50562509d99f7a164f96bb4de69d28cbff703"
   }
  },
  "MtkBtif": {
@@ -223,6 +229,9 @@
   },
   "12/25/2026,0.1.5.32": {
    "MtkMdm.sys": "084b8434256aacff2d47b7d6005946677db5d5c8401336db86bd8063f56e1bef"
+  },
+  "12/25/2026,0.1.5.33": {
+   "MtkMdm.sys": "494eddadac8153484893221cc1a9af41d3d43b6465b9fd11327f07503aea0dc8"
   }
  },
  "MtkPmicWake": {
@@ -282,6 +291,9 @@
   },
   "12/25/2026,0.1.2.19": {
    "MtkSpm.sys": "359c324930382e9a7815cb402ff431a464af23f9ea07c0a558297bef1816dfb3"
+  },
+  "12/25/2026,0.1.2.20": {
+   "MtkSpm.sys": "8897317c4a2aa11e15e5676300100e030f2a24b64e5f22bfe16bdb907fb32e09"
   }
  },
  "MtkThermal": {
@@ -293,6 +305,9 @@
   },
   "12/25/2026,0.1.6.7": {
    "MtkThermal.sys": "aab2a9c1cf876fd7afedeedb685f1dce9f3d45d6b81b16e212c947d76bf307d9"
+  },
+  "12/25/2026,0.1.6.8": {
+   "MtkThermal.sys": "d5dd3acd435e56db8731495c9bcabd006f9e1a670ce4dd4e320d9c489195c2f2"
   }
  },
  "MtkUfs": {
@@ -304,6 +319,9 @@
   },
   "12/25/2026,0.3.4.7": {
    "MtkUfs.sys": "68d09033c582341ae387b154fac059a57a139e2b014cc8d1619e389a2140f74a"
+  },
+  "12/25/2026,0.3.4.8": {
+   "MtkUfs.sys": "f12978e155c624a9eb50cd7d49bbf76588d710c0e27916a29b9ffe30ce15c7ba"
   }
  },
  "MtkUfsPower": {
