@@ -30,7 +30,7 @@ typedef struct {
   uint8_t Pin48, Pin86, Mode48, Mode86;
   uint8_t VbusOn, BoostFault;
   unsigned Partner;
-  int SourcePowerReady;
+  int SourcePowerReady, SinkInUse;
   uint32_t NowMs, VbusOffAt, DischargeMs;
   unsigned FailTcpc, FailCharger, FailPin, FailPins;
   unsigned FailRx, WrongRx;
@@ -592,6 +592,11 @@ OwnerSet(void *Context, int Enable)
   MTK_CHARGER_TCPC_EVIDENCE Evidence;
 
   CHECK(Context == &Board && Port->Supply == &Owner);
+  if (Enable && Owner.Sample.State == MtkChargerVbusAdopted) {
+    /* Already on: BAT0 keeps it (ChgSetVbusSource). */
+    Owner.Sample.State = MtkChargerVbusOn;
+    return 0;
+  }
   if (Enable) {
     if (UsbTcEvidence(Port, &Evidence) ||
         UsbTcConfirm(Port, Evidence.CcStatus, Evidence.RoleControl)) return 1;
@@ -621,11 +626,17 @@ IoSourcePowerReady(void *Context)
   return Context == &Board && Board.SourcePowerReady;
 }
 
+static int
+IoSinkInUse(void *Context)
+{
+  return Context == &Board && Board.SinkInUse;
+}
+
 static void
 Setup(void)
 {
   USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                  IoReadPins, IoWritePin, IoDelay, IoMark, 0, 0, IoSourcePowerReady};
+                  IoReadPins, IoWritePin, IoDelay, IoMark, 0, 0, IoSourcePowerReady, IoSinkInUse};
 
   if (PdIo) {
     Io.WriteTcpcBlock = IoWriteTcpcBlock;
@@ -837,15 +848,42 @@ SetInheritedSource(void)
   Board.Tcpc[0x2e] = 0x0fU;
   Board.Tcpc[0x2f] = 0U;
   Board.VbusOn = 1U;
+  if (PdIo) {
+    /* BAT0 took it over (ChgReconcileSourceLocked). */
+    Owner.Sample.State = MtkChargerVbusAdopted;
+    Owner.Sample.ScReg03 = Board.Sc[3];
+    Owner.Sample.ScReg0A = Board.Sc[0xa];
+    Owner.Sample.Gpio48 = Owner.Sample.Gpio86 = (uint8_t)PinByte(1U, 0U);
+  }
 }
 
 static void
 TestInherited(void)
 {
-  /* The firmware left the source running for a sink found at boot. */
+  /* The firmware left the source running for a sink. It gets a new attach:
+   * VBUS off and discharged, the sink presentation, then the normal probe. */
   Setup();
   SetInheritedSource();
   Board.Partner = PartnerSink1;
+  CHECK(RunUntil(UsbTcIdle, 1500));
+  CHECK(!Vbus() && Charging() && SinkPresentation() && !Tc.Adopted);
+  CHECK(!Tc.Attaches && !Tc.Detaches && !Tc.Probes);
+  CHECK(RunUntil(UsbTcSourcing, 3000) && !Tc.Adopted && Sourcing() && Tc.Attaches == 1U && !Tc.Faults);
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && Charging());
+
+  /* A driver without the callback does the same. */
+  Setup();
+  SetInheritedSource();
+  Board.Partner = PartnerSink1;
+  Board.SinkInUse = 1;
+  Tc.Io.SinkInUse = 0;
+  CHECK(RunUntil(UsbTcIdle, 1500) && !Vbus() && !Tc.Attaches);
+
+  /* Windows uses the sink already: it keeps its power until it leaves. */
+  Setup();
+  SetInheritedSource();
+  Board.Partner = PartnerSink1;
+  Board.SinkInUse = 1;
   CHECK(RunUntil(UsbTcSourcing, 100) && Tc.Adopted && Tc.Attaches == 1U);
   Run(10000);
   CHECK(Tc.State == UsbTcSourcing && Vbus() && !Board.ChargerWrites && !Board.PinWrites && !Board.TcpcWrites);
@@ -863,6 +901,7 @@ TestInherited(void)
   Setup();
   SetInheritedSource();
   Board.Partner = PartnerSink1;
+  Board.SinkInUse = 1;
   CHECK(RunUntil(UsbTcSourcing, 100) && Tc.Adopted);
   Board.Sc[3] &= (uint8_t)~0x20U;
   CHECK(RunUntil(UsbTcIdle, 1500) && (Tc.LastError >> 24) == UsbTcAtBoostLost);
@@ -872,6 +911,7 @@ TestInherited(void)
   Setup();
   SetInheritedSource();
   Board.Partner = PartnerSink2;
+  Board.SinkInUse = 1;
   CHECK(RunUntil(UsbTcSourcing, 100) && Tc.Adopted);
   CHECK(UsbTcStop(&Tc, 5000) == 0 && !Vbus() && Charging() && SinkPresentation());
 
@@ -1045,7 +1085,7 @@ TestFaults(void)
   /* Bad wiring is refused up front. */
   {
     USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                    IoReadPins, 0, IoDelay, 0, 0, 0, 0};
+                    IoReadPins, 0, IoDelay, 0, 0, 0, 0, 0};
     CHECK(UsbTcInitialize(&Tc, &Io) != 0);
     CHECK(UsbTcInitialize(&Tc, 0) != 0);
   }
@@ -1638,6 +1678,30 @@ TestPd(void)
   uint32_t BoostOff, Attaches;
 
   PdIo = 1;
+
+  /* BAT0 took over a source the firmware left running. Its sink gets a new
+   * attach, which negotiates; the source itself never would. */
+  Setup();
+  SetInheritedSource();
+  Board.Partner = PartnerAma1;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcIdle, 1500));
+  CHECK(Owner.Sample.State == MtkChargerVbusOff && !Vbus() && SinkPresentation() && !Tc.Attaches);
+  CHECK(RunUntil(UsbTcSourcing, 5000) && Owner.Sample.State == MtkChargerVbusOn);
+  CHECK(!Tc.Adopted && Tc.Attaches == 1U && Tc.PdOn && Tc.Pd.Starts == 1U);
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid && Tc.State == UsbTcSourcing && !Tc.Faults && !Tc.Detaches);
+
+  /* The same source with a sink Windows uses already. */
+  Setup();
+  SetInheritedSource();
+  Board.Partner = PartnerSink1;
+  Board.SinkInUse = 1;
+  CHECK(RunUntil(UsbTcSourcing, 100) && Tc.Adopted && Owner.Sample.State == MtkChargerVbusOn);
+  Run(5000);
+  CHECK(Tc.State == UsbTcSourcing && Vbus() && !Board.BoostOffAt && !Tc.PdOn && !Tc.Faults);
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 1500) && Owner.Sample.State == MtkChargerVbusOff && SinkPresentation());
 
   /* An alternate mode adapter speaking PD 3.0. */
   Setup();

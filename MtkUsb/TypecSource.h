@@ -66,6 +66,9 @@ typedef struct {
   /* Optional, nonzero after the board can safely take source power. An
    * early sink rechecks this at its normal CC sampling interval. */
   int (*SourcePowerReady)(void *Context);
+  /* Optional, nonzero while Windows has a configured device on this port. A
+   * source found running at the start is then left on. */
+  int (*SinkInUse)(void *Context);
 } USB_TC_IO;
 
 /* What the machine is about to do (USB_TC_IO.Mark, and Tc->LastMark). */
@@ -133,7 +136,7 @@ typedef struct {
   MTK_SC8989X_OTG_CORE Otg;
   MTK_HUSB311_TOKEN Token;
   USB_TC_STATE State;
-  uint8_t Adopted;      /* the running source came from firmware: no HUSB token */
+  uint8_t Adopted;      /* the running source was on at the start: no HUSB token */
   uint8_t AdoptedCc;    /* CC_STATUS of the sink that source serves */
   uint8_t OtgCleaning;  /* release evidence need not show an attached sink */
   uint8_t Stopping;     /* release and do not start another probe */

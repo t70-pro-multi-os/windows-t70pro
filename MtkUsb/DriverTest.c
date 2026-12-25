@@ -7318,6 +7318,18 @@ static VOID UsbTestWaitPd(USB_CONTROLLER *D,USB_PD_STATE State,ULONG Ms) {
   CHECK(D->Tc.Pd.State==State);
 }
 /* Run until the machine reaches State, for at most Ms of board time. */
+// A device on the Type-C port that Windows has configured.
+static USB_DEVICE UsbTestSinkDevice;
+static USB_ENDPOINT UsbTestSinkEndpoint;
+static VOID UsbTestSinkConfigured(USB_CONTROLLER *D) {
+  RtlZeroMemory(&UsbTestSinkDevice,sizeof(UsbTestSinkDevice));
+  RtlZeroMemory(&UsbTestSinkEndpoint,sizeof(UsbTestSinkEndpoint));
+  UsbTestSinkDevice.Path.PortPathDepth=2;
+  UsbTestSinkDevice.Path.PortPath[0]=UsbTestSinkDevice.Path.PortPath[1]=1;
+  UsbTestSinkDevice.Enabled=TRUE;UsbTestSinkDevice.Address=6;
+  UsbTestSinkEndpoint.Device=&UsbTestSinkDevice;UsbTestSinkEndpoint.Address=0x81;
+  InsertTailList(&D->Endpoints,&UsbTestSinkEndpoint.Link);
+}
 static BOOLEAN UsbTestTcRunUntil(USB_CONTROLLER *D,USB_TC_STATE State,ULONG Ms) {
   ULONG End=UsbTestBoard.NowMs+Ms,Ticks=0;
   do {
@@ -8034,7 +8046,7 @@ static VOID UsbTestGpioProvider(VOID) {
     ULONG Late=0;
     D=UsbTestTcSetup();UsbTestDiagCount=0;
     UsbTestBoard.Sc[3]=0x2a;UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
-    UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Partner=BoardSink1;
+    UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Partner=BoardSink1;UsbTestSinkConfigured(D);
     UsbTcPowerUp(D);CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,100) && D->Tc.Adopted);
     UsbTestGpioMode=I?GpioOne:GpioAbsent;Queries=UsbTestGpioQueries;Delays=UsbTestDelayCalls;
     UsbTestNonSystem=(BOOLEAN)(I==1);
@@ -8090,7 +8102,7 @@ static VOID UsbTestTypecAfterHibernation(VOID) {
   ULONG Late=0;
   UsbTestDiagCount=0;
   UsbTestBoard.Sc[3]=0x2a;UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
-  UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Partner=BoardSink1;
+  UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Partner=BoardSink1;UsbTestSinkConfigured(D);
   UsbTcPowerUp(D);CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,100) && D->Tc.Adopted);
   UsbTestGpioMode=GpioAbsent;
   UsbTcPowerDown(D);
@@ -8224,18 +8236,50 @@ static VOID UsbTestTypecSourceLateRd(VOID) {
   UsbUnmap(D);
   CHECK(UsbTestControllerFailed==Failed);
 }
-static VOID UsbTestTypecSourceInherited(VOID) {
-  USB_CONTROLLER *D=UsbTestTcSetup();
-  // The firmware left the source running for a sink found at boot.
+// The firmware left the source running for a sink.
+static VOID UsbTestTcInherit(VOID) {
   UsbTestBoard.Sc[3]=0x2a;UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
   UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Tcpc[0x2e]=0x0f;UsbTestBoard.Tcpc[0x2f]=0;
   UsbTestBoard.Partner=BoardSink1;UsbTestBoard.VbusOn=TRUE;
+}
+static VOID UsbTestTypecSourceInherited(VOID) {
+  static const struct {UCHAR Depth,Port,Address,Enabled,Endpoint,Dead,InUse;} Devices[]={
+    {1,1,5,1,0x81,0,0}, // the hub on the board
+    {2,2,7,1,0x81,0,0}, // the keyboard cover
+    {2,1,6,1,0x00,0,0}, // a Type-C device that is not configured yet
+    {2,1,6,1,0x81,1,0}, // one that has left
+    {2,1,0,0,0x81,0,0}, // one from before a hibernation
+    {2,1,0,1,0x81,0,0}, // the same one, without its new address
+    {3,1,8,1,0x02,0,1}, // a device behind a hub on the Type-C port
+    {2,1,6,1,0x81,0,1}  // a configured Type-C device
+  };
+  USB_CONTROLLER *D=UsbTestTcSetup();
+  ULONG I;
+  // The sink gets a new attach.
+  UsbTestTcInherit();
+  CHECK(!UsbTcSinkInUse(D));
+  UsbTcPowerUp(D);
+  CHECK(UsbTestTcRunUntil(D,UsbTcIdle,1500) && !UsbTestBoardVbus() && !D->Tc.Adopted && !D->Tc.Attaches);
+  CHECK(UsbTestBoardCharging() && UsbTestBoardSinkPresentation());
+  CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,4000) && UsbTestBoardVbus() && !D->Tc.Adopted && D->Tc.Attaches==1);
+  UsbTcPowerDown(D);UsbUnmap(D);
+  // One that Windows uses keeps its power.
+  D=UsbTestTcSetup();
+  UsbTestTcInherit();
+  UsbTestSinkConfigured(D);
+  for(I=0;I<ARRAYSIZE(Devices);I++) {
+    UsbTestSinkDevice.Path.PortPathDepth=Devices[I].Depth;UsbTestSinkDevice.Path.PortPath[1]=Devices[I].Port;
+    UsbTestSinkDevice.Address=Devices[I].Address;UsbTestSinkDevice.Enabled=Devices[I].Enabled;
+    UsbTestSinkEndpoint.Address=Devices[I].Endpoint;UsbTestSinkEndpoint.Dead=Devices[I].Dead;
+    CHECK(UsbTcSinkInUse(D)==Devices[I].InUse);
+  }
   UsbTcPowerUp(D);
   CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,100) && D->Tc.Adopted && D->Tc.Attaches==1 && !D->Tc.Probes);
   UsbTestTcRun(D,1000);
   CHECK(D->Tc.State==UsbTcSourcing && UsbTestBoardVbus() && !UsbTestBoard.ChargerWrites && !UsbTestBoard.PinWrites);
   // The GPIO connections open only when a pin is about to change.
   CHECK(!UsbTestBoard.Opens[USB_TC_PIN48] && !UsbTestBoard.Opens[USB_TC_PIN86]);
+  RemoveEntryList(&UsbTestSinkEndpoint.Link);
   UsbTestBoard.Partner=BoardNone;
   CHECK(UsbTestTcRunUntil(D,UsbTcIdle,1500));
   CHECK(D->Tc.Detaches==1 && !D->Tc.Adopted && UsbTestBoardCharging() && UsbTestBoardSinkPresentation());
@@ -8364,10 +8408,11 @@ static VOID UsbTestDiagRecords(VOID) {
 /* The dock case end to end: the host adopted from the firmware keeps running
  * while the USB-C source starts a TCPC with a latched alert (as found on the
  * device), finds nothing, and later powers a sink plugged in; a dock with its
- * own power input is left to that. The firmware's own source for a sink found
- * at boot is adopted, and released when no sink is there. */
+ * own power input is left to that. The firmware's own source gets a new attach
+ * for its sink, is adopted when Windows uses that sink already, and is released
+ * when no sink is there. */
 static VOID UsbTestHostWithTypecSource(VOID) {
-  enum { CaseSink, CaseCharger, CaseLateGpio, CaseAdopt, CaseAdoptNoSink };
+  enum { CaseSink, CaseCharger, CaseLateGpio, CaseInherit, CaseAdopt, CaseAdoptNoSink };
   USB_CONTROLLER *D=&UsbTestController;
   ULONG Value=0,I,Case;
   for(Case=CaseSink;Case<=CaseAdoptNoSink;Case++) {
@@ -8387,12 +8432,12 @@ static VOID UsbTestHostWithTypecSource(VOID) {
     UsbTestHandoff[12]=UsbTestExpectedAdoptStatus=MUSB_PORT_POWER|MUSB_PORT_ENABLE|MUSB_PORT_CONNECTION;
     UsbTestRegisters[USB_DEVCTL_REGISTER]=0x5d;UsbTestRegisters[USB_REG_POWER]=0x21;
     UsbTestUseRealPort=TRUE;
-    if(Case>=CaseAdopt) {
+    if(Case>=CaseInherit) {
       // The firmware left its source on for a sink found at boot.
       UsbTestBoard.Sc[3]=0x2a;UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
       UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Tcpc[0x2e]=0x0f;UsbTestBoard.Tcpc[0x2f]=0;
       UsbTestBoard.VbusOn=TRUE;
-      UsbTestBoard.Partner=Case==CaseAdopt?BoardSink1:BoardNone;
+      UsbTestBoard.Partner=Case==CaseAdoptNoSink?BoardNone:BoardSink1;
     } else {
       UsbTestBoard.Tcpc[0x98]=0x20;UsbTestBoard.Tcpc[0x10]=0x01;
     }
@@ -8407,6 +8452,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
     CHECK(UsbTestDiagValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkStart);
     UsbTestStartPortInterrupt(WdfPowerDeviceD3Final);
     UsbWork(TEST_WORKER);
+    if(Case==CaseAdopt) UsbTestSinkConfigured(D);
     if(Case==CaseLateGpio) {
       UsbTestTcTick(D);
       UsbTestHostFirstIgnoresSideband();
@@ -8414,7 +8460,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
       UsbTestGpioMode=GpioOne;
     }
     for(I=0;I<3*USB_TC_IDLE_PROBE_MS/10;I++) {
-      if(UsbTestBoard.NowMs>=4000 && Case<CaseAdopt)
+      if(UsbTestBoard.NowMs>=4000 && Case<CaseInherit)
         UsbTestBoard.Partner=Case==CaseCharger?BoardCharger1:BoardSink2;
       UsbTestTcTick(D);
       UsbTestClock+=USB_TYPEC_POLL_US;
@@ -8433,6 +8479,10 @@ static VOID UsbTestHostWithTypecSource(VOID) {
       CHECK((UsbTestTcStageAtBoost>>24)==UsbTcMarkEnable);
       CHECK(UsbTestDiagValue(L"TcAttach",&Value) && Value==1);
       break;
+    case CaseInherit:
+      CHECK(D->Tc.State==UsbTcSourcing && !D->Tc.Adopted && UsbTestBoardSourcing() && !D->Tc.LastError);
+      CHECK((UsbTestTcStageAtBoost>>24)==UsbTcMarkEnable && D->Tc.Attaches==1 && !D->Tc.Detaches);
+      break;
     case CaseCharger:
       CHECK(D->Tc.State==UsbTcIdle && !(UsbTestBoard.Sc[3]&0x20) && UsbTestBoardVbus() && !D->Tc.Attaches);
       CHECK(!UsbTestTcStageAtBoost);
@@ -8441,6 +8491,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
       CHECK(D->Tc.State==UsbTcSourcing && D->Tc.Adopted && UsbTestBoardVbus() && !D->Tc.Probes);
       CHECK(UsbTestDiagValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkSourcing);
       CHECK(!UsbTestTcStageAtBoost);
+      RemoveEntryList(&UsbTestSinkEndpoint.Link);
       break;
     default:
       CHECK(D->Tc.State==UsbTcIdle && !D->Tc.Adopted && !(UsbTestBoard.Sc[3]&0x20) &&

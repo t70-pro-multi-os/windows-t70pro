@@ -4439,13 +4439,32 @@ static int UsbTcSourcePowerReady(void *Context) {
   UNREFERENCED_PARAMETER(Context);
   return UsbTcOutputReady();
 }
+/* The Type-C receptacle is port 1 of the hub on the board, the pogo contacts
+ * are port 2. UCX creates the endpoints of a device other than its default
+ * one when the hub driver configures it. Those from before a hibernation
+ * remain, on a device that is not enabled until it is enumerated again. */
+#define USB_BOARD_HUB_TYPEC_PORT 1U
+static int UsbTcSinkInUse(void *Context) {
+  USB_CONTROLLER *D=Context;
+  PLIST_ENTRY Link;
+  int InUse=0;
+  WdfSpinLockAcquire(D->EndpointLock);
+  for(Link=D->Endpoints.Flink;Link!=&D->Endpoints && !InUse;Link=Link->Flink) {
+    const USB_ENDPOINT *E=CONTAINING_RECORD(Link,USB_ENDPOINT,Link);
+    InUse=E->Address && !E->Dead && E->Device->Enabled && E->Device->Address &&
+        E->Device->Path.PortPathDepth>1U &&
+        E->Device->Path.PortPath[1]==USB_BOARD_HUB_TYPEC_PORT;
+  }
+  WdfSpinLockRelease(D->EndpointLock);
+  return InUse;
+}
 static NTSTATUS UsbTcBind(USB_CONTROLLER *D, BOOLEAN ChargerOwned) {
   USB_TC_IO Io;
   Io.Context=D;Io.ReadTcpc=UsbTcReadTcpc;Io.WriteTcpc=UsbTcWriteTcpc;
   Io.ReadCharger=UsbTcReadCharger;Io.WriteCharger=UsbTcWriteCharger;
   Io.ReadPins=UsbTcReadPins;Io.WritePin=UsbTcWritePin;Io.DelayMs=UsbTcDelay;Io.Mark=UsbTcMark;
   Io.WriteTcpcBlock=ChargerOwned?UsbTcWriteTcpcBlock:NULL;Io.NowMs=UsbTcNowMs;
-  Io.SourcePowerReady=UsbTcSourcePowerReady;
+  Io.SourcePowerReady=UsbTcSourcePowerReady;Io.SinkInUse=UsbTcSinkInUse;
   D->TcDiagState=MAXULONG;
   D->TcI2cStatus=STATUS_SUCCESS;
   return UsbTcInitialize(&D->Tc,&Io)==0?STATUS_SUCCESS:STATUS_DEVICE_CONFIGURATION_ERROR;

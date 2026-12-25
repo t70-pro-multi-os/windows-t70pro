@@ -1126,12 +1126,20 @@ TcInit(USB_TC *Tc)
   if (TcBoostHeld(Tc)) {
     Tc->Adopted = 1U;
     TcPin(Pins, MTK_SC8989X_OTG_GPIO_OTG_PIN, &Boost);
-    if (!Tc->Stopping && ((Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) != 0U) &&
+    /* A port starts without VBUS and attaches from there: stock drives the
+     * boost pin low in the charger's probe, begins at TYPEC_UNATTACHED and
+     * turns VBUS off at shutdown (sc8989x_charger.c, tcpc_typec_init,
+     * mtk_usb_extcon_shutdown). Linux tcpm_init forces the same disconnect,
+     * because some adapters "won't recover otherwise". A device the firmware
+     * enumerated keeps its USB state while it has power, so give it a new
+     * attach too. The owner of the boost can come up later than the bus:
+     * a device Windows uses by then keeps its power until it leaves. */
+    if (!Tc->Stopping && (Tc->Io.SinkInUse != 0) && Tc->Io.SinkInUse(Tc->Io.Context) &&
+        ((Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) != 0U) &&
         (Boost.PhysicalValue != 0U) && (Port.Role == TC_SOURCE_ROLE) &&
         TcPortReady(&Port) && TcVbus(&Port) &&
         MtkMusbPlatformHusb311SourceAttached(Port.Cc, Port.Role)) {
       if (Tc->Supply && TcVbusOn(Tc) != MtkSc8989xOtgSuccess) return TcEnterReleasing(Tc, 0U);
-      /* Keep powering the sink found at boot until it leaves. */
       TcMark(Tc, UsbTcMarkSourcing);
       Tc->AdoptedCc = Port.Cc;
       Tc->CcLost = 0U;
