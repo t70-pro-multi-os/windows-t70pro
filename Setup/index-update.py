@@ -8,14 +8,8 @@ import re
 import shutil
 
 
-# The launcher, its helpers and the opt-in debug tools of every update folder.
-TEMPLATE = ("Start-T70Admin.ps1", "Install.cmd", "Confirm-Graphics.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
-            "Enable-T70Debug.cmd", "Enable-T70Debug.ps1", "Enable-T70Watchdog.cmd",
-            "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
-            "Disable-T70Debug.cmd", "Disable-T70Debug.ps1",
-            "Use-BasicDisplay.cmd", "Restore-T70Gpu.cmd", "Set-T70Display.ps1",
-            "Use-T70Copy.cmd", "Restore-T70ScanOut.cmd",
-            "Restore-T70Cpu.cmd", "Set-T70Cpu.ps1")
+# Standalone self-contained installer only; no extra helper scripts needed.
+TEMPLATE = ("Install.cmd",)
 
 
 BINDINGS = {
@@ -66,8 +60,11 @@ def build_index(root):
     certs, = cert_dirs
     if not certs.is_dir() or certs.is_symlink():
         raise ValueError("Invalid Certs directory")
-    files = [root / "Remove-Old.ps1", root / "Remove.txt", root / "Set.txt"]
-    check_set(files[-1])
+    files = [root / "Set.txt"]
+    for legacy in ("Remove-Old.ps1", "Remove.txt"):
+        if (root / legacy).exists():
+            files.append(root / legacy)
+    check_set(root / "Set.txt")
     expected = {"T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"}
     if (base / "MtkSystTimer" / "MtkSystTimer.inf").is_file():
         expected.update({"T70HALROOT.cer", "T70HALEXT.cer"})
@@ -216,15 +213,11 @@ def build_index(root):
 
 
 def write_update_files(root, name, *details):
-    """Add the existing-Windows launcher to a signed driver payload."""
+    """Add the standalone installer to a signed driver payload."""
     templates = Path(__file__).resolve().parent / "WoaUpdate"
     for file in TEMPLATE:
         shutil.copyfile(templates / file, root / file)
-    for file in ("Collect-T70Display.cmd", "Collect-T70Display.ps1", "Collect-T70Cpu.cmd", "Collect-T70Cpu.ps1",
-                  "Collect-T70Cellular.cmd", "Collect-T70Cellular.ps1"):
-        shutil.copyfile(templates.parents[1] / "Tools" / file, root / file)
     write_set(root, name, *details)
-    (root / "Remove.txt").write_bytes(b"# No automatic driver removal.\r\n")
     data, count = build_index(root)
     (root / "Files.sha256").write_bytes(data)
     return data, count

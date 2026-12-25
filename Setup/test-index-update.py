@@ -220,16 +220,19 @@ class SetTests(unittest.TestCase):
         self.assertEqual((self.root / 'Files.sha256').read_bytes(), data)
         self.assertEqual((self.root / 'Set.txt').read_bytes(), b'Set: t70-woaupdate-20261222x\r\nSource: Windows abc\r\n')
         templates = Path(__file__).with_name('WoaUpdate')
-        self.assertEqual({p.name for p in templates.iterdir()}, set(INDEX['TEMPLATE']))
+        self.assertEqual(INDEX['TEMPLATE'], ('Install.cmd',))
         for name in INDEX['TEMPLATE']:
             self.assertEqual((self.root / name).read_bytes(), (templates / name).read_bytes())
-        for name in ('Collect-T70Display.cmd', 'Collect-T70Display.ps1', 'Collect-T70Cpu.cmd', 'Collect-T70Cpu.ps1',
-                     'Collect-T70Cellular.cmd', 'Collect-T70Cellular.ps1'):
-            self.assertEqual((self.root / name).read_bytes(), (templates.parents[1] / 'Tools' / name).read_bytes())
-        # Every script an update launcher starts is in the folder.
-        for launcher in templates.glob('*.cmd'):
-            for script in re.findall(r'(?:%HERE%|%~dp0)([\w-]+\.ps1)', launcher.read_text()):
-                self.assertIn(script, INDEX['TEMPLATE'])
+        # Standalone Install.cmd must not rely on external helper scripts and must have no UTF-8 BOM.
+        install_bytes = (self.root / 'Install.cmd').read_bytes()
+        self.assertFalse(install_bytes.startswith(b'\xef\xbb\xbf'))
+        self.assertEqual(install_bytes.count(b'#__T70_PS_START__'), 1)
+        self.assertNotIn(b'Start-T70Admin.ps1', install_bytes)
+        self.assertNotIn(b'Stage-Set.ps1', install_bytes)
+        self.assertNotIn(b'Set-T70Cpu.ps1', install_bytes)
+        self.assertFalse((self.root / 'Start-T70Admin.ps1').exists())
+        self.assertFalse((self.root / 'Stage-Set.ps1').exists())
+        self.assertFalse((self.root / 'Collect-T70Display.cmd').exists())
 
     def test_signed_set_contents(self):
         """Every INF this set builds has its build folder; GNSS gets its stock files."""

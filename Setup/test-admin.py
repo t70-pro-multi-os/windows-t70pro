@@ -47,6 +47,13 @@ class Routes(unittest.TestCase):
             if name == 'Confirm-Graphics':
                 self.assertIn('Install.cmd" /confirm-graphics', cmd)
                 continue
+            if name == 'Install':
+                head = cmd.split('#__T70_PS_START__', 1)[0]
+                self.assertIn('Sysnative', head)
+                self.assertIn('Test-T70Admin', cmd)
+                self.assertIn('-Verb RunAs', cmd)
+                self.assertNotIn('Start-T70Admin.ps1', cmd)
+                continue
             self.assertIn('Sysnative', cmd)
             self.assertIn('Start-T70Admin.ps1" -Tool ' + tool, cmd)
             self.assertIn('-WaitForKey', cmd)
