@@ -1597,6 +1597,21 @@ static void UfsPowerService(UFS_DEVICE *D) {
       return;
     }
     if(Status!=MtkUfsIoSuccess || Result.ScsiStatus!=0) {
+      /* UNIT ATTENTION (06/29/00) right after the PRM reset: the command was
+       * not executed and the UA clears on the next command, so drive the
+       * restart sequence forward instead of failing into the DMA quarantine
+       * and isolating the boot disk (audit 22). */
+      if((D->MiniPowerPhase==UfsPowerPhaseRestartNop ||
+          D->MiniPowerPhase==UfsPowerPhaseRestartLiveActive ||
+          D->MiniPowerPhase==UfsPowerPhaseRestartActive) &&
+         UfsCapacityRetryable(&Result)) {
+        /* Advance exactly like the success path: the UA consumes this
+         * command and the next one clears it. */
+        (void)UfsPowerBeginScsi(D,MtkUfsTransportPowerActive(&D->Transport),
+                                D->MiniPowerPhase==UfsPowerPhaseRestartActive
+                                  ?UfsPowerPhaseRestartActive:UfsPowerPhaseRestartCapacity);
+        return;
+      }
       UfsPowerFail(D,MtkUfsPowerIoError); return;
     }
     if(D->MiniPowerPhase==UfsPowerPhaseRestartNop) {
