@@ -203,6 +203,9 @@
   },
   "12/25/2026,0.1.4.11": {
    "MtkI2c.sys": "4128b8624a11c23d3a0132d79210ed84f368bca71f0ced20fefdb0c28a311dfa"
+  },
+  "12/26/2026,0.1.4.12": {
+   "MtkI2c.sys": "d15fa0cee0c7048936f4f02e7c8430b48b973358b1630fb6587db8a3c2c53bc5"
   }
  },
  "MtkMdm": {
@@ -359,6 +362,9 @@
   },
   "12/22/2026,0.3.14.21": {
    "MtkUsb.sys": "2bd1413d82a3788ea17341bfcac71573c075959d9fa639bc262c7160ecaf8c2c"
+  },
+  "12/26/2026,0.3.14.22": {
+   "MtkUsb.sys": "1032ada1f463d21aba8653f9d72dcea26b1f940440257a5095837ab341acc12e"
   }
  },
  "MtkUsbConnector": {
@@ -376,6 +382,9 @@
   },
   "12/22/2026,0.1.0.13": {
    "MtkUsbConnector.sys": "ad284ccbe4b25f2f2627d856f2896df71872a7053107348a0f346b10a7667035"
+  },
+  "12/26/2026,0.1.0.14": {
+   "MtkUsbConnector.sys": "ee69be499ae59de3628bb26084097daf6ce29d55520cfd48f93abcaceec04c90"
   }
  },
  "MtkUsbUrsHost": {
@@ -393,6 +402,9 @@
   },
   "12/22/2026,0.3.14.21": {
    "MtkUsb.sys": "2bd1413d82a3788ea17341bfcac71573c075959d9fa639bc262c7160ecaf8c2c"
+  },
+  "12/26/2026,0.3.14.22": {
+   "MtkUsb.sys": "1032ada1f463d21aba8653f9d72dcea26b1f940440257a5095837ab341acc12e"
   }
  },
  "MtkWlan": {
