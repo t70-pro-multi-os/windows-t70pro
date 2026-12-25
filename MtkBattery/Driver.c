@@ -1319,6 +1319,15 @@ BatteryDeviceAdd (
   if (!NT_SUCCESS(Status)) {
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
+  {
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle, IdleCannotWakeFromS0);
+    Idle.IdleTimeout = 2000;
+    Idle.DxState = PowerDeviceD3;
+    Idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+    Status = WdfDeviceAssignS0IdleSettings(Device, &Idle);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+  }
 
   Context = BatteryContext(Device);
   Context->Device = Device;
@@ -1352,6 +1361,7 @@ BatteryDeviceAdd (
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(
     &TimerConfig, BatteryPollTimer, MTK_BATTERY_TIMER_TICK_MS);
+  TimerConfig.TolerableDelay = TolerableDelayUnlimited;
   WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
   TimerAttributes.ParentObject = Device;
   Status = WdfTimerCreate(
