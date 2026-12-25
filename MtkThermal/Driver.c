@@ -939,6 +939,15 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, NTC_DEVICE);
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    {
+      WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+      WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle, IdleCannotWakeFromS0);
+      Idle.IdleTimeout = 2000;
+      Idle.DxState = PowerDeviceD3;
+      Idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+      Status = WdfDeviceAssignS0IdleSettings(Device, &Idle);
+      if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchSequential);
     Queue.PowerManaged = WdfTrue;
@@ -963,6 +972,7 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
 
     WDF_TIMER_CONFIG_INIT(&Timer, NtcThermalPoll);
     Timer.AutomaticSerialization = FALSE;
+    Timer.TolerableDelay = TolerableDelayUnlimited;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfTimerCreate(&Timer, &Attributes, &State->ThermalTimer);
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);

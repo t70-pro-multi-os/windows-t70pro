@@ -545,6 +545,11 @@ static VOID TestSetRequestAttributes(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INI
     UNREFERENCED_PARAMETER(Globals);
     CHECK(Init == TEST_INIT && Attributes->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(NTC_THERMAL_WAIT));
 }
+static NTSTATUS TestAssignS0IdleSettings(PWDF_DRIVER_GLOBALS G, WDFDEVICE D,
+                                        PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS S) {
+    (void)G; (void)D; (void)S;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS TestDeviceCreate(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES Attributes,
                                  WDFDEVICE *Created) {
     UNREFERENCED_PARAMETER(Globals);
@@ -1399,6 +1404,7 @@ int TestMain(VOID) {
     TestWdf[WdfMemoryGetBufferTableIndex] = (WDFFUNC)TestMemoryBuffer;
     TestWdf[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)TestSetPower;
     TestWdf[WdfDeviceInitSetRequestAttributesTableIndex] = (WDFFUNC)TestSetRequestAttributes;
+    TestWdf[WdfDeviceAssignS0IdleSettingsTableIndex] = (WDFFUNC)TestAssignS0IdleSettings;
     TestWdf[WdfDeviceCreateTableIndex] = (WDFFUNC)TestDeviceCreate;
     TestWdf[WdfIoQueueCreateTableIndex] = (WDFFUNC)TestQueueCreate;
     TestWdf[WdfSpinLockCreateTableIndex] = (WDFFUNC)TestSpinLockCreate;
