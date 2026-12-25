@@ -47,9 +47,20 @@ static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
 static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
 
 static unsigned Holds, Releases, TxNotices;
+static BOOLEAN S0IdleAssigned;
 static NTSTATUS RefStatus;
 static uint64_t DueAt = UINT64_MAX;
 static POWER_ACTION Action;
+
+static NTSTATUS AssignS0Idle(PVOID G, WDFDEVICE Device, PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Settings)
+{
+    (void)G;
+    MUST(Device == DEVICE && Settings && Settings->IdleCaps == IdleCannotWakeFromS0 &&
+         Settings->DxState == PowerDeviceD3 && Settings->IdleTimeout == 2000 &&
+         Settings->UserControlOfIdleSettings == IdleDoNotAllowUserControl);
+    S0IdleAssigned = TRUE;
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS RefIdle(PVOID G, WDFDEVICE Device, BOOLEAN WaitForD0, PVOID Tag, LONG Line, PCCH File)
 {
@@ -470,6 +481,7 @@ static void Bind(void)
         ENTRY(InterruptQueueDpcForIsr, LineDpc), ENTRY(InterruptGetDevice, LineDevice),
         ENTRY(DeviceWdmGetPhysicalDevice, PdoOf), ENTRY(IoTargetWdmGetTargetPhysicalDevice, ProviderOf),
         ENTRY(DeviceStopIdleActual, RefIdle), ENTRY(DeviceResumeIdleActual, UnrefIdle),
+        ENTRY(DeviceAssignS0IdleSettings, AssignS0Idle),
         ENTRY(DeviceGetSystemPowerAction, PowerAction),
         ENTRY(DeviceSetFailed, SetFailed), ENTRY(ObjectDelete, Delete),
     };
@@ -838,7 +850,7 @@ static int Load(void)
         Resources[9 + I].u.Interrupt.Vector = Vector[I];
     }
     CHECK(NT_SUCCESS(DriverEntry(NULL, NULL)) && NT_SUCCESS(Add(NULL, NULL)));
-    CHECK(Work && DiagWork && Tick);
+    CHECK(S0IdleAssigned && Work && DiagWork && Tick);
     CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(DEVICE, NULL, NULL)));
     CHECK(Mapped == 9 && Lines == 4 && References == 1);
     return Broken;
