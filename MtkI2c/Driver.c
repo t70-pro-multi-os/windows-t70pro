@@ -21,7 +21,6 @@ EVT_SPB_TARGET_CONNECT TargetConnect;
 EVT_SPB_CONTROLLER_READ IoRead;
 EVT_SPB_CONTROLLER_WRITE IoWrite;
 EVT_SPB_CONTROLLER_SEQUENCE IoSequence;
-EVT_WDF_REQUEST_CANCEL RequestCancel;
 EVT_WDF_INTERRUPT_ISR InterruptIsr;
 EVT_WDF_INTERRUPT_ENABLE InterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE InterruptDisable;
@@ -58,8 +57,6 @@ static BOOLEAN FirmwareInteger32(PACPI_METHOD_ARGUMENT Argument,PULONG Value) {
   if (Wide>MAXULONG) return FALSE;
   *Value=(ULONG)Wide; return TRUE;
 }
-typedef struct { volatile LONG Cancelled; KEVENT CancelDone; PRKEVENT Wake; } REQUEST_CONTEXT;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(REQUEST_CONTEXT,RequestContext)
 #pragma pack(push,1)
 typedef struct { PNP_SERIAL_BUS_DESCRIPTOR Bus; ULONG Speed; USHORT Address; } I2C_DESCRIPTOR;
 #pragma pack(pop)
@@ -88,10 +85,16 @@ static void WriteRegister(void *P,unsigned Region,unsigned Offset,unsigned Width
 static MI_U64 NowUs(void *P) { ULONGLONG T; UNREFERENCED_PARAMETER(P); return KeQueryInterruptTimePrecise(&T)/10; }
 static void DelayUs(void *P,unsigned Us) { UNREFERENCED_PARAMETER(P); KeStallExecutionProcessor(Us); }
 static void Fence(void *P) { UNREFERENCED_PARAMETER(P); KeMemoryBarrier(); }
+/* The request is never marked cancelable. Transfer runs inside the queue's
+ * dispatch loop, and the framework delivers EvtRequestCancel from that loop
+ * (FxIoQueue::DispatchInternalEvents), so only after Transfer has returned:
+ * a transfer that waits for the callback waits forever. MSDN gives
+ * WdfRequestIsCanceled for exactly this, a request that is not cancelable and
+ * is polled between steps. WaitForEvent bounds each step to 5 ms. */
 static int IsCancelled(void *P) {
   DEVICE_CONTEXT *D=P;
   return !InterlockedCompareExchange(&D->IrqOnline,0,0) ||
-    (D->ActiveRequest && InterlockedCompareExchange(&RequestContext(D->ActiveRequest)->Cancelled,0,0)!=0);
+    (D->ActiveRequest && WdfRequestIsCanceled((WDFREQUEST)D->ActiveRequest));
 }
 static void WaitForEvent(void *P,unsigned MaximumUs) {
   DEVICE_CONTEXT *D=P; LARGE_INTEGER Timeout;
@@ -198,14 +201,6 @@ NTSTATUS TargetConnect(WDFDEVICE Device,SPBTARGET Target) {
                (unsigned)T->Address, T->Speed, (unsigned)(I->Bus.GeneralFlags==6));
   return STATUS_SUCCESS;
 }
-void RequestCancel(WDFREQUEST Request) {
-  REQUEST_CONTEXT *R=RequestContext(Request);
-  InterlockedExchange(&R->Cancelled,1);
-  /* The transfer owner alone completes the request after DMA is quiescent.
-   * It waits for this callback before releasing the request context. */
-  if (R->Wake) KeSetEvent(R->Wake,IO_NO_INCREMENT,FALSE);
-  KeSetEvent(&R->CancelDone,IO_NO_INCREMENT,FALSE);
-}
 /* D->Buffer is an uncached DMA common buffer (Device memory on Windows ARM64).
  * Ordinary RtlCopyMemory/RtlZeroMemory can issue unaligned, SIMD, or DC ZVA
  * accesses against it and fault with STATUS_DATATYPE_MISALIGNMENT (0x1E).
@@ -257,11 +252,11 @@ static NTSTATUS CopyMdl(PMDL Mdl,volatile UCHAR *Buffer,ULONG Length,BOOLEAN ToM
 }
 static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG Count) {
   DEVICE_CONTEXT *D=DeviceContext(Device); TARGET_CONTEXT *T=TargetContext(Target);
-  REQUEST_CONTEXT *R=RequestContext(Request); SPB_TRANSFER_DESCRIPTOR X[MI_MAX_MESSAGES];
+  SPB_TRANSFER_DESCRIPTOR X[MI_MAX_MESSAGES];
   PMDL M[MI_MAX_MESSAGES]; MI_MESSAGE Messages[MI_MAX_MESSAGES];
   SPB_REQUEST_PARAMETERS Params; ULONG I,Tx=0,Rx=0,Total=0,Offsets[MI_MAX_MESSAGES],DoneBytes=0;
   unsigned Completed=0; MI_U32 Actual; PUCHAR B=D->Buffer; BOOLEAN Generic=FALSE,CopyFailed=FALSE;
-  NTSTATUS S=STATUS_NOT_SUPPORTED,Unmark; MI_STATUS Engine;
+  NTSTATUS S=STATUS_NOT_SUPPORTED; MI_STATUS Engine;
   SPB_REQUEST_PARAMETERS_INIT(&Params); SpbRequestGetParameters(Request,&Params);
   WdfRequestSetInformation((WDFREQUEST)Request,0);
   /* Separate locked requests still need a held-bus owner; a single atomic
@@ -318,10 +313,7 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
     Messages[I].Dma=D->Logical.QuadPart+Offset; Messages[I].DelayUs=X[I].DelayInUs;
     Messages[I].Read=X[I].Direction==SpbTransferDirectionFromDevice;
   }
-  InterlockedExchange(&R->Cancelled,0); KeInitializeEvent(&R->CancelDone,NotificationEvent,FALSE);
-  R->Wake=&D->TransferEvent; KeClearEvent(&D->TransferEvent);
-  S=WdfRequestMarkCancelableEx((WDFREQUEST)Request,RequestCancel);
-  if (!NT_SUCCESS(S)) { R->Wake=NULL; goto Unlock; }
+  KeClearEvent(&D->TransferEvent);
   D->ActiveRequest=Request;
   if (Generic) Engine=MiSequence(&D->Core,T->Address,Messages,Count,&Completed);
   else {
@@ -330,12 +322,6 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
     if (Engine==MiOk) Completed=Count;
   }
   S=Convert(Engine); D->ActiveRequest=NULL;
-  Unmark=WdfRequestUnmarkCancelable((WDFREQUEST)Request);
-  if (Unmark==STATUS_CANCELLED) {
-    KeWaitForSingleObject(&R->CancelDone,Executive,KernelMode,FALSE,NULL);
-    S=STATUS_CANCELLED; Completed=0;
-  }
-  R->Wake=NULL;
   if (!D->Core.DmaSafe) {
     /* Suppress all data from the failed request. Keep the DMA allocation
      * in place; the next request or D0Exit stops the engine before reuse. */
@@ -580,7 +566,6 @@ NTSTATUS DeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   C.EvtSpbIoRead=IoRead; C.EvtSpbIoWrite=IoWrite; C.EvtSpbIoSequence=IoSequence;
   S=SpbDeviceInitialize(Device,&C); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,TARGET_CONTEXT); SpbControllerSetTargetAttributes(Device,&A);
-  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,REQUEST_CONTEXT); SpbControllerSetRequestAttributes(Device,&A);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {

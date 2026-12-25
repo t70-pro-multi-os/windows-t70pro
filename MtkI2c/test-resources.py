@@ -9,7 +9,7 @@ source=(root/'Driver.c').read_text()
 start=source.index('static BOOLEAN FunctionConfig(')
 end=source.index('\nstatic void ReleaseResources(',start)
 function=source[start:end]
-connect=source[source.index('NTSTATUS TargetConnect('):source.index('\nvoid RequestCancel(')]
+connect=source[source.index('NTSTATUS TargetConnect('):source.index('\n/* D->Buffer is an uncached DMA common buffer')]
 descriptor=source[source.index('#pragma pack(push,1)'):source.index('#pragma pack(pop)')+len('#pragma pack(pop)')]
 harness=r'''
 #include <stdint.h>

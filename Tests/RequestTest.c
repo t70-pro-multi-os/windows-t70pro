@@ -61,21 +61,25 @@ static BOOLEAN InterruptObjectAlive;
 #define CHECK(X) do { Checks++; if (!(X) && !Failure) Failure=__LINE__; } while(0)
 static DEVICE_CONTEXT D;
 static TARGET_CONTEXT T;
-static REQUEST_CONTEXT R;
 static UCHAR Bounce[HALF*2],Tx[2],Rx[3];
 static MDL TxMdl,RxMdl,RxTail;
 static SPB_REQUEST_PARAMETERS Params;
 static SPB_TRANSFER_DESCRIPTOR Descriptors[MI_MAX_MESSAGES];
 static PMDL Mdls[MI_MAX_MESSAGES];
 static unsigned SequenceCalls,SequenceDone;
-static NTSTATUS Result,EngineResult,MarkResult;
+static NTSTATUS Result,EngineResult;
 static ULONG_PTR Information;
-static int CancelDuringTransfer,CancelOnUnmark;
-static PFN_WDF_REQUEST_CANCEL CancelCallback;
+/* The IRP's Cancel flag. Nothing else reaches the driver while Transfer runs:
+ * FxIoQueue::DispatchInternalEvents returns without delivering EvtRequestCancel
+ * when the queue is dispatching, and Transfer runs inside that dispatch. So the
+ * WDF table has no WdfRequestMarkCancelableEx or WdfRequestUnmarkCancelable, and
+ * no event but the interrupt's ends a wait early. */
+static BOOLEAN RequestCancelled;
+static int CancelDuringTransfer,CancelAfterTransfer;
 static UCHAR Registers[0x1000],DmaRegisters[0x80];
 static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[4],TranslatedResources[4];
 static unsigned RawCount,TranslatedCount,Maps,Unmaps,MapFailure,Deleted,IrqDepth,IrqCreates;
-static unsigned AcpiVariant,AcpiCalls,InitializeCalls,StopCalls,Waits,WakeSignals,CancelSignals;
+static unsigned AcpiVariant,AcpiCalls,InitializeCalls,StopCalls,Waits,WakeSignals;
 static ULONG LiveClock, ResumeClock;
 static unsigned LiveClockCalls, AcpiFaultMethod, ResumeCalls;
 static NTSTATUS ResumeStatus;
@@ -85,7 +89,7 @@ static MI_STATUS InitializeResult,StopResult;
 /* The APDMA channel still runs: the stop in the core times out (MtkI2cCore.c,
  * StopWithBudget), and ILCK and IRES return Zero (DSDT.asl: IDM0 bit 0). */
 static BOOLEAN ChannelBusy;
-static int UseWait,WaitCancel,NullDescriptor,CancelOnMark;
+static int UseWait,WaitCancel,NullDescriptor;
 static BOOLEAN Fire(void);
 static WDF_INTERRUPT_CONFIG InterruptConfig;
 static UCHAR ConnectionStorage[128];
@@ -109,19 +113,16 @@ void *memset(void *To,int V,size_t N) {
 VOID KeInitializeEvent(PRKEVENT E,EVENT_TYPE Type,BOOLEAN State) { memset(E,0,sizeof(*E)); E->Header.Type=(UCHAR)Type; E->Header.SignalState=State; }
 VOID KeClearEvent(PRKEVENT E) { E->Header.SignalState=0; }
 LONG KeSetEvent(PRKEVENT E,KPRIORITY Priority,BOOLEAN Wait) {
-  if (E==&D.TransferEvent) WakeSignals++;
-  if (E==&R.CancelDone) { CHECK(WakeSignals>0); CancelSignals++; }
+  CHECK(E==&D.TransferEvent); WakeSignals++;
   E->Header.SignalState=1; return 0;
 }
 NTSTATUS KeWaitForSingleObject(PVOID E,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Timeout) {
   PRKEVENT Event=E;
-  CHECK(Reason==Executive && Mode==KernelMode && !Alertable && !IrqDepth);
-  if (E==&D.TransferEvent) {
-    Waits++; CHECK(Timeout && Timeout->QuadPart<0 && Timeout->QuadPart>=-50000);
-    if (WaitCancel) { WaitCancel=0; CancelCallback((WDFREQUEST)3); CHECK(Event->Header.SignalState==1); }
-    if (!Event->Header.SignalState) return STATUS_TIMEOUT;
-    CHECK(Event->Header.Type==SynchronizationEvent); Event->Header.SignalState=0;
-  } else CHECK(E==&R.CancelDone && !Timeout && Event->Header.SignalState==1);
+  CHECK(Reason==Executive && Mode==KernelMode && !Alertable && !IrqDepth && E==&D.TransferEvent);
+  Waits++; CHECK(Timeout && Timeout->QuadPart<0 && Timeout->QuadPart>=-50000);
+  if (WaitCancel) { WaitCancel=0; RequestCancelled=TRUE; }
+  if (!Event->Header.SignalState) return STATUS_TIMEOUT;
+  CHECK(Event->Header.Type==SynchronizationEvent); Event->Header.SignalState=0;
   return STATUS_SUCCESS;
 }
 ULONGLONG KeQueryInterruptTimePrecise(PULONGLONG T) { *T=1000; return 1000; }
@@ -162,7 +163,7 @@ VOID TestUnmap(PVOID Base,SIZE_T Length) {
 #undef MmMapLockedPagesSpecifyCache
 PVOID MmMapLockedPagesSpecifyCache(PMDL M,KPROCESSOR_MODE Mode,MEMORY_CACHING_TYPE Cache,PVOID Base,ULONG Bug,ULONG Priority) { return NULL; }
 static PVOID Context(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PCWDF_OBJECT_CONTEXT_TYPE_INFO Info) {
-  if (H==(WDFOBJECT)1) return &D; if (H==(WDFOBJECT)2) return &T; if (H==(WDFOBJECT)3) return &R;
+  if (H==(WDFOBJECT)1) return &D; if (H==(WDFOBJECT)2) return &T;
   CHECK(0); return NULL;
 }
 static NTSTATUS Acquire(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK L,PLONGLONG Timeout) { CHECK(!Locks); Locks++; return STATUS_SUCCESS; }
@@ -209,17 +210,17 @@ static NTSTATUS AssignValue(PWDF_DRIVER_GLOBALS G,WDFKEY Key,PCUNICODE_STRING Na
   ++PowerRecords; return STATUS_SUCCESS;
 }
 static VOID CloseKey(PWDF_DRIVER_GLOBALS G,WDFKEY Key) { UNREFERENCED_PARAMETER(G); CHECK(Key==(WDFKEY)2); }
-static NTSTATUS Mark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,PFN_WDF_REQUEST_CANCEL C) {
-  CancelCallback=C; if (CancelOnMark) C(Q); return MarkResult;
-}
-static NTSTATUS Unmark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q) {
-  if (CancelOnUnmark || R.Cancelled) { CancelCallback(Q); return STATUS_CANCELLED; } return STATUS_SUCCESS;
+/* MSDN WdfRequestIsCanceled: a request the driver owns and has not completed. */
+static BOOLEAN IsCanceled(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q) {
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Q==(WDFREQUEST)3 && D.ActiveRequest==(SPBREQUEST)3 && Locks==1 && !IrqDepth);
+  return RequestCancelled;
 }
 static VOID Parameters(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,SPB_REQUEST_PARAMETERS *P) { *P=Params; }
 static VOID Descriptor(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,ULONG I,SPB_TRANSFER_DESCRIPTOR *X,PMDL *M) {
   CHECK(I<MI_MAX_MESSAGES); *X=Descriptors[I]; *M=Mdls[I];
 }
-static VOID Complete(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,NTSTATUS S) { CHECK(!Locks); Completions++; Result=S; }
+static VOID Complete(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,NTSTATUS S) { CHECK(!Locks && !D.ActiveRequest); Completions++; Result=S; }
 MI_STATUS MiInitialize(MI_CONTROLLER *C,const MI_IO *I,MI_U32 Hz,MI_U32 Speed) {
   MI_STATUS S=ChannelBusy?MiDmaStuck:InitializeResult;
   InitializeCalls++; CHECK(Hz==(LiveClock ? LiveClock : ResumeClock) && Speed==400000 && I->Context==&D && I->WaitForEvent==WaitForEvent);
@@ -232,6 +233,9 @@ MI_STATUS MiStop(MI_CONTROLLER *C) {
 MI_STATUS MiSetFrequency(MI_CONTROLLER *C,MI_U32 Hz,MI_U32 *Actual) { *Actual=Hz; return MiOk; }
 MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U32 TxLen,MI_U64 TxDma,
                     MI_U8 *RxData,MI_U32 RxLen,MI_U64 RxDma) {
+  /* MtkI2cCore.c Transaction asks before the first register write and again on
+   * every pass of its wait loop. */
+  if (IsCancelled(&D)) return MiCancelled;
   Transfers++;
   if (Address==0x58) {
     CHECK(TxLen==2 && RxLen==2 && TxDma==0x10000 && RxDma==0x20000);
@@ -243,7 +247,7 @@ MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U3
   CHECK(TxData[0]==0x12&&TxData[1]==0x34&&TxDma==0x10000&&RxDma==0x20000);
   RxData[0]=0xa1; RxData[1]=0xb2; RxData[2]=0xc3;
   if (UseWait) {
-    CHECK(R.Wake==&D.TransferEvent && !D.TransferEvent.Header.SignalState);
+    CHECK(!D.TransferEvent.Header.SignalState);
     if (UseWait==2) {
       /* IRQ between the owner's status check and its wait must stay signalled. */
       WriteRegister(&D,0,8,4,15); *(ULONG *)(Registers+12)=1;
@@ -252,13 +256,16 @@ MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U3
     WaitForEvent(&D,9000); /* The production hook caps this to 5 ms. */
     CHECK(!D.TransferEvent.Header.SignalState);
   }
-  if (CancelDuringTransfer) CancelCallback((WDFREQUEST)3);
+  if (CancelDuringTransfer) RequestCancelled=TRUE;
   if (EngineResult==MiDmaStuck) { C->DmaSafe=0; C->Ready=0; }
+  else if (IsCancelled(&D)) return MiCancelled;
+  if (CancelAfterTransfer) RequestCancelled=TRUE;
   return EngineResult;
 }
 MI_STATUS MiSequence(MI_CONTROLLER *C,unsigned Address,const MI_MESSAGE *Messages,unsigned Count,unsigned *Completed) {
   unsigned I,J,Offset=0;
-  Transfers++; SequenceCalls++; CHECK(Address==0x48 && Count<=MI_MAX_MESSAGES && R.Wake==&D.TransferEvent);
+  *Completed=0; if (IsCancelled(&D)) return MiCancelled;
+  Transfers++; SequenceCalls++; CHECK(Address==0x48 && Count<=MI_MAX_MESSAGES);
   *Completed=EngineResult==MiOk?Count:SequenceDone;
   CHECK(*Completed<=Count);
   for (I=0;I<Count;I++) {
@@ -270,12 +277,14 @@ MI_STATUS MiSequence(MI_CONTROLLER *C,unsigned Address,const MI_MESSAGE *Message
     else for (J=0;J<M->Length;J++) M->Buffer[J]=(UCHAR)(0xa0+I+J);
     Offset=(Offset+M->Length+3)&~3U;
   }
-  if (CancelDuringTransfer) CancelCallback((WDFREQUEST)3);
+  if (CancelDuringTransfer) RequestCancelled=TRUE;
   if (EngineResult==MiDmaStuck) { C->DmaSafe=0; C->Ready=0; }
+  else if (IsCancelled(&D)) return MiCancelled;
+  if (CancelAfterTransfer) RequestCancelled=TRUE;
   return EngineResult;
 }
 static void Init(void) {
-  memset(&D,0,sizeof(D)); memset(&R,0,sizeof(R)); memset(Rx,0,sizeof(Rx)); memset(Bounce,0,4); memset(Bounce+HALF,0,4);
+  memset(&D,0,sizeof(D)); memset(Rx,0,sizeof(Rx)); memset(Bounce,0,4); memset(Bounce+HALF,0,4);
   InterruptObjectAlive=TRUE;
   D.Device=(WDFDEVICE)1; D.Buffer=Bounce; D.Adapter=&Adapter; D.Logical.QuadPart=0x10000;
   D.Lock=(WDFWAITLOCK)6; D.IrqOnline=1; D.Active=TRUE;
@@ -291,8 +300,8 @@ static void Init(void) {
   Descriptors[0].Direction=SpbTransferDirectionToDevice; Descriptors[0].TransferLength=2;
   Descriptors[1].Direction=SpbTransferDirectionFromDevice; Descriptors[1].TransferLength=3;
   Information=99; Transfers=Completions=Locks=0; SequenceCalls=SequenceDone=0;
-  EngineResult=MiOk; MarkResult=STATUS_SUCCESS; CancelDuringTransfer=CancelOnUnmark=0;
-  UseWait=WaitCancel=CancelOnMark=0; Waits=WakeSignals=CancelSignals=0; DmaAddress=0x10000;
+  EngineResult=MiOk; RequestCancelled=FALSE; CancelDuringTransfer=CancelAfterTransfer=0;
+  UseWait=WaitCancel=0; Waits=WakeSignals=0; DmaAddress=0x10000;
 }
 static ULONG ResourceCount(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List) { return List==(WDFCMRESLIST)10?RawCount:TranslatedCount; }
 static PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List,ULONG I) {
@@ -422,7 +431,7 @@ int TestMain(void) {
 #define SF(N,F) SpbFunctions[N##TableIndex]=(SPBFUNC)(F)
   WF(WdfObjectGetTypedContextWorker,Context); WF(WdfWaitLockAcquire,Acquire); WF(WdfWaitLockRelease,Unlock);
   WF(WdfDeviceWdmGetPhysicalDevice,Physical);
-  WF(WdfRequestSetInformation,SetInfo); WF(WdfRequestMarkCancelableEx,Mark); WF(WdfRequestUnmarkCancelable,Unmark);
+  WF(WdfRequestSetInformation,SetInfo); WF(WdfRequestIsCanceled,IsCanceled);
   WF(WdfCmResourceListGetCount,ResourceCount); WF(WdfCmResourceListGetDescriptor,Resource);
   WF(WdfInterruptCreate,CreateInterrupt);
   WF(WdfInterruptAcquireLock,IrqAcquire); WF(WdfInterruptReleaseLock,IrqRelease);
@@ -454,9 +463,13 @@ int TestMain(void) {
   CALL(1); CHECK(Result==STATUS_NOT_SUPPORTED&&!Transfers);
   Init(); CALL(3); CHECK(Result==STATUS_NOT_SUPPORTED&&!Transfers);
   Init(); D.Active=FALSE; CALL(2); CHECK(Result==STATUS_DEVICE_NOT_READY&&!Transfers&&!Information);
-  Init(); MarkResult=STATUS_CANCELLED; CALL(2); CHECK(Result==STATUS_CANCELLED&&!Transfers&&!Information&&!R.Wake);
+  Init(); RequestCancelled=TRUE; CALL(2); CHECK(Result==STATUS_CANCELLED&&!Transfers&&Completions==1&&!Information&&Rx[0]==0);
   Init(); CancelDuringTransfer=1; CALL(2); CHECK(Result==STATUS_CANCELLED&&Transfers==1&&Completions==1&&!Information&&Rx[0]==0);
-  Init(); CancelOnUnmark=1; CALL(2); CHECK(Result==STATUS_CANCELLED&&Transfers==1&&Completions==1&&!Information&&Rx[0]==0);
+  /* The next request finds the bus free. */
+  CancelDuringTransfer=0; RequestCancelled=FALSE; CALL(2);
+  CHECK(Result==STATUS_SUCCESS&&Transfers==2&&Completions==2&&Information==5&&Rx[2]==0xc3);
+  /* The target took the write: a cancel after the last poll does not hide it. */
+  Init(); CancelAfterTransfer=1; CALL(2); CHECK(Result==STATUS_SUCCESS&&Transfers==1&&Completions==1&&Information==5&&Rx[2]==0xc3);
   Init(); EngineResult=MiNack; CALL(2); CHECK(Result==STATUS_NO_SUCH_DEVICE&&Transfers==1&&!Information&&Rx[0]==0);
   HardwareInit(TouchBus); Start(); EngineResult=MiDmaStuck; CALL(2);
   CHECK(Result==STATUS_IO_DEVICE_ERROR && D.Active && !D.Core.DmaSafe && !Information && !Rx[0]);
@@ -466,14 +479,11 @@ int TestMain(void) {
   CHECK(Result==STATUS_SUCCESS && Transfers==2 && Completions==3 && InitializeCalls==3 && Information==5 && Rx[2]==0xc3);
   IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
-  Init(); CancelOnMark=1; CALL(2);
-  CHECK(Result==STATUS_CANCELLED && !Information && !Rx[0] && !R.Wake && CancelSignals==2);
   Init(); D.Registers=Registers; D.DmaRegisters=DmaRegisters; D.Interrupt=(WDFINTERRUPT)7;
   UseWait=2; CALL(2); CHECK(Result==STATUS_SUCCESS && Waits==1 && WakeSignals==1 && !*(ULONG *)(Registers+8));
-  Init(); UseWait=1; CALL(2); CHECK(Result==STATUS_SUCCESS && Waits==1 && !WakeSignals && !R.Wake);
+  Init(); UseWait=1; CALL(2); CHECK(Result==STATUS_SUCCESS && Waits==1 && !WakeSignals);
   Init(); UseWait=WaitCancel=1; CALL(2);
-  CHECK(Result==STATUS_CANCELLED && Waits==1 && WakeSignals==2 && CancelSignals==2 && !Information && !R.Wake);
-  /* The mock Unmark invokes the callback again: exercise idempotent wake-up. */
+  CHECK(Result==STATUS_CANCELLED && Waits==1 && !WakeSignals && Completions==1 && !Information && !Rx[0]);
   Init(); KeSetEvent(&D.TransferEvent,0,FALSE); CALL(2); CHECK(!D.TransferEvent.Header.SignalState);
   for (I=0;I<BusCount;I++) {
     HardwareInit(I); CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==1 && !D.Core.Io.Read);
