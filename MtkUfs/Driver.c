@@ -135,7 +135,7 @@ typedef enum {
   UfsPowerPhaseRestartCapacity
 } UFS_POWER_PHASE;
 
-typedef enum { UfsStopped, UfsStarting, UfsNop, UfsCapacity, UfsReady } UFS_STAGE;
+typedef enum { UfsStopped, UfsStarting, UfsNop, UfsCapacity, UfsReady, UfsGptHeader, UfsGptEntries } UFS_STAGE;
 typedef enum { UfsShutdownNone, UfsShutdownCache, UfsShutdownPowerDown, UfsShutdownHibernate8 } UFS_SHUTDOWN_PHASE;
 typedef enum { UfsStopNone, UfsStopDisableHce, UfsStopDetachLists } UFS_STOP_MODE;
 /* Initialization and stop events, kept like MtkFindAdapter under
@@ -981,6 +981,7 @@ static ULONG UfsModeSense10To6(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Got) {
   if(Blocks>255) return MAXULONG;
   Length=Length>=3?Length-3:0;
   Header[0]=(UCHAR)(Length>255?255:Length); Header[1]=M[2]; Header[2]=M[3]; Header[3]=(UCHAR)Blocks;
+  if(!D->Gpt.Writable) Header[2]|=0x80; // MODE SENSE(6) WP
   N=4+(Got-8);
   if(N>Bytes) N=Bytes;
   for(I=0;I<N;I++) Out[I]=I<4?Header[I]:M[8+I-4];
@@ -1058,6 +1059,58 @@ static void UfsCopyOut(PVOID Destination,const volatile UCHAR *Source,ULONG Byte
   }
   while(Bytes--) *Out++=*Source++;
 }
+static void UfsPublishDisk(UFS_DEVICE *D) {
+  STOR_LOCK_HANDLE Lock;
+  UfsLockInterrupt(D,&Lock);
+  D->Stage=UfsReady;
+  if(D->MiniPowerGeneration==0) D->MiniPowerGeneration=1;
+  D->MiniPowerState=MtkUfsMiniPowerActive;
+  D->MiniPowerCapabilities=MTK_UFS_POWER_CAP_PROGRESS;
+  D->MiniPowerFlags=0; D->MiniPowerAdmissionClosed=FALSE;
+  UfsUnlockInterrupt(D,&Lock);
+  UfsReadLink(D);
+  /* HwInitialize returned before the LU was ready. Repeat any earlier scan. */
+  UfsNote(D,0,(ULONG)(MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1));
+  StorPortNotification(BusChangeDetected,D,0);
+}
+
+/* Read the primary GPT on LU2 before opening it to classpnp. The controller
+ * has one slot. These two asynchronous reads use the normal transport and
+ * its timeout, with no SRB or caller buffer outstanding. */
+static void UfsReadLayout(UFS_DEVICE *D,UFS_STAGE Stage,ULONG Lba,ULONG Blocks) {
+  UCHAR Read[10]={0x28,0,(UCHAR)(Lba>>24),(UCHAR)(Lba>>16),(UCHAR)(Lba>>8),(UCHAR)Lba,
+                  0,(UCHAR)(Blocks>>8),(UCHAR)Blocks,0};
+  MTK_UFS_IO_STATUS Status=MtkUfsTransportScsi(&D->Transport,Read,sizeof(Read),Blocks*MTK_UFS_BLOCK_BYTES);
+  if(Status!=MtkUfsIoSuccess) {
+    UfsNoteFault(D,Status);
+    UfsStop(D,SRB_STATUS_ERROR);
+    return;
+  }
+  D->Stage=Stage;
+  D->Started=UfsNow(D);
+}
+
+static void UfsLayoutComplete(UFS_DEVICE *D,MTK_UFS_IO_STATUS Status,const MTK_UFS_IO_RESULT *Result) {
+  MTK_GPT_ARRAY *Primary=&D->Gpt.Array[0];
+  ULONG Blocks=D->Stage==UfsGptHeader?1:Primary->Blocks;
+  ULONG Bytes=Blocks*MTK_UFS_BLOCK_BYTES;
+  if(Status==MtkUfsIoSuccess && !Result->ScsiStatus && Result->Transferred==Bytes) {
+    UfsCopyOut(D->GptWrite,D->Dma+MTK_UFS_DATA_OFFSET,Bytes);
+    if(D->Stage==UfsGptHeader) {
+      MtkGptViewRead(&D->Gpt,1,1,D->GptWrite);
+      if(Primary->Known && D->Gpt.Alternate==MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1 &&
+         Primary->Blocks<=MTK_UFS_DATA_BYTES/MTK_UFS_BLOCK_BYTES) {
+        UfsReadLayout(D,UfsGptEntries,(ULONG)Primary->Lba,Primary->Blocks);
+        return;
+      }
+    } else {
+      MtkGptViewCheckLayout(&D->Gpt,D->GptWrite,Bytes);
+    }
+  }
+  /* A failed read or invalid table leaves the disk available for reads. */
+  UfsNote(D,Status,D->Gpt.Writable);
+  UfsPublishDisk(D);
+}
 static void UfsService(UFS_DEVICE *D) {
   MTK_UFS_IO_RESULT Result;
   MTK_UFS_IO_STATUS Status;
@@ -1082,6 +1135,11 @@ static void UfsService(UFS_DEVICE *D) {
   Status=MtkUfsTransportPoll(&D->Transport,&Result);
   if(Status==MtkUfsIoPending) {
     if(UfsTimedOut(D,D->Started,D->Timeout)) UfsStop(D,SRB_STATUS_TIMEOUT);
+    return;
+  }
+  if((D->Stage==UfsGptHeader || D->Stage==UfsGptEntries) &&
+     (Status==MtkUfsIoSuccess || Status==MtkUfsIoCommandError)) {
+    UfsLayoutComplete(D,Status,&Result);
     return;
   }
   if(Status==MtkUfsIoCommandError) { UfsCommandFailed(D,&Result); return; }
@@ -1109,24 +1167,8 @@ static void UfsService(UFS_DEVICE *D) {
       UfsNote(D,Result.Transferred,Block); UfsNote(D,(ULONG)(Last>>32),(ULONG)Last);
       UfsStop(D,SRB_STATUS_ERROR); return;
     }
-    {
-      STOR_LOCK_HANDLE Lock;
-      UfsLockInterrupt(D,&Lock);
-      D->Stage=UfsReady;
-      if(D->MiniPowerGeneration==0) D->MiniPowerGeneration=1;
-      D->MiniPowerState=MtkUfsMiniPowerActive;
-      D->MiniPowerCapabilities=MTK_UFS_POWER_CAP_PROGRESS;
-      D->MiniPowerFlags=0; D->MiniPowerAdmissionClosed=FALSE;
-      UfsUnlockInterrupt(D,&Lock);
-    }
-    /* The link as the firmware left it, for the MtkIo record. */
-    UfsReadLink(D);
-    /* Initialization finishes in this DPC, after HwInitialize returned. A
-     * bus scan that arrived earlier saw SRB_STATUS_BUSY for BTL 0:0:0; ask
-     * Storport to rescan now that the LU accepts commands, so the boot disk
-     * cannot stay unenumerated. A rescan of an already present LU is a no-op. */
-    UfsNote(D,0,(ULONG)Last);
-    StorPortNotification(BusChangeDetected,D,0);
+    MtkGptViewInit(&D->Gpt,MTK_UFS_BLOCK_BYTES);
+    UfsReadLayout(D,UfsGptHeader,1,1);
     return;
   }
   S=D->Pending;
@@ -1177,6 +1219,8 @@ static void UfsService(UFS_DEVICE *D) {
    * mapping (and invalidates the cache) when the request completes. */
   if(Result.Transferred && !D->PendingWrite && !D->PendingDirect) {
     UfsCopyOut(S->DataBuffer,D->Dma+MTK_UFS_DATA_OFFSET,Result.Transferred);
+    if(!D->Gpt.Writable && D->PendingCdb[0]==0x5a && Result.Transferred>=4)
+      ((PUCHAR)S->DataBuffer)[3]|=0x80; // MODE SENSE(10) WP
     UfsGptRead(D,S,Result.Transferred);
   }
   if(D->PendingShutdown) {
@@ -1252,11 +1296,14 @@ static BOOLEAN UfsUnmapAllowed(UFS_DEVICE *D,const UCHAR *P,ULONG Bytes,ULONGLON
   return TRUE;
 }
 static BOOLEAN UfsGptWriteAllowed(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,const UCHAR *Cdb,ULONG CdbLength,ULONG Bytes) {
-  ULONGLONG Lba; ULONG Blocks;
-  if(Cdb[0]==0x42) {
+  ULONGLONG Lba=0; ULONG Blocks=0;
+  if(!Bytes) return TRUE; // SYNCHRONIZE CACHE and zero-length writes
+  if(!D->Gpt.Writable) {
+    D->Gpt.Refused++;
+  } else if(Cdb[0]==0x42) {
     if(UfsUnmapAllowed(D,S->DataBuffer,Bytes,&Lba,&Blocks)) return TRUE;
-  } else if(!Bytes || !UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) || (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES!=Bytes ||
-     MtkGptViewWriteAllowed(&D->Gpt,Lba,Blocks,S->DataBuffer))
+  } else if(UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) && (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES==Bytes &&
+            MtkGptViewWriteAllowed(&D->Gpt,Lba,Blocks,S->DataBuffer))
     return TRUE;
   if(!D->GptRefusedNoted) {
     D->GptRefusedNoted=TRUE;
@@ -2200,20 +2247,18 @@ static void UfsDumpDone(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Transferred,UL
   S->ScsiStatus=0;
   UfsComplete(D,S,Transferred==Bytes?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,Transferred);
 }
-/* Dump writes land in the dump or hibernation file: never in block 0, a
- * GPT header or entry array, or a firmware partition the live GPT view has
- * seen (GptView.h). Without a view, the protective MBR, the primary header
- * and the backup header block stay out of reach. */
+/* The first dump write may precede recovery and its GPT snapshot. Check
+ * the live adapter's policy in that case, before touching the controller. */
 static BOOLEAN UfsDumpWriteAllowed(UFS_DEVICE *D,ULONGLONG Lba,ULONG Blocks) {
   const ULONGLONG Max=MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES;
+  const MTK_GPT_VIEW *View=D->DumpReady?&D->Gpt:&D->DumpLive->Gpt;
   ULONGLONG Last; ULONG K;
   if(!Blocks) return TRUE;
+  if(!View->Writable || !View->PrimaryKnown || Lba<2 || Lba>=Max || Blocks>Max-Lba) return FALSE;
   Last=Lba+Blocks-1;
-  if(Lba<2 || Last>=Max-1) return FALSE;
-  if(!D->Gpt.PrimaryKnown) return TRUE;
-  if(MtkGptViewWriteTouches(&D->Gpt,Lba,Blocks)) return FALSE;
-  for(K=0;K<D->Gpt.KeptCount && K<MTK_GPT_MAX_KEPT;K++)
-    if(Lba<=D->Gpt.Kept[K].Last && Last>=D->Gpt.Kept[K].First) return FALSE;
+  if(Last>=Max-1 || MtkGptViewWriteTouches(View,Lba,Blocks)) return FALSE;
+  for(K=0;K<View->KeptCount && K<MTK_GPT_MAX_KEPT;K++)
+    if(Lba<=View->Kept[K].Last && Last>=View->Kept[K].First) return FALSE;
   return TRUE;
 }
 typedef enum { UfsDumpScsi, UfsDumpFlush, UfsDumpStart, UfsDumpStop } UFS_DUMP_OP;

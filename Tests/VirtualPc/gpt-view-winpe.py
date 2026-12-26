@@ -6,7 +6,7 @@ of the stock V1.08 scatter, in order, smaller), one FAT "Basic data
 partition" and free space, writes into it the view MtkUfs shows
 (GptViewTests --show), and boots the isolated signing WinPE with it. WinPE
 lists the volumes; diskpart tries to delete nvram (firmware, shown platform
-required: must be refused), deletes super (must work) and creates a
+required: must be refused), tries the same with super and creates a
 partition, so Windows rewrites the GPT. Afterwards on the host:
   - with --trace, every write Windows made to the GPT areas carries a header
     and its entries together (what MtkGptViewWriteAllowed lets through);
@@ -229,10 +229,10 @@ ok = all(c["header_ok"] and c["array_ok"] for c in final.values())
 same = all(final[k]["entries"].get(u) == e for k in ("primary", "backup") for u, e in truth[k]["entries"].items()
            if name(e) not in gone)
 print(f"stored after restore: CRCs valid {ok}, remaining original entries byte for byte {same}")
-want = set() if args.plain else {"super"}
-firmware = {u: e for u, e in truth["backup"]["entries"].items() if name(e) in STOCK and name(e) not in ("super", "userdata")}
+
+firmware = {u: e for u, e in truth["backup"]["entries"].items() if name(e) in STOCK}
 kept_fw = all(u in written and written[u][32:48] == e[32:48] and written[u][:16] == e[:16] for u, e in firmware.items())
 print("result:", "nvram kept" if "nvram" not in gone else "NVRAM DELETED",
       "| super deleted" if "super" in gone else "| super kept",
       f"| all {len(firmware)} firmware entries kept (guard passes): {kept_fw}")
-sys.exit(0 if ok and same and len(new) == 1 and want <= set(gone) and kept_fw else 1)
+sys.exit(0 if ok and same and len(new) == 1 and not gone and kept_fw else 1)

@@ -260,7 +260,10 @@ BOOLEAN TestRegistryWrite(PVOID Extension,PUCHAR Name,ULONG Global,ULONG Type,PU
 VOID TestRegistryFree(PVOID Extension,PUCHAR Buffer) {
   CHECK(Extension==&D && Buffer==RegistryBuffer); RegistryFrees++;
 }
+static enum {LayoutWindows, LayoutFullWindows, LayoutAndroid, LayoutUbuntu, LayoutBadCrc, LayoutBadHeader,
+             LayoutShort, LayoutCheckCondition} TestLayout;
 static void Reset(void) {
+  TestLayout=LayoutWindows;
   RegistryAllocs=RegistryWrites=RegistryFrees=0; RtlZeroMemory(&LastRecord,sizeof(LastRecord));
   StopAtDpcExit=FALSE; QueuedAtStop=0;
   InitAllocs=InitWrites=WorkerInits=WorkQueued=0; SavedWork=NULL; RtlZeroMemory(&LastInit,sizeof(LastInit));
@@ -484,7 +487,13 @@ static BOOLEAN Initialize(void) {
 static BOOLEAN InterruptOnly(void) {
   BOOLEAN R; CHECK(!LockDepth && !DpcDepth); LockDepth++; R=UfsInterrupt(&D); LockDepth--; return R;
 }
-static BOOLEAN Interrupt(void) { BOOLEAN R=InterruptOnly(); if(R) RunDpcs(); return R; }
+static void CompleteLayout(void);
+static BOOLEAN Interrupt(void) {
+  BOOLEAN R=InterruptOnly();
+  if(R) RunDpcs();
+  if(D.Stage==UfsGptHeader) CompleteLayout();
+  return R;
+}
 static void TickOnly(void) { CHECK(!LockDepth && !DpcDepth); TimerScheduled=FALSE; NativeTimer(&D); }
 static void QueueWork(ULONG Work) {
   CHECK(!LockDepth && !DpcDepth); LockDepth++; UfsQueueDpcLocked(&D,Work); LockDepth--;
@@ -521,6 +530,58 @@ static void Capacity(void) {
   UCHAR *P=Dma+MTK_UFS_DATA_OFFSET; RtlZeroMemory(P,32);
   for(I=0;I<8;I++) P[7-I]=(UCHAR)(Last>>(I*8)); P[10]=0x10;
 }
+static UCHAR GptHeader[4096],GptArray[128*128],GptShown[4096];
+static void GptPut32(UCHAR *P,ULONG V) { ULONG I; for(I=0;I<4;I++) P[I]=(UCHAR)(V>>(8*I)); }
+static void GptPut64(UCHAR *P,ULONGLONG V) { ULONG I; for(I=0;I<8;I++) P[I]=(UCHAR)(V>>(8*I)); }
+static void MakeLayout(void) {
+  static const UCHAR Basic[16]={0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7};
+  static const char Windows[]="Basic data partition";
+  const ULONGLONG Last=MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1;
+  ULONG I;
+  RtlZeroMemory(GptHeader,sizeof(GptHeader)); RtlZeroMemory(GptArray,sizeof(GptArray));
+  for(I=0;I<16;I++) GptArray[I]=GptArray[128+I]=GptArray[256+I]=Basic[I];
+  GptArray[16]=1; GptArray[128+16]=2; GptArray[256+16]=3;
+  GptArray[56]='b'; GptArray[58]='o'; GptArray[60]='o'; GptArray[62]='t';
+  GptPut64(GptArray+32,200); GptPut64(GptArray+40,299);
+  GptPut64(GptArray+128+32,300); GptPut64(GptArray+128+40,999);
+  GptPut64(GptArray+256+32,1000); GptPut64(GptArray+256+40,1200);
+  const char *Name=TestLayout==LayoutAndroid?"super":TestLayout==LayoutUbuntu?"userdata":"persist";
+  for(I=0;Name[I];I++) GptArray[256+56+2*I]=(UCHAR)Name[I];
+  for(I=0;Windows[I];I++) GptArray[128+56+2*I]=(UCHAR)Windows[I];
+  RtlCopyMemory(GptHeader,"EFI PART",8); GptPut32(GptHeader+8,0x00010000); GptPut32(GptHeader+12,92);
+  GptPut64(GptHeader+24,1); GptPut64(GptHeader+32,Last); GptPut64(GptHeader+40,6); GptPut64(GptHeader+48,Last-5);
+  // Keep the full 128-entry disk for the storage checks. Repeated power
+  // tests need only the three populated entries.
+  ULONG Count=TestLayout==LayoutWindows?3:128;
+  GptPut64(GptHeader+72,2); GptPut32(GptHeader+80,Count); GptPut32(GptHeader+84,128);
+  GptPut32(GptHeader+88,MtkGptCrc32(GptArray,Count*MTK_GPT_ENTRY_BYTES));
+  GptPut32(GptHeader+16,MtkGptCrc32(GptHeader,92));
+  if(TestLayout==LayoutBadCrc) GptArray[56]^=1;
+  if(TestLayout==LayoutBadHeader) GptHeader[8]^=1;
+}
+static void CompleteLayout(void) {
+  UCHAR *Cdb=Dma+MTK_UFS_COMMAND_OFFSET+16;
+  CHECK(D.Transport.Active && Cdb[0]==0x28 && Cdb[5]==1 && Cdb[8]==1);
+  MakeLayout();
+  RtlCopyMemory(Dma+MTK_UFS_DATA_OFFSET,GptHeader,sizeof(GptHeader));
+  Finish(FALSE);
+  CHECK(InterruptOnly()); RunDpcs();
+  if(TestLayout==LayoutBadHeader) {
+    CHECK(D.Stage==UfsReady && !D.Gpt.Writable);
+    return;
+  }
+  CHECK(D.Stage==UfsGptEntries && Cdb[0]==0x28 && Cdb[5]==2 && Cdb[8]==(TestLayout==LayoutWindows?1:4));
+  RtlCopyMemory(Dma+MTK_UFS_DATA_OFFSET,GptArray,sizeof(GptArray));
+  Finish(FALSE);
+  if(TestLayout==LayoutShort) {
+    Dma[MTK_UFS_RESPONSE_OFFSET+1]=0x20;
+    Dma[MTK_UFS_RESPONSE_OFFSET+15]=1;
+  }
+  if(TestLayout==LayoutCheckCondition) Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
+  CHECK(InterruptOnly()); RunDpcs();
+  CHECK(D.Stage==UfsReady && D.Gpt.Writable==(TestLayout<=LayoutFullWindows));
+}
+
 static void Ready(void) {
   CHECK(Find()==SP_RETURN_FOUND && !WriteCount);
   CHECK(Initialize() && D.Stage==UfsNop && Timers==1 && TimerArmCount==1);
@@ -785,9 +846,6 @@ static BOOLEAN DmaPrefixUnchanged(void) {
  * (header and entries together) reaches the device unmasked while the
  * caller's buffer keeps the view; writes losing or overwriting the firmware
  * entry "boot" are refused as write protected; other writes pass as they are. */
-static UCHAR GptHeader[4096],GptArray[128*128],GptShown[4096];
-static void GptPut32(UCHAR *P,ULONG V) { ULONG I; for(I=0;I<4;I++) P[I]=(UCHAR)(V>>(8*I)); }
-static void GptPut64(UCHAR *P,ULONGLONG V) { ULONG I; for(I=0;I<8;I++) P[I]=(UCHAR)(V>>(8*I)); }
 static void GptRequest(UCHAR Lba,BOOLEAN Write) {
   ReadRequest(); S.Cdb[5]=Lba;
   if(Write) { S.Cdb[0]=0x2a; S.SrbFlags=SRB_FLAGS_DATA_OUT; }
@@ -885,25 +943,38 @@ static void CheckDirectIo(void) {
   Reset(); UicSilent=TRUE; Ready();
   CHECK(!D.Io.LinkRead && D.Io.Link[0]==MAXULONG && D.Stage==UfsReady);
 }
+static void CheckAndroidProtection(void) {
+  ULONG Kind,Before;
+  for(Kind=LayoutAndroid;Kind<=LayoutCheckCondition;Kind++) {
+    Reset(); TestLayout=Kind; Ready();
+    CHECK(!D.Gpt.Writable);
+    Before=WriteCount;
+    GptRequest(1,TRUE); CHECK(GptRefused(1));
+    GptRequest(100,TRUE); CHECK(GptRefused(2));
+    UnmapRequest(128,16,1000,4); CHECK(GptRefused(3));
+    CHECK(WriteCount==Before && !D.Transport.Active);
+    GptRequest(100,FALSE); CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
+    Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS);
+    for(ULONG Form=0;Form<2;Form++) {
+      ReadRequest(); RtlZeroMemory(S.Cdb,16); S.CdbLength=Form?10:6;
+      S.Cdb[0]=Form?0x5a:0x1a; S.Cdb[Form?8:4]=8; S.DataTransferLength=8;
+      CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
+      RtlZeroMemory(Dma+MTK_UFS_DATA_OFFSET,12); Dma[MTK_UFS_DATA_OFFSET+1]=Form?6:10;
+      Finish(FALSE);
+      CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && Data[Form?3:2]==0x80);
+    }
+    ReadRequest(); S.SrbFlags=0; S.DataTransferLength=0; S.Function=SRB_FUNCTION_FLUSH;
+    CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
+    Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS);
+  }
+}
 static void CheckGptView(void) {
-  static const UCHAR Basic[16]={0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7};
-  static const char Windows[]="Basic data partition";
-  const ULONGLONG Last=MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1;
   ULONG I; ULONGLONG A;
-  RtlZeroMemory(GptHeader,sizeof(GptHeader)); RtlZeroMemory(GptArray,sizeof(GptArray));
-  for(I=0;I<16;I++) GptArray[I]=GptArray[128+I]=GptArray[256+I]=Basic[I];
-  GptArray[16]=1; GptArray[128+16]=2; GptArray[256+16]=3;
-  GptArray[56]='b'; GptArray[58]='o'; GptArray[60]='o'; GptArray[62]='t';
-  GptPut64(GptArray+32,200); GptPut64(GptArray+40,299);
-  for(I=0;I<5;I++) GptArray[256+56+2*I]=(UCHAR)"super"[I];
-  for(I=0;Windows[I];I++) GptArray[128+56+2*I]=(UCHAR)Windows[I];
-  RtlCopyMemory(GptHeader,"EFI PART",8); GptPut32(GptHeader+8,0x00010000); GptPut32(GptHeader+12,92);
-  GptPut64(GptHeader+24,1); GptPut64(GptHeader+32,Last); GptPut64(GptHeader+40,6); GptPut64(GptHeader+48,Last-5);
-  GptPut64(GptHeader+72,2); GptPut32(GptHeader+80,128); GptPut32(GptHeader+84,128);
-  GptPut32(GptHeader+88,MtkGptCrc32(GptArray,sizeof(GptArray)));
-  GptPut32(GptHeader+16,MtkGptCrc32(GptHeader,92));
-  Reset(); Ready();
-  CHECK(D.Gpt.BlockBytes==4096 && !D.Gpt.PrimaryKnown);
+  Reset(); TestLayout=LayoutFullWindows; Ready();
+  CHECK(D.Gpt.BlockBytes==4096 && D.Gpt.PrimaryKnown && D.Gpt.Writable && D.Gpt.KeptCount==2);
+  /* The firmware ranges are protected before the first partmgr read. */
+  GptRequest(250,TRUE); CHECK(GptRefused(1));
+  D.Gpt.Refused=0;
   GptRequest(1,FALSE); CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
   RtlCopyMemory(Dma+MTK_UFS_DATA_OFFSET,GptHeader,4096); Finish(FALSE);
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && D.Gpt.PrimaryKnown && D.Gpt.Array[0].Known);
@@ -914,10 +985,10 @@ static void CheckGptView(void) {
   for(I=0,A=0;I<8;I++) A|=(ULONGLONG)Data[48+I]<<(8*I);
   CHECK(A==MtkGptViewMask[6]);
   for(I=0,A=0;I<8;I++) A|=(ULONGLONG)Data[256+48+I]<<(8*I);
-  CHECK(A==MtkGptViewMask[2]);
+  CHECK(A==MtkGptViewMask[6]);
   for(I=0;I<4096;I++) CHECK((I>=48 && I<56) || (I>=256+48 && I<256+56) || Data[I]==GptArray[I]);
   RtlCopyMemory(GptShown,Data,4096);
-  CHECK(D.Gpt.KeptCount==1);
+  CHECK(D.Gpt.KeptCount==2);
   /* The layout written back stores the original entries; the caller's data stays. */
   GptLayoutWrite(); CHECK(UfsStartIo(&D,&S) && D.Pending==&S && D.PendingWrite);
   for(I=0;I<4096;I++) CHECK(Dma[MTK_UFS_DATA_OFFSET+I]==GptHeader[I]);
@@ -984,6 +1055,9 @@ static void DumpSetup(void) {
   Live.DumpSignature=UFS_DUMP_SIGNATURE; Live.DumpBytes=sizeof(Live); Live.DumpSelf=&Live;
   Live.Registers=(PUCHAR)Reg; Live.Stage=UfsReady; Live.Transport.Attached=1;
   Live.MiniPowerState=MtkUfsMiniPowerActive; MtkGptViewInit(&Live.Gpt,MTK_UFS_BLOCK_BYTES);
+  Live.Gpt.PrimaryKnown=1; Live.Gpt.Writable=1; Live.Gpt.FirstUsable=6;
+  Live.Gpt.Alternate=MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1;
+  Live.Gpt.LastUsable=Live.Gpt.Alternate-5;
   Reg[0x50/4]=0x90000000; Reg[0x70/4]=0x90000400; Reg[0x60/4]=1; Reg[0x24/4]=MTK_UFS_INTERRUPTS;
   Reg[0x22c8/4]=0x20000000;
   DumpDevice=TRUE; DumpBadCapacity=FALSE;
@@ -1238,12 +1312,18 @@ static void CheckDump(void) {
   DumpRequest(0x2a,6,1); CHECK(DumpStart() && CompletedStatus==SRB_STATUS_SUCCESS);
   DumpRequest(0x2a,0x200,1); CHECK(DumpStart() && CompletedStatus==SRB_STATUS_SUCCESS);
   DumpRequest(0x2a,Max-7,1); CHECK(DumpStart() && CompletedStatus==SRB_STATUS_SUCCESS);
-  /* Without a view: block 0, the primary header and the last block. */
-  DumpReady();
-  for(I=0;I<3;I++) {
-    DumpRequest(0x2a,I==2?Max-1:I,1); CHECK(DumpStart() && CompletedStatus==SRB_STATUS_ERROR && S.ScsiStatus==2);
+  /* Unknown and Android layouts also refuse the very first dump write. */
+  for(I=0;I<2;I++) {
+    DumpSetup(); DumpConfig(DUMP_MODE_CRASH);
+    Live.Gpt.Writable=0; Live.Gpt.PrimaryKnown=(UCHAR)I;
+    CHECK(DumpFindNow()==SP_RETURN_FOUND);
+    DumpRequest(0x2a,0x2000,1);
+    CHECK(DumpStart() && S.ScsiStatus==2 && !DumpOpCount);
+    CHECK(UfsInitialize(&D));
+    Before=DumpOpCount;
+    DumpRequest(0x2a,0x2000,1);
+    CHECK(DumpStart() && S.ScsiStatus==2 && DumpOpCount==Before);
   }
-  DumpRequest(0x2a,2,1); CHECK(DumpStart() && CompletedStatus==SRB_STATUS_SUCCESS);
   /* PRM PrepareStop put the link in Hibernate8 with UniPro powered down:
    * DME_SET VS_UNIPROPOWERDOWNCONTROL 0, then DME_HIBERNATE_EXIT. */
   DumpSetup(); Live.MiniPowerState=MtkUfsMiniPowerDevicePrepared; Reg[0x22c8/4]=0x30000000;
@@ -1756,7 +1836,7 @@ ULONG TestMain(void) {
   Reset(); Reg[0x50/4]=0x1234; CHECK(Find()==SP_RETURN_FOUND && !WriteCount);
   CHECK(!Initialize() && !WriteCount && !D.Transport.Attached);
   Reset(); Ready(); CHECK(SyncCalls>=2 && PassiveInitCount==1 && DpcInitCount==1 &&
-                             DpcDispatchCount==3 && DpcIssueCount==3);
+                             DpcDispatchCount==5 && DpcIssueCount==5); /* init, NOP, capacity, GPT header and array */
   /* Work arriving while a DPC owns the device is coalesced and reissued at its tail. */
   Before=DpcIssueCount; D.DpcRunning=TRUE;
   QueueWork(UFS_DPC_WORK_INTERRUPT);
@@ -1837,7 +1917,7 @@ ULONG TestMain(void) {
         D.Transport.Active && Completes==Before+1 && DpcDispatchCount>=5);
   Finish(FALSE); CHECK(Interrupt() && Completes==Before+2 && !D.Pending);
   /* Actual WRITE(10) takes a bounded data snapshot; caller memory is never DMA. */
-  ReadRequest(); S.SrbFlags=SRB_FLAGS_DATA_OUT; S.Cdb[0]=0x2a;
+  BlockRequest(0x2a,100,1);
   CHECK(UfsStartIo(&D,&S) && D.Pending==&S && D.PendingWrite && S.SrbStatus==SRB_STATUS_PENDING);
   CHECK(Dma[MTK_UFS_COMMAND_OFFSET+1]==0x20 && Dma[3]==0x13);
   for(I=0;I<4096;I++) CHECK(Dma[MTK_UFS_DATA_OFFSET+I]==Data[I]);
@@ -2134,13 +2214,14 @@ ULONG TestMain(void) {
         D.Transport.Attached && D.Transport.Faulted && D.Stage==UfsStopped && D.StopAttempts==100 && !Stalls);
   Before=Completes; UfsTimer(&D); CHECK(Completes==Before && !Initialize());
   /* A device write error does not copy DMA data into the write source. */
-  Reset(); Ready(); ReadRequest(); S.Cdb[0]=0x2a; S.SrbFlags=SRB_FLAGS_DATA_OUT;
+  Reset(); Ready(); BlockRequest(0x2a,100,1);
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && !CompletedBytes && Data[0]==0x7a);
   CheckIdleRestart();
   CheckInterruptLine();
   CheckPowerStopFlush();
   CheckPowerEndpoint(); CheckPowerPrepareFlush();
+  CheckAndroidProtection();
   CheckGptView();
   CheckDirectIo();
   CheckDump();

@@ -10,12 +10,11 @@
  *
  * Reads of the partition entry arrays show those partitions with
  * GPT_BASIC_DATA_ATTRIBUTE_HIDDEN|NO_DRIVE_LETTER, so the mount manager never
- * gives them a volume name or a letter. All but super and userdata (firmware,
- * calibration, security, boot images) are also shown with
- * GPT_ATTRIBUTE_PLATFORM_REQUIRED: diskpart refuses to delete them ("protected
- * partition") unless told "override" (WinPE VM 11-30). super and userdata
- * stay deletable for a Windows install on the internal storage. The storage
- * is not changed:
+ * gives them a volume name or a letter. All Android partitions are also
+ * platform required. The miniport reads and checks the primary GPT before
+ * advertising the LU. A disk containing super or userdata, or one whose
+ * layout cannot be verified, stays read-only. On an already converted
+ * Windows disk the remaining firmware partitions are still protected:
  *  - only the 8-byte attribute field of an entry differs, by one of seven
  *    fixed XOR masks: bits 62/63/0 plus 32 bits in reserved bits 16..47
  *    chosen so the mask, as a polynomial, is a multiple of the CRC-32
@@ -42,6 +41,7 @@ typedef struct {
   uint64_t Lba;          /* first block of the entry array */
   uint32_t Count;        /* entries covered by the header CRC */
   uint32_t Blocks;
+  uint32_t Crc;
   uint8_t Known;
 } MTK_GPT_ARRAY;
 
@@ -53,6 +53,7 @@ typedef struct {           /* a firmware partition seen in a read */
 typedef struct {
   uint32_t BlockBytes;
   uint8_t PrimaryKnown;
+  uint8_t Writable; /* granted only after checking the whole on-disk entry array */
   uint64_t FirstUsable, LastUsable, Alternate;
   MTK_GPT_ARRAY Array[2];   /* primary, backup */
   uint32_t Shown, Restored; /* entries changed by reads and by writes */
@@ -62,6 +63,9 @@ typedef struct {
 } MTK_GPT_VIEW;
 
 void MtkGptViewInit(MTK_GPT_VIEW *View, uint32_t BlockBytes);
+/* The startup read of the entire primary array, before showing the LU.
+ * Return zero and leave writes closed on an incomplete or untrusted layout. */
+int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes);
 /* After a read of Blocks blocks at Lba: notes GPT headers, then masks the
  * Android entries in Data. Returns the entries masked. */
 uint32_t MtkGptViewRead(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data);

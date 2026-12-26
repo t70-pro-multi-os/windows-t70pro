@@ -17,11 +17,6 @@ const uint64_t MtkGptViewMask[7]={
 static const uint8_t BasicData[16]={
   0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7
 };
-/* The Android partitions Windows may take: system and user data. All the
- * others hold firmware, calibration and boot images (preloader is not on
- * this LU) and are shown as platform required. */
-static const char *const OsNames[]={"super","userdata"};
-
 static uint32_t Le32(const uint8_t *P) {
   return (uint32_t)P[0]|((uint32_t)P[1]<<8)|((uint32_t)P[2]<<16)|((uint32_t)P[3]<<24);
 }
@@ -86,7 +81,7 @@ static void NoteHeader(MTK_GPT_VIEW *View, uint64_t Lba, const uint8_t *H) {
        !Within(Entries,Blocks,Last+1,My)) return;
     A=&View->Array[1];
   }
-  A->Lba=Entries; A->Count=Count; A->Blocks=Blocks; A->Known=1;
+  A->Lba=Entries; A->Count=Count; A->Blocks=Blocks; A->Crc=Le32(H+88); A->Known=1;
 }
 static void NoteHeaders(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data) {
   uint32_t B;
@@ -104,15 +99,9 @@ static int Named(const uint8_t *E, const char *Name) {
     if(!Name[I]) return 1;
   }
 }
-/* Android entry: basic data, named, not named by Windows, reserved bits
- * free. Firmware: an Android entry other than super and userdata. */
-enum { NotAndroid, OsPartition, Firmware };
-static int Kind(const uint8_t *E) {
-  unsigned I;
-  if(!Same(E,BasicData,16) || (Le64(E+48)&RESERVED) || (!E[56] && !E[57]) || Named(E,"Basic data partition"))
-    return NotAndroid;
-  for(I=0;I<sizeof(OsNames)/sizeof(OsNames[0]);I++) if(Named(E,OsNames[I])) return OsPartition;
-  return Firmware;
+static int AndroidEntry(const uint8_t *E) {
+  return Same(E,BasicData,16) && !(Le64(E+48)&RESERVED) &&
+         (E[56] || E[57]) && !Named(E,"Basic data partition");
 }
 static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
   uint32_t I; MTK_GPT_KEPT *K;
@@ -122,11 +111,43 @@ static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
   for(I=0;I<16;I++) K->Id[I]=E[16+I];
   K->First=Le64(E+32); K->Last=Le64(E+40);
 }
+/* A data or discard request must never be the first way we learn the
+ * partition map. Remember firmware ranges here even if partmgr never reads
+ * them. The SD installation keeps Android's system and data on this LU. */
+int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes) {
+  static const uint8_t Empty[16]={0};
+  const MTK_GPT_ARRAY *Primary;
+  uint32_t I;
+  if(!View) return 0;
+  View->Writable=0;
+  Primary=&View->Array[0];
+  if(!Data || !View->PrimaryKnown || !Primary->Known || !Primary->Count ||
+     Primary->Count>MTK_GPT_MAX_ENTRIES ||
+     Bytes<(size_t)Primary->Count*MTK_GPT_ENTRY_BYTES ||
+     MtkGptCrc32(Data,(size_t)Primary->Count*MTK_GPT_ENTRY_BYTES)!=Primary->Crc)
+    return 0;
+  for(I=0;I<Primary->Count;I++) {
+    const uint8_t *Entry=Data+(size_t)I*MTK_GPT_ENTRY_BYTES;
+    uint64_t First,Last;
+    if(Same(Entry,Empty,sizeof(Empty))) continue;
+    if(Named(Entry,"super") || Named(Entry,"userdata")) return 0;
+    First=Le64(Entry+32);
+    Last=Le64(Entry+40);
+    if(First<View->FirstUsable || Last>View->LastUsable || Last<First ||
+       Same(Entry+16,Empty,sizeof(Empty))) return 0;
+    if(AndroidEntry(Entry)) {
+      uint32_t Before=View->KeptCount;
+      Keep(View,Entry);
+      if(View->KeptCount==Before) return 0;
+    }
+  }
+  View->Writable=1;
+  return 1;
+}
 static int Mask(MTK_GPT_VIEW *View, uint8_t *E) {
   uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER|REQUIRED,Add;
-  int K=Kind(E);
-  if(K==NotAndroid) return 0;
-  if(K==OsPartition) Want&=~REQUIRED; else Keep(View,E);
+  if(!AndroidEntry(E)) return 0;
+  Keep(View,E);
   Add=Want&~Attributes;
   if(!Add) return 0;
   Put64(E+48,Attributes^MtkGptViewMask[((Add>>62)|((Add&REQUIRED)<<2))-1]);
@@ -217,7 +238,11 @@ int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Block
  * write trace 11-30), so its layout changes pass when they keep firmware. */
 int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data) {
   uint32_t B,K,I,Count,Headers=0;
-  if(!View || !Data || !Blocks || !View->PrimaryKnown || !View->KeptCount) return 1;
+  if(!View || !Data) return 0;
+  if(!Blocks) return 1;
+  if(!View->Writable || !View->PrimaryKnown || Lba>View->Alternate ||
+     Blocks-1>View->Alternate-Lba) goto Refuse;
+  if(!View->KeptCount) return 1;
   for(K=0;K<View->KeptCount;K++)
     if(Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last)) goto Refuse;
   if(Lba==0 && (Data[510]!=0x55 || Data[511]!=0xaa || Data[450]!=0xee)) goto Refuse;
@@ -247,7 +272,13 @@ Refuse:
 }
 int MtkGptViewUnmapAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
   uint32_t K; int Refuse;
-  if(!View || !Blocks || !View->PrimaryKnown || !View->KeptCount) return 1;
+  if(!View) return 0;
+  if(!Blocks) return 1;
+  if(!View->Writable || !View->PrimaryKnown || Lba>View->Alternate ||
+     Blocks-1>View->Alternate-Lba) {
+    View->Refused++;
+    return 0;
+  }
   Refuse=Overlaps(Lba,Blocks,0,View->FirstUsable-1) || Overlaps(Lba,Blocks,View->LastUsable+1,View->Alternate);
   for(K=0;K<View->KeptCount && !Refuse;K++) Refuse=Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last);
   View->Refused+=(uint32_t)Refuse;

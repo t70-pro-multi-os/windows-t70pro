@@ -7,7 +7,7 @@ src = Path(sys.argv[2]).read_text().splitlines() if len(sys.argv) > 2 else []
 regs = [0x00,0x08,0x18,0x20,0x24,0x30,0x34,0x38,0x3c,0x40,0x44,0x48,0x50,0x54,0x58,0x60,0x70,0x74,0x78,0x80]
 names = ['CAP','VER','AHIT','IS','IE','HCS','HCE','UECPA','UECDL','UECN','UECT','UECDME',
          'UTRLBA','UTRLBAU','UTRLDBR','UTRLRSR','UTMRLBA','UTMRLBAU','UTMRLDBR','UTMRLRSR']
-stages = ['Stopped','Starting','Nop','Capacity','Ready']
+stages = ['Stopped','Starting','Nop','Capacity','Ready','GptHeader','GptEntries']
 f = re.search(r'MtkFindAdapter\s+REG_BINARY\s+([0-9A-Fa-f]+)', text)
 if f:
     fb = bytes.fromhex(f.group(1))

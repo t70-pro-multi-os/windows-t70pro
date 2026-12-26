@@ -548,6 +548,8 @@ elif args.test_name=='MtkUfs':
               'uncached contiguous DMA validation before controller ownership',
               'full-duplex callbacks serialize through actual StorPortSynchronizeAccess call shape',
               'NOP then bounded READ CAPACITY 16 and exact LU2 capacity gate',
+              'primary GPT read before enumeration, SD/Android disk write protection on normal and dump paths',
+              'MODE SENSE(6/10) WP and protected WRITE/UNMAP on Android, missing and damaged partition tables',
               'actual asynchronous read, IRQ, short transfer, CHECK CONDITION, sense and timer completion',
               'single-slot BUSY, WRITE payload snapshot, direction checks, protected LUs, MODE SENSE and REPORT LUNS',
               'actual FLUSH and SHUTDOWN send non-IMMED SYNCHRONIZE CACHE and wait for completion',

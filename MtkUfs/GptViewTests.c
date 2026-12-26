@@ -118,8 +118,7 @@ static void TestView(uint32_t Block, uint32_t Chunk) {
   for(I=0;I<27;I++) {
     const uint8_t *E=At(&D,2)+(size_t)I*MTK_GPT_ENTRY_BYTES,*T=At(&Truth,2)+(size_t)I*MTK_GPT_ENTRY_BYTES;
     uint64_t Want=G64(T+48);
-    if(I<19) Want^=MtkGptViewMask[6];            /* firmware: hidden, no letter, required */
-    if(I==19 || I==20) Want^=MtkGptViewMask[2];  /* super, userdata: deletable */
+    if(I<=20) Want^=MtkGptViewMask[6];  /* All Android entries, including super and userdata. */
     if(I==25) Want^=MtkGptViewMask[0];
     if(I==26) Want^=MtkGptViewMask[5];
     CHECK(G64(E+48)==Want && !memcmp(E,T,48) && !memcmp(E+56,T+56,72));
@@ -284,12 +283,35 @@ static void TestGuard(uint32_t Block) {
   Build(&D,Block,128,4096); Last=D.Blocks-1; AB=D.ArrayBlocks;
   Nvram=2+AB+2*18; Super=2+AB+2*19;
   MtkGptViewInit(&V,Block);
-  CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)));  /* nothing known before a read */
-  CHECK(MtkGptViewUnmapAllowed(&V,0,1+AB));
+  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)));
+  CHECK(!MtkGptViewUnmapAllowed(&V,0,1+AB));
+  MtkGptViewRead(&V,1,1,At(&D,1));
+  CHECK(!MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
+  CHECK(!MtkGptViewWriteAllowed(&V,Super,1,At(&D,1)));
+  CHECK(!MtkGptViewUnmapAllowed(&V,Super+2,1));
+  CHECK(!MtkGptViewWriteAllowed(&V,Last-AB,AB+1,At(&D,Last-AB)));
+  CHECK(!MtkGptViewWriteAllowed(&V,1000,1,At(&D,1)));
+  /* One retained OS partition is enough to protect the entire LU. */
+  for(unsigned Slot=19;Slot<=20;Slot++) {
+    uint8_t *E=At(&D,2)+Slot*MTK_GPT_ENTRY_BYTES;
+    memset(E+56,0,72); Name(E,"Basic data partition");
+    Seal(&D);
+    MtkGptViewInit(&V,Block);
+    MtkGptViewRead(&V,1,1,At(&D,1));
+    CHECK(!MtkGptViewCheckLayout(&V,At(&D,2),AB*Block-1));
+    At(&D,2)[2]^=1;
+    CHECK(!MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
+    At(&D,2)[2]^=1;
+    CHECK(MtkGptViewCheckLayout(&V,At(&D,2),AB*Block)==(Slot==20));
+  }
+  CHECK(V.Writable && V.KeptCount==21);
+  CHECK(!MtkGptViewUnmapAllowed(&V,UINT64_MAX,3));
+  CHECK(!MtkGptViewWriteAllowed(&V,UINT64_MAX,2,At(&D,1)));
+  V.Refused=0;
   ReadAll(&V,&D,1);
   CHECK(V.KeptCount==21 && !V.Refused);
   Bytes=(size_t)(1+AB)*Block; P=malloc(Bytes); B=malloc(Bytes); Zero=calloc(1,Bytes);
-  /* The view as read, and with super deleted: primary (header first) and
+  /* The converted layout as read, and with a Windows partition deleted: primary (header first) and
    * backup (entries first) pass; so does Windows' wrong entry LBA. */
   memcpy(P,At(&D,1),Bytes); memcpy(B,At(&D,Last-AB),Bytes);
   CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,P) && MtkGptViewWriteAllowed(&V,Last-AB,1+AB,B));
@@ -309,7 +331,7 @@ static void TestGuard(uint32_t Block) {
   memcpy(P,At(&D,1),Bytes);
   CHECK(!MtkGptViewWriteAllowed(&V,1,1,P) && !MtkGptViewWriteAllowed(&V,2,AB,P+Block) &&
         !MtkGptViewWriteAllowed(&V,1,1+AB,Zero) && !MtkGptViewWriteAllowed(&V,Last-AB,AB,Zero)); Refused+=4;
-  /* Data: into nvram or across its end refused; super and free space pass. */
+  /* Data: into nvram or across its end refused; Windows data and free space pass. */
   CHECK(!MtkGptViewWriteAllowed(&V,Nvram,1,Zero) && !MtkGptViewWriteAllowed(&V,Nvram+1,2,Zero)); Refused+=2;
   CHECK(MtkGptViewWriteAllowed(&V,Super,2,Zero) && MtkGptViewWriteAllowed(&V,1000,4,Zero));
   /* UNMAP: no part of nvram or of either GPT area may be dropped. */
