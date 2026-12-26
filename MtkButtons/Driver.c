@@ -28,6 +28,7 @@
 #define BUTTONS_KPD_GSIV     138U
 #define BUTTONS_PMIC_TOPSTATUS 0x28U
 #define BUTTONS_POLL_MS      20U
+#define BUTTONS_KEY_RETRY_MS 200U
 #define BUTTONS_EDGE_SLOTS   16U
 
 #define BUTTONS_WRITE_TIMEOUT_MS 1000U
@@ -79,6 +80,8 @@ typedef struct {
   WDFWORKITEM Work;
   WDFWORKITEM DiagWork;
   WDFTIMER Timer;
+  WDFTIMER KeyTimer;         /* only while dark and without a working PMIC interrupt */
+  WDFTIMER RunningTimer;     /* selected under Lock */
   WDFINTERRUPT Interrupt;
   WDFWAITLOCK Lock;
   PUCHAR Registers;
@@ -106,7 +109,7 @@ typedef struct {
   volatile LONG DisplayOff;
   volatile LONG InboxArrived; /* open the inbox interface on the next pass */
   volatile LONG KeyClients;  /* holders of the power key interface (the PMIC wake driver) */
-  BOOLEAN KeyDelivered;      /* a holder drained a key snapshot in this D0 */
+  volatile LONG KeyDelivered; /* a current holder drained a key snapshot in this D0 */
   BOOLEAN KeyInterrupt;      /* power key sampled only in ButtonsDrainCapturedPowerKey */
   BOOLEAN PmicRetryArmed;
   BOOLEAN LeaseHeld;
@@ -218,6 +221,8 @@ static VOID ButtonsDiagWrite(BUTTONS_DEVICE *D, ULONG Reason) {
              (D->InterruptPresent ? MTK_BUTTONS_DIAG_INTERRUPT : 0U) |
              (D->TargetState[ButtonsInbox] == ButtonsTargetOpen ? MTK_BUTTONS_DIAG_TARGET_OPEN : 0U) |
              (D->KeyInterrupt ? MTK_BUTTONS_DIAG_KEY_INTERRUPT : 0U) |
+             (InterlockedCompareExchange(&D->DisplayOff, 0, 0) ? MTK_BUTTONS_DIAG_DISPLAY_OFF : 0U) |
+             (D->RunningTimer == D->KeyTimer && D->KeyTimer ? MTK_BUTTONS_DIAG_KEY_TIMER : 0U) |
              (D->LeaseHeld ? MTK_BUTTONS_DIAG_PMIC_SNAPSHOT : 0U) |
              (D->EventsClean ? MTK_BUTTONS_DIAG_EVENTS_TRUSTED : 0U) |
              (D->SnapshotPending ? MTK_BUTTONS_DIAG_ACK_PENDING : 0U) |
@@ -742,7 +747,7 @@ static MALI_RESULT ButtonsCapturePowerKey(BUTTONS_DEVICE *D, uint32_t Now) {
    PSC bit is latched). */
 static BOOLEAN ButtonsKeyInterrupt(BUTTONS_DEVICE *D) {
   BOOLEAN Interrupt = (BOOLEAN)(
-    D->KeyDelivered && D->LeaseHeld && !D->SnapshotPending &&
+    InterlockedCompareExchange(&D->KeyDelivered, 0, 0) && D->LeaseHeld && !D->SnapshotPending &&
     D->Core.PowerBaselineValid && InterlockedCompareExchange(&D->KeyClients, 0, 0) != 0);
   if (Interrupt != D->KeyInterrupt) {
     D->KeyInterrupt = Interrupt;
@@ -806,14 +811,13 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
        hammer PRM every 20 ms or race PmicWakeIsr for PSC_TOP_INT_STATUS0. */
     if (!D->SnapshotPending && D->Core.PowerBaselineValid &&
         InterlockedCompareExchange(&D->KeyClients, 0, 0) != 0) {
-      /* Between interrupts the holder owns the key: after its first drain
-         there is nothing to poll, and before it the 1 s retry keeps a line
-         that never interrupts from losing the key to a 20 ms PRM storm
-         (audit 12). */
-      if (D->KeyDelivered) return;
-      if (D->PmicRetryArmed && !ButtonsDue(Now, D->PmicRetryAtMs)) return;
-      D->PmicRetryArmed = TRUE;
-      D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+      /* Rate-limit the 20 ms display-on worker until the first drain.
+         The separate display-off timer already limits these checks. */
+      if (!InterlockedCompareExchange(&D->DisplayOff, 0, 0)) {
+        if (D->PmicRetryArmed && !ButtonsDue(Now, D->PmicRetryAtMs)) return;
+        D->PmicRetryArmed = TRUE;
+        D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+      }
     }
     if (D->SnapshotPending) (void)ButtonsAckSnapshot(D);
     if (!D->SnapshotPending && ButtonsCapturePowerKey(D, Now) == MaliOk) {
@@ -910,14 +914,17 @@ static NTSTATUS NTAPI ButtonsDrainCapturedPowerKey(PVOID Context) {
   if (Result != MaliOk) {
     D->EventsClean = FALSE;
     D->LevelSinceCapture = TRUE;
-    QueueWork = (BOOLEAN)(D->Core.Count != 0 || D->Core.ResyncPending);
+    /* A previous successful drain no longer proves this path is usable.
+       Re-evaluate the timer even when there is no key to deliver. */
+    QueueWork = (BOOLEAN)(InterlockedExchange(&D->KeyDelivered, FALSE) ||
+                          D->Core.Count != 0 || D->Core.ResyncPending);
     Status = ButtonsPmicStatusToNtStatus(Result);
     goto Exit;
   }
 
   /* The normal worker owns VHF/inbox delivery. This callback only publishes
      the captured key transition and ACKs its exact lease snapshot. */
-  D->KeyDelivered = TRUE;
+  InterlockedExchange(&D->KeyDelivered, TRUE);
   Result = ButtonsAckSnapshot(D);
   QueueWork = TRUE;
   Status = ButtonsPmicStatusToNtStatus(Result);
@@ -1425,6 +1432,24 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
   (void)MtkButtonsCoreSampleHeadset(&D->Core, &Sample, ButtonsNowMs());
 }
 
+/* The normal timer cannot wake an idle processor. PWK0 may hold the
+   interface with its GPIO quarantined and never drain a single key. In
+   that case keep a slower, bounded-delay check of the retained power key
+   while the display is off. A working interrupt needs neither timer
+   except for the one retry of a failed inbox write. Only D0 entry and
+   the passive worker switch timers, under Lock. */
+static VOID ButtonsSelectTimer(BUTTONS_DEVICE *D) {
+  BOOLEAN Dark = (BOOLEAN)InterlockedCompareExchange(&D->DisplayOff, 0, 0);
+  BOOLEAN Retry = D->Core.Count && D->Core.Queue[D->Core.Head].QueuedMs != D->OpenTriedMs;
+  WDFTIMER Next = D->Timer;
+  if (Dark) Next = (!D->KeyInterrupt || Retry) ? D->KeyTimer : NULL;
+  if (!InterlockedCompareExchange(&D->Active, 0, 0) || Next == D->RunningTimer) return;
+  if (D->RunningTimer) WdfTimerStop(D->RunningTimer, FALSE);
+  D->RunningTimer = Next;
+  D->DiagEventPending = TRUE;
+  if (Next) WdfTimerStart(Next, WDF_REL_TIMEOUT_IN_MS(Dark ? BUTTONS_KEY_RETRY_MS : BUTTONS_POLL_MS));
+}
+
 VOID ButtonsWork(WDFWORKITEM Work) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfWorkItemGetParentObject(Work));
 
@@ -1435,12 +1460,14 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     ++D->Diag.WorkRuns;
     ButtonsSampleKpd(D);
     ButtonsSamplePmic(D, Now);
-    ButtonsPollHeadset(D, ButtonsNowMs());
+    if (!InterlockedCompareExchange(&D->DisplayOff, 0, 0))
+      ButtonsPollHeadset(D, ButtonsNowMs());
     ButtonsHeadsetRouteRefreshLocked(D);
     ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     (void)ButtonsOpenTarget(D, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
     ButtonsCloseTargets(D);
+    ButtonsSelectTimer(D);
     ButtonsDiagMaybeWrite(D, ButtonsNowMs());
   }
   WdfWaitLockRelease(D->Lock);
@@ -1549,14 +1576,10 @@ static NTSTATUS ButtonsDisplayPowerCallback(
   if (!D || !SettingGuid || !Value || ValueLength < sizeof(ULONG) ||
       !RtlEqualMemory(SettingGuid, &BtnGuidConsoleDisplayState, sizeof(GUID)))
     return STATUS_SUCCESS;
-  if (*(const ULONG *)Value == 0) {
-    InterlockedExchange(&D->DisplayOff, 1);
-    WdfTimerStop(D->Timer, FALSE);
-  } else {
-    InterlockedExchange(&D->DisplayOff, 0);
-    if (InterlockedCompareExchange(&D->Active, 0, 0) != 0)
-      WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
-  }
+  /* The initial notification can run synchronously in PrepareHardware,
+     which holds Lock. Never wait on the worker or start timers here. */
+  LONG Dark = *(const ULONG *)Value == 0;
+  if (InterlockedExchange(&D->DisplayOff, Dark) != Dark) ButtonsQueueWork(D);
   return STATUS_SUCCESS;
 }
 #endif
@@ -1704,9 +1727,7 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   InterlockedExchange(&D->InboxArrived, 1);
   InterlockedExchange(&D->SamplePending, 1);
   InterlockedExchange(&D->Active, 1);
-  if (InterlockedCompareExchange(&D->DisplayOff, 0, 0) == 0) {
-    WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
-  }
+  ButtonsSelectTimer(D);
   ButtonsDiagStage(D, MtkButtonsStagePolling);
   ButtonsDiagWrite(D, MtkButtonsDiagD0Entry);
   WdfWaitLockRelease(D->Lock);
@@ -1716,7 +1737,13 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
 
 static VOID ButtonsStopWork(BUTTONS_DEVICE *D) {
   InterlockedExchange(&D->Active, 0);
+  /* Finish any timer switch already in progress before either synchronous
+     stop. Active prevents a racing display notification from restarting it. */
+  WdfWaitLockAcquire(D->Lock, NULL);
+  D->RunningTimer = NULL;
+  WdfWaitLockRelease(D->Lock);
   WdfTimerStop(D->Timer, TRUE);
+  WdfTimerStop(D->KeyTimer, TRUE);
   WdfWorkItemFlush(D->Work);
 }
 
@@ -1753,7 +1780,8 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
     }
   }
   D->EventsClean = FALSE;
-  D->KeyDelivered = D->KeyInterrupt = FALSE;
+  InterlockedExchange(&D->KeyDelivered, FALSE);
+  D->KeyInterrupt = FALSE;
   if (D->Pins.Begin) ButtonsPinsDrop(D);
   if (D->Port.QueryState) ButtonsPortDrop(D);
   for (ULONG Index = 0; Index < ButtonsTargets; ++Index) ButtonsRetireTarget(D, Index);
@@ -1854,7 +1882,10 @@ static VOID PowerKeyReference(PVOID Context) {
 }
 static VOID PowerKeyDereference(PVOID Context) {
   BUTTONS_DEVICE *D = (BUTTONS_DEVICE *)Context;
-  InterlockedDecrement(&D->KeyClients);
+  if (InterlockedDecrement(&D->KeyClients) == 0) {
+    InterlockedExchange(&D->KeyDelivered, FALSE);
+    if (InterlockedCompareExchange(&D->DisplayOff, 0, 0)) ButtonsQueueWork(D);
+  }
   HeadsetDereference(Context);
 }
 
@@ -2112,6 +2143,11 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+
+  WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_KEY_RETRY_MS);
+  TimerConfig.AutomaticSerialization = FALSE;
+  Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->KeyTimer);
   if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   /* Keep the keypad available if a companion interface cannot be published. */

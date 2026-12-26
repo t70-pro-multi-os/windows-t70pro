@@ -76,6 +76,10 @@ typedef enum {
 #define MTK_BUTTONS_DIAG_KPD_INVALID       0x0400U /* last KPD sample was invalid */
 #define MTK_BUTTONS_DIAG_KEY_INTERRUPT     0x0800U /* power key from the PMIC interrupt, not polled */
 
+/* Since 0.1.5.19. Older records leave both bits clear. */
+#define MTK_BUTTONS_DIAG_DISPLAY_OFF       0x1000U
+#define MTK_BUTTONS_DIAG_KEY_TIMER         0x2000U /* 200 ms fallback or pending delivery retry */
+
 /* StageMask bits */
 typedef enum {
   MtkButtonsStageDeviceAdd = 0,

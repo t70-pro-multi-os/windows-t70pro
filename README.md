@@ -54,11 +54,13 @@ ACPI `CPFM`과 `MtkCpu`는 순정 DTB의 A55 6코어와 A76 2코어가 각각 �
 
 ## 전원·볼륨 버튼과 프레임워크 진입
 
+[화면 꺼짐, S0 대기, 최대 절전의 드라이버별 동작과 검증 범위](POWER-STATES.md)를 함께 본다.
+
 MtkButtons 0.1.5.5는 HeadsetInterface.h를 통해 ACCDET 공급자의 보정된 버튼 표본을 받는다. 공급자가 마이크 연결을 확인하고 Begin을 호출하면 VHF 미디어 장치를 만든다. 유휴 상태를 확인하고 같은 키가 10ms 이상 간격으로 두 번 감지되면 입력을 전달한다. 음량은 본체와 합쳐 기존 GPIO 버튼 인터페이스로 전달한다. 가운데 버튼은 HID Consumer Play/Pause(0x0C, 0xCD)로 전달한다. 분리와 절전 이탈은 기존 연결을 무효화한다. VHF에 전달하지 못한 해제는 다음 폴링 또는 복귀 시 재시도한다. HeadsetInterface v2의 ReadMillivolts는 기존 게이지 잠금과 PMIC 중개 규약 v7으로 ADC5를 읽고 공급자가 확인한 eFuse 보정값을 적용한다. MTK_HEADSET_TRIM_AUTO를 지정하면 규약 v8을 통해 MT6366의 115번 워드에서 보정 바이트를 읽고 복원과 사용권 반환이 성공한 경우에만 장치 해제까지 보관한다. 이전 펌웨어는 이 요청을 지원하지 않는다. 연결과 AB·EINT를 다시 확인한 후에만 Report로 전달해야 한다. 스위치 제어와 이 절차를 실행하는 헤드셋 공급자는 아직 연결되지 않았다.
 
-MtkButtons는 ACPI HANA6790(KPD0)의 KPD 행렬로 볼륨 키를, 공용 PMIC PRM 클라이언트로 전원 키를 읽는다. 순정 `mtk_kpd`처럼 D0 진입 때 `KP_DEBOUNCE`=1024와 `KP_EN`=1을 쓰고 `KP_STA`는 읽지 않는다. `KP_MEM1` 비트 0·1이 0이면 각각 볼륨 올림·내림이 눌린 상태다. KPD 인터럽트(GSIV 138)와 20ms 타이머가 PASSIVE_LEVEL 작업을 예약한다. 인터럽트가 1초에 500번을 넘으면 끄고 폴링만 쓴다. D0 중에 설정이 풀리면 1초에 한 번까지 다시 쓰며, 그동안에도 키를 읽는다. 전원 키는 TOPSTATUS 비트 1(0이면 눌림)로 읽는다. PMIC v2 키 사용권이 있으면 캡처한 press로 폴링 사이의 짧은 누름도 잡는다. 다른 PSC 원인 때문에 확인 응답이 거절되면 다시 시도하면서 TOPSTATUS로 읽고, v2가 없으면 TOPSTATUS만 읽는다.
+MtkButtons는 ACPI HANA6790(KPD0)의 KPD 행렬로 볼륨 키를, 공용 PMIC PRM 클라이언트로 전원 키를 읽는다. 순정 `mtk_kpd`처럼 D0 진입 때 `KP_DEBOUNCE`=1024와 `KP_EN`=1을 쓰고 `KP_STA`는 읽지 않는다. `KP_MEM1` 비트 0·1이 0이면 각각 볼륨 올림·내림이 눌린 상태다. KPD 인터럽트(GSIV 138)와 화면이 켜져 있을 때의 20ms 타이머가 PASSIVE_LEVEL 작업을 예약한다. 0.1.5.19부터 화면이 꺼진 동안에는 PMIC 인터럽트 전달이 확인되지 않았거나 쓰기를 재시도할 때만 200ms 보조 타이머를 사용한다. 전원 키는 TOPSTATUS 비트 1(0이면 눌림)로 읽는다. PMIC v2 키 사용권이 있으면 캡처한 press로 폴링 사이의 짧은 누름도 잡는다. 다른 PSC 원인 때문에 확인 응답이 거절되면 다시 시도하면서 TOPSTATUS로 읽고, v2가 없으면 TOPSTATUS만 읽는다.
 
-키는 ACPI BTN0(HANA6791·PNP0C40)에 붙은 Windows 기본 msgpiowin32의 버튼 알림 인터페이스에 1바이트 버튼 번호로 쓴다. BTN0에는 GpioInt와 `_DSM`이 없으므로 msgpiowin32는 전원 쓰기 하나를 System Power Down 누름 한 번으로 보고한다. 그래서 전원은 누를 때 한 번만 쓰고 뗄 때는 쓰지 않는다. 볼륨은 누름과 뗌을 각각 쓴다. 인터페이스가 없거나 열기·쓰기가 실패하면 0.5초마다 다시 열고 같은 쓰기를 보낸다. 1.5초가 지난 쓰기는 버리고 볼륨 상태를 다시 맞춘다. 대상 제거 알림(query-remove, 취소, 완료)을 처리한다. 시작·D0 복귀 때 이미 눌린 키와 10초 넘게 눌린 볼륨 키는 뗄 때까지 무시한다. D0 종료는 실패를 반환하지 않으며, 눌린 볼륨을 짧은 제한 시간으로 떼고 PMIC 사용권을 돌려준다.
+키는 ACPI BTN0(HANA6791·PNP0C40)에 붙은 Windows 기본 msgpiowin32의 버튼 알림 인터페이스에 1바이트 버튼 번호로 쓴다. BTN0에는 GpioInt와 `_DSM`이 없으므로 msgpiowin32는 전원 쓰기 하나를 System Power Down 누름 한 번으로 보고한다. 그래서 전원은 누를 때 한 번만 쓰고 뗄 때는 쓰지 않는다. 볼륨은 누름과 뗌을 각각 쓴다. 쓰기 실패 시 대상을 다시 열어 한 번 재시도하고, 그 뒤에는 인터페이스 도착 알림이나 다음 키 입력을 기다린다. 1.5초가 지난 쓰기는 버리고 볼륨 상태를 다시 맞춘다. 대상 제거 알림(query-remove, 취소, 완료)을 처리한다. 시작·D0 복귀 때 이미 눌린 키와 10초 넘게 눌린 볼륨 키는 뗄 때까지 무시한다. D0 종료는 실패를 반환하지 않으며, 눌린 볼륨을 짧은 제한 시간으로 떼고 PMIC 사용권을 돌려준다.
 
 진단 기록은 장치 Device Parameters의 REG_BINARY `MtkButtonsDiag`에 PASSIVE_LEVEL에서만 쓴다. 형식은 `Windows/MtkButtons/ButtonsDiag.h`에 있다. 시작 단계·실패 상태·자원, KPD·PMIC 레지스터 사본, 인터럽트·폴링 횟수, 키별 누름·뗌·전달 횟수, 주입 대상 상태와 쓰기 결과, 최근 사건 16개가 들어 있다. `Platforms/Teclast/t70proPkg/Tools/decode-buttons-diag.py`로 `reg query` 출력, .reg 내보내기, 16진수, 오프라인 SYSTEM 하이브를 읽는다. `Windows/build.py --buttons --test`는 공통 코드를 ASan/UBSan으로 실행하고, 실제 ARM64 드라이버 콜백을 모의 WDF·커널·MMIO·PMIC·알림 경계에서 실행한 뒤 그 기록을 해독기로 읽는다.
 

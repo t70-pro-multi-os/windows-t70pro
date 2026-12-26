@@ -130,6 +130,7 @@ static MTK_TYPEC_ACCESSORY_STATE PortState;
 #define TEST_WORK ((WDFWORKITEM)(ULONG_PTR)0x1004)
 #define TEST_DIAG_WORK ((WDFWORKITEM)(ULONG_PTR)0x1044)
 #define TEST_TIMER ((WDFTIMER)(ULONG_PTR)0x1005)
+#define TEST_KEY_TIMER ((WDFTIMER)(ULONG_PTR)0x1045)
 #define TEST_INTERRUPT ((WDFINTERRUPT)(ULONG_PTR)0x1006)
 #define TEST_LOCK ((WDFWAITLOCK)(ULONG_PTR)0x1007)
 #define TEST_RAW_LIST ((WDFCMRESLIST)(ULONG_PTR)0x1101)
@@ -171,6 +172,9 @@ static ULONG PowerKeyPublications;
 static NTSTATUS mWorkCreateStatus, mDiagWorkCreateStatus, mTimerCreateStatus, mInterruptCreateStatus;
 static ULONG mMapCalls, mUnmapCalls, mInterruptCreates, mDpcQueues;
 static ULONG mWorkEnqueues, mWorkFlushes, mTimerStarts, mTimerWaitStops;
+static BOOLEAN mKeyTimerRunning;
+static ULONG mKeyTimerDue;
+static NTSTATUS mKeyTimerCreateStatus;
 static ULONG mKpdReads, mKpdWrites, mKpdWriteOffset[TEST_LOG], mKpdWriteValue[TEST_LOG];
 static BOOLEAN mKpdReadOffsets[TEST_REG_BYTES / 2U];
 
@@ -371,9 +375,14 @@ static NTSTATUS TestWorkCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_WORKITEM_CONFIG
 static NTSTATUS TestTimerCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_TIMER_CONFIG Config,
                                 PWDF_OBJECT_ATTRIBUTES Attributes, WDFTIMER *Timer) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Config != NULL && Config->EvtTimerFunc == ButtonsTimer &&
-        Config->Period == BUTTONS_POLL_MS && Config->AutomaticSerialization == FALSE);
+  CHECK(Config != NULL && Config->EvtTimerFunc == ButtonsTimer && !Config->AutomaticSerialization);
   CHECK(Attributes != NULL && Attributes->ParentObject == TEST_DEVICE);
+  if (Config->Period == BUTTONS_KEY_RETRY_MS) {
+    CHECK(Config->TolerableDelay == 0 && Timer == &mDevice.KeyTimer);
+    if (NT_SUCCESS(mKeyTimerCreateStatus)) *Timer = TEST_KEY_TIMER;
+    return mKeyTimerCreateStatus;
+  }
+  CHECK(Config->Period == BUTTONS_POLL_MS && Config->TolerableDelay == TolerableDelayUnlimited);
   if (NT_SUCCESS(mTimerCreateStatus) && Timer != NULL) *Timer = TEST_TIMER;
   return mTimerCreateStatus;
 }
@@ -433,7 +442,7 @@ static WDFOBJECT TestWorkParent(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
 
 static WDFOBJECT TestTimerParent(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER);
+  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER);
   return TEST_DEVICE;
 }
 
@@ -489,20 +498,30 @@ static VOID TestWorkFlush(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
   RunPendingWork();
 }
 
-static VOID TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer,
-                           LARGE_INTEGER DueTime) {
+static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGLONG DueTime) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER && DueTime.QuadPart == -(LONGLONG)BUTTONS_POLL_MS * 10000LL);
+  CHECK(mLockHeld && mDevice.Active && !mKeyTimerRunning && !mTimerRunning);
+  if (Timer == TEST_KEY_TIMER) {
+    CHECK(DueTime == -(LONGLONG)BUTTONS_KEY_RETRY_MS * 10000LL);
+    mKeyTimerRunning = TRUE;
+    mKeyTimerDue = mNowMs + BUTTONS_KEY_RETRY_MS;
+  } else {
+    CHECK(Timer == TEST_TIMER && DueTime == -(LONGLONG)BUTTONS_POLL_MS * 10000LL);
+    mTimerRunning = TRUE;
+  }
   ++mTimerStarts;
-  mTimerRunning = TRUE;
+  return FALSE;
 }
 
 static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEAN Wait) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER && Wait == TRUE && !mLockHeld);
-  ++mTimerWaitStops;
-  mTimerRunning = FALSE;
-  return TRUE;
+  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER);
+  CHECK(Wait ? (!mLockHeld && !mDevice.Active) : mLockHeld);
+  if (Wait) ++mTimerWaitStops;
+  BOOLEAN *Running = Timer == TEST_TIMER ? &mTimerRunning : &mKeyTimerRunning;
+  BOOLEAN WasRunning = *Running;
+  *Running = FALSE;
+  return WasRunning;
 }
 
 static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
@@ -1193,7 +1212,8 @@ static void TestReset(void) {
   mNowMs = 100000U;
   mIrql = PASSIVE_LEVEL;
   mLockHeld = mWorkPending = mDiagWorkPending = mInWork = FALSE;
-  mInterruptAlive = mTimerRunning = FALSE;
+  mInterruptAlive = mTimerRunning = mKeyTimerRunning = FALSE;
+  mKeyTimerCreateStatus = STATUS_SUCCESS;
   mMapFailure = mInterruptNoHandle = FALSE;
   mDeviceCreateStatus = mLockCreateStatus = mTargetCreateStatus = STATUS_SUCCESS;
   PowerKeyQueryStatus = PowerKeyPublishStatus = STATUS_SUCCESS;
@@ -1268,6 +1288,12 @@ static void Tick(void) {
     ButtonsTimer(TEST_TIMER);
     mIrql = PASSIVE_LEVEL;
   }
+  if (mKeyTimerRunning && ButtonsDue(mNowMs, mKeyTimerDue)) {
+    mKeyTimerDue += BUTTONS_KEY_RETRY_MS;
+    mIrql = DISPATCH_LEVEL;
+    ButtonsTimer(TEST_KEY_TIMER);
+    mIrql = PASSIVE_LEVEL;
+  }
   RunPendingWork();
 }
 
@@ -1284,7 +1310,7 @@ static void Release(void) {
 
 static void ExitD0(void) {
   CHECK(ButtonsD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-  CHECK(!mTimerRunning && !mLockHeld);
+  CHECK(!mTimerRunning && !mKeyTimerRunning && !mLockHeld);
 }
 
 static void Start(BOOLEAN WithInterrupt, MALI_RESULT Query) {
@@ -1350,6 +1376,8 @@ static void TestDeviceAddAndFailures(void) {
   TestReset(); mDiagWorkCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
   CHECK(CreateDevice() == STATUS_INSUFFICIENT_RESOURCES);
   TestReset(); mTimerCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
+  CHECK(CreateDevice() == STATUS_INSUFFICIENT_RESOURCES);
+  TestReset(); mKeyTimerCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
   CHECK(CreateDevice() == STATUS_INSUFFICIENT_RESOURCES);
   TestReset(); PowerKeyQueryStatus = STATUS_INSUFFICIENT_RESOURCES;
   CHECK(CreateDevice() == STATUS_SUCCESS && PowerKeyPublications == 0);
@@ -3073,6 +3101,117 @@ static void TestDecoderCapture(void) {
         MtkButtonsDiagCapture.Sequence == mLastRecord.Sequence);
 }
 
+/* On the tablet PWK0 held the interface but had never serviced the key.
+   With the display off there must be a way to deliver a short retained tap
+   without first touching a volume button. */
+static void DisplayState(ULONG State) {
+  CHECK(ButtonsDisplayPowerCallback(&BtnGuidConsoleDisplayState, &State,
+                                     sizeof(State), &mDevice) == STATUS_SUCCESS);
+  RunPendingWork();
+}
+
+static void TestDisplayOffPowerKey(void) {
+  Start(TRUE, MaliOk);
+  PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
+  Run(40);
+  DisplayState(0);
+  CHECK(!mTimerRunning && mKeyTimerRunning && !mDevice.KeyInterrupt && mDevice.Diag.KeyDrains == 0);
+  CHECK((mLastRecord.Flags & MTK_BUTTONS_DIAG_DISPLAY_OFF) &&
+        (mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_TIMER));
+  ULONG Reads = mSnapshotReads, Kpd = mKpdReads, Starts = mTimerStarts;
+  DisplayState(0);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Run(BUTTONS_KEY_RETRY_MS - BUTTONS_POLL_MS);
+  CHECK(mPowerReports == 0 && mSnapshotReads == Reads && mTimerStarts == Starts);
+  Tick();
+  CHECK(mPowerReports == 1 && mDevice.Core.PowerTaps == 1 && mDevice.IsrCalls == 0);
+  Run(1000);
+  CHECK(mPowerReports == 1 && mSnapshotReads == Reads + 6 && mKpdReads == Kpd);
+
+  /* A late ISR must not replay a tap already delivered by the timer. */
+  CHECK(PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mDevice.KeyInterrupt && !mTimerRunning && !mKeyTimerRunning);
+  CHECK((mLastRecord.Flags & MTK_BUTTONS_DIAG_DISPLAY_OFF) &&
+        !(mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_TIMER));
+  Reads = mSnapshotReads;
+  Run(1000);
+  CHECK(mPowerReports == 1 && mSnapshotReads == Reads);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  CHECK(PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mPowerReports == 2 && !mKeyTimerRunning);
+
+  /* A failed snapshot invalidates the previous drain until a new one.
+     An acknowledged tap with an inbox error needs just one write retry. */
+  mSnapshotStatus = MaliOffline;
+  CHECK(PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context) == STATUS_DEVICE_NOT_READY);
+  RunPendingWork();
+  CHECK(mKeyTimerRunning && !mDevice.KeyInterrupt);
+  mSnapshotStatus = MaliOk;
+  Run(2 * BUTTONS_KEY_RETRY_MS);
+  CHECK(mPowerReports == 2 && mDevice.EventsClean);
+  mWriteFailuresLeft = 1;
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  CHECK(PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mPowerReports == 2 && mDevice.KeyInterrupt && mKeyTimerRunning);
+  Reads = mSnapshotReads;
+  Run(2 * BUTTONS_KEY_RETRY_MS);
+  CHECK(mPowerReports == 3 && !mKeyTimerRunning && mSnapshotReads == Reads);
+
+  /* Removing the interrupt owner while dark must restore the fallback. */
+  PowerKey.Header.InterfaceDereference(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(!mDevice.KeyInterrupt && mKeyTimerRunning);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Run(BUTTONS_KEY_RETRY_MS);
+  CHECK(mPowerReports == 4 && !mDevice.IsrCalls);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mInbox[MtkButtonVolumeUp] && mPowerReports == 4);
+  SetKeys(0);
+  Interrupt();
+  RunPendingWork();
+  CHECK(!mInbox[MtkButtonVolumeUp] && mPowerReports == 4);
+  DisplayState(1);
+  CHECK(mTimerRunning && !mKeyTimerRunning);
+  CHECK(!(mLastRecord.Flags & (MTK_BUTTONS_DIAG_DISPLAY_OFF | MTK_BUTTONS_DIAG_KEY_TIMER)));
+
+  /* An off notification can arrive during the D0 transition. */
+  ULONG Off = 0;
+  CHECK(ButtonsDisplayPowerCallback(&BtnGuidConsoleDisplayState, &Off, sizeof(Off), &mDevice) == STATUS_SUCCESS);
+  CHECK(mWorkPending);
+  ExitD0();
+  Reads = mSnapshotReads;
+  DisplayState(1);
+  DisplayState(0);
+  ButtonsTimer(TEST_KEY_TIMER);
+  Run(400);
+  CHECK(!mTimerRunning && !mKeyTimerRunning && !mWorkPending && mSnapshotReads == Reads);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mKeyTimerRunning && !mTimerRunning);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Run(BUTTONS_KEY_RETRY_MS);
+  CHECK(mPowerReports == 5);
+  ExitD0();
+  Release();
+
+  /* On level-only firmware, a press held for two periods is sent once. */
+  Start(TRUE, MaliUnsupported);
+  DisplayState(0);
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  Run(2 * BUTTONS_KEY_RETRY_MS);
+  CHECK(mPowerReports == 1 && mKeyTimerRunning);
+  SetKeys(0);
+  Run(BUTTONS_KEY_RETRY_MS);
+  CHECK(!mDevice.Core.PowerPhysical && mPowerReports == 1);
+  ExitD0();
+  Release();
+}
+
 int TestMain(void) {
   TestInstallWdfFunctions();
   TestDeviceAddAndFailures();
@@ -3090,6 +3229,7 @@ int TestMain(void) {
   TestPowerKeyDrainInterface();
   TestKeyLeaseAfterFirmwareRestart();
   TestPowerKeyPath();
+  TestDisplayOffPowerKey();
   TestKeypadInterruptOnly();
   TestTargetLifecycle();
   TestTargetRemoval();
