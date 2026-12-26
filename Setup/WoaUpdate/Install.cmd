@@ -99,6 +99,37 @@ function Test-T70PairOnly([string[]]$Names) {
     )
 }
 
+# The CPU needs no power setting of ours. Older sets kept every core unparked
+# and moved the clock and placement settings. With an A76 core always
+# unparked, Windows held the A55 cluster at its top clock without a pause
+# (HeteroClass0FloorPerf, 100% by default). Where a value of those sets is
+# still in the active plan, the Windows default comes back.
+function Reset-T70CpuPolicy {
+    $plan = [T70InstallApi]::ActivePlan()
+    $changed = $false
+    foreach ($old in @(
+        @('0cc5b647-c1df-4637-891a-dec35c318583', 100),    # CPMINCORES
+        @('0cc5b647-c1df-4637-891a-dec35c318584', 100),    # CPMINCORES1
+        @('893dee8e-2bef-41e0-89c6-b55d0929964c', 50),     # PROCTHROTTLEMIN
+        @('893dee8e-2bef-41e0-89c6-b55d0929964d', 50),     # PROCTHROTTLEMIN1
+        @('06cadf0e-64ed-448a-8927-ce7bf90eb35d', 40, 60), # PERFINCTHRESHOLD
+        @('06cadf0e-64ed-448a-8927-ce7bf90eb35e', 40, 60), # PERFINCTHRESHOLD1
+        @('36687f9e-e3a5-4dbf-b1dc-15eb381c6863', 33),     # PERFEPP
+        @('36687f9e-e3a5-4dbf-b1dc-15eb381c6864', 33),     # PERFEPP1
+        @('93b8b6dc-0698-4d1c-9ee4-0644e900c85d', 2),      # SCHEDPOLICY
+        @('bae08b81-2d5e-4688-ad6a-13243356654b', 2))) {   # SHORTSCHEDPOLICY
+        $setting = [guid]$old[0]
+        foreach ($ac in @($true, $false)) {
+            $now = [T70InstallApi]::ReadCpu($plan, $setting, $ac)
+            $default = [T70InstallApi]::DefaultCpu($plan, $setting, $ac)
+            if ($now -in $old[1..2] -and $default -ge 0 -and $default -ne $now -and
+                [T70InstallApi]::WriteCpu($plan, $setting, $ac, [uint32]$default)) { $changed = $true }
+        }
+    }
+    if ($changed) { [T70InstallApi]::ApplyPlan($plan) }
+    return $changed
+}
+
 function Open-T70GpuKey {
     return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters', $true)
 }
@@ -170,6 +201,12 @@ public static class T70InstallApi {
     [DllImport("powrprof.dll", ExactSpelling=true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     static extern uint PowerWriteDCValueIndex(IntPtr root, ref Guid plan, ref Guid group, ref Guid id, uint val);
+    [DllImport("powrprof.dll", ExactSpelling=true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint PowerReadACDefaultIndex(IntPtr root, ref Guid personality, ref Guid group, ref Guid id, out uint val);
+    [DllImport("powrprof.dll", ExactSpelling=true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint PowerReadDCDefaultIndex(IntPtr root, ref Guid personality, ref Guid group, ref Guid id, out uint val);
     static Guid cpuGroup = new Guid("54533251-82be-4824-96c1-47b60b740d00");
     public static Guid ActivePlan() {
         IntPtr p;
@@ -182,6 +219,16 @@ public static class T70InstallApi {
         uint v;
         uint rc = ac ? PowerReadACValueIndex(IntPtr.Zero, ref plan, ref cpuGroup, ref setting, out v)
                      : PowerReadDCValueIndex(IntPtr.Zero, ref plan, ref cpuGroup, ref setting, out v);
+        return rc == 0 ? checked((int)v) : -1;
+    }
+    // The plans of Windows are their own personality; any other plan counts as Balanced.
+    public static int DefaultCpu(Guid plan, Guid setting, bool ac) {
+        Guid personality = plan;
+        if (plan != new Guid("a1841308-3541-4fab-bc81-f71556f20b4a") && plan != new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"))
+            personality = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
+        uint v;
+        uint rc = ac ? PowerReadACDefaultIndex(IntPtr.Zero, ref personality, ref cpuGroup, ref setting, out v)
+                     : PowerReadDCDefaultIndex(IntPtr.Zero, ref personality, ref cpuGroup, ref setting, out v);
         return rc == 0 ? checked((int)v) : -1;
     }
     public static bool WriteCpu(Guid plan, Guid setting, bool ac, uint val) {
@@ -203,60 +250,9 @@ public static class T70InstallApi {
     $pairOnly = Test-T70PairOnly $packages
     if (-not $pairOnly) {
         try {
-            $plan = [T70InstallApi]::ActivePlan()
-            $gMax0 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334028'
-            $gMin0 = [guid]'0cc5b647-c1df-4637-891a-dec35c318583'
-            $gMax1 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334029'
-            $gMin1 = [guid]'0cc5b647-c1df-4637-891a-dec35c318584'
-            $gSched = [guid]'93b8b6dc-0698-4d1c-9ee4-0644e900c85d'
-            $gShort = [guid]'bae08b81-2d5e-4688-ad6a-13243356654b'
-            $gInc0 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35d'
-            $gDec0 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a6'
-            $gInc1 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35e'
-            $gDec1 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a7'
-            $gEpp0 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
-            $gEpp1 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6864'
-            $cpuChanged = $false
-            foreach ($ac in @($true, $false)) {
-                $hi0 = [T70InstallApi]::ReadCpu($plan, $gMax0, $ac)
-                $lo0 = [T70InstallApi]::ReadCpu($plan, $gMin0, $ac)
-                if ($hi0 -ge 0 -and $lo0 -ge 0 -and $lo0 -lt $hi0) {
-                    if ([T70InstallApi]::WriteCpu($plan, $gMin0, $ac, [uint32]$hi0)) { $cpuChanged = $true }
-                }
-                $hi1 = [T70InstallApi]::ReadCpu($plan, $gMax1, $ac)
-                $lo1 = [T70InstallApi]::ReadCpu($plan, $gMin1, $ac)
-                if ($hi1 -ge 0 -and $lo1 -ge 0 -and $lo1 -lt $hi1) {
-                    if ([T70InstallApi]::WriteCpu($plan, $gMin1, $ac, [uint32]$hi1)) { $cpuChanged = $true }
-                }
-                foreach ($g in @($gSched, $gShort)) {
-                    $cur = [T70InstallApi]::ReadCpu($plan, $g, $ac)
-                    if ($cur -ge 0 -and $cur -ne 2) {
-                        if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 2)) { $cpuChanged = $true }
-                    }
-                }
-                $inc0 = [T70InstallApi]::ReadCpu($plan, $gInc0, $ac)
-                $dec0 = [T70InstallApi]::ReadCpu($plan, $gDec0, $ac)
-                if ($inc0 -gt 40 -and $dec0 -ge 0 -and $dec0 -lt 40) {
-                    if ([T70InstallApi]::WriteCpu($plan, $gInc0, $ac, 40)) { $cpuChanged = $true }
-                }
-                $inc1 = [T70InstallApi]::ReadCpu($plan, $gInc1, $ac)
-                $dec1 = [T70InstallApi]::ReadCpu($plan, $gDec1, $ac)
-                if ($inc1 -gt 40 -and $dec1 -ge 0 -and $dec1 -lt 40) {
-                    if ([T70InstallApi]::WriteCpu($plan, $gInc1, $ac, 40)) { $cpuChanged = $true }
-                }
-                foreach ($g in @($gEpp0, $gEpp1)) {
-                    $epp = [T70InstallApi]::ReadCpu($plan, $g, $ac)
-                    if ($epp -gt 33) {
-                        if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 33)) { $cpuChanged = $true }
-                    }
-                }
-            }
-            if ($cpuChanged) {
-                [T70InstallApi]::ApplyPlan($plan)
-                Write-Host 'CPU 파킹 해제 및 스케줄링 정책 적용 완료.'
-            }
+            if (Reset-T70CpuPolicy) { Write-Host '예전 세트가 바꾼 CPU 전원 설정을 Windows 기본값으로 되돌렸습니다.' }
         } catch {
-            Write-Warning "CPU 정책 적용 생략: $($_.Exception.Message)"
+            Write-Warning "CPU 전원 설정 되돌리기 생략: $($_.Exception.Message)"
         }
     }
 

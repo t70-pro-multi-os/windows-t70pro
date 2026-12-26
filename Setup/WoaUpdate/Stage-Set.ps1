@@ -644,11 +644,6 @@ try {
         Lap '설치 예약'
         Save-Registry
         Lap '레지스트리 저장'
-        try {
-            # The work profile ships with the set: installing is the only step.
-            & (Join-Path $PSScriptRoot 'Set-T70Cpu.ps1') -Mode Work
-            Lap 'CPU 프로필'
-        } catch { Note ('CPU 프로필 생략 · ' + $_.Exception.Message) }
         Note "장치 $($infs.Count)개 설치 예약 완료 (NeedReboot=$reboot)."
         Note '지금 윈도우를 다시 시작해야 새 드라이버가 적용됩니다. 시스템 종료가 아니라 다시 시작을 고르고, 부팅판은 지금 것을 그대로 두세요.'
         Note 'Restart Windows now: the new drivers are applied at the restart. Choose Restart, not Shut down, and keep the present boot image.'

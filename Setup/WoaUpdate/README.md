@@ -57,19 +57,23 @@ same boot. `RadioHeld=1` means MtkMdm holds a D0 reference for the radio.
 An increased `D0Entries` count means the device re-entered D0. A full
 hibernate (S4) still powers off the modem and requires a fresh connection.
 
-## CPU work mode
+## CPU power settings
 
-`Install.cmd` sets the work profile itself; installing is the only step.
-The profile stays in effect for the active power plan on battery and AC
-until you run `Restore-T70Cpu.cmd` on the same plan.
+There is nothing to set. `Install.cmd` leaves the processor power settings
+to Windows.
 
-It keeps every core of both classes unparked, up to the parking ceiling
-each class already has (winnt.h CPMinCores and CPMaxCores). A percentage
-is a policy request; it cannot guarantee a clock or override thermal
-constraints. The restore command preserves later changes to individual
-settings.
+Sets up to 20261226e rewrote some of them: core parking off, a 40% clock
+increase threshold, another energy preference and thread placement. The
+tool of 20261224 also raised the minimum clock to 50%. Where such a value
+is still in the active plan, `Install.cmd` puts the Windows default back.
+It changes nothing else.
 
-See [CPMinCores](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/options-for-core-parking-cpmincores).
+Core parking off held the A55 cluster at 2.0 GHz. While an A76 core is
+unparked, Windows keeps class 0 processors at
+[HeteroClass0FloorPerf](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-heteroclass0floorperf)
+or above, 100% by default, and with parking off that never ends. Without
+load and with every core unparked, the A55 cluster of the virtual tablet
+stayed at 2000 MHz. With that floor at 0 it stayed at 500 MHz.
 
 ## Checking CPU use
 

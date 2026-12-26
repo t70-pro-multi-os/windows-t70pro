@@ -229,7 +229,6 @@ class SetTests(unittest.TestCase):
         self.assertEqual(install_bytes.count(b'#__PS__'), 1)
         self.assertNotIn(b'Start-T70Admin.ps1', install_bytes)
         self.assertNotIn(b'Stage-Set.ps1', install_bytes)
-        self.assertNotIn(b'Set-T70Cpu.ps1', install_bytes)
         self.assertFalse((self.root / 'Start-T70Admin.ps1').exists())
         self.assertFalse((self.root / 'Stage-Set.ps1').exists())
         self.assertFalse((self.root / 'Collect-T70Display.cmd').exists())
