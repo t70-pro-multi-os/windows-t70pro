@@ -62,9 +62,11 @@ function Get-T70GpuVersion([string]$Inf) {
     return [version]$Matches[1]
 }
 
+# Windows shows the GPU once the driver of its power runs: GPU0 depends on SPM0
+# (_DEP), which MtkSpm serves. Nothing comes back where it is not shown yet.
 function Get-T70GpuState {
     $instance = 'ACPI\HANA678E\0'
-    $null = Get-PnpDevice -PresentOnly -InstanceId $instance -ErrorAction Stop
+    if (-not (Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object InstanceId -eq $instance)) { return }
     $properties = @{}
     foreach ($p in Get-PnpDeviceProperty -InstanceId $instance -KeyName 'DEVPKEY_Device_Service','DEVPKEY_Device_DriverVersion' -ErrorAction Stop) {
         $properties[$p.KeyName] = $p.Data
@@ -83,6 +85,10 @@ function Test-T70GpuPackage($Drivers) {
     $target = Get-T70GpuVersion $display[0].FullName
     if ($target -ne (Get-T70GpuVersion $video[0].FullName)) { throw '그래픽과 비디오 버전이 다릅니다.' }
     $current = Get-T70GpuState
+    if (-not $current) {
+        if (@($Drivers | Where-Object Name -eq 'MtkSpm.inf').Count) { return $true }
+        throw '그래픽 장치가 아직 보이지 않습니다. 그래픽 전원 드라이버(MtkSpm)가 든 전체 세트를 먼저 설치하십시오.'
+    }
     $bound = $current.Service -eq 'maliwddm'
     if ($current.Service -and $current.Service -notin @('maliwddm','MtkDisplay','BasicDisplay')) {
         throw "다른 그래픽 드라이버가 연결돼 있습니다. $($current.Service)"

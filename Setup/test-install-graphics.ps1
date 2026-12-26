@@ -90,8 +90,9 @@ Check ([T70InstallApi]::Writes -eq 0 -and [T70InstallApi]::Applied -eq 1) 'nothi
 
 $mock = [FakeGpuKey]::new()
 function Open-T70GpuKey { return $script:mock }
-function Get-PnpDevice { param([switch]$PresentOnly,$InstanceId,$ErrorAction)
-    return @{ConfigManagerErrorCode=$script:problem} }
+function Get-PnpDevice { param([switch]$PresentOnly,$ErrorAction)
+    if (-not $PresentOnly) { throw 'devices that are gone must not count' }
+    foreach ($i in $script:shown) { [pscustomobject]@{InstanceId=$i} } }
 function Get-PnpDeviceProperty { param($InstanceId,$KeyName,$ErrorAction)
     @{KeyName='DEVPKEY_Device_Service';Data=$script:service}
     @{KeyName='DEVPKEY_Device_DriverVersion';Data=$script:version} }
@@ -100,7 +101,7 @@ $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) 
 try {
     $service = 'maliwddm'
     $version = '1.0.103.0'
-    $problem = 0
+    $shown = 'ACPI\HANA679A\0','ACPI\HANA678E\0'
     $display = Join-Path $folder.FullName 'maliwddm.inf'
     $video = Join-Path $folder.FullName 'mtkvcu.inf'
     $line = 'DriverVer   = 12/26/2026,1.0.104.0'
@@ -120,6 +121,17 @@ try {
     $service = 'maliwddm'
     $version = '1.0.104.0'
     Check (Test-T70GpuPackage $files) 'same version'
+    # Without the driver of the GPU's power Windows does not show the GPU.
+    $shown = @('ACPI\HANA679A\0')
+    Refused { Test-T70GpuPackage $files }
+    $power = Join-Path $folder.FullName 'MtkSpm.inf'
+    [IO.File]::WriteAllText($power,'DriverVer=12/26/2026,0.1.2.20')
+    $whole = @(Get-ChildItem $folder.FullName)
+    Check (Test-T70GpuPackage $whole) 'a set that brings the power of the GPU'
+    $shown = @('ACPI\HANA679A\0','ACPI\HANA678E\0')
+    $version = '1.0.105.0'
+    Refused { Test-T70GpuPackage $whole }
+    $version = '1.0.104.0'
     $mock.Values = @{Mt6789Probation=3;Mt6789ProbationBoots=2;Mt6789ProbationBuild=103;Mt6789GuardOverride=1}
     [T70InstallApi]::Result = 5
     Refused { Invoke-T70Stage 'test' $true }

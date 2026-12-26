@@ -228,8 +228,10 @@ new device IDs, so Windows has an input driver available at first boot.
 ## The graphics driver
 
 A set has maliwddm (display) and mtkvcu (video) together, in one version. The
-installer checks both and the HANA678E device before it changes anything. A
-graphics-only set needs MtkSpm, the GPU's power, already installed.
+installer checks both and the HANA678E device before it changes anything.
+Windows shows that device once MtkSpm, the GPU's power, runs. A full set brings
+MtkSpm and also installs where the device is not shown yet. A graphics-only set
+needs MtkSpm already installed.
 
 To go back, open Device Manager, Display adapters, Properties, Driver, Roll
 Back Driver, and restart. A guest with the test adapter of wddm-mali-g52 went
