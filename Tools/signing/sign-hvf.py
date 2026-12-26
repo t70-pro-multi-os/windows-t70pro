@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -161,6 +162,23 @@ def stage_packages(drivers_in: Path, stage_drivers: Path, names: list[str]):
         (dst / 'sign.cmd').write_bytes(crlf('\n'.join(lines) + '\n'))
 
 
+def mounted_iso(iso):
+    """Reuse a read-only macOS attachment of this ISO without taking ownership."""
+    result = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True)
+    if result.returncode:
+        return None
+    for image in plistlib.loads(result.stdout).get("images", []):
+        if image.get("image-path") != str(iso):
+            continue
+        for volume in image.get("system-entities", []):
+            if "mount-point" not in volume:
+                continue
+            root = Path(volume["mount-point"])
+            if (root / "sources" / "boot.wim").is_file() and os.statvfs(root).f_flag & os.ST_RDONLY:
+                return root
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--iso', required=True)
@@ -209,7 +227,12 @@ def main():
     # Build WinPE service disk
     service_img = work / 'sign-service.img'
     print(f'Building WinPE signing image for {len(a.drivers)} drivers ...', flush=True)
-    detach_iso = mod.attach_iso(iso, iso_mnt)
+    attached = mounted_iso(iso)
+    if attached is None:
+        detach_iso = mod.attach_iso(iso, iso_mnt)
+    else:
+        iso_mnt = attached
+        detach_iso = None
     try:
         src_boot_wim = mod.find(iso_mnt, 'sources/boot.wim')
         service_wim = work / 'service.wim'
@@ -250,7 +273,8 @@ def main():
             detach()
         service_wim.unlink()
     finally:
-        detach_iso()
+        if detach_iso is not None:
+            detach_iso()
 
     # Boot QEMU HVF WinPE (no network)
     code, template = mod.find_firmware()
