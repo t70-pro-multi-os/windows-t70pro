@@ -60,6 +60,17 @@ $sample[0]=3
 if ([T70CpuView]::FormatController($sample)[0] -notlike '*unavailable') {throw 'Unknown snapshot version.'}
 Write-Output 'CPFM cluster records, member windows and unavailable cases passed.'
 
+# Compare the collector with the driver declaration, including every Data4 byte.
+$ioHeader = Join-Path (Split-Path $PSScriptRoot -Parent) 'MtkThermal/ThermalIo.h'
+if (Test-Path -LiteralPath $ioHeader -PathType Leaf) {
+    $header = Get-Content -LiteralPath $ioHeader -Raw
+    if ($header -notmatch 'DEFINE_GUID\(GUID_DEVINTERFACE_MTK_NTC,([^)]+)\)') { throw 'Missing NTC interface definition.' }
+    $words = @([regex]::Matches($Matches[1], '0x[0-9a-fA-F]+') | ForEach-Object { $_.Value.Substring(2) })
+    if ($words.Count -ne 11) { throw 'Invalid NTC interface definition.' }
+    $declared = [guid]($words -join '')
+    if ([T70CpuView]::ThermalInterface -ne $declared) { throw 'NTC interface differs from the driver.' }
+}
+
 # MTK_NTC_READING stores raw, signed milli-Celsius and rounded tenths of K.
 function Test-T70Temperature([uint32]$Raw,[int]$Milli,[uint32]$Kelvin,[bool]$Soc,[string]$Expected) {
     $reading=[byte[]]::new(12)

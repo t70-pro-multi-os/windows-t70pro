@@ -75,8 +75,9 @@ public static class T70CpuView {
             used!=data.Length) return "?";
         return FormatTemperature(data,soc);
     }
+    public static readonly Guid ThermalInterface = new Guid("c5e8b4ee-ea13-456d-b2d7-7e314f0b3e56");
     public static string Temperatures() {
-        using (var handle=OpenSampleDevice(new Guid("c5e8b4ee-ea13-456d-b2d7-7e310b0b3e56"))) {
+        using (var handle=OpenSampleDevice(ThermalInterface)) {
             return "THERMAL SKN0_C="+ReadTemperature(handle,false)+" SOC0_C="+ReadTemperature(handle,true);
         }
     }
