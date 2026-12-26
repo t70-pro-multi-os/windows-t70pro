@@ -82,10 +82,16 @@ With MtkCpu 0.1.5.10 this tool requests administrator access and reads
 the controller once per sample. The CPFM rows give the composed Windows
 request (platform units), the target OPP and the selected frequency in
 kHz; the window rows give each processor's own minimum/desired/maximum.
-A question mark indicates an unavailable value. CPUs 6 and 7 share the
-A76 frequency selector and the driver composes their windows strongest
-first. Their parked flags are individual. The selector does not measure
-clock cycles.
+CPUs 6 and 7 share the A76 frequency selector. With MtkCpu 0.1.5.11 and
+SW_ANY coordination, Windows combines requests for each cluster. The
+selector does not measure clock cycles.
+
+Each sample also records the board thermistor (`SKN0_C`) and the hottest
+chip sensor (`SOC0_C`) in degrees Celsius beside the CPFM rows. A question
+mark indicates an unavailable value. Compare loads and idle periods at the
+same temperatures. The firmware starts passive cooling at 85 C on the chip
+and at 56 C or 61 C on the board, depending on its thermal policy. A low
+clock on its own cannot identify the limiting factor.
 
 ## Mali framebuffer copy trial
 

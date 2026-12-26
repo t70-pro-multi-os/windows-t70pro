@@ -59,3 +59,26 @@ if ([T70CpuView]::FormatController($sample)[1] -notmatch 'targetKHz=\? selectedK
 $sample[0]=3
 if ([T70CpuView]::FormatController($sample)[0] -notlike '*unavailable') {throw 'Unknown snapshot version.'}
 Write-Output 'CPFM cluster records, member windows and unavailable cases passed.'
+
+# MTK_NTC_READING stores raw, signed milli-Celsius and rounded tenths of K.
+function Test-T70Temperature([uint32]$Raw,[int]$Milli,[uint32]$Kelvin,[bool]$Soc,[string]$Expected) {
+    $reading=[byte[]]::new(12)
+    [BitConverter]::GetBytes($Raw).CopyTo($reading,0)
+    [BitConverter]::GetBytes($Milli).CopyTo($reading,4)
+    [BitConverter]::GetBytes($Kelvin).CopyTo($reading,8)
+    if ([T70CpuView]::FormatTemperature($reading,$Soc) -ne $Expected) {
+        throw "Unexpected temperature for $Raw $Milli $Kelvin $Soc"
+    }
+}
+Test-T70Temperature 1024 58500 3317 $false '58.500'
+Test-T70Temperature 1060 61000 3342 $false '61.000'
+Test-T70Temperature 12345 85000 3582 $true '85.000'
+Test-T70Temperature 3900 -1250 2719 $false '-1.250'
+Test-T70Temperature 12345 85000 3581 $true '?'
+Test-T70Temperature 4096 61000 3342 $false '?'
+Test-T70Temperature 65536 85000 3582 $true '?'
+Test-T70Temperature 0 0 2732 $true '?'
+Test-T70Temperature 1 125001 3982 $true '?'
+if ([T70CpuView]::FormatTemperature($null,$false) -ne '?' -or
+    [T70CpuView]::FormatTemperature([byte[]]::new(11),$true) -ne '?') { throw 'Incomplete sample accepted.' }
+Write-Output 'Board and SoC temperature records and unavailable cases passed.'

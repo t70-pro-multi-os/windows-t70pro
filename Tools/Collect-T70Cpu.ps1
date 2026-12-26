@@ -29,7 +29,7 @@ public static class T70CpuView {
     [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid group, ref Guid id, out uint value);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
 
-    // Read the two fixed-size CPFM records only while this collector runs.
+    // Read-only CPFM and NTC0 samples, without retaining a device across D0 changes.
     [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     static extern uint CM_Get_Device_Interface_List_SizeW(out uint size, ref Guid cls, string instance, uint flags);
     [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
@@ -37,20 +37,47 @@ public static class T70CpuView {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint create, uint attrs, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)]
-    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code, IntPtr input, uint inputSize, [Out] byte[] output, uint bytes, out uint used, IntPtr overlapped);
-    public static byte[] Controller() {
-        Guid cls=new Guid("da65500a-83a6-40ef-8d97-857214637099");
-        uint size, used;
+    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code, [In] byte[] input, uint inputSize, [Out] byte[] output, uint bytes, out uint used, IntPtr overlapped);
+    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenSampleDevice(Guid cls) {
+        uint size;
         if (CM_Get_Device_Interface_List_SizeW(out size, ref cls, null, 0)!=0 || size<2 || size>32768) return null;
         char[] paths=new char[size];
         if (CM_Get_Device_Interface_ListW(ref cls, null, paths, size, 0)!=0) return null;
         string[] ids=new string(paths).Split(new char[]{'\0'}, StringSplitOptions.RemoveEmptyEntries);
         if (ids.Length!=1) return null;
-        using (var handle=CreateFileW(ids[0],0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero)) {
-            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return CreateFileW(ids[0],0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
+    }
+    public static byte[] Controller() {
+        using (var handle=OpenSampleDevice(new Guid("da65500a-83a6-40ef-8d97-857214637099"))) {
+            if (handle==null || handle.IsInvalid) return null;
+            uint used;
             byte[] data=new byte[168];
-            if (!DeviceIoControl(handle,0x226280,IntPtr.Zero,0,data,(uint)data.Length,out used,IntPtr.Zero) || used!=data.Length) return null;
+            if (!DeviceIoControl(handle,0x226280,null,0,data,(uint)data.Length,out used,IntPtr.Zero) || used!=data.Length) return null;
             return data;
+        }
+    }
+
+    // MtkThermal/ThermalIo.h: channel zero means ap_ntc for READ_NTC and
+    // the hottest LVTS site for READ_SOC_TEMP. Each can fail independently.
+    public static string FormatTemperature(byte[] data, bool soc) {
+        if (data==null || data.Length!=12) return "?";
+        uint raw=BitConverter.ToUInt32(data,0);
+        int milli=BitConverter.ToInt32(data,4);
+        if ((soc ? raw==0 || raw>0xffff : raw>0xfff) || milli < -40000 || milli > 125000 ||
+            BitConverter.ToUInt32(data,8)!=(uint)((milli+273150+50)/100)) return "?";
+        return (milli/1000.0).ToString("F3",System.Globalization.CultureInfo.InvariantCulture);
+    }
+    static string ReadTemperature(Microsoft.Win32.SafeHandles.SafeFileHandle handle, bool soc) {
+        if (handle==null || handle.IsInvalid) return "?";
+        byte[] channel=new byte[4], data=new byte[12];
+        uint used;
+        if (!DeviceIoControl(handle,soc ? 0x226004u : 0x226000u,channel,4,data,12,out used,IntPtr.Zero) ||
+            used!=data.Length) return "?";
+        return FormatTemperature(data,soc);
+    }
+    public static string Temperatures() {
+        using (var handle=OpenSampleDevice(new Guid("c5e8b4ee-ea13-456d-b2d7-7e310b0b3e56"))) {
+            return "THERMAL SKN0_C="+ReadTemperature(handle,false)+" SOC0_C="+ReadTemperature(handle,true);
         }
     }
     public static string[] FormatController(byte[] data) {
@@ -220,7 +247,7 @@ foreach ($entry in $settings.GetEnumerator()) {
 $record=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\MtkCpu\Parameters' -Name DvfsRecord -ErrorAction SilentlyContinue
 foreach ($row in (Format-T70Dvfs $record.DvfsRecord)) { $lines.Add($row) }
 if (!$ProcessId) {
-    Write-Host 'Switch to the busy application within 5 seconds. Only numeric CPU data will be logged.'
+    Write-Host 'Switch to the busy application within 5 seconds. Only numeric CPU and temperature data will be logged.'
     Start-Sleep -Seconds 5
     $ProcessId=[T70CpuView]::ForegroundId()
 }
@@ -237,6 +264,8 @@ do {
         $snapshot=[T70CpuView]::Controller()
         foreach ($row in [T70CpuView]::FormatController($snapshot)) { $lines.Add("$time $row") }
     } catch { $lines.Add("$time CPFM read unavailable") }
+    try { $lines.Add("$time "+[T70CpuView]::Temperatures()) }
+    catch { $lines.Add("$time THERMAL SKN0_C=? SOC0_C=?") }
     foreach ($cpu in $sample) {
         $rows.Add($cpu)
         $lines.Add(('{0} LP={1} set={2} core={3} class={4} parked={5} allocated={6} busy={7} utility={8} reportedMHz={9} limit={10}' -f
