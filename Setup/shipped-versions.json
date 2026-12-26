@@ -37,6 +37,9 @@
   },
   "12/25/2026,0.3.3.19": {
    "MtkAudio.sys": "053477785fc0b8ec9f72f3e15bad4417f71e89d4f2eedb7764104f5b41b56132"
+  },
+  "12/26/2026,0.3.3.21": {
+   "MtkAudio.sys": "92458883ada63082a73191b646d2462fd76751fd7a3d0db9f0232b814eb4d9b1"
   }
  },
  "MtkBattery": {
@@ -250,6 +253,9 @@
   },
   "12/25/2026,0.1.5.33": {
    "MtkMdm.sys": "494eddadac8153484893221cc1a9af41d3d43b6465b9fd11327f07503aea0dc8"
+  },
+  "12/26/2026,0.1.5.35": {
+   "MtkMdm.sys": "03fc7c781d224b27dec3a5d2ebbc7a87ba0e9c775fe28f06c45b8386197e4551"
   }
  },
  "MtkPmicWake": {

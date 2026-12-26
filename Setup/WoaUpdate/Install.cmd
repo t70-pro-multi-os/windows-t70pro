@@ -8,6 +8,9 @@ set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 set "T70_WAIT=1"
 if /i "%~1"=="/quiet" set "T70_WAIT=0"
+set "T70_CONFIRM_GPU=0"
+if /i "%~1"=="/confirm-graphics" set "T70_CONFIRM_GPU=1"
+if /i "%~2"=="/quiet" set "T70_WAIT=0"
 set "T70_ELEV="
 "%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$r=[IO.File]::ReadAllText($env:T70_SELF,[Text.Encoding]::UTF8);$i=$r.IndexOf('#'+'__PS__');.([scriptblock]::Create($r.Substring($i)))"
 exit /b %errorlevel%
@@ -17,6 +20,7 @@ $self = $env:T70_SELF
 $root = $env:T70_ROOT.TrimEnd('\', '/')
 if ($root -match '^[A-Za-z]:$') { $root += '\' }
 $wait = ($env:T70_WAIT -ne '0')
+$confirmGpu = ($env:T70_CONFIRM_GPU -eq '1')
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = ([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -34,6 +38,7 @@ if (-not $isAdmin) {
         "`$env:T70_ROOT=& `$d '$bRoot'"
         "`$env:T70_WAIT='$(if ($wait) { '1' } else { '0' })'"
         "`$env:T70_ELEV='1'"
+        "`$env:T70_CONFIRM_GPU='$(if ($confirmGpu) { '1' } else { '0' })'"
         '$r=[IO.File]::ReadAllText($env:T70_SELF,[Text.Encoding]::UTF8)'
         '$i=$r.IndexOf(''#''+''__PS__'')'
         '.([scriptblock]::Create($r.Substring($i)))'
@@ -50,6 +55,99 @@ if (-not $isAdmin) {
         if ($wait) { & (Join-Path $env:SystemRoot 'System32\cmd.exe') /d /c pause }
         exit 1
     }
+}
+
+# The installer also runs outside a driver kit. Keep the panel fallback
+# active until the person looking at the new desktop explicitly confirms it.
+function Get-T70GpuVersion([string]$Inf) {
+    $text = [IO.File]::ReadAllText($Inf)
+    if ($text -notmatch '(?im)^\s*DriverVer\s*=\s*\d+/\d+/\d+,\s*(\d+\.\d+\.\d+\.\d+)\s*(?:;.*)?$') {
+        throw "그래픽 패키지 버전을 읽지 못했습니다. $Inf"
+    }
+    return [version]$Matches[1]
+}
+
+function Get-T70GpuState {
+    $instance = 'ACPI\HANA678E\0'
+    $device = Get-PnpDevice -PresentOnly -InstanceId $instance -ErrorAction Stop
+    $properties = @{}
+    foreach ($p in Get-PnpDeviceProperty -InstanceId $instance -KeyName 'DEVPKEY_Device_Service','DEVPKEY_Device_DriverVersion' -ErrorAction Stop) {
+        $properties[$p.KeyName] = $p.Data
+    }
+    $service = [string]$properties['DEVPKEY_Device_Service']
+    $version = $properties['DEVPKEY_Device_DriverVersion']
+    if ($service -eq 'maliwddm' -and -not $version) { throw '현재 그래픽 버전을 확인하지 못했습니다.' }
+    return @{Service=$service; Version=$version; Problem=$device.ConfigManagerErrorCode}
+}
+
+function Open-T70GpuKey {
+    return [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
+}
+
+function Get-T70GpuUpgrade($Drivers, [bool]$Confirm) {
+    $display = @($Drivers | Where-Object Name -eq 'maliwddm.inf')
+    $video = @($Drivers | Where-Object Name -eq 'mtkvcu.inf')
+    if (-not $display.Count -and -not $video.Count -and -not $Confirm) { return $false }
+    if ($display.Count -ne 1 -or $video.Count -ne 1) { throw '그래픽과 비디오 드라이버 한 쌍이 필요합니다.' }
+    $target = Get-T70GpuVersion $display[0].FullName
+    if ($target -ne (Get-T70GpuVersion $video[0].FullName)) { throw '그래픽과 비디오 버전이 다릅니다.' }
+    $current = Get-T70GpuState
+    $bound = $current.Service -eq 'maliwddm'
+    if ($Confirm) {
+        if (-not $bound -or $target -ne [version]$current.Version -or
+            $null -eq $current.Problem -or [int]$current.Problem -ne 0) {
+            throw '이 세트의 그래픽 드라이버가 정상으로 시작되지 않았습니다.'
+        }
+        $key = Open-T70GpuKey
+        try {
+            if ($key.GetValue('Mt6789ProbationBuild') -ne $target.Build -or
+                $key.GetValue('Mt6789ProbationBoots') -lt 1 -or
+                $key.GetValue('Mt6789ProbationBoots') -ge $key.GetValue('Mt6789Probation')) {
+                throw '이 그래픽 버전의 정상 시작 기록이 없습니다.'
+            }
+            foreach ($name in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) {
+                $key.DeleteValue($name, $false)
+            }
+            $key.Flush()
+        } finally { $key.Close() }
+        Write-Host "그래픽 드라이버 $target 화면 확인 완료."
+        return $false
+    }
+    if ($current.Service -and $current.Service -notin @('maliwddm','MtkDisplay','BasicDisplay')) {
+        throw "다른 그래픽 드라이버가 연결돼 있습니다. $($current.Service)"
+    }
+    if ($bound -and [version]$current.Version -gt $target) { throw '설치된 그래픽 드라이버가 더 최신입니다.' }
+    return (-not $bound -or [version]$current.Version -lt $target)
+}
+
+function Invoke-T70Stage([string]$Folder, [bool]$Upgrade) {
+    $key = $null
+    $changed = $false
+    try {
+        if ($Upgrade) {
+            $key = Open-T70GpuKey
+            $old = $key.GetValue('Mt6789Probation')
+            # The miniport starts a different build at one. Never erase the
+            # previous build or boot count here, even on a repeated install.
+            if ($old -ne 3) {
+                $changed = $true
+                $key.SetValue('Mt6789Probation', 3, [Microsoft.Win32.RegistryValueKind]::DWord)
+                $key.Flush()
+                if ($key.GetValue('Mt6789Probation') -ne 3) { throw '화면 복구 설정 확인 실패' }
+            }
+        }
+        [int]$reboot = 0
+        $code = [T70InstallApi]::Stage($Folder, [ref]$reboot)
+        if ($code -ne 0) { throw ('설치 예약 실패 0x{0:X8}' -f $code) }
+        return $reboot
+    } catch {
+        if ($changed) {
+            if ($null -eq $old) { $key.DeleteValue('Mt6789Probation', $false) }
+            else { $key.SetValue('Mt6789Probation', $old, [Microsoft.Win32.RegistryValueKind]::DWord) }
+            $key.Flush()
+        }
+        throw
+    } finally { if ($key) { $key.Close() } }
 }
 
 $flat = $null
@@ -124,8 +222,11 @@ public static class T70InstallApi {
 '@
     }
 
-    $packages = @(Get-ChildItem -LiteralPath $driversDir -Recurse -File -Filter '*.inf' |
-        Where-Object { -not $_.Name.StartsWith('._') } | ForEach-Object { $_.Name })
+    $drivers = @(Get-ChildItem -LiteralPath $driversDir -Recurse -File -Filter '*.inf' |
+        Where-Object { -not $_.Name.StartsWith('._') })
+    $gpuUpgrade = Get-T70GpuUpgrade $drivers $confirmGpu
+    if ($confirmGpu) { exit 0 }
+    $packages = @($drivers | ForEach-Object { $_.Name })
     $sdProtection = $packages.Count -eq 2 -and $packages -contains 'MtkUfs.inf' -and $packages -contains 'EmuTpmNv.inf'
     if (-not $sdProtection) {
         try {
@@ -206,19 +307,14 @@ public static class T70InstallApi {
     if ($infs -eq 0) { throw '설치할 INF 파일이 없습니다.' }
 
     if (-not $sdProtection) {
-        $gpuKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
-        try {
-            foreach ($v in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) { $gpuKey.DeleteValue($v, $false) }
-            $gpuKey.Flush()
-        } finally { $gpuKey.Close() }
-
         & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
     }
 
     Write-Host "드라이버 ${infs}개 설치 예약 중..."
-    [int]$reboot = 0
-    $code = [T70InstallApi]::Stage($flat, [ref]$reboot)
-    if ($code -ne 0) { throw ('설치 예약 실패 0x{0:X8}' -f $code) }
+    $reboot = Invoke-T70Stage $flat $gpuUpgrade
+    if ($gpuUpgrade) {
+        Write-Host '다시 시작한 뒤 화면이 정상이면 이 폴더에서 Install.cmd /confirm-graphics 를 실행해 주세요. 세 번째 시작부터는 기본 화면으로 복구됩니다.'
+    }
 
     foreach ($hive in @('DRIVERS','SYSTEM','SOFTWARE')) {
         $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($hive)

@@ -185,34 +185,25 @@ new device IDs, so Windows has an input driver available at first boot.
 
 ## The graphics driver
 
-maliwddm (GPU and display) and mtkvcu (video decoding) are one build and are
-installed together or not at all. ACPI HANA678E, the GPU, takes one driver:
-maliwddm, or MtkDisplay in a set without it. Both stay out of the run while
+The standalone installer requires matching maliwddm (display) and mtkvcu
+(video) versions. It checks the active HANA678E device before staging. The
+full set includes MtkSpm for GPU power. A graphics-only set needs MtkSpm
+already installed.
 
-- malikm or a newer maliwddm is bound to HANA678E,
-- MtkSpm, which powers the GPU, is neither installed nor in the set, or
-- the trial of this very version has ended and nobody confirmed it.
+Before a graphics upgrade, `Install.cmd` sets `Mt6789Probation` to 3 under
+`HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters`. A failed staging
+call restores the previous limit. The driver starts counting at one for a
+different build. Installing the same build again preserves its count.
+Updates without graphics leave these settings alone.
 
-`build-signed-update.py --graphics-only --gpu-drivers <package>` builds a set of
-these two alone. Its MtkSpm is the installed one: restart after the set that
-brings MtkSpm before installing this one.
-
-The tablet has no second display, so a driver that leaves the panel dark must
-go away by itself. Every maliwddm newer than the one in use starts a trial:
-before staging, the installer sets `Mt6789Probation` to 3 under
-`HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters` and deletes the
-old count. maliwddm counts its starts there and refuses the third, and Windows
-draws on its basic display driver again. The same version keeps its count.
-
-1. Run `Install.cmd` and choose Restart, not Shut down.
-2. If the picture is good, run `Confirm-Graphics.cmd` on that
-   desktop. Nothing ends the trial by itself: without this the driver stops at
-   its third start, however well it ran.
-3. If the panel stays dark for a few minutes, hold the power button for 10
-   seconds and start again, twice at most. Windows is then back on the basic
-   display.
-4. If step 2 was forgotten and the trial has stopped a good driver, run
-   `Confirm-Graphics.cmd`: it starts a new trial. Restart and run it once more.
+1. Install the set and restart Windows.
+2. When you can see the new desktop and the display is stable, run
+   `Install.cmd /confirm-graphics` from the same folder. This checks the
+   active driver version, device status and trial counters before clearing
+   the trial. It does not restage drivers.
+3. If the display fails, leave the trial unconfirmed. On the third start
+   the driver yields to Windows Basic Display. Confirming a different
+   version or an unsuccessful start is refused.
 
 The first of these sets needs a boot image with a complete GPU0. On an image
 whose GPU0 lacks a register range, maliwddm 1.0.67 and later stop before they
