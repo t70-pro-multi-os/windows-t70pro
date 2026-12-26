@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Saves the firmware TPM's NV image to the EFI system partition.
+ * Saves the firmware TPM's NV image to the SD card's EFI system partition.
  *
  * The emulated TPM (Mu-Silicium Platforms/Teclast/t70proPkg/EmuTpmPkg) keeps
  * its NV image in two slots of reserved RAM, which outlive only a warm
@@ -27,8 +27,10 @@
 #define T70_TRACE_DRIVER "EmuTpmNv"
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
+#include <ntdddisk.h>
 #include <initguid.h>
 #include <wdmguid.h>
+#include <diskguid.h>
 
 #include <EmuTpm/Layout.h>
 #include "NvStoreCore.h"
@@ -58,7 +60,8 @@ typedef struct {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME (DEVICE_CONTEXT, GetContext)
 
 typedef struct {
-  HANDLE  File[2];
+  HANDLE    File[2];
+  NTSTATUS  Failure;
 } FILES;
 
 DRIVER_INITIALIZE                    DriverEntry;
@@ -115,6 +118,10 @@ static int FileRead (void *Context, unsigned Slot, uint32_t Offset, void *Buffer
 
   At.QuadPart = Offset;
   Status      = ZwReadFile (Files->File[Slot], NULL, NULL, NULL, &Io, Buffer, Size, &At, NULL);
+  // A fresh slot is empty. A device error may hide the newest good image.
+  if (!NT_SUCCESS (Status) && (Status != STATUS_END_OF_FILE)) {
+    Files->Failure = Status;
+  }
   return (NT_SUCCESS (Status) && (Io.Information == Size)) ? 0 : -1;
 }
 
@@ -126,8 +133,15 @@ static int FileWrite (void *Context, unsigned Slot, uint32_t Offset, const void 
   NTSTATUS         Status;
 
   At.QuadPart = Offset;
+  if (!NT_SUCCESS (Files->Failure)) {
+    return -1;
+  }
   Status      = ZwWriteFile (Files->File[Slot], NULL, NULL, NULL, &Io, (PVOID)Buffer, Size, &At, NULL);
-  return (NT_SUCCESS (Status) && (Io.Information == Size)) ? 0 : -1;
+  if (!NT_SUCCESS (Status) || (Io.Information != Size)) {
+    Files->Failure = NT_SUCCESS (Status) ? STATUS_DEVICE_DATA_ERROR : Status;
+    return -1;
+  }
+  return 0;
 }
 
 static int FileFlush (void *Context, unsigned Slot)
@@ -135,7 +149,8 @@ static int FileFlush (void *Context, unsigned Slot)
   FILES            *Files = Context;
   IO_STATUS_BLOCK  Io;
 
-  return NT_SUCCESS (ZwFlushBuffersFile (Files->File[Slot], &Io)) ? 0 : -1;
+  Files->Failure = ZwFlushBuffersFile (Files->File[Slot], &Io);
+  return NT_SUCCESS (Files->Failure) ? 0 : -1;
 }
 
 /* ---- Files on the system partition --------------------------------------- */
@@ -166,7 +181,8 @@ static NTSTATUS SystemPartition (PUNICODE_STRING Path)
     return Status;
   }
 
-  if ((Value->Type != REG_SZ) || (Value->DataLength < 2 * sizeof (WCHAR))) {
+  if ((Value->Type != REG_SZ) || (Value->DataLength < 2 * sizeof (WCHAR)) ||
+      (Value->DataLength % sizeof (WCHAR) != 0)) {
     return STATUS_OBJECT_TYPE_MISMATCH;
   }
 
@@ -181,7 +197,61 @@ static NTSTATUS SystemPartition (PUNICODE_STRING Path)
 
   RtlCopyMemory (Path->Buffer, Value->Data, Length);
   Path->Length = (USHORT)Length;
+  DECLARE_CONST_UNICODE_STRING (Prefix, L"\\Device\\HarddiskVolume");
+  if (!RtlPrefixUnicodeString (&Prefix, Path, TRUE) || (Length == Prefix.Length)) {
+    return STATUS_OBJECT_PATH_INVALID;
+  }
+  for (ULONG Index = Prefix.Length / sizeof (WCHAR); Index < Length / sizeof (WCHAR); Index++) {
+    if ((Path->Buffer[Index] < L'0') || (Path->Buffer[Index] > L'9')) {
+      return STATUS_OBJECT_PATH_INVALID;
+    }
+  }
   return STATUS_SUCCESS;
+}
+
+/* SystemPartition is a hint. Validate the volume before creating a directory
+ * or either file. Use the actual bus and partition type, never a disk number. */
+static NTSTATUS CheckSdEsp (PUNICODE_STRING Path)
+{
+  HANDLE                   Volume;
+  OBJECT_ATTRIBUTES        Attributes;
+  IO_STATUS_BLOCK          Io;
+  STORAGE_PROPERTY_QUERY   Query = {0};
+  PARTITION_INFORMATION_EX Partition = {0};
+  union {
+    STORAGE_DEVICE_DESCRIPTOR Device;
+    UCHAR                     Bytes[1024];
+  } Storage = {0};
+  NTSTATUS Status;
+
+  InitializeObjectAttributes (&Attributes, Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+  Status = ZwOpenFile (&Volume, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &Attributes, &Io,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+  if (!NT_SUCCESS (Status)) {
+    return Status;
+  }
+
+  Query.PropertyId = StorageDeviceProperty;
+  Query.QueryType  = PropertyStandardQuery;
+  Status = ZwDeviceIoControlFile (Volume, NULL, NULL, NULL, &Io, IOCTL_STORAGE_QUERY_PROPERTY,
+                                  &Query, sizeof (Query), &Storage, sizeof (Storage));
+  if (NT_SUCCESS (Status) &&
+      ((Io.Information < RTL_SIZEOF_THROUGH_FIELD (STORAGE_DEVICE_DESCRIPTOR, BusType)) ||
+       (Storage.Device.BusType != BusTypeSd))) {
+    Status = STATUS_WRONG_VOLUME;
+  }
+  if (NT_SUCCESS (Status)) {
+    Status = ZwDeviceIoControlFile (Volume, NULL, NULL, NULL, &Io, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                    NULL, 0, &Partition, sizeof (Partition));
+    if (NT_SUCCESS (Status) &&
+        ((Io.Information < sizeof (Partition)) || (Partition.PartitionStyle != PARTITION_STYLE_GPT) ||
+         !IsEqualGUID (&Partition.Gpt.PartitionType, &PARTITION_SYSTEM_GUID))) {
+      Status = STATUS_WRONG_VOLUME;
+    }
+  }
+  ZwClose (Volume);
+  return Status;
 }
 
 static NTSTATUS Open (PUNICODE_STRING Path, BOOLEAN Directory, PHANDLE Handle)
@@ -217,6 +287,9 @@ static NTSTATUS OpenFiles (FILES *Files)
 
   RtlInitEmptyUnicodeString (&Path, Buffer, sizeof (Buffer) - 32 * sizeof (WCHAR));
   Status = SystemPartition (&Path);
+  if (NT_SUCCESS (Status)) {
+    Status = CheckSdEsp (&Path);
+  }
   if (!NT_SUCCESS (Status)) {
     return Status;
   }
@@ -322,7 +395,7 @@ static VOID SaveNow (WDFDEVICE Device)
 {
   DEVICE_CONTEXT    *Context = GetContext (Device);
   EMU_TPM_NV_SLOTS  Ram      = { Context, RamRead, RamWrite, RamFlush };
-  FILES             Files    = { { NULL, NULL } };
+  FILES             Files    = {0};
   EMU_TPM_NV_SLOTS  Disk     = { &Files, FileRead, FileWrite, FileFlush };
   EMU_TPM_NV_SYNC   Sync;
   NTSTATUS          Status = STATUS_SUCCESS;
@@ -332,6 +405,11 @@ static VOID SaveNow (WDFDEVICE Device)
     Status = OpenFiles (&Files);
     if (NT_SUCCESS (Status)) {
       EmuTpmNvSyncSave (&Disk, Context->Buffer, &Context->Known, &Sync);
+      if (!NT_SUCCESS (Files.Failure)) {
+        Status = Files.Failure;
+        Sync.Result = EmuTpmNvSyncIoError;
+        Context->Known.Valid = 0;
+      }
     } else {
       Sync.Result = EmuTpmNvSyncIoError;
     }

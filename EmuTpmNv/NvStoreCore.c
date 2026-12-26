@@ -48,6 +48,7 @@ int EmuTpmNvSyncLoad(const EMU_TPM_NV_SLOTS *Ram, uint8_t *Work, const EMU_TPM_N
   }
   if (SameAsKnown(Known, RAM_IMAGE(Work))) {
     Sync->Result = EmuTpmNvSyncCurrent;
+    Sync->FileSequence = Sync->RamSequence;
     return 0;
   }
   return 1;
@@ -69,7 +70,7 @@ void EmuTpmNvSyncSave(const EMU_TPM_NV_SLOTS *Files, uint8_t *Work, EMU_TPM_NV_K
     Sync->Written = EmuTpmNvSlotsStore(Files, Ram, Sync->FileSlot);
     Sync->Result = Sync->Written < 0 ? EmuTpmNvSyncIoError : EmuTpmNvSyncSaved;
   }
-  if (Sync->Result != EmuTpmNvSyncIoError) {
+  if (Sync->Result == EmuTpmNvSyncSaved || Sync->Result == EmuTpmNvSyncCurrent) {
     Remember(Known, Ram);
   }
 }

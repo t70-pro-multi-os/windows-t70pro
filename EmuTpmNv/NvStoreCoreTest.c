@@ -176,7 +176,8 @@ static void Refuses(void)
   Result = Sync(&World);
   CHECK(Result.Result == EmuTpmNvSyncRefused && memcmp(Before, World.Files.Data, sizeof(Before)) == 0);
   Result = Sync(&World);
-  CHECK(Result.Result == EmuTpmNvSyncCurrent && World.Files.Reads == 0);
+  CHECK(Result.Result == EmuTpmNvSyncRefused && World.Files.Reads == 2);
+  CHECK(!World.Known.Valid && memcmp(Before, World.Files.Data, sizeof(Before)) == 0);
 
   /* The files hold a later image of the same instance. */
   memset(&World, 0, sizeof(World));

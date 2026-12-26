@@ -18,7 +18,7 @@ typedef enum {
   EmuTpmNvSyncIoError     /* opening, writing or flushing a file failed */
 } EMU_TPM_NV_SYNC_RESULT;
 
-/* The RAM image whose file work last concluded (saved, current or refused). */
+/* The RAM image last confirmed on the SD ESP. */
 typedef struct {
   int       Valid;
   uint8_t   InstanceId[EMU_TPM_NV_INSTANCE_SIZE];
