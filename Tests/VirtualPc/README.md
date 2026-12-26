@@ -18,7 +18,7 @@ its dump. No driver or ACPI result comes from it.
 | `run-t70.py`, `guest/run.cmd`, `guest/steps.ps1` | one run: starts the board, runs the plan inside Windows, collects, prints the summary |
 | `t70vm.py` | QEMU with QMP, qcow2 overlays, the FAT32 exchange volume |
 | `verify/` | Driver Verifier, the ACPI report, the dump reader ([verify/README.md](verify/README.md)) |
-| `gpt-view-winpe.py` | separate: what Windows PE does with the GPT view of MtkUfs |
+| `gpt-view-winpe.py` | WinPE on the synthetic Android disk with the partition attributes MtkUfs presents |
 
 Needs on the Mac: Homebrew `qemu` (for `virt` and `qemu-img`) and `wimlib`, the board's QEMU
 (`Tests/Qemu/prepare-qemu.py`) and a folder of `Tests/Qemu/virtual-tablet.py --run` with
@@ -43,6 +43,17 @@ and the FAT32 exchange volume `T70X`. `BASE/winpe.img` is the Setup Windows PE s
 - task `t70agent` (at start, on battery power too, SYSTEM) runs `\t70\run.cmd` of the exchange volume
 
 Never start `base.qcow2` itself; every run works on a qcow2 overlay.
+
+## Android partitions in Windows Setup
+
+On the Linux builder use the start disk produced above. Run
+`python3 -B gpt-view-winpe.py --winpe BASE/winpe.img --work OUT/pe-test --trace`
+with a fresh directory under the build output. The test uses a temporary
+overlay for the WinPE start disk, a FAT exchange volume and a synthetic
+12 GiB NVMe disk. All 61 Android partitions must survive the WinPE checks
+and both restored GPTs must match their on-disk checksums. The control
+run with `--plain` omits the attributes and the delete requests. See
+`Windows/build.py --ufs --test` for the miniport's write and TRIM checks.
 
 ## A run
 

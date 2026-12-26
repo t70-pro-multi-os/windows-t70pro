@@ -1,25 +1,21 @@
 #!/usr/bin/env python3
 """Test only: what WinPE does with the GPT view of MtkUfs (Windows/MtkUfs/GptView.h).
 
-Builds a disk with the tablet's internal partitions (the 65 basic-data partitions
-of the stock V1.08 scatter, in order, smaller), one FAT "Basic data
-partition" and free space, writes into it the view MtkUfs shows
-(GptViewTests --show), and boots the isolated signing WinPE with it. WinPE
-lists the volumes; diskpart tries to delete nvram (firmware, shown platform
-required: must be refused), tries the same with super and creates a
-partition, so Windows rewrites the GPT. Afterwards on the host:
-  - with --trace, every write Windows made to the GPT areas carries a header
-    and its entries together (what MtkGptViewWriteAllowed lets through);
-  - Windows' layout keeps every firmware entry (the guard would pass it);
-  - GptViewTests --restore (what MtkUfs does to such writes: masks off,
-    primary header pointed back at its entries) gives valid CRCs and every
-    remaining Android entry byte for byte.
-"delete partition override" is not tried: diskpart then deletes a platform
-required partition (seen in the VM), and MtkUfs refuses that write, which a QEMU
-disk cannot show (GptViewTests TestGuard and DriverTest cover it).
---plain: no view, no deletes; only the partition is created.
+A separate NVMe disk contains the 61 smaller Android LU2 partitions in
+their V1.08 order, one Windows FAT partition and free space. Apply the
+GPT attributes presented by MtkUfs. WinPE must keep nvram and super on a
+normal delete request and create one new partition in the free space.
+Trace both table writes, run GptViewTests --restore and check both CRCs and
+every original entry byte for byte.
 
-  python3 gpt-view-winpe.py --sign-dir <signing work folder> --work <empty folder>
+This measures Windows partition handling only. DriverTest exercises the
+miniport, which refuses writes to the entire Android disk, including the
+free space. --plain omits the view and deletes and reports the Windows
+layout before any header repairs.
+
+  python3 gpt-view-winpe.py --winpe BASE/winpe.img --work <new folder>
+The base of the temporary boot disk is the one make-base.py makes. Alternatively, use
+--sign-dir <signing work folder> for the older standalone WinPE environment.
 The signing folder provides inputs/ (Windows/Tools/signing/README.md).
 """
 import argparse
@@ -32,30 +28,37 @@ import sys
 import zlib
 from pathlib import Path
 
+from android_gpt import STOCK
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 BASIC = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 SIZE = 12 * 1024**3
-# Stock V1.08 scatter, UFS LU2 (preloader is on LU0/LU1, not seen by Windows).
-STOCK = """misc para expdb frp nvcfg nvdata vbmeta_a vbmeta_system_a vbmeta_vendor_a vbmeta_b vbmeta_system_b
-vbmeta_vendor_b metadata persist protect1 protect2 seccfg otp md1img_a spmfw_a pi_img_a dpm_a scp_a sspm_a
-mcupm_a gz_a lk_a boot_a vendor_boot_a init_boot_a dtbo_a tee_a sec1 proinfo nvram boot_para dram_para
-connsys_bt_a connsys_wifi_a connsys_gnss_a logo md1img_b spmfw_b pi_img_b dpm_b scp_b sspm_b mcupm_b gz_b
-lk_b boot_b vendor_boot_b init_boot_b connsys_bt_b connsys_wifi_b connsys_gnss_b dtbo_b tee_b super userdata
-flashinfo""".split()
 SIZES = {"super": "512MiB", "userdata": "1GiB"}
 NUM = {n: i + 1 for i, n in enumerate(STOCK)}  # diskpart numbers partitions in table order
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--sign-dir", required=True, type=Path)
+boot = ap.add_mutually_exclusive_group(required=True)
+boot.add_argument("--winpe", type=Path, help="winpe.img from make-base.py, used as a read-only base")
+boot.add_argument("--sign-dir", type=Path)
 ap.add_argument("--work", required=True, type=Path)
 ap.add_argument("--plain", action="store_true", help="no view: the disk as Windows sees it without MtkUfs")
 ap.add_argument("--trace", action="store_true", help="log every write QEMU makes and list the ones to this disk's GPT areas")
 args = ap.parse_args()
 W = args.work.resolve()
 W.mkdir(parents=True, exist_ok=False)
-P = runpy.run_path(str(args.sign_dir / "prepare-sign.py"))
-run, batch = P["run"], P["batch"]
+if args.winpe:
+    if not args.winpe.is_file():
+        ap.error("--winpe must be a file")
+    # WinPE writes to the boot disk. Keep these writes on an overlay.
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
+                    "-b", str(args.winpe.resolve()), str(W / "boot.qcow2")], check=True)
+
+    def run(*command):
+        return subprocess.check_output(command, stderr=subprocess.PIPE)
+else:
+    P = runpy.run_path(str(args.sign_dir / "prepare-sign.py"))
+    run = P["run"]
 
 
 def gpt(path):
@@ -119,8 +122,9 @@ print(f"view: {hidden} entries hidden, {len(required)} platform required, CRCs u
       "not required:", sorted(set(STOCK) - set(required)))
 
 # 2. WinPE: list volumes, create a partition in the free space, list again.
-batch(W / "WOASERV.TAG", "WOA GPT view probe")
-batch(W / "service.cmd", r"""
+if not args.plain:
+    assert required == sorted(STOCK) and hidden == len(STOCK)
+probe_cmd = r"""
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 set "out=%~d0\Result"
@@ -150,22 +154,35 @@ echo COMPLETE > "%out%\completion.txt"
 exit /b 0
 """.replace("%PROBE%", "rem plain: no deletes" if args.plain else "\n".join([
     f"echo select partition {NUM['nvram']}", "echo detail partition", "echo delete partition noerr",
-    f"echo select partition {NUM['super']}", "echo detail partition", "echo delete partition noerr"])))
-transfer = P["fat_disk"](W / "transfer.img", 256 * 1024**2, "WOASERV")
-run("mcopy", "-i", transfer, str(W / "WOASERV.TAG"), str(W / "service.cmd"), "::/")
-wim = W / "probe.wim"
-shutil.copyfile(args.sign_dir / "inputs/original.wim", wim)
-batch(W / "winpeshl.ini", "[LaunchApps]\nX:\\Windows\\System32\\cmd.exe, /c X:\\Windows\\System32\\WoaServiceStart.cmd")
-batch(W / "WoaServiceStart.cmd", P["START"])
-for fn in ("winpeshl.ini", "WoaServiceStart.cmd"):
-    P["wim_update"](wim, 2, f'add "{W / fn}" "/Windows/System32/{fn}"')
-P["make_control_disk"](W / "boot.img", wim, args.sign_dir / "inputs/original.bcd", "WOABOOT")
-wim.unlink()
+    f"echo select partition {NUM['super']}", "echo detail partition", "echo delete partition noerr"]))
+if args.winpe:
+    # Only this service command and its output go to the exchange disk.
+    t70vm = runpy.run_path(str(HERE / "t70vm.py"))
+    t70vm["write_fat32"](W / "transfer.img", 320 * 1024**2, "T70X",
+                         {"t70/pe.cmd": probe_cmd.strip().replace("\n", "\r\n").encode("ascii") + b"\r\n"},
+                         partition=1048576)
+    transfer = str(W / "transfer.img") + "@@1048576"
+else:
+    batch = P["batch"]
+    batch(W / "WOASERV.TAG", "WOA GPT view probe")
+    batch(W / "service.cmd", probe_cmd)
+    transfer = P["fat_disk"](W / "transfer.img", 256 * 1024**2, "WOASERV")
+    run("mcopy", "-i", transfer, str(W / "WOASERV.TAG"), str(W / "service.cmd"), "::/")
+    wim = W / "probe.wim"
+    shutil.copyfile(args.sign_dir / "inputs/original.wim", wim)
+    batch(W / "winpeshl.ini", "[LaunchApps]\nX:\\Windows\\System32\\cmd.exe, /c X:\\Windows\\System32\\WoaServiceStart.cmd")
+    batch(W / "WoaServiceStart.cmd", P["START"])
+    for fn in ("winpeshl.ini", "WoaServiceStart.cmd"):
+        P["wim_update"](wim, 2, f'add "{W / fn}" "/Windows/System32/{fn}"')
+    P["make_control_disk"](W / "boot.img", wim, args.sign_dir / "inputs/original.bcd", "WOABOOT")
+    wim.unlink()
 fw = Path("/usr/share/AAVMF")
 shutil.copyfile(fw / "AAVMF_VARS.fd", W / "vars.fd")
 drives = []
 for disk, serial in (("boot", "WOABOOT"), ("transfer", "WOATRANSFER"), ("parts", "WOAPARTS")):
-    drives += ["-drive", f"if=none,format=raw,id={disk},file={W / (disk + '.img')}",
+    start = disk == "boot" and args.winpe is not None
+    image, fmt = (W / "boot.qcow2", "qcow2") if start else (W / (disk + ".img"), "raw")
+    drives += ["-drive", f"if=none,format={fmt},id={disk},file={image}",
                "-device", f"nvme,drive={disk},serial={serial}" + (",bootindex=1" if disk == "boot" else "")]
 cmd = ["qemu-system-aarch64", "-M", "virt,gic-version=3,acpi=on", "-accel", "tcg,thread=multi", "-cpu", "cortex-a76",
        "-m", "4096", "-smp", "4", "-nodefaults", "-nic", "none", "-display", "none", "-device", "ramfb",
@@ -185,7 +202,8 @@ for fn in ("completion.txt", "mountvol-before.txt", "mountvol-after.txt", "list-
         (res / fn).write_bytes(run("mtype", "-i", transfer, "::/Result/" + fn))
     except subprocess.CalledProcessError:
         pass
-print((res / "completion.txt").read_text(errors="replace").strip())
+if (res / "completion.txt").read_text(errors="replace").strip() != "COMPLETE":
+    sys.exit("WinPE did not finish the partition checks")
 probe = (res / "probe-out.txt").read_text(encoding="utf-8", errors="replace").replace("\r", "")
 for line in probe.splitlines():
     if any(k in line for k in ("Partition ", "Required", "Hidden", "Attrib", "delete", "protected", "success", "rror")):
@@ -202,8 +220,9 @@ if args.trace:
     shapes = sorted(set(gpt_writes))
     print(f"GPT writes: {len(gpt_writes)}, shapes {shapes}")
     last = SIZE // 512 - 1
-    print("every GPT write carries a header with its entries:",
-          all((lba == 1 and n >= 33) or (lba + n - 1 == last and n >= 33) for lba, n in gpt_writes))
+    if not gpt_writes or not all((lba == 1 and n >= 33) or (lba + n - 1 == last and n >= 33)
+                                 for lba, n in gpt_writes):
+        sys.exit("Missing or incomplete GPT writes in the trace")
 with parts.open("rb") as f:
     area = f.read(2048 * 512)
     used = [lba for lba in range(2048) if any(area[lba * 512:(lba + 1) * 512])]
@@ -224,6 +243,12 @@ kept = sum(1 for u, e in view["backup"]["entries"].items() if written.get(u) == 
 print(f"entries kept as shown: {kept} of {len(view['backup']['entries'])}")
 if not args.plain:
     print(subprocess.check_output([str(tool), "--restore", str(parts), "512"], text=True).strip())
+else:
+    # The control run is the unmodified Windows layout. Require its working
+    # backup and report whether Windows also wrote a usable primary table.
+    if not after["backup"]["array_ok"] or not after["backup"]["header_ok"]:
+        sys.exit("Unusable backup GPT in the control run")
+    sys.exit(0 if len(new) == 1 and not gone and kept == len(truth["backup"]["entries"]) else 1)
 final = gpt(parts)
 ok = all(c["header_ok"] and c["array_ok"] for c in final.values())
 same = all(final[k]["entries"].get(u) == e for k in ("primary", "backup") for u, e in truth[k]["entries"].items()
@@ -234,5 +259,5 @@ firmware = {u: e for u, e in truth["backup"]["entries"].items() if name(e) in ST
 kept_fw = all(u in written and written[u][32:48] == e[32:48] and written[u][:16] == e[:16] for u, e in firmware.items())
 print("result:", "nvram kept" if "nvram" not in gone else "NVRAM DELETED",
       "| super deleted" if "super" in gone else "| super kept",
-      f"| all {len(firmware)} firmware entries kept (guard passes): {kept_fw}")
+      f"| all {len(firmware)} original Android entries kept: {kept_fw}")
 sys.exit(0 if ok and same and len(new) == 1 and not gone and kept_fw else 1)
