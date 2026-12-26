@@ -97,6 +97,9 @@
   },
   "12/25/2026,0.1.5.18": {
    "MtkButtons.sys": "b827e8b7c56dc1fe8407a2c274570b693cf636ebb47f498d77da9032bf34132c"
+  },
+  "12/26/2026,0.1.5.19": {
+   "MtkButtons.sys": "d9fcc4f8dcc46871c59eabc603404f07b78104fece57b6def18c5874064e1d85"
   }
  },
  "MtkCamera": {
