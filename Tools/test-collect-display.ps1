@@ -161,6 +161,22 @@ function Seal-HubTest {
 }
 Seal-HubTest
 if ((ConvertFrom-T70HubStatus $hub) -notlike '*stage=power status=-5*startupComplete=False') { throw 'SCP failure decode.' }
+# The first firmware to hear READY reported no command index.
+$hub[36]=9
+[BitConverter]::GetBytes([int]-11).CopyTo($hub,40)
+$hub[44]=0x1f
+Seal-HubTest
+if ((ConvertFrom-T70HubStatus $hub) -notlike '*stage=sync status=-11*startupComplete=False') { throw 'Legacy sync timeout.' }
+foreach ($i in 1..3) {
+    $mhz=@(0,250,330,400)[$i]
+    foreach ($pending in 0,4) {
+        $hub[45]=$i -bor $pending
+        Seal-HubTest
+        $expected="*startupComplete=False syncMHz=$mhz requestPending=$([bool]$pending)"
+        if ((ConvertFrom-T70HubStatus $hub) -notlike $expected) { throw "SCP reply detail $expected" }
+    }
+}
+$hub[45]=0
 $hub[36]=12
 [BitConverter]::GetBytes([int]0).CopyTo($hub,40)
 $hub[44]=255

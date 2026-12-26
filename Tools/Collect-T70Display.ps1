@@ -183,8 +183,14 @@ function ConvertFrom-T70HubStatus([byte[]]$Bytes) {
     $names=@('none','map','table','image','calibration','resource','mpu','release','ready','sync','running','sleep','done','power')
     $stage=if ($step -lt $names.Count) { $names[$step] } else { "unknown-$step" }
     $handoff=($step -eq 12 -and $status -eq 0 -and ($flags -band 255) -eq 255)
-    return ('T7SC stage={0} status={1} flags=0x{2:X8} readyMs={3} smc=0x{4:X8} startupComplete={5}' -f
-        $stage,$status,$flags,[BitConverter]::ToUInt32($Bytes,48),[BitConverter]::ToUInt32($Bytes,52),$handoff)
+    $detail=''
+    $index=($flags -shr 8) -band 3
+    if ($step -eq 9 -and $status -lt 0 -and $index -gt 0) {
+        $detail=' syncMHz=' + @(0,250,330,400)[$index]
+        if ($status -eq -11) { $detail += ' requestPending=' + [bool]($flags -band 0x400) }
+    }
+    return ('T7SC stage={0} status={1} flags=0x{2:X8} readyMs={3} smc=0x{4:X8} startupComplete={5}{6}' -f
+        $stage,$status,$flags,[BitConverter]::ToUInt32($Bytes,48),[BitConverter]::ToUInt32($Bytes,52),$handoff,$detail)
 }
 
 function Get-T70HubStatus {
