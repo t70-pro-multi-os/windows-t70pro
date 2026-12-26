@@ -4,13 +4,14 @@
 먼저 부팅 시각을 확인한다. 같은 부팅 안에서 화면이 돌아왔다면 버튼과 대기 상태를,
 새로 부팅됐다면 이전 세션의 마지막 전환과 다음 부팅의 복원 결과를 함께 본다.
 
-## 실기기에서 구분한 세 가지 증상
+## 실기기에서 구분한 네 가지 증상
 
 | 관측 | 판단과 남은 확인 |
 |---|---|
 | 12월 24일 16시 43분 대기 중 배터리 사용 한도 초과로 자동 최대 절전 진입. Kernel-Power 42의 TargetState와 EffectiveState가 모두 5. 16시 53분 부팅의 Kernel-Boot 16은 `0xC0000001`, 27은 `0x0`. 같은 부팅에 WER가 `0x5C (0x2001, 1, 8, …)` 기록 | 이 회차는 저장 세션 복원에 실패했다. 당시 ARM64 커널 26100.9457의 심벌과 오류 인자를 대조하면 `HalpInterruptReinitialize`에서 8개 논리 프로세서 중 1번을 다시 시작하는 경로와 일치한다. CPU 시작 실패의 하위 원인은 미확정이다. |
 | 12월 25일 Sx 전환 다음에 Kernel-Power 41의 SleepInProgress 5, Checkpoint 16 및 새 부팅 기록 | 복원 성공 기록이 없다. 해당 회차의 오류 코드가 없어 24일과 같은 실패라고 단정할 수 없다. |
 | 12월 26일 오전 Kernel-Power 41의 ConnectedStandbyInProgress가 참이고 BugcheckCode는 0. 새 부팅 뒤에는 506과 507이 반복됨 | 오전 비정상 종료는 S0 대기 중에 기록됐다. 이후 버튼으로 화면이 돌아온 사례들은 동일 부팅 안의 대기 전환이다. |
+| 12월 26일 19시 51분 배터리로 대기, 20시 36분 자동 최대 절전 진입. 22시 52분 새 부팅의 Kernel-Power 41은 BugcheckCode 0, SleepInProgress 5, BootAppStatus 0, Checkpoint 16 | 가상 태블릿에서 저장은 끝나고 복귀가 멈춘 회차와 값이 모두 같다. 가상 태블릿은 Windows에 든 SD 포트 드라이버의 결함 때문에 멈췄다([SD 저장과 복귀](MtkSd/README.md#crash-dump-and-hibernation)). 실기기는 덤프가 남지 않아 같은 원인인지 확인하지 못했다. |
 
 [Microsoft의 HAL 초기화 오류 설명](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x5c--hal-initialization-failed)과
 [UEFI S4 메모리 요구사항](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/oem-uefi#hibernation-state-s4-transition-requirements)을 참조한다.

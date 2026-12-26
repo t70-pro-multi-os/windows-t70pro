@@ -441,6 +441,43 @@ as before. The small PIO transfers (SCR, SWITCH status, SD status) go through
 the MSDC1 FIFO in PIO mode, by whole words, as `MsdcDxe` moves all of its
 data (`MtkSdServiceFifo` in `SdDma.c`).
 
+A resume from hibernation does not finish. The in-box SD port drivers stop it in
+three places, and the slot cannot keep them from it (build 26300, virtual tablet,
+12-27):
+
+1. The boot program restores only the memory marked for the boot phase. Windows
+   then opens the card with the dump copy that wrote the image and reads the rest
+   (`SdhostPdoScsiGetDumpPointers` offers this for every slot, flags 0xC).
+   `dumpsdport.sys` does not mark its 512-byte buffer for SCR and SWITCH status,
+   nor the MDL of it. The MDL is still zero then, and `DataBuffer` is what
+   `MmMapLockedPagesSpecifyCache` returns for no pages: an address next to the
+   last system mapping. Windows stops with 0xD1 in `hiber_MtkSd`, and again in
+   the crash dump of that.
+2. The other processors save the adapter of `dumpsdport.sys` while a write is
+   under way, so the image can hold the list of outstanding requests with that
+   write in it. Opening the card clears the request but not the list
+   (`SdhostDumpOpen`), and the first command stops Windows with 0x139
+   (`SdhostIssueRequest`). The request is gone before the slot is called, and the
+   kernel takes no `PO_MEM_CLONE` range from a dump driver.
+3. `sdport.sys` calls `PoFxReportDevicePoweredOn` only after a DevicePowerRequired
+   callback (`SdhostFdoDeviceSetPowerWorker`), and a resume brings none.
+   [The documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxreportdevicepoweredon)
+   asks for the call after every S0 IRP. The kernel holds that IRP for two minutes
+   and stops with 0x9F (3). The slot has no handle to report with.
+
+After 1 or 2 the screen stays at the logo until the power is cut, and no dump is
+left. The next start logs Kernel-Power 41 with bugcheck 0, SleepInProgress 5,
+BootAppStatus 0 and Checkpoint 16, as the tablet did on 12-26 at 22:52.
+
+Two registry values took the virtual tablet through one hibernation and back, and
+a crash dump was still written: `ResumeCapable` 0 under `Control\CrashControl`
+(`crashdmp.sys` treats the dump driver as one without reads, and the boot program
+reads the whole image) and `PoFxSystemIrpWaitForReportDevicePowered` 0 under
+`Control\Power` (the kernel waits for no device's report). Microsoft documents
+neither, and the second holds for the whole system, so the package sets neither.
+A Storport miniport, as `MtkUfs` is one, uses neither of the two SD port drivers.
+Fast Startup is untested: Windows made that shutdown a full one.
+
 `sdport.sys` accepts the paging and hibernation device usage only for a
 slot that is not removable, which the platform reports with an ACPI child
 of the host with `_ADR` 8 and `_RMV` 0. Without that child the card is a
