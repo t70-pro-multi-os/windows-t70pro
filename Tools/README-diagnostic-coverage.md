@@ -128,8 +128,9 @@ looks like that of a broken driver.
 | 1 | DirectDraw 7 | Driver BLT capability, two video-memory surfaces and a matching copy; color fill, color key, stretch and a copy to a window; Direct3D 7 in the x86 check |
 | 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback; drawing with fixed function and shaders 2.0 and 3.0, textures, dynamic buffers, depth, stencil, blending, multisampling, YUY2, an occlusion query and Present; surfaces shared between Direct3D 9Ex and 11, and 9Ex flips |
 | 4 | Direct2D | D3D11 hardware device, D2D hardware target and matching DXGI texture readback |
+| 8 | Direct3D 12 | Hardware device that is still there after the last step; clears, triangles, vertex and index buffers, a texture from a copy queue, depth, stencil, blending, 4x multisampling, a compute shader, an indirect draw with an occlusion query and Present; textures shared with Direct3D 11 in both directions |
 
-All three paths also require the corresponding Mali DLL and the appropriate
+All four paths also require the corresponding Mali DLL and the appropriate
 adapter entry point. A software adapter can produce correct pixels. This test
 does not count physical GPU jobs or prove that every operation ran in hardware.
 A missing report, an application failure, or a timeout needs investigation.

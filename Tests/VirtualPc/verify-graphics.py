@@ -92,25 +92,25 @@ def verify(work, base, tools):
     assert (work / 'status.txt').read_text().strip() == 'checks=1'
     report = (work / 'T70Checks.txt').read_text(errors='replace')
     assert 'FwGpuSegment=unavailable' in report and 'IsReadOnly' in report and 'TPM readiness unavailable' in report
-    assert report.count('exit=7') == 3 and 'SDBootAndReadOnlyUFS=False' in report, report
+    assert report.count('exit=15') == 3 and 'SDBootAndReadOnlyUFS=False' in report, report
     tpm = (work / 'T70TpmCheck.txt').read_text()
     assert 'T70CheckMask=' in tpm and 'T70CheckMask=0' not in tpm, tpm
     for stem in CHECKS:
         text = (work / (stem + '.txt')).read_text()
-        assert text.count('serviceSession=0 remoteSession=0') == 3, text
-        assert text.count('desktopLocked=0') == 3, text
+        assert text.count('serviceSession=0 remoteSession=0') == 4, text
+        assert text.count('desktopLocked=0') == 4, text
         assert 'hardwareBlt=1' in text and 'CreateDeviceHAL=0x00000000' in text, text
         assert text.count('pixels=1024 mismatches=0') == 3 and 'vendor=0x1414' in text, text
         # The drawing steps are right when Microsoft's renderer draws them.
         steps = re.findall('^draw (.+): (.+)$', text, re.M)
-        assert len(steps) == (31 if stem.endswith('x86') else 29), text
+        assert len(steps) == (44 if stem.endswith('x86') else 42), text
         assert {result for _, result in steps} == {'ok', 'not offered by this adapter'}, text
         assert [how for how, result in steps if result != 'ok'] == ['YUY2 to RGB'], text
-        assert text.count('MaliPathAndPixels=unconfirmed') == 3 and 'UnconfirmedMask=7' in text, text
-        print(stem, 'three correct software renderings, no false Mali detection')
+        assert text.count('MaliPathAndPixels=unconfirmed') == 4 and 'UnconfirmedMask=15' in text, text
+        print(stem, 'four correct software renderings, no false Mali detection')
     text = (work / 'locked.txt').read_text()
-    assert text.count('desktopLocked=1') == 3 and 'UnconfirmedMask=7' in text, text
-    assert 'CreateDeviceHAL=0x8876086c' in text and 'draw ' not in text, text
+    assert text.count('desktopLocked=1') == 4 and 'UnconfirmedMask=15' in text, text
+    assert 'CreateDeviceHAL=0x8876086c' in text and 'draw ' not in text.split('[Direct3D12]')[0], text
     print('T70GraphicsCheck a locked desktop is reported')
 
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The DirectDraw and Direct3D 9 steps of T70GraphicsCheck on the render-only
+// The DirectDraw, Direct3D 9 and 12 steps of T70GraphicsCheck on the render-only
 // WDDM adapter of a disposable guest, for verify-graphics-driver.py.
 //
 // Microsoft's d3d9.dll and ddraw.dll open the adapter of the desktop's DC.
@@ -8,14 +8,18 @@
 // tablet's. Calls about a display still go to the guest's own.
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
 #include <dxgi1_4.h>
 static HRESULT testDevice11(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
                             UINT sdk, ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context);
+static HRESULT testDevice12(IUnknown *, D3D_FEATURE_LEVEL level, REFIID iid, void **device);
 #define D3D11CreateDevice testDevice11
+#define D3D12CreateDevice testDevice12
 #define wmain checkMain
 #include "../../../Tools/T70GraphicsCheck.cpp"
 #undef wmain
 #undef D3D11CreateDevice
+#undef D3D12CreateDevice
 #include <winternl.h>
 #include <d3dkmthk.h>
 #include <utility>
@@ -32,12 +36,22 @@ static D3DKMT_HANDLE display, handles[64];
 static constexpr DWORD testMagic = 0x5649574D, noDirect3D9 = 0x20;
 static bool kernel;
 
+static HRESULT findTestAdapter(Ref<IDXGIAdapter> &adapter) {
+    Ref<IDXGIFactory4> factory;
+    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.p));
+    return FAILED(hr) ? hr : factory->EnumAdapterByLuid(testAdapter, IID_PPV_ARGS(&adapter.p));
+}
+
+static HRESULT testDevice12(IUnknown *, D3D_FEATURE_LEVEL level, REFIID iid, void **device) {
+    Ref<IDXGIAdapter> adapter;
+    HRESULT hr = findTestAdapter(adapter);
+    return FAILED(hr) ? hr : D3D12CreateDevice(adapter.p, level, iid, device);
+}
+
 static HRESULT testDevice11(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
                             UINT sdk, ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context) {
-    Ref<IDXGIFactory4> factory;
     Ref<IDXGIAdapter> adapter;
-    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.p));
-    if (SUCCEEDED(hr)) hr = factory->EnumAdapterByLuid(testAdapter, IID_PPV_ARGS(&adapter.p));
+    HRESULT hr = findTestAdapter(adapter);
     if (FAILED(hr)) return hr;
     return D3D11CreateDevice(adapter.p, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, count, sdk, device, level, context);
 }
@@ -144,7 +158,7 @@ static bool findAdapter() {
     return false;
 }
 
-// virtual-gpu.exe DirectDraw7|Direct3D9 REPORT [kernel]
+// virtual-gpu.exe DirectDraw7|Direct3D9|Direct3D12 REPORT [kernel]
 int wmain(int argc, wchar_t **argv) {
     if (argc < 3 || _wfopen_s(&logFile, argv[2], L"w") || !logFile) return 2;
     kernel = argc > 3 && !wcscmp(argv[3], L"kernel");

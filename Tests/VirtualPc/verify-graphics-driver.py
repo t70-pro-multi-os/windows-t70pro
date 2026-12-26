@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""The Mali driver's Direct3D 9 part under Microsoft's own runtimes, without
-a tablet: DirectDraw, Direct3D 7 and Direct3D 9 programs of all three
+"""The Mali driver's Direct3D 9 and 12 parts under Microsoft's own runtimes,
+without a tablet: DirectDraw, Direct3D 7, 9 and 12 programs of all three
 architectures draw the pictures of T70GraphicsCheck on it.
 
 A disposable Windows guest gets the render-only test adapter of
 wddm-mali-g52 and the user-mode files of a driver set. The adapter has no
 GPU: Mesa's softpipe makes the pixels, and a second pass has Panfrost make
-the Mali-G57's commands, which a stand-in kernel accepts and never runs."""
+the Mali-G57's commands, which a stand-in kernel accepts and never runs.
+Direct3D 12 takes no stand-in: verify-d3d12-runtime.py of wddm-mali-g52 has
+its commands."""
 import argparse
 import re
 import sys
@@ -20,12 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import t70vm
 
 ARCHES = ('arm64', 'x64', 'x86')
-# DirectDraw's steps, two more of Direct3D 7 in x86, and Direct3D 9's.
-STEPS = {'DirectDraw7': 4, 'Direct3D9': 25}
+# DirectDraw's steps, two more of Direct3D 7 in x86, Direct3D 9's and 12's.
+STEPS = {'DirectDraw7': 4, 'Direct3D9': 25, 'Direct3D12': 13}
+# Direct3D 12 goes last: after its window DirectDraw finds no window surface.
+PASSES = (('pixels', ('DirectDraw7', 'Direct3D9')), ('commands', ('DirectDraw7', 'Direct3D9')), ('pixels', ('Direct3D12',)))
 # The software screen has neither samples nor kernel allocations, so nothing
 # of it reaches a window or another device. These need the tablet.
 TABLET = {'4x multisample', 'DirectDraw copy to a window', 'Present to a window', '9Ex flips to a window',
-          '9Ex surface opened by Direct3D 11', 'Direct3D 11 surface opened by 9Ex'}
+          '9Ex surface opened by Direct3D 11', 'Direct3D 11 surface opened by 9Ex', '12 4x multisample',
+          '12 Present to a window', '12 texture opened by Direct3D 11', 'Direct3D 11 texture opened by 12'}
 FILES = {'maliumd_fwd.dll': r'System32\maliumd.dll', 'maliumd_arm64.dll': r'System32\maliumd_arm64.dll',
          'maliumd_x64.dll': r'System32\maliumd_x64.dll', 'maliumd_x86.dll': r'SysWOW64\maliumd_x86.dll'}
 RUN = r"""@echo off
@@ -65,12 +70,12 @@ def plan():
     copies = '\n'.join(f"if (Test-Path C:\\Windows\\{to}) {{ Move-Item C:\\Windows\\{to} C:\\Windows\\{to}.old -Force }}\n"
                        f'Copy-Item "$PSScriptRoot\\driver\\{name}" C:\\Windows\\{to}' for name, to in FILES.items())
     go = ['@echo off', 'cd /d "%~dp0out"']
-    for kind in ('pixels', 'commands'):
-        go += ['set GALLIUM_DRIVER=softpipe'] if kind == 'pixels' else \
+    for kind, apis in PASSES:
+        go += ['set GALLIUM_DRIVER=softpipe', 'set MALIKM_FAKE='] if kind == 'pixels' else \
               ['set GALLIUM_DRIVER=panfrost', 'set MALIKM_FAKE=1', 'set MALIKM_FAKE_GPU=g57']
         for arch in ARCHES:
             exe = 'virtual-gpu' + ('' if arch == 'arm64' else '-' + arch) + '.exe'
-            for api in STEPS:
+            for api in apis:
                 job = f'{arch}-{api}-{kind}'
                 go += [rf'..\checks\{exe} {api} {job}.txt >{job}-console.txt 2>&1', f'echo {job} %ERRORLEVEL% >>status.txt']
     go += ['echo done >finished.txt', '']
@@ -82,17 +87,17 @@ def check(folder):
     assert (folder / 'finished.txt').is_file(), 'the tests did not end\n' + guest[-1500:]
     ended = dict(line.split() for line in (folder / 'status.txt').read_text().splitlines())
     for arch in ARCHES:
-        for kind in ('pixels', 'commands'):
+        for kind, apis in PASSES:
             drew = set()
-            for api, count in STEPS.items():
+            for api in apis:
                 job = f'{arch}-{api}-{kind}'
                 text = (folder / (job + '.txt')).read_text(errors='replace')
                 # 1: no Mali was found, which is right. Anything else is a crash.
                 assert ended.get(job) == '1' and re.search(r'driver maliumd(_x86)?\.dll', text), (job, ended.get(job), text)
                 steps = re.findall('^draw (.+?): (.+)$', text, re.M)
                 # A step that fails in two ways has two lines.
-                assert len({how for how, _ in steps}) == count + 2 * (api == 'DirectDraw7' and arch == 'x86'), text
-                assert 'after drawing=0x00000000' in text or api != 'Direct3D9', text
+                assert len({how for how, _ in steps}) == STEPS[api] + 2 * (api == 'DirectDraw7' and arch == 'x86'), text
+                assert 'after drawing=0x00000000' in text or api == 'DirectDraw7', text
                 assert not re.search('^kernel: ', text.split('9Ex')[0], re.M), text
                 for how, result in steps:
                     if how not in TABLET:
@@ -101,7 +106,7 @@ def check(folder):
                 if kind == 'commands':
                     console = (folder / (job + '-console.txt')).read_text(errors='replace')
                     assert console.count('malikm-fake: submit ') >= 4, console
-            print(arch, len(drew), 'steps drew the expected pixels' if kind == 'pixels' else 'steps made commands for the Mali-G57')
+            print(arch, *apis, len(drew), 'steps drew the expected pixels' if kind == 'pixels' else 'steps made commands for the Mali-G57')
     failed = [f.name for f in (folder / 'log').glob('virtual-gpu*assert*')]
     assert not failed, failed
 

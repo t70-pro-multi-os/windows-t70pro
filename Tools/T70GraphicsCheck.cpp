@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Build in an ARM64 Native Tools prompt:
-// cl /MT /O2 /W4 T70GraphicsCheck.cpp user32.lib gdi32.lib dwmapi.lib ddraw.lib dxguid.lib d3d9.lib d3d11.lib dxgi.lib d2d1.lib ole32.lib wtsapi32.lib
+// cl /MT /O2 /W4 T70GraphicsCheck.cpp user32.lib gdi32.lib dwmapi.lib ddraw.lib dxguid.lib d3d9.lib d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib d2d1.lib ole32.lib wtsapi32.lib
 // Each API gets a fresh process so a DLL loaded by an earlier probe cannot
 // count as evidence for a later one. Never load a vendor DLL explicitly.
 #define WIN32_LEAN_AND_MEAN
@@ -9,7 +9,10 @@
 #include <windows.h>
 #include <ddraw.h>
 #include <d3d9.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
 #include <d2d1.h>
 #include <dwmapi.h>
 #include <objbase.h>
@@ -916,6 +919,542 @@ static bool d2d() {
     return mali("OpenAdapter10_2") && match && a.VendorId != 0x1414;
 }
 
+// ---- Direct3D 12 ---------------------------------------------------------------------
+
+static const char shaders12[] = R"(
+cbuffer Root : register(b0) { float4 area, tint; float depth; };
+struct Point { float4 at : SV_Position; float4 color : COLOR; float2 uv : TEXCOORD; };
+Point place(float2 p, float4 color) {
+    Point o = { float4(p.x / 16 - 1, 1 - p.y / 16, depth, 1), color, p / 32 };
+    return o;
+}
+Point corner(uint i : SV_VertexID) { return place(float2(i & 1 ? area.z : area.x, i & 2 ? area.w : area.y), tint); }
+Point fetched(float2 p : POSITION, float4 color : COLOR) { return place(p, color); }
+float4 solid(Point i) : SV_Target { return i.color; }
+Texture2D<float4> source : register(t0);
+SamplerState nearest : register(s0);
+float4 textured(Point i) : SV_Target { return source.Sample(nearest, i.uv); }
+RWStructuredBuffer<uint> words : register(u0);
+[numthreads(8, 8, 1)] void computed(uint3 i : SV_DispatchThreadID) {
+    words[i.y * 32 + i.x] = all(i.xy >= 8 && i.xy < 24) ? 0xff0000ff : 0xffff0000;
+}
+)";
+
+struct Twelve {
+    static constexpr DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    static constexpr UINT pitch = (side * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    UINT64 value = 0;
+    Ref<ID3D12Device> device;
+    Ref<ID3D12CommandQueue> queue;
+    Ref<ID3D12Fence> fence;
+    Ref<ID3D12CommandAllocator> allocator;
+    Ref<ID3D12GraphicsCommandList> list;
+    Ref<ID3D12DescriptorHeap> targets, depths, views;
+    Ref<ID3D12RootSignature> root;
+    Ref<ID3D12Resource> color, read;
+    ~Twelve() { CloseHandle(event); }
+
+    HRESULT make(Ref<ID3D12Resource> &r, const D3D12_RESOURCE_DESC &d, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
+                 D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE) {
+        const D3D12_HEAP_PROPERTIES heap = { type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+        return device->CreateCommittedResource(&heap, flags, &d, state, nullptr, IID_PPV_ARGS(&r.p));
+    }
+    static D3D12_RESOURCE_DESC image(DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags, UINT samples = 1) {
+        return { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, 1, 1, f, { samples, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags };
+    }
+    static D3D12_RESOURCE_DESC bytes(UINT64 size, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+        return { D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags };
+    }
+    static D3D12_TEXTURE_COPY_LOCATION texels(ID3D12Resource *r) {
+        D3D12_TEXTURE_COPY_LOCATION l = {};
+        l.pResource = r;
+        l.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        return l;
+    }
+    static D3D12_TEXTURE_COPY_LOCATION rows(ID3D12Resource *r) {
+        D3D12_TEXTURE_COPY_LOCATION l = {};
+        l.pResource = r;
+        l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        l.PlacedFootprint.Footprint = { format, side, side, 1, pitch };
+        return l;
+    }
+    static void barrier(ID3D12GraphicsCommandList *to, ID3D12Resource *r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Transition = { r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
+        to->ResourceBarrier(1, &b);
+    }
+    HRESULT heap(Ref<ID3D12DescriptorHeap> &h, D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_DESCRIPTOR_HEAP_FLAGS flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE) {
+        const D3D12_DESCRIPTOR_HEAP_DESC d = { type, 1, flags, 0 };
+        return device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&h.p));
+    }
+    // A list that a failed step left open or broken is of no use to the next.
+    HRESULT renew() {
+        if (list.p) list->Release();
+        if (allocator.p) allocator->Release();
+        list.p = nullptr;
+        allocator.p = nullptr;
+        HRESULT hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.p));
+        return FAILED(hr) ? hr : device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr, IID_PPV_ARGS(&list.p));
+    }
+    HRESULT waitFor(UINT64 v) {
+        HRESULT hr = fence->SetEventOnCompletion(v, event);
+        if (SUCCEEDED(hr) && WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+        return FAILED(hr) ? hr : device->GetDeviceRemovedReason();
+    }
+    HRESULT finish() {
+        ID3D12CommandList *work[] = { list.p };
+        HRESULT hr = list->Close();
+        if (FAILED(hr)) return hr;
+        queue->ExecuteCommandLists(1, work);
+        hr = queue->Signal(fence.p, ++value);
+        if (SUCCEEDED(hr)) hr = waitFor(value);
+        if (SUCCEEDED(hr)) hr = allocator->Reset();
+        return FAILED(hr) ? hr : list->Reset(allocator.p, nullptr);
+    }
+
+    bool make(const char *how) {
+        const D3D12_COMMAND_QUEUE_DESC direct = {};
+        TRY(device->CreateCommandQueue(&direct, IID_PPV_ARGS(&queue.p)));
+        TRY(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.p)));
+        TRY(renew());
+        TRY(heap(targets, D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        TRY(heap(depths, D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+        TRY(heap(views, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        TRY(make(color, image(format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+        TRY(make(read, bytes(pitch * side), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+        const D3D12_DESCRIPTOR_RANGE one = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+        D3D12_ROOT_PARAMETER p[3] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[0].Constants = { 0, 0, 9 };
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[1].DescriptorTable = { 1, &one };
+        p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        D3D12_STATIC_SAMPLER_DESC nearest = {};
+        nearest.AddressU = nearest.AddressV = nearest.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        nearest.MaxLOD = D3D12_FLOAT32_MAX;
+        nearest.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        const D3D12_ROOT_SIGNATURE_DESC d = { 3, p, 1, &nearest, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+        Ref<ID3DBlob> code;
+        TRY(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &code.p, nullptr));
+        TRY(device->CreateRootSignature(0, code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&root.p)));
+        return true;
+    }
+
+    static HRESULT compile(Ref<ID3DBlob> &code, const char *entry, const char *target) {
+        return D3DCompile(shaders12, sizeof(shaders12) - 1, nullptr, nullptr, nullptr, entry, target, 0, 0, &code.p, nullptr);
+    }
+    static D3D12_GRAPHICS_PIPELINE_STATE_DESC usual() {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = format;
+        d.SampleDesc.Count = 1;
+        return d;
+    }
+    HRESULT pipeline(Ref<ID3D12PipelineState> &state, D3D12_GRAPHICS_PIPELINE_STATE_DESC d, const char *vertex = "corner", const char *pixel = "solid") {
+        Ref<ID3DBlob> vs, ps;
+        HRESULT hr = compile(vs, vertex, "vs_5_0");
+        if (SUCCEEDED(hr)) hr = compile(ps, pixel, "ps_5_0");
+        if (FAILED(hr)) return hr;
+        d.pRootSignature = root.p;
+        d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        return device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&state.p));
+    }
+
+    void draw(ID3D12PipelineState *state, ID3D12Resource *to, bool depth = false) {
+        const D3D12_VIEWPORT view = { 0, 0, side, side, 0, 1 };
+        const D3D12_RECT whole = { 0, 0, side, side };
+        const auto rtv = targets->GetCPUDescriptorHandleForHeapStart(), dsv = depths->GetCPUDescriptorHandleForHeapStart();
+        device->CreateRenderTargetView(to, nullptr, rtv);
+        list->SetPipelineState(state);
+        list->SetGraphicsRootSignature(root.p);
+        list->OMSetRenderTargets(1, &rtv, FALSE, depth ? &dsv : nullptr);
+        list->RSSetViewports(1, &view);
+        list->RSSetScissorRects(1, &whole);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    }
+    void clear(DWORD c, const D3D12_RECT *where = nullptr) {
+        const float f[] = { (c >> 16 & 255) / 255.f, (c >> 8 & 255) / 255.f, (c & 255) / 255.f, (c >> 24) / 255.f };
+        list->ClearRenderTargetView(targets->GetCPUDescriptorHandleForHeapStart(), f, where != nullptr, where);
+    }
+    void rectangle(bool whole, DWORD c, float z = 0) {
+        const float low = whole ? 0.f : 8.f, high = whole ? (float)side : 24.f;
+        const float f[] = { low, low, high, high, (c >> 16 & 255) / 255.f, (c >> 8 & 255) / 255.f, (c & 255) / 255.f, (c >> 24) / 255.f, z };
+        list->SetGraphicsRoot32BitConstants(0, ARRAYSIZE(f), f, 0);
+        list->DrawInstanced(4, 1, 0, 0);
+    }
+    bool compare(const char *how, ID3D12Resource *from, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        const auto to = rows(read.p), at = texels(from);
+        barrier(list.p, from, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyTextureRegion(&to, 0, 0, 0, &at, nullptr);
+        barrier(list.p, from, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        TRY(finish());
+        return mapped(how, read.p, pitch);
+    }
+    bool mapped(const char *how, ID3D12Resource *from, UINT stride) {
+        const D3D12_RANGE all = { 0, stride * side }, none = {};
+        void *data;
+        TRY(from->Map(0, &all, &data));
+        bool ok = drawn(how, data, stride);
+        from->Unmap(0, &none);
+        return ok;
+    }
+
+    bool cleared(const char *how) {
+        const D3D12_RECT square = { 8, 8, 24, 24 };
+        device->CreateRenderTargetView(color.p, nullptr, targets->GetCPUDescriptorHandleForHeapStart());
+        clear(red);
+        clear(blue, &square);
+        return compare(how, color.p);
+    }
+    bool triangles(const char *how) {
+        Ref<ID3D12PipelineState> state;
+        TRY(pipeline(state, usual()));
+        draw(state.p, color.p);
+        clear(green);
+        rectangle(true, red);
+        rectangle(false, blue);
+        return compare(how, color.p);
+    }
+    bool buffers(const char *how) {
+        struct Corner { float x, y; DWORD color; };
+        struct { Corner v[8]; uint16_t i[12]; } data = { {
+            { 0, 0, red }, { side, 0, red }, { 0, side, red }, { side, side, red },
+            { 8, 8, blue }, { 24, 8, blue }, { 8, 24, blue }, { 24, 24, blue } }, { 0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7 } };
+        const D3D12_INPUT_ELEMENT_DESC layout[] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 } };
+        const D3D12_RANGE none = {};
+        Ref<ID3D12PipelineState> state;
+        Ref<ID3D12Resource> upload;
+        void *to;
+        auto d = usual();
+        d.InputLayout = { layout, ARRAYSIZE(layout) };
+        TRY(pipeline(state, d, "fetched"));
+        TRY(make(upload, bytes(sizeof(data)), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+        TRY(upload->Map(0, &none, &to));
+        memcpy(to, &data, sizeof(data));
+        upload->Unmap(0, nullptr);
+        const D3D12_VERTEX_BUFFER_VIEW v = { upload->GetGPUVirtualAddress(), sizeof(data.v), sizeof(Corner) };
+        const D3D12_INDEX_BUFFER_VIEW i = { v.BufferLocation + sizeof(data.v), sizeof(data.i), DXGI_FORMAT_R16_UINT };
+        draw(state.p, color.p);
+        clear(green);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->IASetVertexBuffers(0, 1, &v);
+        list->IASetIndexBuffer(&i);
+        list->DrawIndexedInstanced(ARRAYSIZE(data.i), 1, 0, 0, 0);
+        return compare(how, color.p);
+    }
+    // The texels arrive on a copy queue and the drawing queue waits for it, as in games and browsers.
+    bool texture(const char *how) {
+        D3D12_COMMAND_QUEUE_DESC copies = {};
+        const D3D12_RANGE none = {};
+        Ref<ID3D12CommandQueue> copyQueue;
+        Ref<ID3D12CommandAllocator> pool;
+        Ref<ID3D12GraphicsCommandList> copy;
+        Ref<ID3D12PipelineState> state;
+        Ref<ID3D12Resource> upload, picture;
+        void *data;
+        copies.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        TRY(pipeline(state, usual(), "corner", "textured"));
+        TRY(device->CreateCommandQueue(&copies, IID_PPV_ARGS(&copyQueue.p)));
+        TRY(device->CreateCommandAllocator(copies.Type, IID_PPV_ARGS(&pool.p)));
+        TRY(device->CreateCommandList(0, copies.Type, pool.p, nullptr, IID_PPV_ARGS(&copy.p)));
+        TRY(make(upload, bytes(pitch * side), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+        TRY(make(picture, image(format, D3D12_RESOURCE_FLAG_NONE), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON));
+        TRY(upload->Map(0, &none, &data));
+        for (UINT y = 0; y < side; y++)
+            for (UINT x = 0; x < side; x++) ((DWORD *)((BYTE *)data + y * pitch))[x] = inside(x, y) ? blue : red;
+        upload->Unmap(0, nullptr);
+        const auto to = texels(picture.p), from = rows(upload.p);
+        copy->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        TRY(copy->Close());
+        ID3D12CommandList *work[] = { copy.p };
+        copyQueue->ExecuteCommandLists(1, work);
+        TRY(copyQueue->Signal(fence.p, ++value));
+        TRY(queue->Wait(fence.p, value));
+        bool ok = sampled(how, state.p, picture.p);
+        TRY(waitFor(value));
+        return ok;
+    }
+    bool sampled(const char *how, ID3D12PipelineState *state, ID3D12Resource *from) {
+        device->CreateShaderResourceView(from, nullptr, views->GetCPUDescriptorHandleForHeapStart());
+        draw(state, color.p);
+        clear(green);
+        list->SetDescriptorHeaps(1, &views.p);
+        list->SetGraphicsRootDescriptorTable(1, views->GetGPUDescriptorHandleForHeapStart());
+        rectangle(true, white);
+        return compare(how, color.p);
+    }
+    // The square is nearer. The stencil then keeps a last layer to it.
+    bool layered(const char *how, bool stencil) {
+        const DXGI_FORMAT f = stencil ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT;
+        Ref<ID3D12PipelineState> mark, cover;
+        Ref<ID3D12Resource> depth;
+        auto d = usual();
+        d.DSVFormat = f;
+        d.DepthStencilState.DepthEnable = !stencil;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        d.DepthStencilState.StencilEnable = stencil;
+        d.DepthStencilState.StencilReadMask = d.DepthStencilState.StencilWriteMask = 0xff;
+        d.DepthStencilState.FrontFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS };
+        d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
+        TRY(pipeline(mark, d));
+        d.DepthStencilState.FrontFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_NOT_EQUAL };
+        d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
+        TRY(pipeline(cover, d));
+        TRY(make(depth, image(f, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+        const auto dsv = depths->GetCPUDescriptorHandleForHeapStart();
+        device->CreateDepthStencilView(depth.p, nullptr, dsv);
+        draw(mark.p, color.p, true);
+        clear(green);
+        list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | (stencil ? D3D12_CLEAR_FLAG_STENCIL : (D3D12_CLEAR_FLAGS)0), 1, 0, 0, nullptr);
+        list->OMSetStencilRef(5);
+        rectangle(false, blue, .25f);
+        list->SetPipelineState(cover.p);
+        rectangle(true, red, .5f);
+        return compare(how, color.p);
+    }
+    bool blended(const char *how) {
+        Ref<ID3D12PipelineState> state;
+        auto d = usual();
+        auto &b = d.BlendState.RenderTarget[0];
+        b = { TRUE, FALSE, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD,
+              D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL };
+        TRY(pipeline(state, d));
+        draw(state.p, color.p);
+        clear(red);
+        rectangle(false, blue);
+        rectangle(true, white & rgb);
+        return compare(how, color.p);
+    }
+    bool multisampled(const char *how) {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels = { format, 4, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0 };
+        Ref<ID3D12PipelineState> state;
+        Ref<ID3D12Resource> samples;
+        TRY(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels)));
+        if (!levels.NumQualityLevels) return absent(how);
+        auto d = usual();
+        d.SampleDesc.Count = 4;
+        d.RasterizerState.MultisampleEnable = TRUE;
+        TRY(pipeline(state, d));
+        TRY(make(samples, image(format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 4), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+        draw(state.p, samples.p);
+        clear(red);
+        rectangle(false, blue);
+        barrier(list.p, samples.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        barrier(list.p, color.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        list->ResolveSubresource(color.p, 0, samples.p, 0, format);
+        return compare(how, color.p, D3D12_RESOURCE_STATE_RESOLVE_DEST) && restored(how);
+    }
+    bool restored(const char *how) {
+        barrier(list.p, color.p, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        TRY(finish());
+        return true;
+    }
+    bool computed(const char *how) {
+        const UINT stride = side * 4;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+        Ref<ID3DBlob> code;
+        Ref<ID3D12PipelineState> state;
+        Ref<ID3D12Resource> words, result;
+        TRY(compile(code, "computed", "cs_5_0"));
+        d.pRootSignature = root.p;
+        d.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+        TRY(device->CreateComputePipelineState(&d, IID_PPV_ARGS(&state.p)));
+        TRY(make(words, bytes(stride * side, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        TRY(make(result, bytes(stride * side), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+        list->SetPipelineState(state.p);
+        list->SetComputeRootSignature(root.p);
+        list->SetComputeRootUnorderedAccessView(2, words->GetGPUVirtualAddress());
+        list->Dispatch(side / 8, side / 8, 1);
+        barrier(list.p, words.p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyResource(result.p, words.p);
+        TRY(finish());
+        return mapped(how, result.p, stride);
+    }
+    // One draw from arguments in a buffer, counted by an occlusion query.
+    bool counted(const char *how) {
+        const D3D12_DRAW_ARGUMENTS arguments = { 4, 1, 0, 0 };
+        const D3D12_QUERY_HEAP_DESC one = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1, 0 };
+        D3D12_INDIRECT_ARGUMENT_DESC type = {};
+        type.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const D3D12_COMMAND_SIGNATURE_DESC d = { sizeof(arguments), 1, &type, 0 };
+        const D3D12_RANGE none = {}, all = { 0, sizeof(UINT64) };
+        Ref<ID3D12CommandSignature> signature;
+        Ref<ID3D12QueryHeap> query;
+        Ref<ID3D12PipelineState> state;
+        Ref<ID3D12Resource> upload, count;
+        void *data;
+        TRY(pipeline(state, usual()));
+        TRY(device->CreateCommandSignature(&d, nullptr, IID_PPV_ARGS(&signature.p)));
+        TRY(device->CreateQueryHeap(&one, IID_PPV_ARGS(&query.p)));
+        TRY(make(upload, bytes(sizeof(arguments)), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+        TRY(make(count, bytes(sizeof(UINT64)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+        TRY(upload->Map(0, &none, &data));
+        memcpy(data, &arguments, sizeof(arguments));
+        upload->Unmap(0, nullptr);
+        draw(state.p, color.p);
+        clear(red);
+        rectangle(true, red);
+        list->BeginQuery(query.p, D3D12_QUERY_TYPE_OCCLUSION, 0);
+        const float f[] = { 8, 8, 24, 24, 0, 0, 1, 1, 0 };
+        list->SetGraphicsRoot32BitConstants(0, ARRAYSIZE(f), f, 0);
+        list->ExecuteIndirect(signature.p, 1, upload.p, 0, nullptr, 0);
+        list->EndQuery(query.p, D3D12_QUERY_TYPE_OCCLUSION, 0);
+        list->ResolveQueryData(query.p, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, count.p, 0);
+        bool ok = compare(how, color.p);
+        TRY(count->Map(0, &all, &data));
+        const UINT64 seen = *(const UINT64 *)data;
+        count->Unmap(0, &none);
+        if (seen != 256) fprintf(logFile, "draw %s: WRONG count %llu, not 256\n", how, seen);
+        return ok && seen == 256;
+    }
+    // Green first: a buffer that DWM kept too long shows.
+    bool presented(const char *how, HWND window) {
+        const DXGI_SWAP_CHAIN_DESC1 d = { side, side, format, FALSE, { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 3,
+                                          DXGI_SCALING_NONE, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0 };
+        const D3D12_RECT square = { 8, 8, 24, 24 };
+        Ref<IDXGIFactory4> factory;
+        Ref<IDXGISwapChain1> made;
+        Ref<IDXGISwapChain3> chain;
+        TRY(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.p)));
+        TRY(factory->CreateSwapChainForHwnd(queue.p, window, &d, nullptr, nullptr, &made.p));
+        TRY(made->QueryInterface(IID_PPV_ARGS(&chain.p)));
+        Shown shown(window);
+        for (int i = 0; i < 5; i++) {
+            Ref<ID3D12Resource> back;
+            TRY(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back.p)));
+            device->CreateRenderTargetView(back.p, nullptr, targets->GetCPUDescriptorHandleForHeapStart());
+            barrier(list.p, back.p, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            clear(i < 4 ? green : red);
+            if (i == 4) clear(blue, &square);
+            barrier(list.p, back.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+            TRY(finish());
+            TRY(chain->Present(1, 0));
+        }
+        return shown.compare(how);
+    }
+    // Video players and browsers pass textures between the two.
+    bool shared(const char *how, bool from11) {
+        Ref<IDXGIFactory4> factory;
+        Ref<IDXGIAdapter> adapter;
+        Ref<ID3D11Device> device11;
+        Ref<ID3D11Device1> opener;
+        Ref<ID3D11DeviceContext> context;
+        Ref<ID3D11Texture2D> texture11;
+        Ref<ID3D12Resource> texture12;
+        HANDLE handle = nullptr;
+        TRY(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.p)));
+        TRY(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter.p)));
+        TRY(D3D11CreateDevice(adapter.p, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                              D3D11_SDK_VERSION, &device11.p, nullptr, &context.p));
+        if (from11) {
+            DWORD picture[side][side];
+            for (UINT y = 0; y < side; y++) for (UINT x = 0; x < side; x++) picture[y][x] = inside(x, y) ? blue : red;
+            const D3D11_SUBRESOURCE_DATA texels = { picture, sizeof(picture[0]), 0 };
+            const D3D11_TEXTURE2D_DESC d = { side, side, 1, 1, format, { 1, 0 }, D3D11_USAGE_DEFAULT,
+                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE };
+            Ref<IDXGIResource1> resource;
+            Ref<ID3D12PipelineState> state;
+            TRY(pipeline(state, usual(), "corner", "textured"));
+            TRY(device11->CreateTexture2D(&d, &texels, &texture11.p));
+            TRY(texture11->QueryInterface(IID_PPV_ARGS(&resource.p)));
+            TRY(resource->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle));
+            HRESULT hr = device->OpenSharedHandle(handle, IID_PPV_ARGS(&texture12.p));
+            CloseHandle(handle);
+            TRY(hr);
+            TRY(ready(device11.p, context.p));
+            return sampled(how, state.p, texture12.p);
+        }
+        TRY(device11->QueryInterface(IID_PPV_ARGS(&opener.p)));
+        TRY(make(texture12, image(format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT,
+                 D3D12_RESOURCE_STATE_COMMON, D3D12_HEAP_FLAG_SHARED));
+        TRY(device->CreateSharedHandle(texture12.p, nullptr, GENERIC_ALL, nullptr, &handle));
+        HRESULT hr = opener->OpenSharedResource1(handle, IID_PPV_ARGS(&texture11.p));
+        CloseHandle(handle);
+        TRY(hr);
+        const D3D12_RECT square = { 8, 8, 24, 24 };
+        device->CreateRenderTargetView(texture12.p, nullptr, targets->GetCPUDescriptorHandleForHeapStart());
+        barrier(list.p, texture12.p, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        clear(red);
+        clear(blue, &square);
+        barrier(list.p, texture12.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+        TRY(finish());
+        return read11(how, device11.p, context.p, texture11.p);
+    }
+    static HRESULT ready(ID3D11Device *device11, ID3D11DeviceContext *context) {
+        const D3D11_QUERY_DESC d = { D3D11_QUERY_EVENT, 0 };
+        Ref<ID3D11Query> query;
+        HRESULT hr = device11->CreateQuery(&d, &query.p);
+        if (FAILED(hr)) return hr;
+        context->End(query.p);
+        for (int i = 0; i < 5000; i++) {
+            hr = context->GetData(query.p, nullptr, 0, 0);
+            if (hr != S_FALSE) return hr;
+            Sleep(1);
+        }
+        return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    }
+
+    bool everything(HWND window) {
+        struct { const char *how; bool (*draw)(Twelve &, const char *, HWND); } const steps[] = {
+            { "12 clear", [](Twelve &t, const char *how, HWND) { return t.cleared(how); } },
+            { "12 triangles", [](Twelve &t, const char *how, HWND) { return t.triangles(how); } },
+            { "12 vertex and index buffer", [](Twelve &t, const char *how, HWND) { return t.buffers(how); } },
+            { "12 texture from a copy queue", [](Twelve &t, const char *how, HWND) { return t.texture(how); } },
+            { "12 depth test", [](Twelve &t, const char *how, HWND) { return t.layered(how, false); } },
+            { "12 stencil test", [](Twelve &t, const char *how, HWND) { return t.layered(how, true); } },
+            { "12 alpha blending", [](Twelve &t, const char *how, HWND) { return t.blended(how); } },
+            { "12 4x multisample", [](Twelve &t, const char *how, HWND) { return t.multisampled(how); } },
+            { "12 compute shader", [](Twelve &t, const char *how, HWND) { return t.computed(how); } },
+            { "12 indirect draw with a query", [](Twelve &t, const char *how, HWND) { return t.counted(how); } },
+            { "12 Present to a window", [](Twelve &t, const char *how, HWND w) { return t.presented(how, w); } },
+            { "12 texture opened by Direct3D 11", [](Twelve &t, const char *how, HWND) { return t.shared(how, false); } },
+            { "Direct3D 11 texture opened by 12", [](Twelve &t, const char *how, HWND) { return t.shared(how, true); } },
+        };
+        if (!make("12 set-up")) return false;
+        bool ok = true;
+        for (auto &s : steps) {
+            bool passed = s.draw(*this, s.how, window);
+            ok &= passed;
+            if (!passed && FAILED(renew())) return false;
+        }
+        return ok;
+    }
+};
+
+static bool d3d12(HWND window) {
+    Twelve t;
+    Ref<IDXGIFactory4> factory;
+    Ref<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC a = {};
+    STEP("D3D12CreateDevice", D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&t.device.p)));
+    STEP("CreateDXGIFactory", CreateDXGIFactory2(0, IID_PPV_ARGS(&factory.p)));
+    STEP("EnumAdapterByLuid", factory->EnumAdapterByLuid(t.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter.p)));
+    STEP("GetDesc", adapter->GetDesc(&a));
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D12_FEATURE_DATA_FEATURE_LEVELS level = { ARRAYSIZE(levels), levels, D3D_FEATURE_LEVEL_11_0 };
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+    STEP("FeatureLevels", t.device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &level, sizeof(level)));
+    STEP("Options", t.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+    fprintf(logFile, "vendor=0x%04x device=0x%04x featureLevel=0x%x bindingTier=%d heapTier=%d\n", a.VendorId, a.DeviceId,
+            (UINT)level.MaxSupportedFeatureLevel, options.ResourceBindingTier, options.ResourceHeapTier);
+    bool match = t.everything(window);
+    HRESULT after = t.device->GetDeviceRemovedReason();
+    fprintf(logFile, "device after drawing=0x%08lx\n", (unsigned long)after);
+    return mali("OpenAdapter12") && match && complete && after == S_OK && a.VendorId != 0x1414;
+}
+
 // 1, 0 or, when Windows does not say, -1.
 static int desktopLocked() {
     WTSINFOEXW *info = nullptr;
@@ -958,6 +1497,7 @@ static int probe(const wchar_t *mode, const wchar_t *report) {
     else if (!window) fprintf(logFile, "CreateWindow failed, Win32=%lu\n", GetLastError());
     else if (!wcscmp(mode, L"DirectDraw7")) ok = draw7(window);
     else if (!wcscmp(mode, L"Direct3D9")) ok = d3d9(window);
+    else if (!wcscmp(mode, L"Direct3D12")) ok = d3d12(window);
     ok = ok && local;
     fprintf(logFile, "MaliPathAndPixels=%s\n", ok ? "verified" : "unconfirmed");
     if (window) DestroyWindow(window);
@@ -973,7 +1513,7 @@ int wmain(int argc, wchar_t **argv) {
     if (!n || n >= ARRAYSIZE(exe) || wcscpy_s(report, ARRAYSIZE(report), exe)) return 2;
     wchar_t *file = wcsrchr(report, L'\\');
     if (!file || wcscpy_s(file + 1, ARRAYSIZE(report) - (file + 1 - report), T70_REPORT)) return 2;
-    const wchar_t *modes[] = { L"DirectDraw7", L"Direct3D9", L"Direct2D" };
+    const wchar_t *modes[] = { L"DirectDraw7", L"Direct3D9", L"Direct2D", L"Direct3D12" };
     if (argc == 2) {
         for (auto mode : modes) if (!wcscmp(mode, argv[1])) return probe(mode, report);
         return 2;
@@ -1015,7 +1555,7 @@ int wmain(int argc, wchar_t **argv) {
         fclose(logFile);
     }
     if (_wfopen_s(&logFile, report, L"a") || !logFile) return 2;
-    fprintf(logFile, "\nUnconfirmedMask=%d (1 DirectDraw, 2 Direct3D9, 4 Direct2D)\n", mask);
+    fprintf(logFile, "\nUnconfirmedMask=%d (1 DirectDraw, 2 Direct3D9, 4 Direct2D, 8 Direct3D12)\n", mask);
     fclose(logFile);
     return mask;
 }

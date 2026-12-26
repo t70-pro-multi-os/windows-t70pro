@@ -19,8 +19,8 @@ TARGETS = {
 }
 CHECKS = {
     'T70TpmCheck.c': ('cfgmgr32', 'advapi32', 'tbs'),
-    'T70GraphicsCheck.cpp': ('user32', 'gdi32', 'dwmapi', 'ddraw', 'dxguid', 'd3d9', 'd3d11', 'dxgi', 'd2d1', 'ole32',
-                             'wtsapi32'),
+    'T70GraphicsCheck.cpp': ('user32', 'gdi32', 'dwmapi', 'ddraw', 'dxguid', 'd3d9', 'd3d11', 'd3d12', 'd3dcompiler', 'dxgi',
+                             'd2d1', 'ole32', 'wtsapi32'),
 }
 # Not a check for the tablet: the same steps on a virtual adapter.
 VIRTUAL_GPU = '../Tests/VirtualPc/guest/virtual-gpu.cpp'

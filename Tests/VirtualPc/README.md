@@ -107,11 +107,11 @@ On a Mac with the generic Windows base installed, run
 `OUT` comes from `Tools/build-checks.py --emulated`. The test runs the
 collector fixtures in the virtual service session, then uses the generic
 guest's own keyboard to start `Check-T70.cmd` on its local desktop. Even
-with valid DirectDraw copies, a D3D9 HAL and matching Direct2D pixels,
-the reports must mark all three paths unconfirmed on the Microsoft software
-adapter. This is a negative control. The Mali hardware result needs the tablet.
+with valid DirectDraw copies, a D3D9 HAL and matching Direct2D and Direct3D
+12 pixels, the reports must mark all four paths unconfirmed on the Microsoft
+software adapter. This is a negative control. The Mali hardware result needs the tablet.
 
-## Direct3D 9 driver without a tablet
+## Direct3D 9 and 12 driver without a tablet
 
     python3 -B verify-graphics-driver.py --base BASE/base.qcow2 --checks OUT \
         --driver SET/WoaUpdate/Drivers/maliwddm --adapter SIGNED \
@@ -122,12 +122,15 @@ render-only test adapter of wddm-mali-g52 (`tests/umd-d3d12/d12lab.inf`),
 signed by `Tools/signing/sign-hvf.py`, with its two public certificates and
 the program that adds the device.
 
-Microsoft's `ddraw.dll` and `d3d9.dll` load the user-mode driver of `SET` for
-ARM64, x64 and x86 programs, and the steps of `T70GraphicsCheck` must give
-the expected pixels. Mesa's softpipe computes them. A second pass has
-Panfrost make commands for the Mali-G57, which nothing executes. The adapter
+Microsoft's `ddraw.dll`, `d3d9.dll` and `d3d12.dll` load the user-mode driver
+of `SET` for ARM64, x64 and x86 programs, and the steps of `T70GraphicsCheck`
+must give the expected pixels. Mesa's softpipe computes them. A second pass has
+Panfrost make commands for the Mali-G57, which nothing executes. Those of
+Direct3D 12 are in `tools/verify-d3d12-runtime.py` of wddm-mali-g52. The adapter
 has no allocations of its own, so windows, flips, shared surfaces and
 multisampling are left to the tablet, as is every result of the real GPU.
+Direct3D 12 runs last. Its window ends the guest's DWM, which gets no GPU from
+that adapter.
 
 A driver without the Direct3D 9 part (1.0.102.0) must fail: DirectDraw
 reports `hardwareBlt=0` and `CreateSource=0x88760233`.
