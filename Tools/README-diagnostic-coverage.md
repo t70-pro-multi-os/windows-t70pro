@@ -106,15 +106,24 @@ clear or initialize the TPM is made.
   or 2048 specify a limit in MiB. The active limit and DXGI shared system
   memory describe different quantities.
 
-Each graphics API runs in a fresh process. The check uses a hidden window
-and off-screen surfaces. It records HRESULTs, loaded DLLs, exported adapter
+Each graphics API runs in a fresh process. The check uses off-screen surfaces
+and a window of 32 by 32 pixels, which is on the desktop for a moment where a
+program's window is tested. It records HRESULTs, loaded DLLs, exported adapter
 entry points, and mismatch counts for a 32 by 32 red target with a blue square.
 `UnconfirmedMask` adds the bits for the paths that could not be confirmed.
 
+The `draw` lines are that same picture made in the ways programs draw it. A
+line that does not end in `ok` names the step, the HRESULT or the first wrong
+pixel. The expected pixels are those of Microsoft's software renderer
+(`Tests/VirtualPc/verify-graphics.py`), but for the YUY2 conversion, which it
+does not offer: BT.601 in studio range. On the Mali a step that is not offered
+counts as unconfirmed. The desktop has to be unlocked, or its window has no
+picture.
+
 | Bit | Path | Required evidence |
 |---|---|---|
-| 1 | DirectDraw 7 | Driver BLT capability, two video-memory surfaces and a matching copy |
-| 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback |
+| 1 | DirectDraw 7 | Driver BLT capability, two video-memory surfaces and a matching copy; color fill, color key, stretch and a copy to a window; Direct3D 7 in the x86 check |
+| 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback; drawing with fixed function and shaders 2.0 and 3.0, textures, dynamic buffers, depth, stencil, blending, multisampling, YUY2, an occlusion query and Present |
 | 4 | Direct2D | D3D11 hardware device, D2D hardware target and matching DXGI texture readback |
 
 All three paths also require the corresponding Mali DLL and the appropriate
