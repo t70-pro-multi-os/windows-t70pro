@@ -82,9 +82,10 @@ Their launchers may ask for elevation to read the driver counters.
 
 `T70Checks.txt` includes `SDBootAndReadOnlyUFS` and the result of
 [Win32_Tpm.IsReadyInformation](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-tpm-isreadyinformation).
-If Windows cannot report readiness, check the permissions and the individual
-TPM report before interpreting the result. No call to clear or initialize
-the TPM is made.
+The readiness query requires local administrator rights. Without them the
+script may report readiness as unavailable, even with a successful TBS query.
+Consult the individual report before interpreting the result. No call to
+clear or initialize the TPM is made.
 
 * `T70TpmCheck.exe` checks `MSFT0101` and `HANA67C0`, their problem codes,
   resource ranges, TPM2 and PRMT entries, NV save counters and a public TPM

@@ -55,6 +55,39 @@ and both restored GPTs must match their on-disk checksums. The control
 run with `--plain` omits the attributes and the delete requests. See
 `Windows/build.py --ufs --test` for the miniport's write and TRIM checks.
 
+## Windows on SD with Android partitions on UFS
+
+Use the boot-driver card prepared by `run-t70.py`, an update made with
+`build-signed-update.py --sd-protection`, and the ARM64 build of
+`Tools/T70TpmCheck.c`. Use the product firmware with `T70_WINDOWS_SD=1`.
+
+    python3 -B verify-sd.py --board DIR/board.json --qemu QEMU \
+        --firmware RELEASE_CLANGPDB/T70Pro-UEFI-boot.img \
+        --card BASE/sets/NAME-boot-HASH.qcow2 --kit OUT/WoaUpdate --probe OUT/T70TpmCheck.exe
+
+The first boot stages both drivers on a disposable overlay. Boots two
+and three attach a writable synthetic 4 KiB LU2. Windows must see 61
+partitions on the read-only UFS and boot from the writable SD. The test
+checks the active versions, QEMU read, write and UNMAP statistics, both
+GPTs, both TPM device problem codes and the public TBS manufacturer query.
+The last boot must restore TPM state from the SD ESP and report Windows
+TPM readiness via `Win32_Tpm.IsReadyInformation`. Each boot receives
+a fresh exchange volume, so a previous report cannot satisfy the checks.
+The temporary card and synthetic UFS disappear with the run.
+
+## Software rendering control
+
+On a Mac with the generic Windows base installed, run
+
+    python3 -B verify-graphics.py --base BASE/base.qcow2 --checks OUT
+
+`OUT` comes from `Tools/build-checks.py --emulated`. The test runs the
+collector fixtures in the virtual service session, then uses the generic
+guest's own keyboard to start `Check-T70.cmd` on its local desktop. Even
+with valid DirectDraw copies, a D3D9 HAL and matching Direct2D pixels,
+the reports must mark all three paths unconfirmed on the Microsoft software
+adapter. This is a negative control. The Mali hardware result needs the tablet.
+
 ## A run
 
     python3 run-t70.py --base BASE --qemu QEMU --board DIR/board.json \
