@@ -55,6 +55,15 @@ checks={
         'ZwFlushKey' not in shutdown and
         'WdfControlDeviceInitSetShutdownNotification(Init, CpuIdleShutdown, WdfDeviceShutdown);' in driver,
 }
+# The driver store writes just what the section names: no texts and no other
+# setting, or it would replace Windows' own definition of the setting.
+section=[line.split(';')[0].strip() for line in inf.split('[LittleClusterFloor]',1)[1].split('[',1)[0].splitlines()]
+checks['only_the_little_cluster_floor_is_tuned']=(
+    'AddPowerSetting=LittleClusterFloor' in inf.split('[Install.NT]',1)[1].split('[',1)[0] and inf.count('AddPowerSetting=')==1 and
+    sorted(filter(None,section))==sorted(['SubGroup={54533251-82be-4824-96c1-47b60b740d00}',
+        'Setting={fddc842b-8364-4edc-94cf-c17f60de1c80}','ValueRange=0,100,1']+
+        [f'Default={{{scheme}}},{source},{value}' for scheme,value in (('a1841308-3541-4fab-bc81-f71556f20b4a',0),
+            ('381b4222-f694-41f0-9685-ff5bb260df2e',0),('8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',100)) for source in (0,1)]))
 failed=[name for name,passed in checks.items() if not passed]
 if failed: raise SystemExit('MtkCpu package checks failed: '+', '.join(failed))
 print('MtkCpu package checks passed: '+', '.join(checks))

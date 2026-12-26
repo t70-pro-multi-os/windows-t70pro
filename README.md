@@ -50,7 +50,7 @@ Windows/build.py --battery --test는 실제 프로필과 생산 SOC 코어를 AS
 
 ACPI `CPFM`과 `MtkCpu`는 순정 DTB의 A55 6코어와 A76 2코어가 각각 쓰는 CPU 성능 도메인을 연결한다. 순정 `mediatek-cpufreq-hw.ko`의 `cpufreq_mtk_offsets`, `mtk_cpu_resources_init`, `mtk_cpufreq_hw_get`과 `pwr_tbl_ver` 읽기를 근거로 두 도메인의 OPP 표와 현재 요청 주파수를 읽는다. System-start PEP는 ACPI0007 CPU UID를 A55/A76 도메인에 연결하고 Windows PPM 요청을 표의 주파수 단계로 바꾼다. 요청은 stock scaling mode가 허용할 때만 설정한다.
 
-`IOCTL_MTK_CPU_QUERY_DOMAIN`의 입력은 도메인 번호 `ULONG` 0 또는 1이다. 응답에는 원시 요청값, kHz 단위 요청 주파수와 최대 32개 주파수 표가 들어간다. CPU 제어기가 비활성 상태거나 읽는 동안 요청값이나 표 형식이 바뀌면 다음 조회에서 새 값을 읽을 수 있도록 오류를 반환한다. Windows ARM64 빌드는 `Windows/build.py --cpu`, PEP/드라이버 검사와 native core 검사는 `Windows/build.py --cpu --test`를 사용한다. 실측 주파수, 검증된 전압·지속 성능 제한, 절전/복귀와 실제 Windows PPM 전환은 아직 확인하지 않았다.
+`IOCTL_MTK_CPU_QUERY_DOMAIN`의 입력은 도메인 번호 `ULONG` 0 또는 1이다. 응답에는 원시 요청값, kHz 단위 요청 주파수와 최대 32개 주파수 표가 들어간다. CPU 제어기가 비활성 상태거나 읽는 동안 요청값이나 표 형식이 바뀌면 다음 조회에서 새 값을 읽을 수 있도록 오류를 반환한다. Windows ARM64 빌드는 `Windows/build.py --cpu`, PEP/드라이버 검사와 native core 검사는 `Windows/build.py --cpu --test`를 사용한다. 12월 26일 태블릿에서 Windows 요청에 따라 두 도메인의 선택 주파수가 바뀌는 것을 이 조회로 확인했다. 선택값은 실제 클럭 수를 센 것이 아니다. 실측 주파수, 검증된 전압·지속 성능 제한, 절전/복귀는 아직 확인하지 않았다.
 
 ## 전원·볼륨 버튼과 프레임워크 진입
 

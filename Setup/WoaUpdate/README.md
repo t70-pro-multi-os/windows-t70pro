@@ -75,6 +75,13 @@ or above, 100% by default, and with parking off that never ends. Without
 load and with every core unparked, the A55 cluster of the virtual tablet
 stayed at 2000 MHz. With that floor at 0 it stayed at 500 MHz.
 
+The chip's own value comes with the driver: `MtkCpu.inf` (0.1.5.12) sets the
+Windows default of that floor to 0 in the Balanced and Power saver plans and
+leaves High performance at 100. Microsoft leaves
+[this tuning](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configure-processor-power-management-options)
+to the SoC vendor, and its image carries values for Qualcomm chips only. A
+value written into the plan by hand still wins over the default.
+
 ## Checking CPU use
 
 Double-click `Collect-T70Cpu.cmd` and switch to the application within five

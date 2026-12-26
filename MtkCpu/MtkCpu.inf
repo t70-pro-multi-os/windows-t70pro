@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/25/2026,0.1.5.11
+DriverVer=12/26/2026,0.1.5.12
 CatalogFile=MtkCpu.cat
 PnpLockdown=1
 
@@ -22,8 +22,28 @@ MtkCpu.sys=1
 
 [Install.NT]
 CopyFiles=DriverCopy
+AddPowerSetting=LittleClusterFloor
 [DriverCopy]
 MtkCpu.sys
+
+; HeteroClass0FloorPerf: while an A76 core is awake, Windows keeps the awake A55
+; cores at this share of their top clock or above. Microsoft leaves the value to
+; the SoC vendor; the generic 100% holds the A55 cluster at 2.0 GHz beside any
+; A76 thread. 0 is what the Windows image carries for the Snapdragon 8cx Gen3,
+; also with two core classes (Balanced plan, Power.Settings.Processor.Qc.ppkg).
+; Each cluster then follows its own load, as under the stock kernel with one
+; cpufreq policy per cluster. High performance keeps the Windows value.
+[LittleClusterFloor]
+SubGroup={54533251-82be-4824-96c1-47b60b740d00}
+Setting={fddc842b-8364-4edc-94cf-c17f60de1c80}
+ValueRange=0,100,1
+Default={a1841308-3541-4fab-bc81-f71556f20b4a},0,0
+Default={a1841308-3541-4fab-bc81-f71556f20b4a},1,0
+Default={381b4222-f694-41f0-9685-ff5bb260df2e},0,0
+Default={381b4222-f694-41f0-9685-ff5bb260df2e},1,0
+Default={8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c},0,100
+Default={8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c},1,100
+
 [Install.NT.HW]
 AddReg=Security
 [Security]
