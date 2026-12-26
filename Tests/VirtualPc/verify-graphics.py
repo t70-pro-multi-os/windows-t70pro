@@ -26,8 +26,15 @@ echo %~d0>"%~dp0out\where.txt"
 echo verify=%rc% >>"%~dp0out\where.txt"
 """
 CHECK = r"""@echo off
-call "%~dp0out\Check-T70.cmd"
-echo checks=%ERRORLEVEL% >"%~dp0out\status.txt"
+cd /d "%~dp0out"
+call Check-T70.cmd
+echo checks=%ERRORLEVEL% >status.txt
+ren T70GraphicsCheck.txt desktop.txt
+rundll32.exe user32.dll,LockWorkStation
+ping.exe -n 9 127.0.0.1 >nul
+T70GraphicsCheck.exe
+ren T70GraphicsCheck.txt locked.txt
+ren desktop.txt T70GraphicsCheck.txt
 shutdown.exe /s /t 1
 """
 
@@ -80,7 +87,7 @@ def verify(work, base, tools):
         desktop(vm, card, work)
     finally:
         vm.stop()
-    card.read(work, only={'status.txt', 't70checks.txt', 't70tpmcheck.txt',
+    card.read(work, only={'status.txt', 't70checks.txt', 't70tpmcheck.txt', 'locked.txt',
                           *(stem.lower() + '.txt' for stem in CHECKS)})
     assert (work / 'status.txt').read_text().strip() == 'checks=1'
     report = (work / 'T70Checks.txt').read_text(errors='replace')
@@ -91,6 +98,7 @@ def verify(work, base, tools):
     for stem in CHECKS:
         text = (work / (stem + '.txt')).read_text()
         assert text.count('serviceSession=0 remoteSession=0') == 3, text
+        assert text.count('desktopLocked=0') == 3, text
         assert 'hardwareBlt=1' in text and 'CreateDeviceHAL=0x00000000' in text, text
         assert text.count('pixels=1024 mismatches=0') == 3 and 'vendor=0x1414' in text, text
         # The drawing steps are right when Microsoft's renderer draws them.
@@ -100,6 +108,10 @@ def verify(work, base, tools):
         assert [how for how, result in steps if result != 'ok'] == ['YUY2 to RGB'], text
         assert text.count('MaliPathAndPixels=unconfirmed') == 3 and 'UnconfirmedMask=7' in text, text
         print(stem, 'three correct software renderings, no false Mali detection')
+    text = (work / 'locked.txt').read_text()
+    assert text.count('desktopLocked=1') == 3 and 'UnconfirmedMask=7' in text, text
+    assert 'CreateDeviceHAL=0x8876086c' in text and 'draw ' not in text, text
+    print('T70GraphicsCheck a locked desktop is reported')
 
 
 if __name__ == '__main__':

@@ -117,8 +117,11 @@ line that does not end in `ok` names the step, the HRESULT or the first wrong
 pixel. The expected pixels are those of Microsoft's software renderer
 (`Tests/VirtualPc/verify-graphics.py`), but for the YUY2 conversion, which it
 does not offer: BT.601 in studio range. On the Mali a step that is not offered
-counts as unconfirmed. The desktop has to be unlocked, or its window has no
-picture.
+counts as unconfirmed.
+
+Unlock the desktop first. While it is locked (`desktopLocked=1`), Windows
+itself refuses a DirectDraw surface and a Direct3D 9 device, and the report
+looks like that of a broken driver.
 
 | Bit | Path | Required evidence |
 |---|---|---|

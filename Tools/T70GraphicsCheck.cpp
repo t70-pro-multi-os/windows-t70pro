@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Build in an ARM64 Native Tools prompt:
-// cl /MT /O2 /W4 T70GraphicsCheck.cpp user32.lib gdi32.lib dwmapi.lib ddraw.lib dxguid.lib d3d9.lib d3d11.lib dxgi.lib d2d1.lib ole32.lib
+// cl /MT /O2 /W4 T70GraphicsCheck.cpp user32.lib gdi32.lib dwmapi.lib ddraw.lib dxguid.lib d3d9.lib d3d11.lib dxgi.lib d2d1.lib ole32.lib wtsapi32.lib
 // Each API gets a fresh process so a DLL loaded by an earlier probe cannot
 // count as evidence for a later one. Never load a vendor DLL explicitly.
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <wtsapi32.h>
 // Direct3D 7 beside 9, which has the same names.
 #undef DIRECT3D_VERSION
 #define DIRECT3D_VERSION 0x0700
@@ -796,6 +797,19 @@ static bool d2d() {
     return mali("OpenAdapter10_2") && match && a.VendorId != 0x1414;
 }
 
+// 1, 0 or, when Windows does not say, -1.
+static int desktopLocked() {
+    WTSINFOEXW *info = nullptr;
+    DWORD bytes;
+    LONG state = WTS_SESSIONSTATE_UNKNOWN;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
+                                    (LPWSTR *)&info, &bytes)) {
+        if (info->Level == 1) state = info->Data.WTSInfoExLevel1.SessionFlags;
+        WTSFreeMemory(info);
+    }
+    return state == WTS_SESSIONSTATE_LOCK ? 1 : state == WTS_SESSIONSTATE_UNLOCK ? 0 : -1;
+}
+
 static int probe(const wchar_t *mode, const wchar_t *report) {
     if (_wfopen_s(&logFile, report, L"a") || !logFile) return 2;
     setvbuf(logFile, nullptr, _IONBF, 0);
@@ -810,6 +824,10 @@ static int probe(const wchar_t *mode, const wchar_t *report) {
         if (!local)
             fputs("Repeat at the tablet's local Windows desktop to check the display adapter.\n", logFile);
     }
+    const int locked = desktopLocked();
+    fprintf(logFile, "desktopLocked=%d\n", locked);
+    if (locked == 1)
+        fputs("Windows refuses DirectDraw surfaces and Direct3D 9 devices now. Unlock the desktop and repeat.\n", logFile);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
         fputs("CoInitializeEx failed\n", logFile);
         fclose(logFile);
