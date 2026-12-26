@@ -47,7 +47,7 @@ SERVICES = 'SYSTEM\\CurrentControlSet\\Services\\'
 # World.json has the registry values and GPU0 as Windows shows it; the run leaves
 # the values, the INFs it would stage and the files left for them in it.
 GRAPHICS = r'''
-param($Script, $Set, $World, [switch]$Confirm)
+param($Script, $Set, $World)
 enum Problem { CM_PROB_NONE = 0; CM_PROB_FAILED_START = 10; CM_PROB_FAILED_INSTALL = 28; CM_PROB_FAILED_POST_START = 43 }
 class Key {
     [hashtable]$Values; [string[]]$Names; [bool]$Dirty
@@ -65,6 +65,7 @@ class Key {
 class Hklm {
     [hashtable]$Keys = @{}
     [Key] OpenSubKey([string]$Path) { return $this.Keys[$Path] }
+    [Key] OpenSubKey([string]$Path, [bool]$Write) { return $this.Keys[$Path] }
     [Key] CreateSubKey([string]$Path) {
         if (-not $this.Keys[$Path]) { $this.Keys[$Path] = [Key]@{ Values = @{} } }
         return $this.Keys[$Path] }
@@ -86,7 +87,7 @@ function Get-PnpDeviceProperty {
     foreach ($k in $KeyName) { [PSCustomObject]@{ KeyName = $k; Data = $gpu0[$k.Replace('DEVPKEY_Device_', '')] } }
 }
 $env:SystemRoot = Split-Path $World
-$script:log = $script:hold = $script:trial = $null
+$script:log = $script:hold = $null
 $packages = @(Get-ChildItem -LiteralPath $Set -Recurse -File | Sort-Object Name | ForEach-Object { [PSCustomObject]@{File=$_} })
 $infs = @($packages | Where-Object { $_.File.Extension -eq '.inf' })
 $flat = Join-Path $env:SystemRoot 'flat'
@@ -94,14 +95,13 @@ $flat = Join-Path $env:SystemRoot 'flat'
 $packages | ForEach-Object { [IO.File]::Copy($_.File.FullName, (Join-Path $flat $_.File.Name)) }
 $left = @{ values = @{} }
 try {
-    if ($Confirm) { Confirm-Graphics $infs }
-    else { $left.staged = @(Select-Graphics $packages $infs $flat | ForEach-Object { $_.File.Name }) }
+    $left.staged = @(Select-Graphics $packages $infs $flat | ForEach-Object { $_.File.Name })
+    if ($left.staged -contains 'maliwddm.inf') { Clear-LegacyGpuLimit }
 } catch { $left.refused = $_.Exception.Message }
 $left.hold = $script:hold
 $left.files = @(Get-ChildItem -LiteralPath $flat -Name | Sort-Object)
 $key = $Registry.Keys['SYSTEM\CurrentControlSet\Services\maliwddm\Parameters']
 if ($key) { $left.values = $key.Values.Clone() }
-if ($null -ne $script:trial) { Set-GpuTrial $script:trial; $left.restored = $key.Values }
 $left | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $World
 '''
 
@@ -191,7 +191,7 @@ class StageSetTests(unittest.TestCase):
         self.assertIn('ACCEPTED', out)
 
     # GPU0 bound to a driver, its INF in Windows' INF folder, and the trial values.
-    def graphics(self, installed=None, service='maliwddm', problem=10, values=None, present=True, spm=True, confirm=False):
+    def graphics(self, installed=None, service='maliwddm', problem=10, values=None, present=True, spm=True):
         shutil.rmtree(self.base / 'world', ignore_errors=True)
         world = self.base / 'world'
         gpu = {'present': present, 'problem': problem}
@@ -206,8 +206,7 @@ class StageSetTests(unittest.TestCase):
         state.write_text(json.dumps({'gpu': gpu, 'registry': registry}))
         script = self.base / 'graphics.ps1'
         script.write_text(GRAPHICS)
-        result = subprocess.run([PWSH, '-NoProfile', '-File', script, HERE / 'WoaUpdate/Stage-Set.ps1', self.set, state,
-                                 *(['-Confirm'] if confirm else [])], capture_output=True, text=True, env=ENV)
+        result = subprocess.run([PWSH, '-NoProfile', '-File', script, HERE / 'WoaUpdate/Stage-Set.ps1', self.set, state], capture_output=True, text=True, env=ENV)
         self.assertEqual((result.returncode, result.stderr), (0, ''), result.stdout)
         return dict(json.loads(state.read_text()), out=result.stdout)
 
@@ -222,47 +221,25 @@ class StageSetTests(unittest.TestCase):
         self.assertRegex(left['hold'], reason)
         self.assertEqual(left.get('staged', []), [name + '.inf' for name in rest])
         self.assertEqual(left['files'], sorted((name + end for name in rest for end in ('.inf', '.sys')), key=str.lower))
-        self.assertNotIn('restored', left)
         if not rest:
             self.assertRegex(left['refused'], '그래픽 세트를 설치하지 않았습니다. ' + reason)
 
-    def test_new_graphics_driver_gets_a_trial(self):
-        # The tablet of 12/22: 1.0.93.0 fails to start, its probe left its own values.
-        probe = {'WddmProbeStage': 2, 'WddmProbeFellBackBuild': 93}
+    def test_graphics_no_start_limit(self):
         self.graphics_set()
-        left = self.graphics('12/20/2026,1.0.93.0', values=dict(probe))
-        self.assertIsNone(left['hold'])
-        self.assertEqual(left['staged'], ['maliwddm.inf', 'mtkvcu.inf'])
-        self.assertEqual(left['values'], dict(probe, Mt6789Probation=3))
-        self.assertEqual(left['restored'], probe)       # as it was, when Windows refuses the set
-        # The trial of the build before it, over or not, does not count against this one.
-        for boots in (1, 2, 3):
-            old = {'Mt6789Probation': 3, 'Mt6789ProbationBoots': boots, 'Mt6789ProbationBuild': 93}
-            left = self.graphics('12/20/2026,1.0.93.0', values=dict(old))
-            self.assertEqual((left['hold'], left['values']), (None, {'Mt6789Probation': 3}))
-            self.assertEqual(left['restored'], old)
-        # An override, one try after a hang, is the driver's to use and to delete.
-        left = self.graphics('12/20/2026,1.0.93.0', values={'Mt6789GuardOverride': 1})
-        self.assertEqual((left['hold'], left['values']), (None, {'Mt6789GuardOverride': 1, 'Mt6789Probation': 3}))
+        keep = {'Mt6789GuardOverride': 1, 'WddmProbeStage': 2}
+        for installed in ('12/20/2026,1.0.93.0', '12/22/2026,1.0.94.0'):
+            for count in (0, 1, 3):
+                values = dict(keep, Mt6789Probation=3, Mt6789ProbationBoots=count, Mt6789ProbationBuild=93)
+                left = self.graphics(installed, problem=0, values=values)
+                self.assertEqual((left['hold'], left['values']), (None, keep))
+                self.assertEqual(left['staged'], ['maliwddm.inf', 'mtkvcu.inf'])
 
-    def test_graphics_without_a_driver_gets_a_trial(self):
+    def test_graphics_without_a_driver_stages_without_limit(self):
         self.graphics_set()
         for left in (self.graphics(problem=28), self.graphics(present=False), self.graphics(problem=28, values={}),
                      self.graphics('12/22/2026,0.1.4.5', service='MtkDisplay', problem=0)):
-            self.assertEqual((left['hold'], left['values']), (None, {'Mt6789Probation': 3}))
+            self.assertEqual((left['hold'], left['values']), (None, {}))
             self.assertEqual(left['staged'], ['maliwddm.inf', 'mtkvcu.inf'])
-
-    def test_same_graphics_driver_keeps_its_count(self):
-        self.graphics_set()
-        for values in ({}, {'Mt6789Probation': 3}, {'Mt6789Probation': 3, 'Mt6789ProbationBoots': 1}):
-            left = self.graphics('12/22/2026,1.0.94.0', problem=0, values=dict(values))
-            self.assertEqual((left['hold'], left['values']), (None, values))
-            self.assertNotIn('restored', left)
-        for boots in (2, 3):
-            values = {'Mt6789Probation': 3, 'Mt6789ProbationBoots': boots}
-            left = self.graphics('12/22/2026,1.0.94.0', values=dict(values))
-            self.assert_held(left, '이 그래픽 드라이버의 시험이 .* Confirm-Graphics.cmd')
-            self.assertEqual(left['values'], values)
 
     def test_graphics_date_ranks_before_the_version(self):
         self.graphics_set('12/22/2026,1.0.60.0')
@@ -286,34 +263,12 @@ class StageSetTests(unittest.TestCase):
         self.assert_held(self.graphics('12/20/2026,1.0.93.0', spm=False), 'MtkSpm 드라이버를 먼저')
         self.assert_held(self.graphics('12/22/2026,1.0.95.0'), 'maliwddm 2026-12-22')
 
-    def test_confirm_graphics(self):
-        self.graphics_set()
-        def confirm(installed='12/22/2026,1.0.94.0', **options):
-            return self.graphics(installed, confirm=True, **options)
-        counted = {'Mt6789Probation': 3, 'Mt6789ProbationBoots': 1, 'Mt6789ProbationBuild': 94}
-        # The picture of this driver, after a start that was counted: the trial is over.
-        left = confirm(problem=0, values=dict(counted, WddmProbeStage=2))
-        self.assertNotIn('refused', left)
-        self.assertEqual(left['values'], {'WddmProbeStage': 2})
-        self.assertNotIn('refused', confirm(problem=0, values={}))      # and stays over
-        # Forgotten until the third start was refused: a new trial, not a free start.
-        left = confirm(problem=10, values=dict(counted, Mt6789ProbationBoots=3))
-        self.assertNotIn('refused', left)
-        self.assertEqual(left['values'], {'Mt6789Probation': 3})
-        self.assertIn('시험을 새로 시작했습니다', left['out'])
-        # Anything else is not a trial that went well, and leaves the values alone.
-        for left, reason, values in (
-                (confirm(problem=10, values=dict(counted)), '시작되지 않았습니다. 장치 코드 10', counted),
-                (confirm(problem=43, values={}), '장치 코드 43', {}),
-                (confirm(problem=0, values={'Mt6789Probation': 3}), '다시 시작하고', {'Mt6789Probation': 3}),
-                (confirm('12/20/2026,1.0.93.0', problem=0, values=dict(counted)), '다시 시작하고', counted),
-                (confirm('12/22/2026,1.0.95.0', problem=0, values=dict(counted)), '다시 시작하고', counted),
-                (confirm('12/22/2026,1.0.94.0', service='MtkDisplay', problem=0, values=dict(counted)), '다시 시작하고', counted),
-                (confirm(None, problem=28, values=dict(counted)), '다시 시작하고', counted)):
-            self.assertIn(reason, left.get('refused', ''))
-            self.assertEqual(left['values'], values)
-        shutil.rmtree(self.set / 'maliwddm')
-        self.assertIn('그래픽 드라이버가 없습니다', confirm(problem=0, values=dict(counted))['refused'])
+    def test_held_graphics_does_not_change_registry(self):
+        self.graphics_set('12/22/2026,1.0.94.0', 'MtkSpm')
+        old = {'Mt6789Probation': 3, 'Mt6789ProbationBoots': 1, 'Mt6789ProbationBuild': 95}
+        left = self.graphics('12/22/2026,1.0.95.0', values=old)
+        self.assert_held(left, 'maliwddm 2026-12-22', ('MtkSpm',))
+        self.assertEqual(left['values'], old)
 
     def file(self, name, data=b'test'):
         path = self.set / name

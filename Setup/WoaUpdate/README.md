@@ -1,7 +1,7 @@
 # WoaUpdate
 
 Double-click `Install.cmd` in `C:\WoaUpdate`. Windows asks for administrator approval when needed.
-Graphics confirmation, diagnostics, display restore and driver removal use
+Diagnostics, display restore and driver removal use
 the same prompt. Cancel to stop before any changes. An elevated console
 runs the commands directly. `Stage-Set.ps1 -VerifyOnly` runs without elevation.
 
@@ -32,7 +32,6 @@ the tablet during the 15-second sample. The collector writes a
 version and available counters, display power events, and recent graphics
 errors. It captures no screen image. Build 97 adds visibility requests and
 updates to hidden or unselected primaries to the driver record.
-If the display is unstable, leave the graphics trial unconfirmed.
 Use `Use-BasicDisplay.cmd` and restart for the fallback described below.
 
 The report separates earlier events still in the driver's ring from the
@@ -190,43 +189,10 @@ The standalone installer requires matching maliwddm (display) and mtkvcu
 full set includes MtkSpm for GPU power. A graphics-only set needs MtkSpm
 already installed.
 
-Before a graphics upgrade, `Install.cmd` sets `Mt6789Probation` to 3 under
-`HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters`. A failed staging
-call restores the previous limit. The driver starts counting at one for a
-different build. Installing the same build again preserves its count.
-Updates without graphics leave these settings alone.
-
-1. Install the set and restart Windows.
-2. When you can see the new desktop and the display is stable, run
-   `Install.cmd /confirm-graphics` from the same folder. This checks the
-   active driver version, device status and trial counters before clearing
-   the trial. It does not restage drivers.
-3. If the display fails, leave the trial unconfirmed. On the third start
-   the driver yields to Windows Basic Display. Confirming a different
-   version or an unsuccessful start is refused.
-
-The first of these sets needs a boot image with a complete GPU0. On an image
-whose GPU0 lacks a register range, maliwddm 1.0.67 and later stop before they
-touch the display. On the new one an old package that Windows falls back to
-would start, and without a trial. So, in this order:
-
-1. Remove all maliwddm packages, the oldest first, and restart. Do it before
-   installing the new one, whose files in System32 have the same names:
-
-   ```powershell
-   Get-WindowsDriver -Online |
-       Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq 'maliwddm.inf' } |
-       Sort-Object Date, { [version]$_.Version } |
-       ForEach-Object { pnputil /delete-driver $_.Driver /uninstall }
-   ```
-
-2. Install the graphics set and restart. On the old image the driver stops at
-   its resource check, before it counts the start; Windows stays on the basic
-   display.
-3. Check in Device Manager that HANA678E has the version of the set.
-4. Write the boot image with the complete GPU0. maliwddm's first start there
-   is start 1 of the trial. Keep the old image: this driver does not start
-   with it.
+Run the installer once and restart Windows. A successful graphics update
+removes the old limit on the number of starts. There is no follow-up step.
+Driver hang detection and the manual Basic Display fallback remain available.
+Keep the last working boot image until the new display path has been tested.
 
 Ways to switch the driver off without a working Windows are in the driver's
 repository, wddm-mali-g52, `tools/device-round/README.md`, "When the tablet

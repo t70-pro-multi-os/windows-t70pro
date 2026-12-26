@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('Stage-Set','Set-T70Cpu','Set-T70Display','Enable-T70Debug','Disable-T70Debug','Collect-T70Debug','Remove-Old')]
     [string]$Tool,
-    [switch]$Check, [switch]$RepairRadios, [switch]$ConfirmGraphics,
+    [switch]$Check, [switch]$RepairRadios,
     [switch]$Watchdog, [switch]$WithGraphics,
     [ValidateSet('Basic','Restore','Copy','RestoreCopy','Work')][string]$Mode,
     [string]$Report, [string]$ListFile, [string]$Log,
@@ -32,13 +32,13 @@ function Get-T70PowerShell {
 
 function Get-T70ToolArguments($Bound) {
     $allowed = switch ($Tool) {
-        'Stage-Set'       { 'Check','RepairRadios','ConfirmGraphics','Report' }
+        'Stage-Set'       { 'Check','RepairRadios','Report' }
         'Set-T70Display'  { 'Mode' }
         'Set-T70Cpu'      { 'Mode' }
         'Enable-T70Debug' { 'Watchdog' }
         'Remove-Old'      { 'ListFile','Log','WithGraphics' }
     }
-    foreach ($key in 'Check','RepairRadios','ConfirmGraphics','Report','Mode','Watchdog','ListFile','Log','WithGraphics') {
+    foreach ($key in 'Check','RepairRadios','Report','Mode','Watchdog','ListFile','Log','WithGraphics') {
         if (-not $Bound.ContainsKey($key)) { continue }
         if ($key -notin @($allowed)) { throw "Unsupported argument -$key for $Tool." }
         $value = $Bound[$key]

@@ -1,7 +1,7 @@
 ﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Install.cmd selects native Windows PowerShell. Verification alone needs no UAC.
 [CmdletBinding()]
-param([switch]$VerifyOnly, [switch]$RepairRadios, [switch]$ConfirmGraphics, [switch]$Check, [string]$Report)
+param([switch]$VerifyOnly, [switch]$RepairRadios, [switch]$Check, [string]$Report)
 $ErrorActionPreference = 'Stop'
 if (-not $VerifyOnly) {
     $elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Stage-Set -IfNeeded @PSBoundParameters
@@ -13,7 +13,6 @@ $flat = $null
 $result = 1
 $accepted = $false
 $hold = $null       # why the graphics packages stay out of this run
-$trial = $null      # what a new graphics trial replaced
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $laps = @()         # seconds per stage, for the log
 function Note([string]$Message) {
@@ -259,49 +258,18 @@ function Get-DisplayState($Requested) {
     }
     return $state
 }
-# The trial of a graphics driver (wddm-mali-g52 docs/MT6789-RECORD.md, "The
-# probation"): while Mt6789Probation is 3, maliwddm counts its starts and
-# refuses the third, so a dark panel ends on the basic display driver.
-function Open-GpuParameters {
-    return [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
-}
-function Get-GpuTrial {
-    $values = @{}
-    $key = Open-GpuParameters
+# A successful graphics update retires only the obsolete boot-count limit.
+function Clear-LegacyGpuLimit {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters', $true)
+    if ($null -eq $key) { return }
     try {
         foreach ($name in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) {
-            $values[$name] = $key.GetValue($name)
-        }
-    } finally { $key.Close() }
-    return $values
-}
-# Writes the trial values given and deletes the others.
-function Set-GpuTrial($Values) {
-    $key = Open-GpuParameters
-    try {
-        foreach ($name in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) {
-            if ($null -eq $Values[$name]) { $key.DeleteValue($name, $false) }
-            else { $key.SetValue($name, $Values[$name], [Microsoft.Win32.RegistryValueKind]::DWord) }
+            $key.DeleteValue($name, $false)
         }
         $key.Flush()
     } finally { $key.Close() }
 }
-# A new driver starts a trial of its own, and what this replaced is returned.
-# The same driver keeps its count: a failure is not turned into another try.
-function Initialize-GpuTrial([bool]$NewDriver) {
-    $old = Get-GpuTrial
-    if ($NewDriver) {
-        Set-GpuTrial @{ Mt6789Probation = 3 }
-        if ((Get-GpuTrial)['Mt6789Probation'] -ne 3) { throw '그래픽 시험 보호값을 확인하지 못했습니다.' }
-        return $old
-    }
-    if ($old['Mt6789Probation'] -and $old['Mt6789ProbationBoots'] + 1 -ge $old['Mt6789Probation']) {
-        throw '이 그래픽 드라이버의 시험이 확인 없이 끝났습니다. 화면이 정상이었다면 Confirm-Graphics.cmd를 실행해 주세요.'
-    }
-}
-# The INFs to stage. maliwddm and mtkvcu are one build and stay out together,
-# with the reason in $script:hold, unless HANA678E is free for them; then the
-# trial of a new driver is set before Windows takes the set.
+
 function Select-Graphics($Packages, $Infs, [string]$Flat) {
     $gpu = @($Infs | Where-Object { $_.File.Name -eq 'maliwddm.inf' })
     if (-not $gpu.Count) { return $Infs }
@@ -316,7 +284,6 @@ function Select-Graphics($Packages, $Infs, [string]$Flat) {
         if ($display.Conflict) { throw $display.Conflict }
         if ($display.Bound) { Note "HANA678E service=$($display.Service) version=$($display.Version)" }
         else { Note 'HANA678E 드라이버 없음 · 새 그래픽 시험' }
-        $script:trial = Initialize-GpuTrial (-not $display.Bound -or $display.Order -gt 0)
         return $Infs
     } catch {
         $script:hold = $_.Exception.Message
@@ -331,28 +298,6 @@ function Select-Graphics($Packages, $Infs, [string]$Flat) {
     $rest = @($Infs | Where-Object { $_.File.Name -notin $held })
     if (-not $rest.Count) { throw "그래픽 세트를 설치하지 않았습니다. $script:hold" }
     return $rest
-}
-# Confirm-Graphics.cmd: whoever started it sees the picture of the driver in
-# use, and that ends its trial. The driver cannot end it: a dark panel gets its
-# frames too. One that the trial stopped gets a new trial, never a free start.
-function Confirm-Graphics($Infs) {
-    $inf = @($Infs | Where-Object { $_.File.Name -eq 'maliwddm.inf' })
-    if (-not $inf.Count) { throw '이 세트에는 그래픽 드라이버가 없습니다.' }
-    $display = Get-DisplayState (Read-DriverVer $inf[0].File.FullName)
-    $values = Get-GpuTrial
-    if (-not $display.Bound -or $display.Conflict -or $display.Order -ne 0 -or
-        ($values['Mt6789Probation'] -and -not $values['Mt6789ProbationBoots'])) {
-        throw "이 세트의 그래픽 드라이버로 시작한 상태가 아닙니다. 설치한 뒤 윈도우를 다시 시작하고 실행해 주세요. 현재 $($display.Service) $($display.Version)"
-    }
-    if ($display.Problem -eq 0) {
-        Set-GpuTrial @{}
-        Note "그래픽 시험 완료 · maliwddm $($display.Version)"
-    } elseif ($values['Mt6789Probation'] -and $values['Mt6789ProbationBoots'] -ge $values['Mt6789Probation']) {
-        Set-GpuTrial @{ Mt6789Probation = 3 }
-        Note '확인이 없어 시험이 그래픽 드라이버를 멈췄습니다. 시험을 새로 시작했습니다. 윈도우를 다시 시작하고, 화면이 정상이면 이 파일을 한 번 더 실행해 주세요.'
-    } else {
-        throw "그래픽 장치가 시작되지 않았습니다. 장치 코드 $($display.Problem)"
-    }
 }
 function Get-RadioDevices([string]$HardwareId) {
     $escaped = $HardwareId.Replace('\', '\\')
@@ -629,7 +574,7 @@ public static class T70DriverSet
 '@
 }
 try {
-    if (@($VerifyOnly, $RepairRadios, $ConfirmGraphics, $Check | Where-Object { $_ }).Count -gt 1) { throw '실행 모드는 하나만 고를 수 있습니다.' }
+    if (@($VerifyOnly, $RepairRadios, $Check | Where-Object { $_ }).Count -gt 1) { throw '실행 모드는 하나만 고를 수 있습니다.' }
     if (-not $VerifyOnly) {
         $build = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber).CurrentBuildNumber
         if ([int]$build -lt 16299 -or -not [Environment]::Is64BitProcess) {
@@ -647,21 +592,14 @@ try {
         $result = Check-Set
         exit $result
     }
-    if (-not $ConfirmGraphics) {
-        # The API takes a single directory. Keep the validated INFs together
-        # with their catalogs and source files. Never depend on recursion.
-        $parent = if ($VerifyOnly) { [IO.Path]::GetTempPath() } else { Join-Path $env:SystemRoot 'Temp' }
-        $flat = (New-Item -ItemType Directory -Path (Join-Path $parent ('T70Set-' + [Guid]::NewGuid().ToString('N')))).FullName
-    }
+    # The API takes a single directory. Keep the validated INFs together
+    # with their catalogs and source files. Never depend on recursion.
+    $parent = if ($VerifyOnly) { [IO.Path]::GetTempPath() } else { Join-Path $env:SystemRoot 'Temp' }
+    $flat = (New-Item -ItemType Directory -Path (Join-Path $parent ('T70Set-' + [Guid]::NewGuid().ToString('N')))).FullName
     $packages = @(Check-Files $flat)
     Lap '파일 대조와 복사'
     $infs = @($packages | Where-Object { $_.File.Extension -eq '.inf' })
     $setName = Read-SetName
-    if ($ConfirmGraphics) {
-        Confirm-Graphics $infs
-        $result = 0
-        exit $result
-    }
     if ($RepairRadios) { Note 'T70 무선 장치 상태 확인 및 복구' }
     else { Note "T70 통합 설치 · 장치 $($infs.Count)개 · 재시작 때 적용" }
     if ($VerifyOnly) {
@@ -702,6 +640,7 @@ try {
         $code = [T70DriverSet]::Stage($flat, [ref]$reboot)
         if ($code -ne 0) { throw ('통합 설치 예약 실패 0x{0:X8}' -f $code) }
         $accepted = $true
+        if (@($infs | Where-Object { $_.File.Name -eq 'maliwddm.inf' }).Count) { Clear-LegacyGpuLimit }
         Lap '설치 예약'
         Save-Registry
         Lap '레지스트리 저장'
@@ -714,14 +653,11 @@ try {
         Note '지금 윈도우를 다시 시작해야 새 드라이버가 적용됩니다. 시스템 종료가 아니라 다시 시작을 고르고, 부팅판은 지금 것을 그대로 두세요.'
         Note 'Restart Windows now: the new drivers are applied at the restart. Choose Restart, not Shut down, and keep the present boot image.'
         Note '다시 시작한 뒤 Install.cmd /check 로 적용 결과를 볼 수 있습니다. After the restart, Install.cmd /check shows the result.'
-        if ($null -ne $trial) { Note '그래픽 시험 시작 · 다시 시작한 뒤 화면이 정상이면 Confirm-Graphics.cmd를 실행해 주세요. 확인이 없으면 세 번째 시작부터 기본 화면을 씁니다.' }
     }
     $result = 0
 } catch {
     Write-Host "오류 $($_.Exception.Message)"
     if ($script:log) { Write-Output "FAILED $($_.Exception.Message)" | Out-File -LiteralPath $script:log -Append -Encoding utf8 }
-    # Windows did not take the new driver: the one in use goes on as it was.
-    if ($null -ne $trial -and -not $accepted) { Set-GpuTrial $trial }
 } finally {
     if ($flat) {
         try { Remove-Item -LiteralPath $flat -Recurse -Force }

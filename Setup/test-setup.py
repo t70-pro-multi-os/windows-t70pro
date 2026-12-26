@@ -232,7 +232,7 @@ assert '-File "%~dp0Start-T70Admin.ps1" -Tool Enable-T70Debug -WaitForKey\n' in 
 enable = (HERE / 'WoaUpdate/Enable-T70Debug.ps1').read_text()
 before("'Disable-T70Debug.ps1')", '$Snapshot = [pscustomobject]', enable)
 before('$Snapshot = [pscustomobject]', "SetValue('EnableKernelFlags'", enable)
-display_state = stage[stage.index('function Get-DisplayState'):stage.index('function Open-GpuParameters')]
+display_state = stage[stage.index('function Get-DisplayState'):stage.index('function Clear-LegacyGpuLimit')]
 assert 'Get-CimInstance' not in display_state and 'Get-PnpDevice' in display_state
 assert r'SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E' in stage
 assert 'Get-PnpDevice -InstanceId $id -PresentOnly' in stage
@@ -247,22 +247,17 @@ assert '$copy.Write($buffer, 0, $count)' in stage
 assert 'if ($names.ContainsKey($entry.Name))' in stage
 assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
 assert 'RealTimeIsUniversal' in stage
-# The trial of a new graphics driver is on the disk before Windows takes the
-# set; only Confirm-Graphics.cmd ends it (test-stage-set.py runs the rules).
-select = stage[stage.index('function Select-Graphics'):stage.index('function Confirm-Graphics')]
-before('if ($display.Conflict) { throw', 'Initialize-GpuTrial (-not $display.Bound -or $display.Order -gt 0)', select)
+# A graphics set removes the old start-count limit after staging succeeds.
 before('$infs = @(Select-Graphics $packages $infs $flat)', '::Stage($flat', stage)
-trial = stage[stage.index('function Set-GpuTrial'):stage.index('function Initialize-GpuTrial')]
-assert '$key.Flush()' in trial and trial.count('DeleteValue(') == stage.count('DeleteValue(') == 1
-# Besides the GPU trial, the only registry write keeps 50 minidumps; the kind
-# of dump is not changed and the log gives the way back.
+before('$accepted = $true', '{ Clear-LegacyGpuLimit }', stage)
+for text in (stage, update_body):
+    assert 'Mt6789GuardOverride' not in text
+    assert 'ConfirmGraphics' not in text and 'confirm-graphics' not in text.lower()
+    assert 'Mt6789ProbationBoots' in text and 'Mt6789ProbationBuild' in text
+    assert "SetValue('Mt6789Probation" not in text
 dumps = stage[stage.index('function Set-DumpCount'):stage.index('function Save-Registry')]
 assert "SetValue('MinidumpsCount', 50, " in dumps and 'reg delete' in dumps and 'reg add' in dumps
-assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 2
-assert trial.count('SetValue(') == dumps.count('SetValue(') == 1
-assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
-assert 'Mt6789Probation' in update_body
-assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\n"%~dp0Install.cmd" /confirm-graphics\n')
+assert stage.count('SetValue(') == dumps.count('SetValue(') == 1
 
 # The opt-in display fallback targets only the recorded GPU instance and its
 # undo is limited to a disable made by the helper.

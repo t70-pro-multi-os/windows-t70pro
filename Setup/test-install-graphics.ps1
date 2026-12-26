@@ -59,44 +59,31 @@ try {
     [IO.File]::WriteAllText($display,$line)
     [IO.File]::WriteAllText($video,$line,[Text.Encoding]::Unicode)
     $files = @(Get-ChildItem $folder.FullName)
-    Check (-not (Get-T70GpuUpgrade @() $false)) 'no graphics in set'
-    Refused { Get-T70GpuUpgrade @() $true }
-    Refused { Get-T70GpuUpgrade @($files[0]) $false }
+    Check (-not (Test-T70GpuPackage @())) 'no graphics in set'
+    Refused { Test-T70GpuPackage @($files[0]) }
     [IO.File]::WriteAllText($video,'DriverVer=12/26/2026,1.0.103.0')
-    Refused { Get-T70GpuUpgrade $files $false }
+    Refused { Test-T70GpuPackage $files }
     [IO.File]::WriteAllText($video,$line,[Text.Encoding]::Unicode)
-    Check (Get-T70GpuUpgrade $files $false) 'new version'
+    Check (Test-T70GpuPackage $files) 'new version'
     $version = '1.0.105.0'
-    Refused { Get-T70GpuUpgrade $files $false }
+    Refused { Test-T70GpuPackage $files }
     $service = 'malikm'
-    Refused { Get-T70GpuUpgrade $files $false }
+    Refused { Test-T70GpuPackage $files }
     $service = 'maliwddm'
     $version = '1.0.104.0'
-    Check (-not (Get-T70GpuUpgrade $files $false)) 'same version'
-    $mock.Values = @{Mt6789ProbationBoots=2;Mt6789ProbationBuild=103;GuardOverride=1}
+    Check (Test-T70GpuPackage $files) 'same version'
+    $mock.Values = @{Mt6789Probation=3;Mt6789ProbationBoots=2;Mt6789ProbationBuild=103;Mt6789GuardOverride=1}
     [T70InstallApi]::Result = 5
     Refused { Invoke-T70Stage 'test' $true }
-    Check (-not $mock.Values.ContainsKey('Mt6789Probation')) 'failed staging restored absent limit'
-    $mock.Values.Mt6789Probation = 4
-    Refused { Invoke-T70Stage 'test' $true }
-    Check ($mock.Values.Mt6789Probation -eq 4) 'failed staging restored previous limit'
+    Check ($mock.Values.Count -eq 4 -and $mock.Flushes -eq 0) 'no registry changes on failure'
     [T70InstallApi]::Result = 0
-    Check ((Invoke-T70Stage 'test' $true) -eq 1) 'reboot flag'
-    Check ($mock.Values.Mt6789Probation -eq 3 -and $mock.Flushes -eq 5) 'arm and flush'
     $null = Invoke-T70Stage 'test' $false
-    Check ($mock.Flushes -eq 5 -and $mock.Values.Mt6789ProbationBoots -eq 2) 'preserve trial count'
-    Refused { Get-T70GpuUpgrade $files $true }
-    $mock.Values.Mt6789ProbationBuild = 104
-    $mock.Values.Mt6789ProbationBoots = 0
-    Refused { Get-T70GpuUpgrade $files $true }
-    $mock.Values.Mt6789ProbationBoots = 3
-    Refused { Get-T70GpuUpgrade $files $true }
-    $mock.Values.Mt6789ProbationBoots = 1
-    $problem = 10
-    Refused { Get-T70GpuUpgrade $files $true }
-    $problem = 0
-    $null = Get-T70GpuUpgrade $files $true
-    Check ($mock.Values.Count -eq 1 -and $mock.Values.GuardOverride -eq 1) 'confirm only this trial'
-    Check ([T70InstallApi]::Calls -eq 4) 'confirmation must not stage drivers'
+    Check ($mock.Values.Count -eq 4 -and $mock.Flushes -eq 0) 'no registry changes without graphics'
+    Check ((Invoke-T70Stage 'test' $true) -eq 1) 'reboot flag'
+    Check ($mock.Values.Count -eq 1 -and $mock.Values.Mt6789GuardOverride -eq 1) 'remove only obsolete limit'
+    Check ($mock.Flushes -eq 1) 'flush the cleanup'
+    $null = Invoke-T70Stage 'test' $true
+    Check ($mock.Values.Count -eq 1 -and $mock.Values.Mt6789GuardOverride -eq 1) 'no limit on repeat'
+    Check ([T70InstallApi]::Calls -eq 4) 'one staging call per install'
     'Standalone graphics installer tests passed'
 } finally { $folder.Delete($true) }

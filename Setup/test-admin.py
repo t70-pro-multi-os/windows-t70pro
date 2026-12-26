@@ -28,7 +28,7 @@ function Start-Process {
 }
 '''
 TASKS = {
-    'Install': 'Stage-Set', 'Confirm-Graphics': 'Stage-Set',
+    'Install': 'Stage-Set',
     'Enable-T70Debug': 'Enable-T70Debug', 'Enable-T70Watchdog': 'Enable-T70Debug',
     'Disable-T70Debug': 'Disable-T70Debug', 'Collect-T70Debug': 'Collect-T70Debug',
     'Use-BasicDisplay': 'Set-T70Display', 'Restore-T70Gpu': 'Set-T70Display',
@@ -44,9 +44,6 @@ class Routes(unittest.TestCase):
             cmd = (KIT / (name + '.cmd')).read_text()
             self.assertIn('DisableDelayedExpansion', cmd)
             self.assertNotIn('%*', cmd)
-            if name == 'Confirm-Graphics':
-                self.assertIn('Install.cmd" /confirm-graphics', cmd)
-                continue
             if name == 'Install':
                 head = cmd.split('#__PS__', 1)[0]
                 self.assertIn('Sysnative', head)
@@ -91,7 +88,7 @@ class Admin(unittest.TestCase):
 
     def test_consent_keeps_modes_and_paths(self):
         for tool, args in [('Stage-Set', []), ('Stage-Set', ['-RepairRadios']),
-                           ('Stage-Set', ['-ConfirmGraphics']), ('Stage-Set', ['-Check', '-Report', str(self.ran)]),
+                           ('Stage-Set', ['-Check', '-Report', str(self.ran)]),
                            ('Set-T70Cpu', ['-Mode', 'Work']),
                            ('Set-T70Display', ['-Mode', 'RestoreCopy']), ('Enable-T70Debug', ['-Watchdog']),
                            ('Disable-T70Debug', []), ('Collect-T70Debug', []),
