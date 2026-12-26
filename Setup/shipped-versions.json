@@ -3,6 +3,9 @@
   "12/12/2026,0.1.0.0": {},
   "12/22/2026,0.1.0.1": {
    "EmuTpmNv.sys": "2a368c85fa94fea60022b0730007fe1223b256f7646124e7f1fbc0fea393cac3"
+  },
+  "12/26/2026,0.1.0.2": {
+   "EmuTpmNv.sys": "d3b759cf185e17ee55c2c55e2bfe74408fffbf0e5010755e69471371fce958c2"
   }
  },
  "HimaxTouch": {
@@ -337,6 +340,9 @@
   },
   "12/25/2026,0.3.4.8": {
    "MtkUfs.sys": "f12978e155c624a9eb50cd7d49bbf76588d710c0e27916a29b9ffe30ce15c7ba"
+  },
+  "12/26/2026,0.3.4.9": {
+   "MtkUfs.sys": "4266b5e402d70e66f70acc4cd25784815a8ac5d8e1a63a5b74634925311f58e6"
   }
  },
  "MtkUfsPower": {
