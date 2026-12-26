@@ -55,6 +55,8 @@ for %%t in ("\Microsoft\Windows\Defrag\ScheduledDefrag" "\Microsoft\Windows\Wind
 rem --- the agent: at every start, as SYSTEM, run what the exchange volume holds
 copy /y "%~dp0agent.cmd" C:\t70\agent.cmd
 schtasks /create /f /tn t70agent /sc onstart /ru SYSTEM /rl highest /tr C:\t70\agent.cmd
+rem schtasks makes tasks that neither start nor go on under battery power, which is what the tablet runs on without a charger
+powershell -NoProfile -Command "Set-ScheduledTask t70agent -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)"
 rem --- what was built
 ver
 bcdedit /enum {current}

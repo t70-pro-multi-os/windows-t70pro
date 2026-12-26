@@ -40,7 +40,7 @@ and the FAT32 exchange volume `T70X`. `BASE/winpe.img` is the Setup Windows PE s
   on the tablet but scans no file of `C:` and `T70X` (it guards its own switches, so real-time
   protection cannot be turned off from a script)
 - the clock chip is read as UTC, as the set's `Install.cmd` sets it
-- task `t70agent` (at start, SYSTEM) runs `\t70\run.cmd` of the exchange volume
+- task `t70agent` (at start, on battery power too, SYSTEM) runs `\t70\run.cmd` of the exchange volume
 
 Never start `base.qcow2` itself; every run works on a qcow2 overlay.
 
