@@ -93,3 +93,29 @@ Test-T70Temperature 1 125001 3982 $true '?'
 if ([T70CpuView]::FormatTemperature($null,$false) -ne '?' -or
     [T70CpuView]::FormatTemperature([byte[]]::new(11),$true) -ne '?') { throw 'Incomplete sample accepted.' }
 Write-Output 'Board and SoC temperature records and unavailable cases passed.'
+
+# PDH is optional. An old or unavailable performance counter must never
+# hide the CPU sets or fake an idle processor.
+if ([T70CpuView+Perf]::Value(0,0,0.0) -ne 0 -or
+    [T70CpuView+Perf]::Value(0,1,124.875) -ne 124.88) {throw 'Invalid PDH value conversion.'}
+if ($null -ne [T70CpuView+Perf]::Value(1,0,22.0) -or
+    $null -ne [T70CpuView+Perf]::Value(0,2,22.0) -or
+    $null -ne [T70CpuView+Perf]::Value(0,0,[double]::NaN) -or
+    $null -ne [T70CpuView+Perf]::Value(0,0,[double]::PositiveInfinity) -or
+    $null -ne [T70CpuView+Perf]::Value(0,0,-1)) {throw 'Failed PDH sample reported as data.'}
+$cpus = @([T70CpuView+Cpu]::new(),[T70CpuView+Cpu]::new())
+$cpus[0].Index = 6
+$cpus[0].Parked = 1
+$cpus[1].Index = 2
+$f = [T70CpuView+Perf+Frame]::new()
+$f.Samples['0,2'] = [Nullable[double][]]@(23.5,35,2000,100,1070,2.3,0)
+$captured = @(Get-T70CpuSample -Frame $f -Processors $cpus)
+if ($captured.Count -ne 2 -or $captured[0].Parked -ne 1 -or $null -ne $captured[0].Busy -or
+    $captured[1].Busy -ne 23.5 -or $captured[1].InterruptsSec -ne 1070 -or
+    (Format-T70CpuSample $captured[0]) -notmatch 'busy=\? utility=\?' -or
+    (Format-T70CpuSample $captured[1]) -notmatch 'interruptsSec=1070 interruptPct=2.3 dpcPct=0') {
+    throw 'Lost an LP or attached performance data to another CPU.'
+}
+$missing = @(Get-T70CpuSample -Processors $cpus)
+if ($missing.Count -ne 2 -or $null -ne $missing[1].ReportedMHz) { throw 'Stale PDH frame reused.' }
+Write-Output 'PDH availability, processor identity and interrupt formatting passed.'

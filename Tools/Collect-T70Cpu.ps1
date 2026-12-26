@@ -129,6 +129,97 @@ public static class T70CpuView {
             return "AC="+(a==0 ? ac.ToString() : "?")+" DC="+(d==0 ? dc.ToString() : "?");
         } finally { LocalFree(p); }
     }
+    // Keep slow or absent Windows performance providers off the CPFM/NTC
+    // sampling path. A single PDH query covers all processor instances.
+    public sealed class Perf : IDisposable {
+        [StructLayout(LayoutKind.Explicit, Size=16)]
+        struct Formatted {
+            [FieldOffset(0)] public uint Status;
+            [FieldOffset(8)] public double Value;
+        }
+        [DllImport("pdh.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern uint PdhOpenQueryW(string source, UIntPtr context, out IntPtr query);
+        [DllImport("pdh.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern uint PdhAddEnglishCounterW(IntPtr query, string path, UIntPtr context, out IntPtr counter);
+        [DllImport("pdh.dll")] static extern uint PdhCollectQueryData(IntPtr query);
+        [DllImport("pdh.dll")] static extern uint PdhCloseQuery(IntPtr query);
+        [DllImport("pdh.dll")] static extern uint PdhGetFormattedCounterValue(IntPtr counter, uint format, IntPtr type, out Formatted data);
+
+        public sealed class Frame {
+            public DateTime Utc;
+            public Dictionary<string,double?[]> Samples=new Dictionary<string,double?[]>();
+        }
+        static readonly string[] Names = {"% Processor Time", "% Processor Utility",
+            "Processor Frequency", "% Performance Limit", "Interrupts/sec", "% Interrupt Time", "% DPC Time"};
+        readonly object sync=new object();
+        readonly System.Threading.Thread worker;
+        Frame pending;
+        volatile bool stop;
+        public Perf() {
+            worker=new System.Threading.Thread(Collect);
+            worker.IsBackground=true;
+            worker.Start();
+        }
+        public static double? Value(uint status, uint dataStatus, double n) {
+            // PDH_CSTATUS_VALID_DATA or PDH_CSTATUS_NEW_DATA
+            if (status!=0 || dataStatus>1 || Double.IsNaN(n) || Double.IsInfinity(n) || n<0) return null;
+            return Math.Round(n,2);
+        }
+        static double? Read(IntPtr handle) {
+            if (handle==IntPtr.Zero) return null;
+            Formatted value;
+            uint rc=PdhGetFormattedCounterValue(handle,0x8200,IntPtr.Zero,out value); // DOUBLE | NOCAP100
+            return Value(rc,value.Status,value.Value);
+        }
+        void Collect() {
+            IntPtr query=IntPtr.Zero;
+            try {
+                if (PdhOpenQueryW(null,UIntPtr.Zero,out query)!=0) return;
+                var counters=new Dictionary<string,IntPtr[]>();
+                foreach (var cpu in Snapshot()) {
+                    string id=cpu.Group+","+cpu.Index;
+                    var row=new IntPtr[Names.Length];
+                    for(int i=0;i<row.Length && !stop;i++) {
+                        string path=@"\Processor Information("+id+@")\"+Names[i];
+                        if (PdhAddEnglishCounterW(query,path,UIntPtr.Zero,out row[i])!=0) row[i]=IntPtr.Zero;
+                    }
+                    counters[id]=row;
+                }
+                // Rate counters need a baseline before they have a value.
+                if (stop || PdhCollectQueryData(query)!=0) return;
+                while (!stop) {
+                    lock(sync) {
+                        if (stop) break;
+                        System.Threading.Monitor.Wait(sync,950);
+                    }
+                    if (stop || PdhCollectQueryData(query)!=0) break;
+                    var frame=new Frame { Utc=DateTime.UtcNow };
+                    foreach (var pair in counters)
+                        frame.Samples[pair.Key]=Array.ConvertAll<IntPtr,double?>(pair.Value,Read);
+                    lock(sync) pending=frame;
+                }
+            } catch (Exception) {
+                // The driver samples remain available when PDH is unavailable.
+            } finally {
+                if (query!=IntPtr.Zero) PdhCloseQuery(query);
+            }
+        }
+        public Frame Take() {
+            lock(sync) {
+                var frame=pending;
+                pending=null;
+                return frame;
+            }
+        }
+        public void Dispose() {
+            lock(sync) {
+                stop=true;
+                System.Threading.Monitor.Pulse(sync);
+            }
+            worker.Join(250);
+        }
+    }
+
     public class Cpu {
         public uint Id;
         public int Group, Index, Core, Efficiency, Parked, Allocated;
@@ -191,19 +282,26 @@ function Format-T70Dvfs([byte[]]$Bytes) {
     }
 }
 function Get-T70CpuSample {
-    $counters=@{}
-    try {
-        foreach ($c in (Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation -ErrorAction Stop)) {
-            if ($c.Name -match '^[0-9]+,[0-9]+$') { $counters[$c.Name]=$c }
-        }
-    } catch { Write-Warning 'Windows processor performance counters unavailable.' }
-    foreach ($cpu in [T70CpuView]::Snapshot()) {
+    param($Frame=$null, $Processors=[T70CpuView]::Snapshot())
+    foreach ($cpu in $Processors) {
         $key='{0},{1}' -f $cpu.Group,$cpu.Index
-        $c=$counters[$key]
+        $v=[object[]]::new(7)
+        if ($null -ne $Frame -and $Frame.Samples.ContainsKey($key)) {
+            $v=$Frame.Samples[$key]
+        }
         [pscustomobject]@{Processor=$key; SetId=$cpu.Id; Core=$cpu.Core; Class=$cpu.Efficiency;
-            Parked=$cpu.Parked; Allocated=$cpu.Allocated; Busy=$c.PercentProcessorTime;
-            Utility=$c.PercentProcessorUtility; ReportedMHz=$c.ProcessorFrequency; Limit=$c.PercentPerformanceLimit}
+            Parked=$cpu.Parked; Allocated=$cpu.Allocated; Busy=$v[0]; Utility=$v[1];
+            ReportedMHz=$v[2]; Limit=$v[3]; InterruptsSec=$v[4]; InterruptPct=$v[5]; DpcPct=$v[6]}
     }
+}
+function Format-T70CpuSample($Cpu) {
+    $fields=foreach($property in 'Busy','Utility','ReportedMHz','Limit','InterruptsSec','InterruptPct','DpcPct') {
+        if ($null -eq $Cpu.$property) { '?' }
+        else { ([double]$Cpu.$property).ToString('0.##',[Globalization.CultureInfo]::InvariantCulture) }
+    }
+    'LP={0} set={1} core={2} class={3} parked={4} allocated={5} busy={6} utility={7} reportedMHz={8} limit={9} interruptsSec={10} interruptPct={11} dpcPct={12}' -f
+        $Cpu.Processor,$Cpu.SetId,$Cpu.Core,$Cpu.Class,$Cpu.Parked,$Cpu.Allocated,
+        $fields[0],$fields[1],$fields[2],$fields[3],$fields[4],$fields[5],$fields[6]
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 # The CPFM device ACL grants read access to administrators. Keep this
@@ -240,40 +338,47 @@ $settings=[ordered]@{
     PERFEPP1='36687f9e-e3a5-4dbf-b1dc-15eb381c6864'
 }
 $lines = New-Object 'System.Collections.Generic.List[string]'
-$lines.Add('T70 processor sample in UTC. Frequency is the Windows-reported value.')
+$lines.Add('T70 UTC. CPFM selectedKHz is the controller selection. reportedMHz and activity come from the timestamped PDH sample.')
 $lines.Add([T70CpuView]::Power())
 foreach ($entry in $settings.GetEnumerator()) {
     $lines.Add($entry.Key+' '+[T70CpuView]::Setting($entry.Value))
 }
 $record=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\MtkCpu\Parameters' -Name DvfsRecord -ErrorAction SilentlyContinue
 foreach ($row in (Format-T70Dvfs $record.DvfsRecord)) { $lines.Add($row) }
-if (!$ProcessId) {
-    Write-Host 'Switch to the busy application within 5 seconds. Only numeric CPU and temperature data will be logged.'
-    Start-Sleep -Seconds 5
-    $ProcessId=[T70CpuView]::ForegroundId()
-}
-if ($ProcessId) {
-    $lines.Add("Target PID $ProcessId "+[T70CpuView]::TaskInfo($ProcessId))
-}
-Write-Host "Sampling CPU activity for $Seconds seconds."
-$clock=[Diagnostics.Stopwatch]::StartNew()
-$rows = New-Object 'System.Collections.Generic.List[object]'
-do {
-    $sample=@(Get-T70CpuSample)
-    $time=[DateTime]::UtcNow.ToString('o')
-    try {
-        $snapshot=[T70CpuView]::Controller()
-        foreach ($row in [T70CpuView]::FormatController($snapshot)) { $lines.Add("$time $row") }
-    } catch { $lines.Add("$time CPFM read unavailable") }
-    try { $lines.Add("$time "+[T70CpuView]::Temperatures()) }
-    catch { $lines.Add("$time THERMAL SKN0_C=? SOC0_C=?") }
-    foreach ($cpu in $sample) {
-        $rows.Add($cpu)
-        $lines.Add(('{0} LP={1} set={2} core={3} class={4} parked={5} allocated={6} busy={7} utility={8} reportedMHz={9} limit={10}' -f
-            $time,$cpu.Processor,$cpu.SetId,$cpu.Core,$cpu.Class,$cpu.Parked,$cpu.Allocated,$cpu.Busy,$cpu.Utility,$cpu.ReportedMHz,$cpu.Limit))
+$rows=New-Object 'System.Collections.Generic.List[object]'
+$perf=[T70CpuView+Perf]::new()
+try {
+    if (!$ProcessId) {
+        Write-Host 'Switch to the busy application within 5 seconds. Only numeric CPU and temperature data will be logged.'
+        Start-Sleep -Seconds 5
+        $ProcessId=[T70CpuView]::ForegroundId()
     }
-    Start-Sleep -Milliseconds 950
-} while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    if ($ProcessId) { $lines.Add("Target PID $ProcessId "+[T70CpuView]::TaskInfo($ProcessId)) }
+    Write-Host "Sampling CPU activity for $Seconds seconds."
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $tick=0
+    do {
+        $time=[DateTime]::UtcNow.ToString('o')
+        $processors=[T70CpuView]::Snapshot()
+        try {
+            $snapshot=[T70CpuView]::Controller()
+            foreach ($row in [T70CpuView]::FormatController($snapshot)) { $lines.Add("$time $row") }
+        } catch { $lines.Add("$time CPFM read unavailable") }
+        try { $lines.Add("$time "+[T70CpuView]::Temperatures()) }
+        catch { $lines.Add("$time THERMAL SKN0_C=? SOC0_C=?") }
+        $frame=$perf.Take()
+        if ($null -ne $frame) { $lines.Add("$time PDH utc="+$frame.Utc.ToString('o')) }
+        else { $lines.Add("$time PDH unavailable") }
+        foreach ($cpu in (Get-T70CpuSample -Frame $frame -Processors $processors)) {
+            $rows.Add($cpu)
+            $lines.Add("$time "+(Format-T70CpuSample $cpu))
+        }
+        # Use the sampling clock. Never replay missed ticks in a burst.
+        $tick=[Math]::Max($tick+1,1+[int][Math]::Floor($clock.Elapsed.TotalSeconds))
+        $delay=[int](1000*[Math]::Min($tick,$Seconds)-$clock.ElapsedMilliseconds)
+        if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
+    } while ($tick -lt $Seconds -and $clock.Elapsed.TotalSeconds -lt $Seconds)
+} finally { $perf.Dispose() }
 foreach ($group in ($rows | Group-Object Processor | Sort-Object Name)) {
     $average=($group.Group | Where-Object { $null -ne $_.Busy } | Measure-Object -Property Busy -Average).Average
     $busy=if ($null -eq $average) { '?' } else { '{0:N1}%' -f $average }
