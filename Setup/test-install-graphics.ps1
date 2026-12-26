@@ -40,6 +40,10 @@ foreach ($item in $tree.EndBlock.Statements) {
         . ([scriptblock]::Create($item.Extent.Text))
     }
 }
+Check (Test-T70PairOnly @('mtkvcu.inf','MaliWddm.inf')) 'graphics only leaves system settings alone'
+Check (Test-T70PairOnly @('MtkUfs.inf','EmuTpmNv.inf')) 'SD protection leaves system settings alone'
+Check (-not (Test-T70PairOnly @('mtkvcu.inf','maliwddm.inf','MtkCpu.inf'))) 'full set still applies settings'
+Check (-not (Test-T70PairOnly @('mtkvcu.inf','MtkCpu.inf'))) 'mixed pair is not a graphics set'
 $mock = [FakeGpuKey]::new()
 function Open-T70GpuKey { return $script:mock }
 function Get-PnpDevice { param([switch]$PresentOnly,$InstanceId,$ErrorAction)
@@ -48,7 +52,7 @@ function Get-PnpDeviceProperty { param($InstanceId,$KeyName,$ErrorAction)
     @{KeyName='DEVPKEY_Device_Service';Data=$script:service}
     @{KeyName='DEVPKEY_Device_DriverVersion';Data=$script:version} }
 
-$folder = [IO.Directory]::CreateTempSubdirectory('gpu-stage-')
+$folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('gpu-stage-'+[guid]::NewGuid().ToString('N'))))
 try {
     $service = 'maliwddm'
     $version = '1.0.103.0'

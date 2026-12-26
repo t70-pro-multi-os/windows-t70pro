@@ -91,6 +91,14 @@ function Test-T70GpuPackage($Drivers) {
     return $true
 }
 
+# Two-package updates leave the existing CPU plan and hardware clock alone.
+function Test-T70PairOnly([string[]]$Names) {
+    return $Names.Count -eq 2 -and (
+        ($Names -contains 'MtkUfs.inf' -and $Names -contains 'EmuTpmNv.inf') -or
+        ($Names -contains 'maliwddm.inf' -and $Names -contains 'mtkvcu.inf')
+    )
+}
+
 function Open-T70GpuKey {
     return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters', $true)
 }
@@ -192,8 +200,8 @@ public static class T70InstallApi {
         Where-Object { -not $_.Name.StartsWith('._') })
     $hasGraphics = Test-T70GpuPackage $drivers
     $packages = @($drivers | ForEach-Object { $_.Name })
-    $sdProtection = $packages.Count -eq 2 -and $packages -contains 'MtkUfs.inf' -and $packages -contains 'EmuTpmNv.inf'
-    if (-not $sdProtection) {
+    $pairOnly = Test-T70PairOnly $packages
+    if (-not $pairOnly) {
         try {
             $plan = [T70InstallApi]::ActivePlan()
             $gMax0 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334028'
@@ -271,7 +279,7 @@ public static class T70InstallApi {
     }
     if ($infs -eq 0) { throw '설치할 INF 파일이 없습니다.' }
 
-    if (-not $sdProtection) {
+    if (-not $pairOnly) {
         & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
     }
 
