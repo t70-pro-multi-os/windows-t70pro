@@ -111,6 +111,34 @@ with valid DirectDraw copies, a D3D9 HAL and matching Direct2D pixels,
 the reports must mark all three paths unconfirmed on the Microsoft software
 adapter. This is a negative control. The Mali hardware result needs the tablet.
 
+## Direct3D 9 driver without a tablet
+
+    python3 -B verify-graphics-driver.py --base BASE/base.qcow2 --checks OUT \
+        --driver SET/WoaUpdate/Drivers/maliwddm --adapter SIGNED \
+        --register SIGNED/register-vm-arm64.exe
+
+`OUT` comes from `Tools/build-checks.py --virtual-gpu`. `SIGNED` holds the
+render-only test adapter of wddm-mali-g52 (`tests/umd-d3d12/d12lab.inf`),
+signed by `Tools/signing/sign-hvf.py`, with its two public certificates and
+the program that adds the device.
+
+Microsoft's `ddraw.dll` and `d3d9.dll` load the user-mode driver of `SET` for
+ARM64, x64 and x86 programs, and the steps of `T70GraphicsCheck` must give
+the expected pixels. Mesa's softpipe computes them. A second pass has
+Panfrost make commands for the Mali-G57, which nothing executes. The adapter
+has no allocations of its own, so windows, flips, shared surfaces and
+multisampling are left to the tablet, as is every result of the real GPU.
+
+A driver without the Direct3D 9 part (1.0.102.0) must fail: DirectDraw
+reports `hardwareBlt=0` and `CreateSource=0x88760233`.
+
+`virtual-gpu.exe Direct3D9 REPORT kernel` binds the driver to maliwddm's own
+code, as on the tablet. The script does not use it yet. It needs the test
+adapter of wddm-mali-g52 be26138 or later and was run once by hand, for
+ARM64: Windows took the allocations, locks and submissions of 1.0.104.0
+without an error. Its last step, the flips, ends the guest's DWM, which gets
+no GPU from that adapter.
+
 ## A run
 
     python3 run-t70.py --base BASE --qemu QEMU --board DIR/board.json \

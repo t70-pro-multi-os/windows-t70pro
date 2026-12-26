@@ -22,6 +22,9 @@ CHECKS = {
     'T70GraphicsCheck.cpp': ('user32', 'gdi32', 'dwmapi', 'ddraw', 'dxguid', 'd3d9', 'd3d11', 'dxgi', 'd2d1', 'ole32',
                              'wtsapi32'),
 }
+# Not a check for the tablet: the same steps on a virtual adapter.
+VIRTUAL_GPU = '../Tests/VirtualPc/guest/virtual-gpu.cpp'
+LIBS = {**CHECKS, VIRTUAL_GPU: CHECKS['T70GraphicsCheck.cpp']}
 
 
 def build(out, sources, arch):
@@ -53,7 +56,7 @@ def build(out, sources, arch):
             subprocess.run(['lld-link', '/machine:' + arch, '/subsystem:console,10.0', '/nodefaultlib',
                             '/entry:wmainCRTStartup', '/opt:ref', '/dynamicbase', '/nxcompat', '/Brepro',
                             '/manifest:no', '/out:' + str(exe), obj, libs['kernel32.lib'],
-                            *(libs[lib + '.lib'] for lib in CHECKS[name]), crt / 'libcmt.lib',
+                            *(libs[lib + '.lib'] for lib in LIBS[name]), crt / 'libcmt.lib',
                             crt / 'libvcruntime.lib', libroot / 'ucrt' / arch / 'libucrt.lib'], cwd=work, check=True)
             print(exe.name, exe.stat().st_size, 'bytes')
         for name in sources:
@@ -66,18 +69,22 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--only', choices=list(CHECKS))
     parser.add_argument('--emulated', action='store_true', help='also build the x64 and x86 graphics checks')
+    parser.add_argument('--virtual-gpu', action='store_true', help='build only what verify-graphics-driver.py runs')
     args = parser.parse_args()
-    sources = [args.only] if args.only else list(CHECKS)
+    sources = [VIRTUAL_GPU] if args.virtual_gpu else [args.only] if args.only else list(CHECKS)
     target = args.output_dir.resolve()
     target.mkdir(parents=True, exist_ok=True)
     # Keep the last complete set if any architecture fails to compile.
     with tempfile.TemporaryDirectory(dir=target, prefix='checks-') as tmp:
         stage = Path(tmp)
         build(stage, sources, 'arm64')
+        if args.virtual_gpu:
+            for arch in ('x64', 'x86'):
+                build(stage, sources, arch)
         if args.emulated and 'T70GraphicsCheck.cpp' in sources:
             for arch in ('x64', 'x86'):
                 build(stage, ['T70GraphicsCheck.cpp'], arch)
-        if args.emulated and not args.only:
+        if args.emulated and not args.only and not args.virtual_gpu:
             script = HERE / 'Check-T70.cmd'
             (stage / script.name).write_bytes(script.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
             # These collectors are optional and never auto-started by Check-T70.
