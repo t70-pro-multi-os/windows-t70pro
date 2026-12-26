@@ -159,6 +159,7 @@ def main():
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))
         symbols = linkmap.read_text()
         for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
+                     "MbimCorePhoneStatus", "MbimCorePhoneRequest",
                      "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt",
                      "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply", "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
             if name not in symbols:

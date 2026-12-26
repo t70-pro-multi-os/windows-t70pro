@@ -46,6 +46,14 @@ struct MTK_AUDIO_CAPTURE_PLATFORM {
  MTK_CAPTURE_CODEC **ProbeCleanup=nullptr; // durable slot; Start/Stop serialized at PASSIVE
  bool WithJack=false;                // publish the shared built-in/headset connector list
 };
+/* Hostless capture uses the same exclusive MtkCodecCapture role as VUL12.
+ * Owned under the adapter output mutex. Never takes the capture pin mutex. */
+struct MtkSpeechMic {
+ MTK_CAPTURE_CODEC *Codec=nullptr;
+ MTK_CAPTURE_INPUT Input=MtkCaptureInputBuiltIn;
+ bool Powered=false;
+ NTSTATUS Power(const MTK_AUDIO_CAPTURE_PLATFORM &,bool Enable,bool AccessAfe);
+};
 class MtkAudioCapture;
 /* PASSIVE. On success *Out holds the caller's reference. On failure *Out is
  * NULL unless a partial registration could not be withdrawn; then *Out must

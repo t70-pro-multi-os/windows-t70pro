@@ -2,9 +2,10 @@
 #include "CaptureUplink.h"
 /* Register names from snd_soc_mt6789_afe/mt6789-reg.h and
  * snd_soc_mt6366/mt6358.h; ordering rules in CaptureUplink.h. */
-enum {OpAfe,OpPmic,OpSleep,OpRc,OpBuiltInPmic,OpHeadsetPmic,OpPgaMux};
+enum {OpAfe,OpPmic,OpSleep,OpRc,OpBuiltInPmic,OpHeadsetPmic,OpPgaMux,OpVul12};
 typedef struct {uint8_t Kind;uint32_t Address,Mask,Value,Verify,Alternate;} MTK_CAPTURE_OP;
 #define AFE(O,M,V) {OpAfe,O,M,V,M,0}
+#define VUL12(O,M,V) {OpVul12,O,M,V,M,0}
 #define AFE_CHECK(O,M,V,C) {OpAfe,O,M,V,C,0}
 #define PMIC(A,M,V) {OpPmic,A,M,V,0,0}
 #define BUILTIN_PMIC(A,M,V) {OpBuiltInPmic,A,M,V,0,0}
@@ -68,10 +69,10 @@ static const MTK_CAPTURE_OP Up[]={
   /* Mic Type Mux POST_PMU (mt_mic_type_event): restore the PGA gain */
   PMIC(0x2388,0x0700u,GAIN),PMIC(0x238A,0x0700u,GAIN),
   /* UL1 (VUL12) mixer: AFE_CONN21 I_ADDA_UL_CH1, AFE_CONN22 I_ADDA_UL_CH2 */
-  AFE(0x470,1u<<3,1u<<3),AFE(0x474,1u<<4,1u<<4),
+  VUL12(0x470,1u<<3,1u<<3),VUL12(0x474,1u<<4,1u<<4),
 };
 static const MTK_CAPTURE_OP Down[]={
-  AFE(0x470,1u<<3,0),AFE(0x474,1u<<4,0),
+  VUL12(0x470,1u<<3,0),VUL12(0x474,1u<<4,0),
   /* Mic Type Mux POST_PMD: mt6358_amic_disable */
   PMIC(0x228E,0x0001u,0),PMIC(0x22CC,0xFF00u,0x3000u),
   PMIC(0x2388,0xF000u,0),PMIC(0x2388,0x0FF9u,0),PMIC(0x2388,0x0004u,0),
@@ -124,17 +125,18 @@ static int32_t Rc(const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_UPLINK_RESULT *R,
   R->Rc=V;return 0;
 }
 static MTK_CAPTURE_UPLINK_RESULT Run(const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input,
-                                     const MTK_CAPTURE_OP *Ops,unsigned Count,int Continue){
+                                     const MTK_CAPTURE_OP *Ops,unsigned Count,int Continue,int Hostless){
   MTK_CAPTURE_UPLINK_RESULT R={0};
   if(!Valid(Io)||!ValidInput(Input)){R.Code=MtkCaptureUplinkInvalid;return R;}
   uint32_t Step=0;
   for(unsigned I=0;I<Count;I++){
     const MTK_CAPTURE_OP *Op=&Ops[I];int32_t S=0;uint32_t Location=0,Requested=Op->Value;
+    if(Hostless&&Op->Kind==OpVul12)continue;
     if((Op->Kind==OpBuiltInPmic&&Input!=MtkCaptureInputBuiltIn)||
        (Op->Kind==OpHeadsetPmic&&Input!=MtkCaptureInputHeadset))continue;
     uint32_t CurrentStep=Step++;
     switch(Op->Kind){
-    case OpAfe:
+    case OpVul12:case OpAfe:
       Location=MTK_CAPTURE_UPLINK_AFE|Op->Address;
       S=Io->AfeUpdate(Io->Context,Op->Address,Op->Mask,Op->Value,Op->Verify);break;
     case OpPmic:case OpBuiltInPmic:case OpHeadsetPmic:
@@ -156,11 +158,16 @@ static MTK_CAPTURE_UPLINK_RESULT Run(const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE
 }
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUpForInput(const MTK_CAPTURE_UPLINK_IO *Io,
                                                            MTK_CAPTURE_INPUT Input){
-  return Run(Io,Input,Up,sizeof Up/sizeof Up[0],0);
+  return Run(Io,Input,Up,sizeof Up/sizeof Up[0],0,0);
 }
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDownForInput(const MTK_CAPTURE_UPLINK_IO *Io,
                                                              MTK_CAPTURE_INPUT Input){
-  return Run(Io,Input,Down,sizeof Down/sizeof Down[0],1);
+  return Run(Io,Input,Down,sizeof Down/sizeof Down[0],1,0);
+}
+MTK_CAPTURE_UPLINK_RESULT MtkSpeechUplinkPower(const MTK_CAPTURE_UPLINK_IO *Io,
+                                                  MTK_CAPTURE_INPUT Input,int Enable){
+  return Enable?Run(Io,Input,Up,sizeof Up/sizeof Up[0],0,1):
+                Run(Io,Input,Down,sizeof Down/sizeof Down[0],1,1);
 }
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUp(const MTK_CAPTURE_UPLINK_IO *Io){
   return MtkCaptureUplinkPowerUpForInput(Io,MtkCaptureInputBuiltIn);

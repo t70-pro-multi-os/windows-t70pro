@@ -34,6 +34,11 @@
 #define JOB_REGISTRATION 0x04U
 #define JOB_SIGNAL 0x08U
 #define JOB_ATTACH 0x10U
+#define JOB_IMS_QUERY 0x20U
+#define JOB_CALL_QUERY 0x40U
+#define PHONE_QUEUE_MS 5000U
+#define PHONE_DIAL_POLL_MS 2000U
+#define PHONE_RING_POLL_MS 6000U
 
 #define REG_CS 0U
 #define REG_PS 1U
@@ -74,7 +79,10 @@ enum {
   RtSmsRead,
   RtSmsSend,
   RtSmsDelete,
-  RtSmsStoreStatus
+  RtSmsStoreStatus,
+  RtPhone,
+  RtImsQuery,
+  RtCallQuery
 };
 
 /* Shared step numbers. */
@@ -251,6 +259,18 @@ static const AT_ENTRY mAt[MbimAtCount] = {
     [MbimAtSmsDeleteIndex] = {"AT+CMGD=%1u", NULL, 10000},
     /* 1 flag */
     [MbimAtSmsDeleteFlag] = {"AT+CMGD=1,%1u", NULL, 30000},
+    /* RmcImsControlRequestHandler and RmcCallControl*RequestHandler.
+       Enable reporting only. Leave IMS provisioning and bearer selection
+       to the modem. No global release, redial or emergency call variants. */
+    [MbimAtCallerId] = {"AT+CLIP=1", NULL, 5000},
+    [MbimAtImsReport] = {"AT+CIREG=2", NULL, 5000},
+    [MbimAtImsQuery] = {"AT+CIREG?", "+CIREG", 5000},
+    [MbimAtCallListExtended] = {"AT+CLCCS", "+CLCCS", 5000},
+    [MbimAtCallList] = {"AT+CLCC", "+CLCC", 5000},
+    [MbimAtDial] = {"ATD%1s;", NULL, 30000},
+    [MbimAtAnswer] = {"ATA", NULL, 10000},
+    [MbimAtReject] = {"AT+CHLD=0", NULL, 10000},
+    [MbimAtRelease] = {"AT+CHLD=1%1u", NULL, 10000},
 };
 
 /* gsm0710muxd's ATZ, then the settings libmtk-ril.so makes. The identity
@@ -261,7 +281,8 @@ static const uint32_t mInitSequence[] = {
     MbimAtSimEvents,     MbimAtProtocols,    MbimAtBootMode,
     MbimAtRadioOff,      MbimAtCsReport,     MbimAtPsReport,
     MbimAtContextEvents, MbimAtAttachEvents, MbimAtSignalReport,
-    MbimAtDataAllow,     MbimAtDataSim,      MbimAtDataSettings};
+    MbimAtDataAllow,     MbimAtDataSim,      MbimAtDataSettings,
+    MbimAtCallerId,      MbimAtImsReport};
 #define INIT_SEQUENCE_COUNT (sizeof(mInitSequence) / sizeof(mInitSequence[0]))
 
 /* ------------------------------------------------------------------ */
@@ -2030,6 +2051,227 @@ static void AllSessionsDown(MBIM_CORE *C) {
   }
 }
 
+/* The public sequence is also the fence for commands waiting for the port.
+   Keep it across radio and SIM resets. No numbers enter MBIM_CORE_SNAPSHOT. */
+static void PhoneChanged(MBIM_CORE *C) {
+  if (++C->Phone.Sequence == 0) {
+    C->Phone.Sequence = 1;
+  }
+}
+
+static void PhoneFinish(MBIM_CORE *C, uint32_t Result) {
+  memset(C->QueuedDial, 0, sizeof(C->QueuedDial));
+  C->PhoneQueueUntil = 0;
+  C->QueuedSequence = 0;
+  C->Phone.Pending = 0;
+  C->Phone.Result = Result;
+  PhoneChanged(C);
+}
+
+static void PhoneReset(MBIM_CORE *C, bool ClearSms) {
+  uint32_t Sequence = C->Phone.Sequence;
+  uint32_t Events = C->Phone.SmsEvents;
+  bool Interrupted = C->Phone.Pending != 0;
+  memset(&C->Phone, 0, sizeof(C->Phone));
+  C->Phone.Version = MDM_PHONE_VERSION;
+  C->Phone.Sequence = Sequence;
+  C->Phone.SmsEvents = ClearSms ? 0 : Events;
+  C->CallId = 0;
+  C->CallCheckAt = 0;
+  C->Jobs &= ~(JOB_IMS_QUERY | JOB_CALL_QUERY);
+  PhoneFinish(C, Interrupted ? AtResultAborted : AtResultOk);
+}
+
+static bool PhoneOnline(const MBIM_CORE *C) {
+  return C->ModemState == MbimModemReady && C->InitDone && C->SwRadioOn &&
+         !C->SimAbsent && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED;
+}
+
+static bool PhoneNumberValid(const char *Text, size_t Length) {
+  size_t Start = Length && Text[0] == '+' ? 1U : 0U;
+  return Length < sizeof(((MDM_PHONE_REQUEST *)0)->Number) &&
+         AllDigits(Text + Start, Length - Start);
+}
+
+static bool PhoneAllowed(const MBIM_CORE *C, uint32_t Action) {
+  if (!PhoneOnline(C) || (C->Jobs & JOB_SUBSCRIBER) ||
+      ReadyStateNow(C) != MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    return false;
+  }
+  switch (Action) {
+  case MDM_PHONE_ACTION_DIAL:
+    return C->Phone.State == MDM_PHONE_STATE_IDLE &&
+           C->Phone.Ims == MDM_PHONE_IMS_REGISTERED &&
+           !(C->Jobs & JOB_IMS_QUERY);
+  case MDM_PHONE_ACTION_ANSWER:
+    return C->Phone.State == MDM_PHONE_STATE_RINGING;
+  case MDM_PHONE_ACTION_HANGUP:
+    return C->Phone.State != MDM_PHONE_STATE_IDLE &&
+           C->Phone.State != MDM_PHONE_STATE_ENDING;
+  case MDM_PHONE_ACTION_REFRESH:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void PhoneIms(MBIM_CORE *C, uint32_t Ims) {
+  if (C->Phone.Ims != Ims) {
+    C->Phone.Ims = Ims;
+    PhoneChanged(C);
+  }
+}
+
+/* TS 27.007 8.71. +CIREG: <n>,<reg_info>[,<ext_info>] vs
+   +CIREGU: <reg_info>[,<ext_info>]. The capability bitmap is not a
+   registration flag. */
+static uint32_t ParseIms(const char *Body, size_t Len, bool Query) {
+  FIELD F[4];
+  size_t N = AtFields(Body, Len, F, 4);
+  size_t I = Query ? 1U : 0U;
+  uint32_t V;
+  if (N <= I || N > I + 2U ||
+      (Query && (F[0].Quoted || !FieldU32(&F[0], &V) || V > 2U)) ||
+      F[I].Quoted || !FieldU32(&F[I], &V) || V > 1U) {
+    return MDM_PHONE_IMS_UNKNOWN;
+  }
+  return V == 1U ? MDM_PHONE_IMS_REGISTERED : MDM_PHONE_IMS_NOT_REGISTERED;
+}
+
+static void PhoneState(MBIM_CORE *C, uint32_t State, uint32_t Id) {
+  if (State == MDM_PHONE_STATE_IDLE || (C->CallId && Id && C->CallId != Id) ||
+      (State == MDM_PHONE_STATE_RINGING && C->Phone.State == MDM_PHONE_STATE_DIALING) ||
+      (State == MDM_PHONE_STATE_DIALING && C->Phone.State == MDM_PHONE_STATE_RINGING)) {
+    memset(C->Phone.Number, 0, sizeof(C->Phone.Number));
+  }
+  if (State != C->Phone.State || C->CallId != Id) {
+    C->Phone.State = State;
+    C->CallId = Id;
+    PhoneChanged(C);
+  }
+  C->CallCheckAt = 0;
+  if (State == MDM_PHONE_STATE_DIALING) {
+    C->CallCheckAt = C->Now + PHONE_DIAL_POLL_MS;
+  } else if (State == MDM_PHONE_STATE_RINGING) {
+    C->CallCheckAt = C->Now + PHONE_RING_POLL_MS;
+  }
+}
+
+static void PhoneRing(MBIM_CORE *C, uint32_t Id) {
+  if (C->Phone.State == MDM_PHONE_STATE_IDLE) {
+    C->Phone.Result = AtResultOk;
+    PhoneState(C, MDM_PHONE_STATE_RINGING, Id);
+    if (C->Op.AtId != MbimAtImsQuery) {
+      C->Op.Superseded = true;
+    }
+  } else if (C->Phone.State == MDM_PHONE_STATE_RINGING &&
+             (!Id || !C->CallId || Id == C->CallId)) {
+    PhoneState(C, MDM_PHONE_STATE_RINGING, Id ? Id : C->CallId);
+  }
+}
+
+/* +CLIP follows RING. Never copy the alpha tag, subaddress, a withheld
+   number or a truncated dial string into the status interface. */
+static void PhoneClip(MBIM_CORE *C, const char *Body, size_t Len) {
+  FIELD F[6];
+  uint32_t Type, Validity;
+  size_t N = AtFields(Body, Len, F, 6);
+  char Number[sizeof(C->Phone.Number)] = {0};
+  if (C->Phone.State != MDM_PHONE_STATE_RINGING) {
+    return;
+  }
+  if (N >= 2U && FieldU32(&F[1], &Type) &&
+      (N < 6U || (FieldU32(&F[5], &Validity) && Validity == 0)) &&
+      PhoneNumberValid(F[0].P, F[0].N)) {
+    size_t Prefix = Type == 145U && F[0].P[0] != '+' ? 1U : 0U;
+    if (F[0].N + Prefix < sizeof(Number)) {
+      if (Prefix) {
+        Number[0] = '+';
+      }
+      memcpy(Number + Prefix, F[0].P, F[0].N);
+    }
+  }
+  if (memcmp(C->Phone.Number, Number, sizeof(Number)) != 0) {
+    memcpy(C->Phone.Number, Number, sizeof(Number));
+    PhoneChanged(C);
+  }
+}
+
+static void PhoneDisconnected(MBIM_CORE *C, AT_RESULT Result) {
+  if (C->Op.AtId != MbimAtImsQuery) {
+    C->Op.Superseded = true;
+  }
+  C->Jobs &= ~JOB_CALL_QUERY;
+  if (C->Phone.State != MDM_PHONE_STATE_IDLE) {
+    bool NormalRelease = C->Phone.State == MDM_PHONE_STATE_ENDING ||
+        (C->Phone.State == MDM_PHONE_STATE_ACTIVE && Result == AtResultNoCarrier);
+    C->Phone.Result = NormalRelease ? AtResultOk : Result;
+    PhoneState(C, MDM_PHONE_STATE_IDLE, 0);
+  }
+}
+
+static void PhoneUrc(MBIM_CORE *C, const char *Line, size_t Len,
+                     const char *Body, size_t BodyLen) {
+  FIELD F[2];
+  size_t N;
+  uint32_t Id, Event;
+  AT_RESULT Result;
+  uint32_t Error;
+  if (!PhoneOnline(C)) {
+    return;
+  }
+  if (LineIs(Line, Len, "+CIREGU")) {
+    uint32_t Ims = ParseIms(Body, BodyLen, false);
+    if (Ims != MDM_PHONE_IMS_UNKNOWN) {
+      if (C->Op.AtId == MbimAtImsQuery) {
+        C->Op.Superseded = true;
+      }
+      PhoneIms(C, Ims);
+    }
+  } else if (LineIs(Line, Len, "+CLCCS") || LineIs(Line, Len, "+CLCC")) {
+    /* A mismatched prefix was dispatched as a URC, not a query row. */
+    if (C->Op.AtId == MbimAtCallList || C->Op.AtId == MbimAtCallListExtended) {
+      C->Op.QueryInvalid = true;
+    }
+  } else if (LineIs(Line, Len, "+EIMSREGINFO")) {
+    /* Stock enables report_eimsreginfo_urc but reads registration with
+       CIREG?. Do not interpret vendor-specific fields or retain URIs. */
+    C->Jobs |= JOB_IMS_QUERY;
+  } else if (Len == 4U && memcmp(Line, "RING", 4) == 0) {
+    PhoneRing(C, 0);
+  } else if (LineIs(Line, Len, "+CRING")) {
+    N = AtFields(Body, BodyLen, F, 2);
+    if (N && FieldIs(&F[0], "VOICE") &&
+        (N == 1U || (FieldU32(&F[1], &Id) && Id && Id <= 7U))) {
+      PhoneRing(C, N == 1U ? 0 : Id);
+    }
+  } else if (LineIs(Line, Len, "+CLIP")) {
+    PhoneClip(C, Body, BodyLen);
+  } else if (LineIs(Line, Len, "+ECPI")) {
+    /* libmtk-ril RmcCallControlUrcHandler::handleECPI and
+       shouldNotifyCallStateChanged. A progress event requests a fresh
+       list. Even event 6 alone is insufficient to declare an active call. */
+    if (AtFields(Body, BodyLen, F, 2) != 2U || !FieldU32(&F[0], &Id) ||
+        !Id || Id > 7U || !FieldU32(&F[1], &Event)) {
+      return;
+    }
+    if (Event == 0) {
+      PhoneRing(C, Id);
+    } else if (Event == 133U) {
+      if (!C->CallId || C->CallId == Id) {
+        PhoneDisconnected(C, AtResultNoCarrier);
+      }
+    } else if (Event == 2U || Event == 6U || Event == 254U ||
+               (Event >= 130U && Event <= 132U)) {
+      C->Jobs |= JOB_CALL_QUERY;
+    }
+  } else if (AtEngineParseFinal(Line, Len, &Result, &Error) &&
+             (Result == AtResultNoCarrier || Result == AtResultBusy ||
+              Result == AtResultNoAnswer || Result == AtResultNoDialtone)) {
+    PhoneDisconnected(C, Result);
+  }
+}
+
 static void ClearSimCache(MBIM_CORE *C) {
   uint32_t I;
   C->Imsi[0] = '\0';
@@ -2042,10 +2284,13 @@ static void ClearSimCache(MBIM_CORE *C) {
     C->Retries[I] = MBIM_PIN_ATTEMPTS_UNKNOWN;
   }
   C->Smsc[0] = '\0';
+  C->SmsUsed = 0;
+  C->SmsTotal = 0;
   C->SmsReady = false;
   C->SmsStorageKnown = false;
   C->IndicatedSmsStorage = 0;
   C->SmsRecordCount = 0;
+  PhoneReset(C, true);
   C->SubscriberAt = 0;
   C->SimBusyTries = 0;
   C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_HOME;
@@ -2097,6 +2342,9 @@ static bool OpUsesSim(uint32_t Routine) {
   case RtSmsSend:
   case RtSmsDelete:
   case RtSmsStoreStatus:
+  case RtPhone:
+  case RtImsQuery:
+  case RtCallQuery:
     return true;
   default:
     return false;
@@ -2146,6 +2394,7 @@ static void OpIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
   OpGoto(C, Next);
   Op->AtId = Id;
   Op->GotLine = false;
+  Op->QueryInvalid = false;
   Op->Tag = (++C->AtSeq << 8) | Id;
   if (Op->Routine == RtInit)
     C->Stats.LastInitAtId = Id;
@@ -2536,6 +2785,67 @@ static bool ParseActivated(MBIM_CORE *C, const char *Body, size_t Len) {
 
 static void PacketEvent(MBIM_CORE *C, const char *Body, size_t Len);
 
+/* TS 27.007 8.74 and 7.18. This interface can control one voice call.
+   Refuse ambiguous lists, multiparty, held, data and unsupported calls
+   before issuing any command with side effects. Do not retain SDP or URIs. */
+static void ParseCallList(MBIM_CORE_OP *Op, const char *Line, size_t Len,
+                          const char *Body, size_t BodyLen) {
+  FIELD F[8];
+  bool Extended = Op->AtId == MbimAtCallListExtended;
+  size_t N = AtFields(Body, BodyLen, F, 8);
+  uint32_t Id, Dir, Mode, Stat, Mpty, State;
+  if (Op->QueryInvalid || Op->QueryCallId ||
+      !LineIs(Line, Len, Extended ? "+CLCCS" : "+CLCC") ||
+      N < (Extended ? 8U : 5U) ||
+      !FieldU32(&F[0], &Id) || Id == 0 || Id > 7U ||
+      !FieldU32(&F[1], &Dir) || Dir > 1U ||
+      !FieldU32(&F[Extended ? 5 : 3], &Mode) ||
+      !FieldU32(&F[Extended ? 6 : 2], &Stat) ||
+      !FieldU32(&F[Extended ? 7 : 4], &Mpty) || Mpty != 0) {
+    Op->QueryInvalid = true;
+    return;
+  }
+  if (Extended) {
+    uint32_t Present, Negotiation;
+    /* CS voice, or an IMS audio media description without CS mode. */
+    bool Audio = Mode == 0 && F[4].Quoted && F[4].N >= 7U &&
+                 memcmp(F[4].P, "m=audio", 7) == 0 &&
+                 (F[4].N == 7U || F[4].P[7] == ' ' || F[4].P[7] == '\\');
+    if (!FieldU32(&F[2], &Present) || Present > 1U ||
+        !FieldU32(&F[3], &Negotiation) || Negotiation > 4U ||
+        (Mode != 1U && !Audio)) {
+      Op->QueryInvalid = true;
+      return;
+    }
+    if (Stat == 6U) {
+      State = MDM_PHONE_STATE_ACTIVE;
+    } else if (!Dir && Stat >= 2U && Stat <= 4U) {
+      State = MDM_PHONE_STATE_DIALING;
+    } else if (Dir && Stat == 5U) {
+      State = MDM_PHONE_STATE_RINGING;
+    } else if (Stat == 1U || (Stat >= 7U && Stat <= 10U)) {
+      return;
+    } else {
+      Op->QueryInvalid = true;
+      return;
+    }
+  } else if (Mode != 0) {
+    Op->QueryInvalid = true;
+    return;
+  } else if (Stat == 0) {
+    State = MDM_PHONE_STATE_ACTIVE;
+  } else if (!Dir && (Stat == 2U || Stat == 3U)) {
+    State = MDM_PHONE_STATE_DIALING;
+  } else if (Dir && Stat == 4U) {
+    State = MDM_PHONE_STATE_RINGING;
+  } else {
+    Op->QueryInvalid = true;
+    return;
+  }
+  Op->QueryCallId = Id;
+  Op->QueryCallState = State;
+}
+
 static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
   MBIM_CORE_OP *Op = &C->Op;
   const char *Body;
@@ -2547,6 +2857,17 @@ static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
   size_t N;
   AtBody(Line, Len, &Body, &BodyLen);
   switch (Op->AtId) {
+  case MbimAtImsQuery:
+    if (LineIs(Line, Len, "+CIREG") && !Op->GotLine) {
+      Op->QueryIms = ParseIms(Body, BodyLen, true);
+    } else {
+      Op->QueryInvalid = true;
+    }
+    break;
+  case MbimAtCallListExtended:
+  case MbimAtCallList:
+    ParseCallList(Op, Line, Len, Body, BodyLen);
+    break;
   case MbimAtImei:
     if (!Op->GotLine) {
       CopyIdentity(C->Imei, sizeof(C->Imei), Line, Len);
@@ -2672,22 +2993,14 @@ static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
     }
     break;
   case MbimAtSmsStorage:
-  case MbimAtSmsStorageSelect:
+    /* +CPMS? returns store,used,total. The numeric-only +CPMS= reply
+       selects the stores and is not used as a capacity query. */
     K = AtFields(Body, BodyLen, F, 3);
-    if (K >= 3U && FieldU32(&F[1], &V)) {
-      uint32_t Total;
-      if (FieldU32(&F[2], &Total)) {
-        C->SmsUsed = V;
-        C->SmsTotal = Total;
-        C->SmsStorageKnown = Total != 0;
-      }
-    } else if (K >= 2U && FieldU32(&F[0], &V)) {
-      uint32_t Total;
-      if (FieldU32(&F[1], &Total)) { /* +CPMS= answer: used,total,... */
-        C->SmsUsed = V;
-        C->SmsTotal = Total;
-        C->SmsStorageKnown = Total != 0;
-      }
+    if (Op->GotLine || !LineIs(Line, Len, "+CPMS") || K != 3U ||
+        !F[0].Quoted || !F[0].N || !FieldU32(&F[1], &Op->QuerySmsUsed) ||
+        !FieldU32(&F[2], &Op->QuerySmsTotal) ||
+        Op->QuerySmsUsed > Op->QuerySmsTotal) {
+      Op->QueryInvalid = true;
     }
     break;
   case MbimAtSmsList:
@@ -2737,13 +3050,23 @@ static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
                            uint32_t ErrorCode, uint32_t Flags) {
   MBIM_CORE *C = Context;
   MBIM_CORE_OP *Op = &C->Op;
-  (void)Flags;
   if (!Op->InFlight || Tag != Op->Tag) {
     return;
+  }
+  if (Flags & AT_COMPLETE_TRUNCATED) {
+    Op->QueryInvalid = true;
   }
   Op->InFlight = false;
   Op->Result = Result;
   Op->Error = ErrorCode;
+  /* A new RING may follow the final in this same receive buffer. */
+  if (Op->Routine == RtPhone && !OpLostSim(C) &&
+      (Result == AtResultNoCarrier ||
+       ((Op->AtId == MbimAtDial || Op->AtId == MbimAtAnswer) &&
+        (Result == AtResultBusy || Result == AtResultNoAnswer ||
+         Result == AtResultNoDialtone)))) {
+    PhoneDisconnected(C, Result);
+  }
   if (Op->Routine == RtInit && Op->AtId == MbimAtImei &&
       Result == AtResultOk && Op->GotLine && C->Imei[0])
     C->Stats.InitFlags |= MbimInitDeviceIdRead;
@@ -2751,6 +3074,12 @@ static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
     C->Stats.InitFlags |= MbimInitFirmwareQueryDone;
     if (Result == AtResultOk && Op->GotLine && C->Firmware[0])
       C->Stats.InitFlags |= MbimInitFirmwareRead;
+  }
+  if (Op->AtId == MbimAtSmsStorage && !OpLostSim(C)) {
+    C->SmsStorageKnown = Result == AtResultOk && Op->GotLine &&
+                         !Op->QueryInvalid && Op->QuerySmsTotal != 0;
+    C->SmsUsed = C->SmsStorageKnown ? Op->QuerySmsUsed : 0;
+    C->SmsTotal = C->SmsStorageKnown ? Op->QuerySmsTotal : 0;
   }
   if (Result == AtResultTimeout) {
     C->Stats.AtTimeouts++;
@@ -2774,6 +3103,8 @@ static void UrcNewMessage(MBIM_CORE *C, const char *Pdu, size_t PduLen) {
   if (N == SIZE_MAX || N == 0) {
     return;
   }
+  C->Phone.SmsEvents++;
+  PhoneChanged(C);
   Record.AtIndex = AT_INDEX_NONE;
   Record.Status = MBIM_SMS_STATUS_NEW;
   Record.PduLength = (uint32_t)N;
@@ -2848,7 +3179,7 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
   MBIM_CORE *C = Context;
   const char *Body;
   size_t BodyLen;
-  FIELD F[2];
+  FIELD F[3];
   uint32_t V;
   MW W;
   AtBody(Line, Length, &Body, &BodyLen);
@@ -2873,14 +3204,19 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
   } else if (LineIs(Line, Length, "+CMTI")) {
     /* Any other is in the store: the host reads it (NDIS_STATUS_WWAN_SMS_
        STATUS). */
-    if (!C->SimAbsent && AtFields(Body, BodyLen, F, 2) >= 2U &&
+    if (!C->SimAbsent && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+        AtFields(Body, BodyLen, F, 3) == 2U && F[0].Quoted && F[0].N &&
         FieldU32(&F[1], &V)) {
+      C->Phone.SmsEvents++;
+      PhoneChanged(C);
       InfoBegin(C, &W, true);
       BuildSmsStatus(&W, MBIM_SMS_STATUS_FLAG_NEW_MESSAGE, V + 1U);
       SendIndication(C, SVC_SMS, MBIM_CID_SMS_MESSAGE_STORE_STATUS, &W);
     }
   } else if (LineIs(Line, Length, "+CMT")) {
-    if (!C->SimAbsent && Pdu != NULL) {
+    if (!C->SimAbsent && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+        Pdu && AtFields(Body, BodyLen, F, 3) == 2U &&
+        FieldU32(&F[1], &V) && V && V <= PduLength / 2U) {
       UrcNewMessage(C, Pdu, PduLength);
     }
   } else if (LineIs(Line, Length, "+CGEV")) {
@@ -2904,10 +3240,13 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
         C->ModemReadyUrc = true;
         C->Stats.InitFlags |= MbimInitReadyUrc;
         C->InitAt = 0;
-      } else if (V == 1U) { /* SMS ready */
+      } else if (V == 1U && !C->SimAbsent &&
+                 C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED) {
         C->Jobs |= JOB_SMS_SETUP;
       }
     }
+  } else {
+    PhoneUrc(C, Line, Length, Body, BodyLen);
   }
   C->Op.WaitUntil = 0;
 }
@@ -3030,6 +3369,13 @@ static void FinishSubscriber(MBIM_CORE *C) {
     AllSessionsDown(C);
   }
   State = ReadyStateNow(C);
+  if (State != MBIM_SUBSCRIBER_READY_INITIALIZED &&
+      C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    C->SmsReady = false;
+    C->SmsStorageKnown = false;
+    C->Jobs &= ~JOB_SMS_SETUP;
+    PhoneReset(C, true);
+  }
   C->ReadyState = State;
   if (C->Op.HasCommand) {
     InfoBegin(C, &W, false);
@@ -3046,6 +3392,9 @@ static void FinishSubscriber(MBIM_CORE *C) {
     }
     if (Previous != State) {
       C->Jobs |= JOB_ATTACH | JOB_SMS_SETUP | JOB_REGISTRATION;
+      if (C->SwRadioOn) {
+        C->Jobs |= JOB_IMS_QUERY;
+      }
     } else if (!C->Op.HasCommand) { /* the modem reported the SIM anew */
       C->Jobs |= JOB_ATTACH;
     }
@@ -3126,6 +3475,11 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     C->SwRadioOn = On;
     C->DesiredRadioOn = On;
     C->Jobs |= JOB_REGISTRATION;
+  }
+  if (!C->SwRadioOn) {
+    PhoneReset(C, false);
+  } else if (Set && On && OpOk(C) && PhoneOnline(C)) {
+    C->Jobs |= JOB_IMS_QUERY;
   }
   InfoBegin(C, &W, false);
   BuildRadio(C, &W, C->SwRadioOn);
@@ -3868,7 +4222,12 @@ static void RunDisconnect(MBIM_CORE *C) {
 static void RunSmsSetup(MBIM_CORE *C) {
   static const uint32_t Commands[] = {MbimAtSmsPduMode, MbimAtSmsIndications,
                                       MbimAtSmsStorageSelect};
-  if (!OpOk(C)) {
+  if (C->Op.Step == 0) {
+    C->SmsReady = false;
+    C->SmsStorageKnown = false;
+  }
+  if (C->Op.Result != AtResultOk || C->Op.QueryInvalid) {
+    C->SmsStorageKnown = false;
     OpDone(C);
   } else if (C->Op.Step < sizeof(Commands) / sizeof(Commands[0])) {
     OpIssue(C, C->Op.Step + 1U, Commands[C->Op.Step], NULL, 0);
@@ -4072,6 +4431,168 @@ static void RunSmsStoreStatus(MBIM_CORE *C) {
   OpDone(C);
 }
 
+static void IssueCallList(MBIM_CORE *C, uint32_t Next) {
+  C->CallCheckAt = 0;
+  C->Jobs &= ~JOB_CALL_QUERY;
+  C->Op.QueryCallId = 0;
+  C->Op.QueryCallState = MDM_PHONE_STATE_IDLE;
+  C->Op.Superseded = false;
+  OpIssue(C, Next, C->UseClcc ? MbimAtCallList : MbimAtCallListExtended,
+          NULL, 0);
+}
+
+/* A successful write or final OK only acknowledges a command. A solicited
+   list with its own OK confirms an active call, not the PCM path. */
+static void RunPhone(MBIM_CORE *C) {
+  enum { Start, Ims, Before, Sent, After };
+  MBIM_CORE_OP *Op = &C->Op;
+  uint32_t Action = Op->Routine == RtPhone ? C->Phone.Pending : 0;
+  uint32_t Result = Op->Result == AtResultConnect ? AtResultError : Op->Result;
+  AT_ARG Arg = {0, NULL};
+  if (!PhoneOnline(C)) {
+    if (Action) {
+      PhoneFinish(C, AtResultAborted);
+    }
+    OpDone(C);
+    return;
+  }
+  switch (Op->Step) {
+  case Start:
+    if (Op->Routine == RtImsQuery || Action == MDM_PHONE_ACTION_REFRESH) {
+      C->Jobs &= ~JOB_IMS_QUERY;
+      OpIssue(C, Ims, MbimAtImsQuery, NULL, 0);
+    } else {
+      IssueCallList(C, Before);
+    }
+    return;
+  case Ims:
+    if (!Op->Superseded) {
+      if (!Result && (Op->QueryInvalid || !Op->QueryIms)) {
+        Result = AtResultError;
+      }
+      PhoneIms(C, Result ? MDM_PHONE_IMS_UNKNOWN : Op->QueryIms);
+      Op->FinalStatus = Result;
+    }
+    if (!Action || Result == AtResultTimeout || Result == AtResultIoError) {
+      break;
+    }
+    IssueCallList(C, Before);
+    return;
+  case Before:
+  case After:
+    if (Op->Superseded) {
+      Result = Op->Step == After && Action == MDM_PHONE_ACTION_HANGUP
+                   ? AtResultOk : AtResultAborted;
+      break;
+    }
+    /* requestGetCurrentCalls falls back to CLCC if CLCCS is unavailable.
+       Never retry a mutating command or infer an empty list from a failure. */
+    if (Op->AtId == MbimAtCallListExtended && !Op->GotLine && !Op->QueryInvalid &&
+        (Op->Result == AtResultError ||
+         (Op->Result == AtResultCmeError && Op->Error == 4U))) {
+      C->UseClcc = true;
+      IssueCallList(C, Op->Step);
+      return;
+    }
+    if (Result || Op->QueryInvalid) {
+      if (!Result) {
+        Result = AtResultError;
+      }
+      if (C->Phone.State == MDM_PHONE_STATE_ENDING) {
+        PhoneState(C, Op->PreviousCallState, C->CallId);
+      }
+      break;
+    }
+    if (!Action || Action == MDM_PHONE_ACTION_REFRESH || Op->Step == After) {
+      if (Op->Step == After) {
+        if (Action == MDM_PHONE_ACTION_HANGUP) {
+          Result = Op->QueryCallId == C->CallId ? AtResultError : AtResultOk;
+        } else if (!Op->QueryCallId) {
+          Result = AtResultNoCarrier;
+        } else if ((C->CallId && C->CallId != Op->QueryCallId) ||
+                   (Action == MDM_PHONE_ACTION_ANSWER &&
+                    Op->QueryCallState != MDM_PHONE_STATE_ACTIVE) ||
+                   (Action == MDM_PHONE_ACTION_DIAL &&
+                    Op->QueryCallState == MDM_PHONE_STATE_RINGING)) {
+          Result = AtResultError;
+        }
+      } else {
+        Result = Op->FinalStatus;
+      }
+      PhoneState(C, Op->QueryCallState, Op->QueryCallId);
+      break;
+    }
+
+    /* Even a request that passed Sequence validation on entry may now
+       address a different call. Compare the modem's current call first. */
+    if (C->Jobs & JOB_CALL_QUERY) {
+      Result = AtResultAborted; /* another +ECPI arrived during this list */
+      break;
+    }
+    if (C->QueuedSequence != C->Phone.Sequence || !PhoneAllowed(C, Action) ||
+        Op->QueryCallState != C->Phone.State ||
+        (C->CallId && C->CallId != Op->QueryCallId)) {
+      if (C->QueuedSequence == C->Phone.Sequence) {
+        PhoneState(C, Op->QueryCallState, Op->QueryCallId);
+      }
+      Result = AtResultAborted;
+      break;
+    }
+    Op->PreviousCallState = C->Phone.State;
+    if (Action == MDM_PHONE_ACTION_DIAL) {
+      PhoneState(C, MDM_PHONE_STATE_DIALING, 0);
+      memcpy(C->Phone.Number, C->QueuedDial, sizeof(C->Phone.Number));
+      memset(C->QueuedDial, 0, sizeof(C->QueuedDial));
+      Arg.S = C->Phone.Number;
+      OpIssue(C, Sent, MbimAtDial, &Arg, 1);
+    } else if (Action == MDM_PHONE_ACTION_ANSWER) {
+      PhoneState(C, MDM_PHONE_STATE_RINGING, Op->QueryCallId);
+      OpIssue(C, Sent, MbimAtAnswer, NULL, 0);
+    } else {
+      PhoneState(C, MDM_PHONE_STATE_ENDING, Op->QueryCallId);
+      Arg.U = C->CallId;
+      OpIssue(C, Sent, Op->PreviousCallState == MDM_PHONE_STATE_RINGING
+                           ? MbimAtReject : MbimAtRelease, &Arg, 1);
+    }
+    C->CallCheckAt = 0;
+    return;
+  case Sent:
+    if (Op->Superseded) {
+      if (Action == MDM_PHONE_ACTION_HANGUP) {
+        Result = AtResultOk;
+      } else if (!Result) {
+        Result = AtResultNoCarrier;
+      }
+      break;
+    }
+    if (Result == AtResultOk) {
+      IssueCallList(C, After);
+      return;
+    }
+    if (Action == MDM_PHONE_ACTION_DIAL) {
+      PhoneState(C, MDM_PHONE_STATE_IDLE, 0);
+    } else {
+      PhoneState(C, Op->PreviousCallState, C->CallId);
+    }
+    if (Result == AtResultTimeout) {
+      C->Jobs |= JOB_CALL_QUERY;
+    }
+    break;
+  }
+  if (Action) {
+    PhoneFinish(C, Result);
+    /* A failed command or verification must not cancel the recheck
+       of a previously observed incoming or outgoing call. */
+    if (Result && !C->CallCheckAt) {
+      PhoneState(C, C->Phone.State, C->CallId);
+    }
+  } else if (Op->Routine == RtCallQuery && Result && !Op->Superseded) {
+    C->Phone.Result = Result;
+    PhoneChanged(C);
+  }
+  OpDone(C);
+}
+
 static void RunOp(MBIM_CORE *C) {
   uint32_t Routine = C->Op.Routine;
   MW W;
@@ -4180,6 +4701,11 @@ static void RunOp(MBIM_CORE *C) {
   case RtSmsStoreStatus:
     RunSmsStoreStatus(C);
     break;
+  case RtPhone:
+  case RtCallQuery:
+  case RtImsQuery:
+    RunPhone(C);
+    break;
   default:
     OpDone(C);
     break;
@@ -4258,6 +4784,7 @@ static bool StartNextOp(MBIM_CORE *C) {
   } Jobs[] = {{JOB_SUBSCRIBER, RtSubscriber},
               {JOB_ATTACH, RtAttach},
               {JOB_SMS_SETUP, RtSmsSetup},
+              {JOB_IMS_QUERY, RtImsQuery},
               {JOB_REGISTRATION, RtRegistration},
               {JOB_SIGNAL, RtSignal}};
   uint32_t I;
@@ -4268,6 +4795,16 @@ static bool StartNextOp(MBIM_CORE *C) {
   }
   if (AtReady(C) && C->TaskCount != 0) {
     OpStart(C, RtTask, NULL);
+    return true;
+  }
+  if (AtReady(C) && !C->At.Draining && C->PhoneQueueUntil) {
+    C->PhoneQueueUntil = 0;
+    OpStart(C, RtPhone, NULL);
+    return true;
+  }
+  if (AtReady(C) && !C->At.Draining && (C->Jobs & JOB_CALL_QUERY)) {
+    C->Jobs &= ~JOB_CALL_QUERY;
+    OpStart(C, RtCallQuery, NULL);
     return true;
   }
   for (I = 0; I < C->PendingCount; I++) {
@@ -4285,7 +4822,8 @@ static bool StartNextOp(MBIM_CORE *C) {
     return false;
   }
   for (I = 0; I < sizeof(Jobs) / sizeof(Jobs[0]); I++) {
-    if ((C->Jobs & Jobs[I].Job) != 0) {
+    if ((C->Jobs & Jobs[I].Job) != 0 &&
+        (!C->At.Draining || Jobs[I].Job != JOB_IMS_QUERY)) {
       C->Jobs &= ~Jobs[I].Job;
       OpStart(C, Jobs[I].Routine, NULL);
       return true;
@@ -4294,10 +4832,35 @@ static bool StartNextOp(MBIM_CORE *C) {
   return false;
 }
 
+/* Keep a single pending request outside the AT engine until the port is
+   free. In particular a timed-out command may still be draining late bytes.
+   No deferred dial may survive a SIM swap or a newer status observation. */
+static void PhoneWork(MBIM_CORE *C) {
+  if (C->Phone.SmsReady != C->SmsReady ||
+      C->Phone.SmsStorageKnown != C->SmsStorageKnown) {
+    C->Phone.SmsReady = C->SmsReady;
+    C->Phone.SmsStorageKnown = C->SmsStorageKnown;
+    PhoneChanged(C);
+  }
+  if (C->PhoneQueueUntil) {
+    if (C->QueuedSequence != C->Phone.Sequence ||
+        !PhoneAllowed(C, C->Phone.Pending)) {
+      PhoneFinish(C, AtResultAborted);
+    } else if (C->Now >= C->PhoneQueueUntil) {
+      PhoneFinish(C, AtResultTimeout);
+    }
+  }
+  if (C->CallCheckAt && C->Now >= C->CallCheckAt) {
+    C->CallCheckAt = 0;
+    C->Jobs |= JOB_CALL_QUERY;
+  }
+}
+
 static void Pump(MBIM_CORE *C) {
   uint32_t Round;
   for (Round = 0; Round < 256U; Round++) {
     AtEngineTick(&C->At, C->Now);
+    PhoneWork(C);
     AnswerDeviceCaps(C);
     if (C->Op.Routine == RtNone) {
       if (!StartNextOp(C)) {
@@ -5193,6 +5756,37 @@ MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer,
   return MbimCoreOk;
 }
 
+void MbimCorePhoneStatus(const MBIM_CORE *Core, MDM_PHONE_STATUS *Status) {
+  *Status = Core->Phone;
+}
+
+bool MbimCorePhoneRequest(MBIM_CORE *Core, const MDM_PHONE_REQUEST *Request,
+                          uint64_t NowMs) {
+  size_t N;
+  if (!Core || !Request || Request->Version != MDM_PHONE_VERSION ||
+      Request->Sequence != Core->Phone.Sequence || Core->Phone.Pending ||
+      !PhoneAllowed(Core, Request->Action)) {
+    return false;
+  }
+  N = StrLen(Request->Number, sizeof(Request->Number));
+  if (Request->Action == MDM_PHONE_ACTION_DIAL) {
+    if (!PhoneNumberValid(Request->Number, N)) {
+      return false;
+    }
+    StrSet(Core->QueuedDial, sizeof(Core->QueuedDial), Request->Number, N);
+  } else if (N != 0) {
+    return false;
+  }
+  Core->Now = NowMs;
+  Core->Phone.Pending = Request->Action;
+  Core->Phone.Result = AtResultOk;
+  PhoneChanged(Core);
+  Core->QueuedSequence = Core->Phone.Sequence;
+  Core->PhoneQueueUntil = NowMs + PHONE_QUEUE_MS;
+  Pump(Core);
+  return true;
+}
+
 void MbimCoreAtReceive(MBIM_CORE *Core, const void *Data, size_t Length,
                        uint64_t NowMs) {
   Core->Now = NowMs;
@@ -5216,6 +5810,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     }
     Core->InitPending = false;
     Core->InitDone = false;
+    Core->UseClcc = false;
     Core->ModemReadyUrc = false;
     AtEngineReset(&Core->At);
     Core->Jobs = 0;
@@ -5255,6 +5850,10 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs) {
  * deadline, so an old InitAt cannot make the caller spin. */
 uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
   uint64_t Next = AtEngineNextDeadline(&Core->At);
+  if (Core->PhoneQueueUntil && Core->PhoneQueueUntil < Next)
+    Next = Core->PhoneQueueUntil;
+  if (Core->CallCheckAt && Core->CallCheckAt < Next)
+    Next = Core->CallCheckAt;
   if (Core->ReasmActive && Core->ReasmDeadline < Next)
     Next = Core->ReasmDeadline;
   if (Core->SubscriberAt && Core->SubscriberAt < Next)
@@ -5272,7 +5871,9 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
     if (Core->ModemState == MbimModemReady && Core->InitPending &&
         Core->InitAt < Next)
       Next = Core->InitAt;
-    if (AtReady(Core) && (Core->TaskCount || Core->Jobs))
+    if (AtReady(Core) &&
+        (Core->TaskCount || (Core->Jobs & ~(JOB_CALL_QUERY | JOB_IMS_QUERY)) ||
+         (!Core->At.Draining && (Core->PhoneQueueUntil || Core->Jobs))))
       return 0;
   } else if (!Core->Op.InFlight && Core->Op.WaitUntil < Next) {
     Next = Core->Op.WaitUntil;

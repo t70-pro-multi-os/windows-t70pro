@@ -177,6 +177,7 @@ static unsigned AfeOns,AfeOffs,SpeakerEnables,SpeakerDisables;static bool AfeOnF
 static MTK_AFE_BRINGUP_RESULT Bringup(bool Ok){MTK_AFE_BRINGUP_RESULT R={};R.Completed=Ok;R.Status=Ok?0:STATUS_DEVICE_DATA_ERROR;return R;}
 // AFE registers exist only for the read-only render diagnostics; every AFE
 // sequence that writes is a fake below with its own real-code test.
+static bool SpeechFixture=false;
 static uint32_t AfeRegs[0x800];static std::atomic<unsigned> AfeDiagReads{0};static NTSTATUS AfeReadStatus;
 struct _MTK_AUDIO_CODEC_POWER {
  MTK_CODEC_ADDA_IO Adda;
@@ -276,10 +277,13 @@ extern "C" NTSTATUS MtkHeadphoneCodecClose(MTK_HEADPHONE_CODEC *Codec){
 extern "C" BOOLEAN MtkHeadphoneCodecEnabled(const MTK_HEADPHONE_CODEC *Codec){return Codec&&Codec->Enabled;}
 extern "C" BOOLEAN MtkHeadphoneCodecQuiet(const MTK_HEADPHONE_CODEC *Codec){return !Codec||!Codec->Enabled;}
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){
- C(Io&&Rate==48000&&HeadphoneObject.Open&&(AfeRegs[0x124/4]&1));HeadphoneOns++;return Bringup(true);
+ C(Io&&Rate==48000&&HeadphoneObject.Open&&(AfeRegs[0x124/4]&1));HeadphoneOns++;
+ if(SpeechFixture){AfeRegs[0x108/4]=0x83000003;AfeRegs[0x2c/4]=32;AfeRegs[0x30/4]=64;}
+ return Bringup(true);
 }
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneSetMute(const MTK_AFE_FORMAT_IO *Io,int Muted){
  C(Io&&HeadphoneObject.Enabled&&(Muted==0||Muted==1));
+ if(SpeechFixture)AfeRegs[0x108/4]=(AfeRegs[0x108/4]&~0x1800u)|(Muted?0:0x1800);
  if(!Muted)HeadphoneUnmutes++;
  return Bringup(true);
 }
@@ -287,7 +291,9 @@ extern "C" NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result){
  C(Result&&Irql==PASSIVE_LEVEL);memset(Result,0,sizeof(*Result));return STATUS_SUCCESS;
 }
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneDisable(const MTK_AFE_FORMAT_IO *Io){
- C(Io&&!HeadphoneObject.Enabled);HeadphoneOffs++;return Bringup(true);
+ C(Io&&!HeadphoneObject.Enabled);HeadphoneOffs++;
+ if(SpeechFixture){AfeRegs[0x108/4]=0;AfeRegs[0x2c/4]=0;AfeRegs[0x30/4]=0;}
+ return Bringup(true);
 }
 extern "C" int32_t MtkAfeMappedRead32(void *,uint32_t A,uint32_t *V){
  C(V&&A<sizeof AfeRegs&&!(A&3));AfeDiagReads++;if(AfeReadStatus)return AfeReadStatus;*V=AfeRegs[A/4];return 0;
@@ -299,8 +305,16 @@ extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t Offset,uint32_t Value){
 #endif
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfePowerOn(const MTK_AFE_FORMAT_IO *Io){C(Io&&Io->Read32==MtkAfeMappedRead32&&Io->Write32==MtkAfeMappedWrite32);AfeOns++;return Bringup(!AfeOnFail);}
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfePowerOff(const MTK_AFE_FORMAT_IO *Io,void (*Stall)(void *,uint32_t),void *){C(Io&&Stall);AfeOffs++;return Bringup(true);}
-extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){C(Io&&Rate==48000);SpeakerEnables++;return Bringup(!SpeakerFail);}
-extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerDisable(const MTK_AFE_FORMAT_IO *Io){C(Io);SpeakerDisables++;return Bringup(true);}
+extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){C(Io&&Rate==48000);SpeakerEnables++;
+ if(SpeechFixture){
+  AfeRegs[0xdd0/4]=2;AfeRegs[0x3f4/4]=0x435;
+  AfeRegs[0x40/4]=0x1a0b;AfeRegs[0x20/4]=32;AfeRegs[0x24/4]=64;}
+ return Bringup(!SpeakerFail);
+}
+extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerDisable(const MTK_AFE_FORMAT_IO *Io){C(Io);SpeakerDisables++;
+ if(SpeechFixture){AfeRegs[0xdd0/4]=0;AfeRegs[0x3f4/4]=0x434;AfeRegs[0x40/4]=0;AfeRegs[0x20/4]=0;AfeRegs[0x24/4]=0;}
+ return Bringup(true);
+}
 // Start-time I2S3 path reset, before the AFE power-on (not on resume).
 static unsigned AfeResets,AfeResetWrites;static bool AfeResetFail;
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerReset(const MTK_AFE_FORMAT_IO *Io){
@@ -340,6 +354,7 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **O,PIRP I,PUNKNOWN Parent,PRESOURC
  CaptureLive=true;*O=CAPTURE;return STATUS_SUCCESS;
 }
 extern "C" NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *){C(false);return STATUS_INVALID_DEVICE_STATE;}
+NTSTATUS MtkSpeechMic::Power(const MTK_AUDIO_CAPTURE_PLATFORM &,bool,bool){C(false);return STATUS_DEVICE_NOT_READY;}
 void MtkAudioCaptureSuspend(MtkAudioCapture *M){C(M==CAPTURE&&CaptureLive);CaptureSuspends++;}
 NTSTATUS MtkAudioCaptureQuiesce(MtkAudioCapture *M){C(M==CAPTURE&&CaptureLive);CaptureQuiesces++;CaptureQuiescedAt=Closes;return 0;}
 NTSTATUS MtkAudioCaptureClose(MtkAudioCapture *M){
@@ -745,7 +760,11 @@ NTSTATUS PcDispatchIrp(PDEVICE_OBJECT D,PIRP I){
  Forwarded++;if(PoisonRemove&&I->Stack.MinorFunction==IRP_MN_REMOVE_DEVICE)D->DeviceExtension=nullptr;
  return DispatchStatus;
 }
-void IoCompleteRequest(PIRP I,char Boost){C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(Hfp.Busy?STATUS_DEVICE_BUSY:(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus))&&!I->IoStatus.Information);Completed++;}
+void IoCompleteRequest(PIRP I,char Boost){
+ if(I->Stack.Parameters.DeviceIoControl.IoControlCode==IOCTL_MTK_SPEECH){
+  C(Boost==IO_NO_INCREMENT&&!I->IoStatus.Information);Completed++;return;
+ }
+ C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(Hfp.Busy?STATUS_DEVICE_BUSY:(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus))&&!I->IoStatus.Information);Completed++;}
 #ifndef MTK_AUDIO_DUPLEX_TEST
 int main(){
  DRIVER_OBJECT Driver={};UNICODE_STRING Registry={};Resources R;
@@ -877,7 +896,10 @@ int main(){
   auto Platforms=PlatformCalls;auto Ons=AfeOns;auto Execs=Executes;
   Power->PowerChangeState(D0);C(PlatformCalls==Platforms&&AfeOns==Ons);
   auto Suspends=CaptureSuspends,FmSuspended=FmSuspends;auto Traces=PowerTraces;
-  Power->PowerChangeState(D3);C(PlatformCalls==Platforms&&AfeOns==Ons&&Executes==Execs+1&&CaptureSuspends==Suspends+1);
+  // Power-off and sealing are separate IRQ transactions on a powered board.
+  const auto BeforeOff=AfeOffs;
+  Power->PowerChangeState(D3);
+  C(PlatformCalls==Platforms&&AfeOns==Ons&&AfeOffs==BeforeOff+1&&Executes==Execs+2&&CaptureSuspends==Suspends+1);
   C(FmSuspends==FmSuspended+1);
   C(PowerTraces==Traces+2&&PowerTraceStage==MtkAudioPowerTraceSeal&&PowerTraceLocation==1&&PowerTraceStatus==0);
   C(B->Mapping.Mapping.AccessClosed&&K.Access(K.Context)==STATUS_DEVICE_NOT_READY);

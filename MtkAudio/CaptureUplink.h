@@ -65,6 +65,9 @@ MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUpForInput(
  * reports the first failure. */
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDownForInput(
     const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input);
+/* Power the same analog input for PCM2 without routing any samples to VUL12. */
+MTK_CAPTURE_UPLINK_RESULT MtkSpeechUplinkPower(
+    const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input,int Enable);
 /* Legacy entry points preserve the stock built-in AIN0/MICBIAS0 sequence.
  * Power-up stops at the first failure; the caller then runs PowerDown. */
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUp(const MTK_CAPTURE_UPLINK_IO *Io);

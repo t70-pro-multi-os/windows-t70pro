@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntifs.h>
 #include "MdmDeviceContext.h"
+#include "MdmPhoneIo.h"
 #include "../Tools/T70NetTx.h"
 #define T70_TRACE_DRIVER "MtkMdm"
 #include "../Tools/T70DriverTrace.h"
@@ -43,6 +44,7 @@ static EVT_WDF_INTERRUPT_ISR Interrupt;
 static EVT_WDF_INTERRUPT_DPC InterruptDpc;
 static EVT_WDF_INTERRUPT_SYNCHRONIZE FenceInterrupt;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS QueryRelations;
+static EVT_WDFDEVICE_WDM_IRP_PREPROCESS PhoneIo;
 
 static void WriteRegDword(HANDLE Key, PCWSTR Name, uint32_t Value)
 {
@@ -558,6 +560,79 @@ static void NotifyQueues(MDM_DEVICE *D, ULONG Rx, BOOLEAN Tx)
             WdfObjectDereference(TxQueue);
         }
     }
+}
+
+/* NetAdapterCx shares this FDO with the networking stack. Intercept only
+ * these two buffered requests. Do not replace its queue, file object policy
+ * or SDDL. Check the issuing thread even if a handle has been duplicated. */
+static BOOLEAN PhoneCallerAllowed(PIRP Irp)
+{
+    if (Irp->RequestorMode != UserMode || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Irp->Tail.Overlay.Thread)
+        return FALSE;
+    PEPROCESS Process = IoGetRequestorProcess(Irp);
+    if (!Process)
+        return FALSE;
+    SECURITY_SUBJECT_CONTEXT Subject;
+    SeCaptureSubjectContextEx(Irp->Tail.Overlay.Thread, Process, &Subject);
+    BOOLEAN Allowed = !Subject.ClientToken && SeTokenIsAdmin(Subject.PrimaryToken) &&
+                      !SeTokenIsRestricted(Subject.PrimaryToken);
+    SeReleaseSubjectContext(&Subject);
+    return Allowed;
+}
+
+static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
+    if (Code != IOCTL_MDM_PHONE_STATUS && Code != IOCTL_MDM_PHONE_REQUEST) {
+        IoSkipCurrentIrpStackLocation(Irp);
+        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+    }
+    ULONG In = Stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG Out = Stack->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID Buffer = Irp->AssociatedIrp.SystemBuffer;
+    const BOOLEAN Query = Code == IOCTL_MDM_PHONE_STATUS;
+    NTSTATUS Status = STATUS_ACCESS_DENIED;
+    Irp->IoStatus.Information = 0;
+    if (!PhoneCallerAllowed(Irp))
+        goto Complete;
+    if (!Buffer || In != (Query ? 0 : sizeof(MDM_PHONE_REQUEST)) ||
+        Out != (Query ? sizeof(MDM_PHONE_STATUS) : 0)) {
+        Status = STATUS_INFO_LENGTH_MISMATCH;
+        goto Complete;
+    }
+    MDM_DEVICE *D = ModemDevice(Device);
+    Status = STATUS_DEVICE_NOT_READY;
+    /* Do not wake the radio or acquire a D0 reference just to poll state.
+     * The modem thread and D0 exit serialize with us on ControlLock. */
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    if (D->Active && D->Ready && !D->Control.Stopping) {
+        MDM_PHONE_STATUS Snapshot = {0};
+        MbimCorePhoneStatus(&D->Mbim, &Snapshot);
+        if (Query) {
+            RtlCopyMemory(Buffer, &Snapshot, sizeof(Snapshot));
+            Irp->IoStatus.Information = sizeof(Snapshot);
+            Status = STATUS_SUCCESS;
+        } else {
+            const MDM_PHONE_REQUEST *Request = Buffer;
+            if (Request->Version != Snapshot.Version)
+                Status = STATUS_REVISION_MISMATCH;
+            else if (Request->Sequence != Snapshot.Sequence)
+                Status = STATUS_RETRY;
+            else if (MbimCorePhoneRequest(&D->Mbim, Request, NowMs())) {
+                KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+                Status = STATUS_SUCCESS; /* accepted, not a network result */
+            } else
+                Status = STATUS_INVALID_DEVICE_STATE;
+        }
+        RtlSecureZeroMemory(&Snapshot, sizeof(Snapshot));
+    }
+    WdfWaitLockRelease(D->ControlLock);
+Complete:
+    Irp->IoStatus.Status = Status;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
 }
 
 static VOID SendFragment(WDFDEVICE Device, MBBREQUEST Request)
@@ -1325,6 +1400,8 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
     UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
     Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, QueryRelations, IRP_MJ_PNP, &Minor, 1);
+    if (NT_SUCCESS(Status))
+        Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, PhoneIo, IRP_MJ_DEVICE_CONTROL, NULL, 0);
     if (!NT_SUCCESS(Status))
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     WDF_OBJECT_ATTRIBUTES Attr;
@@ -1400,6 +1477,11 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     MBB_DEVICE_CONFIG Mbb;
     MBB_DEVICE_CONFIG_INIT(&Mbb, SendFragment, ReceiveFragment, SendService, CreateAdapter);
     Status = MbbDeviceInitialize(Device, &Mbb);
+    if (NT_SUCCESS(Status)) {
+        /* With a NULL reference string NDIS would consume these requests. */
+        DECLARE_CONST_UNICODE_STRING(Name, MDM_PHONE_REFERENCE);
+        Status = WdfDeviceCreateDeviceInterface(Device, &MdmPhoneInterface, &Name);
+    }
     if (!NT_SUCCESS(Status))
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     {

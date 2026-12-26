@@ -5,6 +5,7 @@
  * does meanwhile is called from the waits and from the stubs. */
 #include <ntifs.h>
 #include "../MdmDeviceContext.h"
+#include "../MdmPhoneIo.h"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define RUN(x) do { const int Line = (x); if (Line) return Line; } while (0)
@@ -281,7 +282,63 @@ static NTSTATUS CloseHandle(HANDLE Handle)
 IMPORT(DbgPrintEx, Print);
 IMPORT(ExAllocatePool2, NoPool);
 IMPORT(ExFreePoolWithTag, Unexpected);
-IMPORT(IofCompleteRequest, Unexpected);
+/* Model the original user request, including a duplicated handle, not
+ * the token of whatever thread happens to execute the callback. */
+static BOOLEAN IsAdmin, IsRestricted, IsImpersonating, PhoneRegistered;
+static unsigned Completed, PassedThrough, Accepted, Captured;
+static PFN_WDFDEVICE_WDM_IRP_PREPROCESS DispatchPhone;
+static PEPROCESS Issuer(PIRP Irp) { return (PEPROCESS)Irp->Tail.Overlay.Thread; }
+static VOID Capture(PETHREAD ThreadObject, PEPROCESS Process, PSECURITY_SUBJECT_CONTEXT Subject)
+{
+    MUST(Process && (PVOID)ThreadObject == (PVOID)Process);
+    ++Captured;
+    Subject->PrimaryToken = (PACCESS_TOKEN)PDO;
+    Subject->ClientToken = IsImpersonating ? (PACCESS_TOKEN)KEY : NULL;
+}
+static VOID Release(PSECURITY_SUBJECT_CONTEXT Subject)
+{
+    MUST(Captured == 1 && Subject->PrimaryToken == (PACCESS_TOKEN)PDO);
+    --Captured;
+}
+static BOOLEAN Admin(PACCESS_TOKEN Token) { MUST(Token == (PACCESS_TOKEN)PDO); return IsAdmin; }
+static BOOLEAN Restricted(PACCESS_TOKEN Token) { MUST(Token == (PACCESS_TOKEN)PDO); return IsRestricted; }
+static VOID CompleteIrp(PIRP Irp, CCHAR Increment)
+{
+    MUST(!Locked && !Captured && !Increment && !Irp->PendingReturned);
+    ++Completed;
+}
+static NTSTATUS RegisterPhone(PVOID G, WDFDEVICE Device, const GUID *Id, PCUNICODE_STRING Name)
+{
+    (void)G;
+    MUST(Device == DEVICE && !memcmp(Id, &MdmPhoneInterface, sizeof(*Id)));
+    MUST(Name && SameName(Name->Buffer, MDM_PHONE_REFERENCE));
+    PhoneRegistered = TRUE;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AssignPreprocessor(PVOID G, PWDFDEVICE_INIT Init,
+                                   PFN_WDFDEVICE_WDM_IRP_PREPROCESS Callback, UCHAR Major, PUCHAR Minors, ULONG Count)
+{
+    (void)G; (void)Init;
+    if (Major == IRP_MJ_DEVICE_CONTROL) {
+        MUST(!Minors && !Count);
+        DispatchPhone = Callback;
+    } else
+        MUST(Major == IRP_MJ_PNP && Count == 1 && Minors[0] == IRP_MN_QUERY_DEVICE_RELATIONS);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS Forward(PVOID G, WDFDEVICE Device, PIRP Irp)
+{
+    (void)G;
+    MUST(Device == DEVICE && !Locked && !Captured && Irp->CurrentLocation == 2);
+    ++PassedThrough;
+    return STATUS_NOT_SUPPORTED;
+}
+IMPORT(IoGetRequestorProcess, Issuer);
+IMPORT(SeCaptureSubjectContextEx, Capture);
+IMPORT(SeReleaseSubjectContext, Release);
+IMPORT(SeTokenIsAdmin, Admin);
+IMPORT(SeTokenIsRestricted, Restricted);
+IMPORT(IofCompleteRequest, CompleteIrp);
 IMPORT(IoInvalidateDeviceRelations, Invalidate);
 IMPORT(IoOpenDeviceRegistryKey, OpenKey);
 IMPORT(KeAcquireSpinLockRaiseToDpc, Raise);
@@ -469,7 +526,8 @@ static void Bind(void)
 #define ENTRY(Name, Function) {Wdf##Name##TableIndex, (WDFFUNC)(PVOID)(Function)}
     const struct { ULONG Index; WDFFUNC Function; } Table[] = {
         ENTRY(DriverCreate, DriverCreate), ENTRY(DeviceInitSetPnpPowerEventCallbacks, SetPnp),
-        ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, Succeed), ENTRY(DeviceCreate, DeviceCreate),
+        ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, AssignPreprocessor), ENTRY(DeviceCreate, DeviceCreate),
+        ENTRY(DeviceCreateDeviceInterface, RegisterPhone), ENTRY(DeviceWdmDispatchPreprocessedIrp, Forward),
         ENTRY(ObjectGetTypedContextWorker, ContextOf), ENTRY(DeviceOpenRegistryKey, Succeed),
         ENTRY(RegistryQueryULong, QueryRadio), ENTRY(RegistryClose, Succeed), ENTRY(WaitLockCreate, LockCreate),
         ENTRY(WaitLockAcquire, LockAcquire), ENTRY(WaitLockRelease, LockRelease), ENTRY(WorkItemCreate, ItemCreate),
@@ -856,6 +914,72 @@ static int Load(void)
     return Broken;
 }
 
+void MbimCorePhoneStatus(const MBIM_CORE *Core, MDM_PHONE_STATUS *Status)
+{
+    MUST(Core == &Model.Mbim && Locked);
+    *Status = (MDM_PHONE_STATUS){.Version = 1, .Sequence = 17, .State = 1, .SmsEvents = 6};
+}
+bool MbimCorePhoneRequest(MBIM_CORE *Core, const MDM_PHONE_REQUEST *Request, uint64_t Now)
+{
+    MUST(Core == &Model.Mbim && Locked && Now == NowMs());
+    if (Request->Action != 2) return false;
+    ++Accepted;
+    return true;
+}
+
+static int PhoneRequests(void)
+{
+    IRP Irp = {0};
+    IO_STACK_LOCATION Stack[2] = {0};
+    MDM_PHONE_STATUS Snapshot = {0};
+    MDM_PHONE_REQUEST Request = {.Version = 1, .Action = 2, .Sequence = 17};
+    unsigned Before = Wakes;
+    CHECK(PhoneRegistered && DispatchPhone);
+    Irp.Tail.Overlay.CurrentStackLocation = Stack;
+    Irp.Tail.Overlay.Thread = (PETHREAD)KEY;
+    Irp.CurrentLocation = 1;
+    Irp.RequestorMode = UserMode;
+    Stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_NOT_SUPPORTED && PassedThrough == 1 && !Completed);
+    Irp.Tail.Overlay.CurrentStackLocation = Stack;
+    Irp.CurrentLocation = 1;
+    Irp.AssociatedIrp.SystemBuffer = &Snapshot;
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_PHONE_STATUS;
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(Snapshot);
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_ACCESS_DENIED);
+    IsAdmin = IsRestricted = TRUE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_ACCESS_DENIED);
+    IsRestricted = FALSE;
+    IsImpersonating = TRUE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_ACCESS_DENIED);
+    IsImpersonating = FALSE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_DEVICE_NOT_READY && !Irp.IoStatus.Information);
+    Model.Active = Model.Ready = 1;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Irp.IoStatus.Information == sizeof(Snapshot));
+    CHECK(Snapshot.Sequence == 17 && Snapshot.SmsEvents == 6 && !Snapshot.Number[0] && Wakes == Before);
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_PHONE_REQUEST;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INFO_LENGTH_MISMATCH && !Irp.IoStatus.Information);
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(Request);
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = 0;
+    Irp.AssociatedIrp.SystemBuffer = &Request;
+    Request.Version = 2;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_REVISION_MISMATCH);
+    Request.Version = 1;
+    --Request.Sequence;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_RETRY);
+    ++Request.Sequence;
+    Request.Action = 99;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INVALID_DEVICE_STATE);
+    Request.Action = 2;
+    CHECK(!Accepted && Wakes == Before);
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Wakes == Before + 1 && Accepted == 1);
+    Model.Control.Stopping = 1;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_DEVICE_NOT_READY && Accepted == 1);
+    Model.Active = Model.Ready = Model.Control.Stopping = 0;
+    CHECK(Completed == 11 && !Captured && !Irp.IoStatus.Information && !Locked);
+    return Broken;
+}
+
 /* All interrupts: only the DPMAIF's goes to the work item. */
 static void Interrupts(void)
 {
@@ -1147,6 +1271,7 @@ int TestMain(void)
     OnWait = OnReady = OnException = Nothing;
     Bind();
     RUN(Load());
+    RUN(PhoneRequests());
     RUN(TxPackets());
     RUN(RxPackets());
     RUN(Normal());

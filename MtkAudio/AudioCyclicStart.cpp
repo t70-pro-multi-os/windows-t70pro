@@ -6,6 +6,7 @@
 #include "WaveCyclicFactory.h"
 #include "AudioHardware.h"
 #include "AudioCapture.h"
+#include "SpeechPath.h"
 #include "FmCapture.h"
 #include <string.h>
 extern "C" {
@@ -540,6 +541,8 @@ public:
    InterlockedExchange(&PlatformLost,1);
    Acquire(&OutputLock);
    Playing=false;
+   const NTSTATUS Speech=SpeechStop(true);
+   if(Speech)Note(MtkAudioStageSpeaker,Speech,0x53c,MTK_SPEECH_STOP);
    const NTSTATUS Headphone=HeadphoneOff(this,true);
    const NTSTATUS Speaker=SpeakerOff(this,true);
    Drop(&OutputLock);
@@ -736,7 +739,7 @@ public:
  }
  struct SpeakerWork {MTK_AFE_FORMAT_IO Io;ULONG Rate;bool Enable;MTK_AFE_BRINGUP_RESULT Result;};
  static NTSTATUS SpeakerAfe(Runtime *O,bool Enable){
-  SpeakerWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},O->Factory.Rate,Enable,{}};
+  SpeakerWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},O->SpeechBusy()?48000u:O->Factory.Rate,Enable,{}};
   // Serialized with the ISR and refused after an IRQ fault or removal.
   return MtkAfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
    auto W=static_cast<SpeakerWork *>(V);
@@ -757,6 +760,7 @@ public:
    if(S!=O->StopNoted){O->StopNoted=S;O->Note(MtkAudioStageSpeaker,S,MTK_AUDIO_SPEAKER_STOP,0);}
    O->StreamMarkEnd(false);return S;
   }
+  if(A!=STATUS_SUCCESS&&O->SpeechBusy())return A;
   O->StopNoted=STATUS_SUCCESS;
   O->SetSpeaker(false);
   // The first playback of this boot reached a clean stop.
@@ -808,7 +812,7 @@ public:
  struct HeadphoneAfeWork {MTK_AFE_FORMAT_IO Io;ULONG Rate;bool Enable,Shared;};
  static NTSTATUS HeadphoneAfe(Runtime *O,bool Enable){
   HeadphoneAfeWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
-                      O->Factory.Rate,Enable,(bool)MtkHeadphoneCodecShared(O->Headphone)};
+                      O->SpeechBusy()?48000u:O->Factory.Rate,Enable,(bool)MtkHeadphoneCodecShared(O->Headphone)};
   return MtkAfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
    auto W=static_cast<HeadphoneAfeWork *>(V);
    // The shared owner supplies ADDA Enable on v12. Only the legacy
@@ -892,6 +896,123 @@ public:
   }
   return STATUS_SUCCESS;
  }
+ // Hostless MD1 has no PortCls stream or DMA ring. OutputLock guards all
+ // of this state. The PMIC owner excludes a competing microphone RUN even
+ // if that pin crossed the interlocked admission check just before START.
+ volatile LONG SpeechReserved=0;
+ bool SpeechReady=false,SpeechLive=false;
+ void *SpeechFile=nullptr; // identity only, cleared on file cleanup/close
+ MTK_AUDIO_JACK_STATE SpeechJack={};
+ MtkSpeechMic SpeechMic;
+ MtkSpeechPath SpeechPath;
+ bool SpeechBusy(){return InterlockedCompareExchange(&SpeechReserved,0,0)!=0;}
+ NTSTATUS SpeechAfe(ULONG Action){
+  struct Work {MtkSpeechPath *Path;MTK_AFE_FORMAT_IO Io;ULONG Action;};
+  Work W={&SpeechPath,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},Action};
+  return MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+   auto X=static_cast<Work *>(V);
+   switch(X->Action){
+   case 0:return X->Path->Probe(X->Io);
+   case MTK_SPEECH_START:return X->Path->Connect(X->Io);
+   case MTK_SPEECH_CHECK:return X->Path->Verify(X->Io);
+   case MTK_SPEECH_MUTE:case MTK_SPEECH_UNMUTE:return X->Path->Mute(X->Io,X->Action==MTK_SPEECH_MUTE);
+   case MTK_SPEECH_STOP:return X->Path->Disconnect(X->Io);
+   default:return STATUS_INVALID_PARAMETER;
+   }
+  },&W);
+ }
+ NTSTATUS SpeechInput(bool Enable,bool AccessAfe){
+  const MTK_AUDIO_CAPTURE_PLATFORM P={Device,Notes,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
+   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,
+   CaptureAccess,this,CodecPower};
+  return SpeechMic.Power(P,Enable,AccessAfe);
+ }
+ NTSTATUS SpeechStop(bool AccessAfe){
+  if(!SpeechBusy())return STATUS_SUCCESS;
+  SpeechLive=false;
+  // Silence MD1 and detach its taps first. Even on IRQ failure power down
+  // the analog paths. Keep admission closed if any release is uncertain.
+  NTSTATUS First=STATUS_SUCCESS;
+  auto NoteFailure=[&](NTSTATUS S){if(!First&&S)First=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;};
+  if(SpeechPath.Pending)NoteFailure(AccessAfe?SpeechAfe(MTK_SPEECH_STOP):STATUS_DEVICE_NOT_READY);
+  if(SpeechMic.Codec)NoteFailure(SpeechInput(false,AccessAfe));
+  NoteFailure(HeadphoneOff(this,AccessAfe));
+  if(Speaker()){
+   if(AccessAfe)NoteFailure(SpeakerOff(this,false));
+   else NoteFailure(STATUS_DEVICE_NOT_READY);
+  }
+  if(!SpeechPath.Pending&&!SpeechMic.Codec&&!HeadphoneActive()&&!Speaker()){
+   SpeechFile=nullptr;InterlockedExchange(&SpeechReserved,0);
+  }
+  return First;
+ }
+ NTSTATUS SpeechJackCheck(){
+  MTK_AUDIO_JACK_STATE J={};
+  NTSTATUS S=MtkAudioHeadsetQuery(Amplifiers,&J);
+  if(S)return S;
+  return J.Sequence==SpeechJack.Sequence&&J.Flags==SpeechJack.Flags?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+ }
+ NTSTATUS SpeechStart(void *File,const MTK_SPEECH_REQUEST &R){
+  if(!(R.Flags&MTK_SPEECH_MD1_PCM2_READY)||R.PcmRate!=48000)return STATUS_NOT_SUPPORTED;
+  if(R.Flags&~(MTK_SPEECH_MD1_PCM2_READY|MTK_SPEECH_SPEAKER))return STATUS_INVALID_PARAMETER;
+  if(SpeechBusy()||Playing||Speaker()||HeadphoneActive())return STATUS_DEVICE_BUSY;
+  if(!SpeechReady||!PowerRegistered||!Amplifiers||CaptureOnly||!Board.Irq.Initialized||
+     !InD0()||CaptureAccess(this)!=STATUS_SUCCESS)return STATUS_DEVICE_NOT_READY;
+  NTSTATUS S=MtkAudioHeadsetQuery(Amplifiers,&SpeechJack);if(S)return S;
+  SpeechPath.Wired=(SpeechJack.Flags&MTK_AUDIO_JACK_OUTPUT)!=0;
+  const bool WantWired=(R.Flags&MTK_SPEECH_SPEAKER)==0;
+  if(SpeechPath.Wired!=WantWired)return STATUS_DEVICE_NOT_READY;
+  if(!SpeechPath.Wired&&(!MtkAudioAmplifiersProfiled(Amplifiers)||(SpeechJack.Flags&MTK_AUDIO_JACK_MIC)))
+   return STATUS_DEVICE_NOT_READY;
+  SpeechMic.Input=(SpeechJack.Flags&MTK_AUDIO_JACK_MIC)?MtkCaptureInputHeadset:MtkCaptureInputBuiltIn;
+  InterlockedExchange(&SpeechReserved,1);SpeechFile=File;
+  S=SpeechAfe(0);
+  if(!S)S=SpeechInput(true,true);
+  if(!S&&SpeechPath.Wired)S=HeadphoneOnRoute(this,SpeechJack);
+  else if(!S){
+   // The next ordinary render must still restore its DL1 state after D3.
+   MTK_AUDIO_AMP_RESULT Amp={};
+   if(InterlockedCompareExchange(&RestorePending,0,0)){
+    Acquire(&AmpLock);S=MtkAudioAmplifiersRestore(Amplifiers,&Amp);Drop(&AmpLock);
+   }
+   if(!S){
+    SetSpeaker(true); // even a failed setup can leave the clocks running
+    S=SpeakerAfe(this,true);
+    if(!S){Acquire(&AmpLock);S=MtkAudioAmplifiersPowerUp(Amplifiers,&Amp);Drop(&AmpLock);}
+   }
+  }
+  if(!S)S=SpeechJackCheck();
+  if(!S)S=SpeechAfe(MTK_SPEECH_START);
+  if(!S&&(!InD0()||CaptureAccess(this)!=STATUS_SUCCESS))S=STATUS_DEVICE_NOT_READY;
+  if(S){NTSTATUS Cleanup=SpeechStop(true);return Cleanup?Cleanup:S;}
+  SpeechLive=true;Wake();return STATUS_SUCCESS;
+ }
+ NTSTATUS SpeechRequest(void *File,const MTK_SPEECH_REQUEST *Request){
+  // A null request is the file cleanup/close callback. It cannot affect
+  // another caller, including one that opened a different KS filter.
+  if(!Request){
+   if(File!=SpeechFile)return STATUS_SUCCESS;
+   SpeechFile=nullptr;
+   return InD0()&&!InterlockedCompareExchange(&PlatformLost,0,0)?SpeechStop(true):STATUS_DEVICE_NOT_READY;
+  }
+  const auto &R=*Request;
+  if(R.Version!=MTK_SPEECH_VERSION)return STATUS_INVALID_PARAMETER;
+  if(R.Action==MTK_SPEECH_START)return SpeechStart(File,R);
+  if(R.Flags||R.PcmRate||R.Action<MTK_SPEECH_CHECK||R.Action>MTK_SPEECH_STOP)return STATUS_INVALID_PARAMETER;
+  if(SpeechFile&&File!=SpeechFile)return STATUS_DEVICE_BUSY;
+  if(!InD0()||CaptureAccess(this)!=STATUS_SUCCESS)return STATUS_DEVICE_NOT_READY;
+  if(R.Action==MTK_SPEECH_STOP)return SpeechStop(true);
+  if(!SpeechLive||SpeechFile!=File)return STATUS_DEVICE_NOT_READY;
+  NTSTATUS S=SpeechJackCheck();
+  if(!S)S=SpeechAfe(R.Action);
+  if(S){NTSTATUS Cleanup=SpeechStop(true);if(Cleanup)return Cleanup;}
+  return S;
+ }
+ NTSTATUS SpeechWithdraw(bool AccessAfe){
+  Acquire(&OutputLock);SpeechReady=false;
+  NTSTATUS S=SpeechStop(AccessAfe);SpeechFile=nullptr;
+  Drop(&OutputLock);return S;
+ }
  // OutputLock keeps the passive hotplug poll, the render state callbacks
  // and D0 exit from using the same analog or amplifier path concurrently.
  static NTSTATUS SelectOutput(Runtime *O){
@@ -909,7 +1030,7 @@ public:
  static NTSTATUS StreamReady(void *C){
   auto O=static_cast<Runtime *>(C);
   Acquire(&O->OutputLock);
-  NTSTATUS S=StreamAccess(C);
+  NTSTATUS S=O->SpeechBusy()?STATUS_DEVICE_BUSY:StreamAccess(C);
   if(S==STATUS_SUCCESS){
    if(!O->StreamProven&&!O->StreamMarked){MtkAudioAttemptStage(O->Notes,MtkAudioStageSpeaker);O->StreamMarked=true;}
    if(InterlockedCompareExchange(&O->RestorePending,0,0))S=O->Restore();
@@ -924,6 +1045,8 @@ public:
  }
  static NTSTATUS StopOutput(Runtime *O,bool IgnoreAmplifier,bool AccessAfe){
   Acquire(&O->OutputLock);
+  // A closing, never-running render pin does not own the speech sink.
+  if(O->SpeechBusy()){Drop(&O->OutputLock);return STATUS_SUCCESS;}
   O->Playing=false;
   NTSTATUS S=HeadphoneOff(O,AccessAfe);
   if(AccessAfe){
@@ -936,6 +1059,13 @@ public:
  }
  ULONG PollOutput(){
   Acquire(&OutputLock);
+  if(SpeechLive&&InterlockedCompareExchange(&OutputMonitor,0,0)&&InD0()&&CaptureAccess(this)==STATUS_SUCCESS){
+   // Never move a private conversation to the speaker after jack loss.
+   NTSTATUS S=SpeechJackCheck();
+   if(!S)S=SpeechAfe(MTK_SPEECH_CHECK);
+   if(S){(void)SpeechStop(true);Note(MtkAudioStageSpeaker,S,0x53c,MTK_SPEECH_CHECK);}
+   Drop(&OutputLock);return S?0:250;
+  }
   const bool Running=InterlockedCompareExchange(&OutputMonitor,0,0)&&Playing&&InD0()&&StreamAccess(this)==STATUS_SUCCESS;
   ULONG Wait=0;
   if(Running){
@@ -994,6 +1124,9 @@ public:
   auto O=static_cast<Runtime *>(C);auto &B=O->Board;
   return B.Started&&B.Powered&&B.Lease&&!InterlockedCompareExchange(&O->PlatformLost,0,0)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
  }
+ static NTSTATUS MicAccess(void *C){
+  return static_cast<Runtime *>(C)->SpeechBusy()?STATUS_DEVICE_BUSY:CaptureAccess(C);
+ }
  static NTSTATUS CaptureInput(void *C,MTK_CAPTURE_INPUT *Input){
   auto O=static_cast<Runtime *>(C);
   *Input=MtkCaptureInputBuiltIn;
@@ -1008,9 +1141,9 @@ public:
  NTSTATUS OpenCapture(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Notes,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
    &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,
-   CaptureAccess,this,CodecPower,CaptureInput,&CaptureProbe,JackMonitor!=nullptr};
+   MicAccess,this,CodecPower,CaptureInput,&CaptureProbe,JackMonitor!=nullptr};
   MtkAudioCapture *M=nullptr;NTSTATUS S=MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
-  Capture=M;return S;
+  Capture=M;SpeechReady=S==STATUS_SUCCESS&&M!=nullptr;return S;
  }
  // The FM owner asks for a record (reason 8) after its RUN, stop or failed
  // start, under its own mutex: interlocked bits and the worker's event only.
@@ -1033,12 +1166,27 @@ public:
  // stream (and the device) from being released once the clocks are off.
  static NTSTATUS StreamRemove(void *C){return StopOutput(static_cast<Runtime *>(C),true,true);}
 };
+NTSTATUS MtkAudioCyclicSpeech(MTK_AUDIO_CYCLIC_DEVICE *Slot,void *File,const MTK_SPEECH_REQUEST *Request){
+ if(!Slot||!Slot->Runtime||!File||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_DEVICE_NOT_READY;
+ auto O=static_cast<Runtime *>(Slot->Runtime);
+ Runtime::Acquire(&O->OutputLock);
+ NTSTATUS S=O->SpeechRequest(File,Request);
+ Runtime::Drop(&O->OutputLock);
+ return S&&NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
+}
+void MtkAudioCyclicStopSpeech(MTK_AUDIO_CYCLIC_DEVICE *Slot){
+ if(!Slot||!Slot->Runtime||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+ auto O=static_cast<Runtime *>(Slot->Runtime);
+ NTSTATUS S=O->SpeechWithdraw(O->InD0()&&!InterlockedCompareExchange(&O->PlatformLost,0,0));
+ if(S)O->Note(MtkAudioStageSpeaker,S,0x53c,MTK_SPEECH_STOP);
+}
 static NTSTATUS ReleaseLocked(MTK_AUDIO_CYCLIC_DEVICE *,Runtime *);
 NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto O=(Runtime *)Slot->Runtime;if(!O){Slot->CleanupStatus=STATUS_SUCCESS;return STATUS_SUCCESS;}
  InterlockedExchange(&O->OutputMonitor,0);
- NTSTATUS S=O->CloseJackMonitor();
+ NTSTATUS S=O->SpeechWithdraw(O->InD0()&&!InterlockedCompareExchange(&O->PlatformLost,0,0));
+ if(!S)S=O->CloseJackMonitor();
  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  // Final diagnostic record; no diagnostic I/O after this point.
  O->DiagClose(true);
@@ -1091,7 +1239,7 @@ static NTSTATUS ReleaseLocked(MTK_AUDIO_CYCLIC_DEVICE *Slot,Runtime *O){
 }
 static bool ActiveRuntime(Runtime *O){
  auto &B=O->Board;
- return B.Started||B.Powered||O->Speaker()||O->HeadphoneActive()||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
+ return O->SpeechBusy()||B.Started||B.Powered||O->Speaker()||O->HeadphoneActive()||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
   O->Factory.Stream||O->Factory.Buffer.Channel||O->Factory.Published||
   O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered||O->JackMonitor||MtkAudioCaptureActive(O->Capture)||
   MtkFmCaptureActive(O->Fm);
@@ -1113,6 +1261,7 @@ NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  NTSTATUS JackStatus=O->CloseJackMonitor();
  InterlockedExchange(&O->PlatformLost,1);
  MtkAudioCodecSealAfe(O->CodecPower);
+ (void)O->SpeechWithdraw(false);
  (void)Runtime::StopOutput(O,true,false);
  // No further microphone or FM register access (their own locks only; codec
  // powered down through the lease), before the IRQ is surprise-removed.
@@ -1333,6 +1482,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  InterlockedExchange(&O->PlatformLost,1);
  O->DiagClose(false);
  MtkAudioCodecSealAfe(O->CodecPower);
+ (void)O->SpeechWithdraw(false);
  (void)StopOutput(O,true,false);
  Acquire(&O->StreamLock);
  if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
@@ -1342,7 +1492,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  auto &B=O->Board;
  NTSTATUS Calls=B.Port.Miniport?B.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Calls!=STATUS_SUCCESS)Slot->CleanupStatus=Calls;
- bool Eligible=ProbeStatus==STATUS_SUCCESS&&JackStatus==STATUS_SUCCESS&&Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
+ bool Eligible=!O->SpeechBusy()&&ProbeStatus==STATUS_SUCCESS&&JackStatus==STATUS_SUCCESS&&Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
   (!B.Irq.Initialized||B.Irq.Closed)&&!B.Irq.Owner.Interrupt&&!B.Irq.Work&&!B.Irq.Owner.ConnectionUnknown&&
   !O->Endpoint.Connected&&!O->Endpoint.Registered&&!B.Port.Registered&&
   O->Endpoint.Closing&&B.Port.PublicationClosed&&

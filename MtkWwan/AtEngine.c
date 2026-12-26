@@ -18,7 +18,8 @@ static const char *const mAtUrcPrefixes[] = {
     "+EREG",   "+EGREG", "+ERAT",  "+EOPSU",  "+EREGINFO", "+EPSB", "+EIF",
     "+EIAREG", "+ESIMINFO", "+EIMS", "+EIMSPDN", "+ECPI", "+ESPEECH",
     "+EIMSREGINFO", "+ECFGSET"};
-static const char *const mAtBareUrcs[] = {"RING", "NO CARRIER"};
+static const char *const mAtBareUrcs[] = {
+    "RING", "NO CARRIER", "BUSY", "NO ANSWER", "NO DIALTONE", "NO DIAL TONE"};
 /* URCs whose next line is a PDU. */
 static const char *const mAtTwoLineUrcs[] = {"+CMT", "+CDS", "+CBM"};
 
@@ -222,6 +223,8 @@ static void AtFinish(AT_ENGINE *Engine, AT_RESULT Result, uint32_t ErrorCode) {
   AT_ENGINE_COMMAND *Command = &Engine->Queue[Engine->Head];
   uint32_t Tag = Command->Tag;
   uint32_t Flags = Engine->ActiveFlags;
+  /* Do not keep dial strings or message data in retired queue slots. */
+  memset(Command, 0, sizeof(*Command));
   if (Engine->AwaitingPrompt) {
     Flags |= AT_COMPLETE_NO_PROMPT;
   }
@@ -273,7 +276,7 @@ static void AtDeliverUrc(AT_ENGINE *Engine, const char *Line, size_t Length) {
   }
 }
 
-/* NO CARRIER can be the result of D/A/O or a data-mode entry. During
+/* Carrier failures can be the result of D/A/O or a data-mode entry. During
  * a registration, SIM or SMS command it is an independent notification. */
 static bool AtExpectsCarrierResult(const AT_ENGINE_COMMAND *Command) {
   static const char *const Extended[] = {"+CGDATA", "+CHUP", "+CHLD"};
@@ -316,6 +319,8 @@ static void AtProcessLine(AT_ENGINE *Engine) {
       Engine->ActiveFlags |= AT_COMPLETE_TRUNCATED;
     }
     Engine->UrcExpectPdu = false;
+    memset(Engine->UrcHold, 0, Engine->UrcHoldLength);
+    Engine->UrcHoldLength = 0;
     return;
   }
   while (Length > 0 && Line[Length - 1] == ' ') {
@@ -326,16 +331,22 @@ static void AtProcessLine(AT_ENGINE *Engine) {
   }
   Line[Length] = '\0';
 
+  Final = AtEngineParseFinal(Line, Length, &Result, &ErrorCode);
   if (Engine->UrcExpectPdu) {
+    /* A missing PDU must not hide a call, a SIM removal or the final
+       result of the command in flight. PDU mode only uses hex here. */
+    bool Interrupted = Final || Line[0] == '+' || AtIsKnownUrc(Line, Length);
     Engine->UrcExpectPdu = false;
-    if (Engine->Io.Urc != NULL) {
+    if (!Interrupted && Engine->Io.Urc != NULL) {
       Engine->Io.Urc(Engine->Io.Context, Engine->UrcHold,
                      Engine->UrcHoldLength, Line, Length);
     }
-    return;
+    memset(Engine->UrcHold, 0, Engine->UrcHoldLength);
+    Engine->UrcHoldLength = 0;
+    if (!Interrupted) {
+      return;
+    }
   }
-
-  Final = AtEngineParseFinal(Line, Length, &Result, &ErrorCode);
   if (Engine->Draining) {
     if (Final && (Result == AtResultOk || Result == AtResultError ||
                   Result == AtResultCmeError || Result == AtResultCmsError)) {
@@ -366,7 +377,9 @@ static void AtProcessLine(AT_ENGINE *Engine) {
       Engine->Stats.EchoDropped++;
       return;
     }
-    if (Final && Result == AtResultNoCarrier && !AtExpectsCarrierResult(Command)) {
+    if (Final && (Result == AtResultNoCarrier || Result == AtResultBusy ||
+                  Result == AtResultNoAnswer || Result == AtResultNoDialtone) &&
+        !AtExpectsCarrierResult(Command)) {
       AtDeliverUrc(Engine, Line, Length);
       return;
     }
@@ -474,7 +487,9 @@ void AtEngineFeed(AT_ENGINE *Engine, const uint8_t *Data, size_t Length,
     if (C == AT_CR || C == AT_LF) {
       Engine->PromptSkipSpace = false;
       if (Engine->LineLength != 0 || Engine->LineOverflow) {
+        size_t Used = Engine->LineLength;
         AtProcessLine(Engine);
+        memset(Engine->Line, 0, Used);
       }
       continue;
     }
@@ -519,6 +534,7 @@ void AtEngineTick(AT_ENGINE *Engine, uint64_t NowMs) {
     Engine->Stats.Timeouts++;
     Engine->Draining = true;
     Engine->DrainUntil = NowMs + AT_ENGINE_DRAIN_MS;
+    memset(Engine->Line, 0, Engine->LineLength);
     Engine->LineLength = 0;
     Engine->LineOverflow = false;
     AtFinish(Engine, AtResultTimeout, AT_ENGINE_NO_ERROR_CODE);
@@ -538,12 +554,15 @@ void AtEngineReset(AT_ENGINE *Engine) {
   Engine->PromptSkipSpace = false;
   Engine->PendingFailure = false;
   Engine->Draining = false;
+  memset(Engine->Line, 0, sizeof(Engine->Line));
+  memset(Engine->UrcHold, 0, sizeof(Engine->UrcHold));
   Engine->LineLength = 0;
   Engine->LineOverflow = false;
   Engine->UrcExpectPdu = false;
   Engine->UrcHoldLength = 0;
   for (Index = 0; Index < Pending && Engine->Count != 0; Index++) {
     uint32_t Tag = Engine->Queue[Engine->Head].Tag;
+    memset(&Engine->Queue[Engine->Head], 0, sizeof(Engine->Queue[0]));
     Engine->Head = (Engine->Head + 1U) % AT_ENGINE_QUEUE_DEPTH;
     Engine->Count--;
     Engine->Stats.Aborted++;

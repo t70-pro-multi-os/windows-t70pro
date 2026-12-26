@@ -120,17 +120,17 @@ private:
  volatile LONG Gone=0;      // surprise removal: no register access
 };
 
-int32_t MtkAudioCapture::AfeUpdate(void *C,uint32_t Offset,uint32_t Mask,uint32_t Value,uint32_t Verify){
- auto H=static_cast<MtkAudioCapture *>(C);
- if(Offset==0x124 && MtkCaptureCodecShared(H->Codec)){
+static int32_t UpdateAdc(const MTK_AUDIO_CAPTURE_PLATFORM &P,MTK_CAPTURE_CODEC *Codec,bool AccessAfe,
+                         uint32_t Offset,uint32_t Mask,uint32_t Value,uint32_t Verify){
+ if(Offset==0x124 && MtkCaptureCodecShared(Codec)){
   /* The v12 common owner holds ADDA_AFE_ON until both paths stop. */
   Mask&=~1u;Verify&=~1u;Value&=Mask;
   if(!Mask&&!Verify)return STATUS_SUCCESS;
  }
- if(InterlockedCompareExchange(&H->Gone,0,0)||H->Disconnected)return STATUS_DEVICE_NOT_READY;
+ if(!AccessAfe)return STATUS_DEVICE_NOT_READY;
  struct Work {const MTK_AFE_FORMAT_IO *Io;uint32_t Offset,Mask,Value,Verify;};
- Work W={&H->P.Afe,Offset,Mask,Value,Verify};
- return H->P.Execute(H->P.Irq,[](void *X)->NTSTATUS{
+ Work W={&P.Afe,Offset,Mask,Value,Verify};
+ return P.Execute(P.Irq,[](void *X)->NTSTATUS{
   auto Y=static_cast<Work *>(X);uint32_t Old=0;
   int32_t E=Y->Io->Read32(Y->Io->Context,Y->Offset,&Old);if(E)return Transport(E);
   const uint32_t New=(Old&~Y->Mask)|(Y->Value&Y->Mask);
@@ -141,6 +141,57 @@ int32_t MtkAudioCapture::AfeUpdate(void *C,uint32_t Offset,uint32_t Mask,uint32_
   }
   return STATUS_SUCCESS;
  },&W);
+}
+
+int32_t MtkAudioCapture::AfeUpdate(void *C,uint32_t Offset,uint32_t Mask,uint32_t Value,uint32_t Verify){
+ auto H=static_cast<MtkAudioCapture *>(C);
+ return UpdateAdc(H->P,H->Codec,!InterlockedCompareExchange(&H->Gone,0,0)&&!H->Disconnected,
+                  Offset,Mask,Value,Verify);
+}
+
+static NTSTATUS CheckMicBias(MTK_CAPTURE_CODEC *Codec,uint32_t *Bias){
+ // ACCDET owns MICBIAS1's VREF and low-power selection. Confirm the
+ // board's 2.6 V reference before enabling the bias supply at bit 0.
+ if(!MtkCaptureCodecShared(Codec))return STATUS_NOT_SUPPORTED;
+ NTSTATUS R=Exact((NTSTATUS)MtkCaptureCodecRead(Codec,0x239c,Bias));
+ return !R&&(*Bias&0x0070)!=0x0060?STATUS_DEVICE_NOT_READY:R;
+}
+
+NTSTATUS MtkSpeechMic::Power(const MTK_AUDIO_CAPTURE_PLATFORM &P,bool Enable,bool AccessAfe){
+ if(Enable){
+  if(Codec||!AccessAfe||!P.CodecPower)return STATUS_INVALID_DEVICE_STATE;
+  MTK_CAPTURE_PINS_RESULT Pins={};
+  NTSTATUS S=Exact(MtkCapturePinsVerify(&Pins));if(S)return S;
+  S=Exact(MtkCaptureCodecOpen(P.CodecPower,&Codec));if(S)return S;
+  if(!Codec)return STATUS_DEVICE_NOT_READY;
+  if(Input==MtkCaptureInputHeadset){
+   uint32_t Bias=0;
+   S=CheckMicBias(Codec,&Bias);if(S)return S;
+  }
+  Powered=true; // the first failing step may still need the full off sequence
+ }
+ if(!Powered)return Exact(MtkCaptureCodecReap(&Codec));
+ struct Context {const MTK_AUDIO_CAPTURE_PLATFORM &P;MTK_CAPTURE_CODEC *Codec;bool Access;};
+ Context C={P,Codec,AccessAfe};
+ const MTK_CAPTURE_UPLINK_IO Io={&C,
+  [](void *V,uint32_t A,uint32_t M,uint32_t D,uint32_t Verify)->int32_t{
+   auto X=static_cast<Context *>(V);
+   return UpdateAdc(X->P,X->Codec,X->Access,A,M,D,Verify);
+  },
+  [](void *V,uint32_t A,uint32_t M,uint32_t D)->int32_t{
+   return MtkCaptureCodecUpdate(static_cast<Context *>(V)->Codec,A,M,D);
+  },
+  [](void *V,uint32_t A,uint32_t *D)->int32_t{
+   return MtkCaptureCodecRead(static_cast<Context *>(V)->Codec,A,D);
+  },MtkCaptureSleep};
+ auto R=MtkSpeechUplinkPower(&Io,Input,Enable);
+ NTSTATUS S=R.Code==MtkCaptureUplinkOk?STATUS_SUCCESS:Transport(R.Status);
+ if(Enable||(S&&AccessAfe))return S;
+ // After surprise removal no AFE access is possible. Still drop the PMIC
+ // lease following the best-effort analog shutdown, and retain any error.
+ Powered=false;
+ NTSTATUS Close=Exact(MtkCaptureCodecReap(&Codec));
+ return S?S:Close;
 }
 
 NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
@@ -169,18 +220,17 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
  if(From&&From<Ring)S->Silence((unsigned char *)S->Buffer.Cpu+From,Ring-From);
  MarkBegin();
  R=MtkCaptureCodecOpen(P.CodecPower,&Codec);
+ // Admission may have changed while obtaining the exclusive capture role.
+ // Never power a microphone into a speech route awaiting failed-stop cleanup.
+ if(R==STATUS_SUCCESS)R=Exact(P.Access(P.AccessContext));
  if(R!=STATUS_SUCCESS){
   (void)ReleaseCodec();
   MarkEnd(false);
   Record(MtkCaptureStageCodec,Exact(R),MtkCaptureCodecRunOpen,0);return Exact(R);
  }
  if(Selected==MtkCaptureInputHeadset){
-  // ACCDET owns MICBIAS1's VREF and low-power selection. Confirm the
-  // board's 2.6 V reference before enabling the bias supply at bit 0.
   uint32_t Bias=0;
-  R=MtkCaptureCodecShared(Codec)?Exact((NTSTATUS)MtkCaptureCodecRead(Codec,0x239c,&Bias)):
-                                  STATUS_NOT_SUPPORTED;
-  if(R==STATUS_SUCCESS&&(Bias&0x0070)!=0x0060)R=STATUS_DEVICE_NOT_READY;
+  R=CheckMicBias(Codec,&Bias);
   if(R!=STATUS_SUCCESS){
    (void)ReleaseCodec();MarkEnd(false);
    Record(MtkCaptureStageCodec,R,MTK_CAPTURE_UPLINK_PMIC|0x239c,Bias);

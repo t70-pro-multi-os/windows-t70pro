@@ -3,6 +3,7 @@
 #define MTK_AUDIO_CYCLIC_START_H
 #include <portcls.h>
 #include "HfpAudio.h"
+#include "SpeechIo.h"
 /* Called from the actual PortCls StartDevice. Start succeeds only after the
  * stock audio MTCMOS/clock/APLL2/pinmux state is verified read-only (owned by
  * other devices), both AW88261 amplifiers are identified (and configured from
@@ -16,7 +17,12 @@ struct MTK_AUDIO_CYCLIC_DEVICE {
  bool Removing=false;
  bool SurpriseRemoved=false;
  MTK_HFP_ADAPTER *Hfp=nullptr;
+ bool SpeechPublished=false; // protected by the driver's control gate
 };
+// PASSIVE, serialized against FDO withdrawal by the driver. Null request ends
+// the route on cleanup of the owning file. File is only used for comparison.
+NTSTATUS MtkAudioCyclicSpeech(MTK_AUDIO_CYCLIC_DEVICE *,void *File,const MTK_SPEECH_REQUEST *);
+void MtkAudioCyclicStopSpeech(MTK_AUDIO_CYCLIC_DEVICE *);
 // Slot belongs to the real PortCls FDO extension. PnP/Start lifecycle calls are
 // serialized by the adapter dispatch path; no copying, external writes or use
 // after forwarding REMOVE.

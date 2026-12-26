@@ -36,8 +36,29 @@ typedef struct {uint64_t Fields[6];} KSRTAUDIO_HWREGISTER;
 /* Deliberately narrow mock vtable; real override signatures compile separately. */
 typedef struct _IRP *PIRP;
 struct _DEVICE_OBJECT {void *DeviceExtension;};
-struct IO_STACK_LOCATION {UCHAR MinorFunction;};
-struct _IRP {IO_STACK_LOCATION Stack;struct {NTSTATUS Status;uintptr_t Information;} IoStatus;};
+struct FILE_OBJECT {ULONG Flags;};
+struct IO_STACK_LOCATION {
+ UCHAR MinorFunction;
+ FILE_OBJECT *FileObject;
+ struct {struct {ULONG IoControlCode,InputBufferLength,OutputBufferLength;} DeviceIoControl;} Parameters;
+};
+struct _IRP {
+ IO_STACK_LOCATION Stack;
+ struct {NTSTATUS Status;uintptr_t Information;} IoStatus;
+ struct {void *SystemBuffer;} AssociatedIrp;
+ struct {struct {void *Thread;} Overlay;} Tail;
+ UCHAR RequestorMode;
+};
+#define IRP_MJ_DEVICE_CONTROL 14
+#define IRP_MJ_CLEANUP 18
+#define IRP_MJ_CLOSE 2
+#define FO_CLEANUP_COMPLETE 0x4000
+#define FILE_DEVICE_KS 0x2fu
+#define FILE_READ_ACCESS 1u
+#define FILE_WRITE_ACCESS 2u
+#define METHOD_BUFFERED 0u
+#define CTL_CODE(D,F,M,A) (((D)<<16)|((A)<<14)|((F)<<2)|(M))
+#define STATUS_ACCESS_DENIED ((NTSTATUS)0xc0000022)
 inline IO_STACK_LOCATION *IoGetCurrentIrpStackLocation(PIRP I){return &I->Stack;}
 #define PORT_CLASS_DEVICE_EXTENSION_SIZE (64*sizeof(uintptr_t))
 #define IRP_MJ_PNP 27
@@ -237,7 +258,7 @@ struct KMUTEX {void *Host;};
 struct IO_WORKITEM;typedef IO_WORKITEM *PIO_WORKITEM;
 enum EVENT_TYPE {NotificationEvent};
 enum KWAIT_REASON {Executive};
-enum KPROCESSOR_MODE {KernelMode};
+enum KPROCESSOR_MODE {KernelMode,UserMode};
 enum WORK_QUEUE_TYPE {DelayedWorkQueue};
 #define IO_NO_INCREMENT 0
 void KeInitializeDpc(KDPC *,void (*)(KDPC *,void *,void *,void *),void *);

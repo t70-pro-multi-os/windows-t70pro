@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <ntifs.h>
 #include "PortClsOwner.h"
 #define T70_TRACE_DRIVER "MtkAudio"
 #include "../Tools/T70DriverTrace.h"
@@ -9,6 +10,61 @@ static MTK_PORTCLS_OWNER DriverOwner;
 static MTK_AUDIO_CYCLIC_DEVICE *DeviceState(PDEVICE_OBJECT D){
  if(!D||!D->DeviceExtension)return nullptr;
  return (MTK_AUDIO_CYCLIC_DEVICE *)((unsigned char *)D->DeviceExtension+PORT_CLASS_DEVICE_EXTENSION_SIZE);
+}
+// Serialize this optional control with START/STOP/REMOVE publication. Never
+// call PortCls or complete an IRP while holding the gate. Power and the
+// speaker worker serialize separately with the request under OutputLock.
+static KMUTEX SpeechGate;
+static void PublishSpeech(MTK_AUDIO_CYCLIC_DEVICE *Slot,bool Publish){
+ (void)KeWaitForSingleObject(&SpeechGate,Executive,KernelMode,FALSE,nullptr);
+ Slot->SpeechPublished=Publish;
+ (void)KeReleaseMutex(&SpeechGate,FALSE);
+}
+static bool SpeechAuthorized(PIRP I){
+ // This control can power the physical microphone without a capture pin.
+ // Accept only direct calls from an elevated, unimpersonated controller.
+ if(I->RequestorMode!=UserMode||I->Tail.Overlay.Thread!=PsGetCurrentThread())return false;
+ SECURITY_SUBJECT_CONTEXT Subject={};
+ SeCaptureSubjectContext(&Subject);
+ auto Token=SeQuerySubjectContextToken(&Subject);
+ const bool Ok=!Subject.ClientToken&&Token&&SeTokenIsAdmin(Token)&&!SeTokenIsRestricted(Token);
+ SeReleaseSubjectContext(&Subject);
+ return Ok;
+}
+static NTSTATUS DispatchControl(PDEVICE_OBJECT D,PIRP I){
+ auto Stack=IoGetCurrentIrpStackLocation(I);
+ auto &Control=Stack->Parameters.DeviceIoControl;
+ if(Control.IoControlCode!=IOCTL_MTK_SPEECH)return PcDispatchIrp(D,I);
+ static_assert(sizeof(MTK_SPEECH_REQUEST)==16,"speech request ABI");
+ NTSTATUS S=STATUS_INVALID_PARAMETER;
+ auto Slot=DeviceState(D);
+ if(KeGetCurrentIrql()==PASSIVE_LEVEL&&Slot&&Stack->FileObject&&
+    Control.InputBufferLength==sizeof(MTK_SPEECH_REQUEST)&&!Control.OutputBufferLength&&
+    I->AssociatedIrp.SystemBuffer){
+  S=STATUS_ACCESS_DENIED;
+  if(SpeechAuthorized(I)){
+   const auto Request=*static_cast<const MTK_SPEECH_REQUEST *>(I->AssociatedIrp.SystemBuffer);
+   (void)KeWaitForSingleObject(&SpeechGate,Executive,KernelMode,FALSE,nullptr);
+   S=Slot->SpeechPublished&&!(Stack->FileObject->Flags&FO_CLEANUP_COMPLETE)?
+    MtkAudioCyclicSpeech(Slot,Stack->FileObject,&Request):STATUS_DEVICE_NOT_READY;
+   (void)KeReleaseMutex(&SpeechGate,FALSE);
+  }
+ }
+ I->IoStatus.Status=S;I->IoStatus.Information=0;
+ IoCompleteRequest(I,IO_NO_INCREMENT);
+ return S;
+}
+static NTSTATUS DispatchFileEnd(PDEVICE_OBJECT D,PIRP I){
+ auto File=IoGetCurrentIrpStackLocation(I)->FileObject;
+ auto Slot=DeviceState(D);
+ if(Slot&&File&&KeGetCurrentIrql()==PASSIVE_LEVEL){
+  // CLEANUP ends speech on last handle close. CLOSE also covers a control
+  // that was in flight when the last handle was closed.
+  (void)KeWaitForSingleObject(&SpeechGate,Executive,KernelMode,FALSE,nullptr);
+  if(Slot->SpeechPublished)(void)MtkAudioCyclicSpeech(Slot,File,nullptr);
+  (void)KeReleaseMutex(&SpeechGate,FALSE);
+ }
+ return PcDispatchIrp(D,I);
 }
 static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
  if(!D||!I)return STATUS_INVALID_PARAMETER;
@@ -28,11 +84,15 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
     IoCompleteRequest(I,IO_NO_INCREMENT);return S;
    }
   }else if(Stack->MinorFunction==IRP_MN_STOP_DEVICE){
+   PublishSpeech(Slot,false);
+   MtkAudioCyclicStopSpeech(Slot);
    MtkHfpAudioStop(&Slot->Hfp,FALSE);
   }else if(Stack->MinorFunction==IRP_MN_SURPRISE_REMOVAL){
+   PublishSpeech(Slot,false);
    MtkHfpAudioStop(&Slot->Hfp,FALSE);
    (void)MtkAudioCyclicSurpriseRemove(Slot);
   }else if(Stack->MinorFunction==IRP_MN_REMOVE_DEVICE){
+   PublishSpeech(Slot,false);
    MtkHfpAudioStop(&Slot->Hfp,TRUE);
    HfpRetired=Slot->Hfp;Slot->Hfp=nullptr;
    (void)MtkAudioCyclicRemove(Slot);
@@ -81,8 +141,13 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
     Irq->ShareDisposition!=CmResourceShareDeviceExclusive||RawIrq->u.Interrupt.Vector!=266)
   return (NTSTATUS)T70_TRACE_RESULT(Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT_SHAPE,RawIrq&&RawIrq->Type==CmResourceTypeInterrupt?RawIrq->u.Interrupt.Vector:0));
  auto Slot=DeviceState(D);
+ if(!Slot)return STATUS_INVALID_DEVICE_STATE;
+ PublishSpeech(Slot,false);
  const auto Status=MtkAudioCyclicStart(Slot,D,I,R);
- if(Status==STATUS_SUCCESS)(void)MtkHfpAudioStart(&Slot->Hfp,D);
+ if(Status==STATUS_SUCCESS){
+  (void)MtkHfpAudioStart(&Slot->Hfp,D);
+  PublishSpeech(Slot,true);
+ }
  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 static NTSTATUS AddDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT Pdo){
@@ -102,7 +167,13 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT D,PUNICODE_STRING R){
     T70_TRACE_ENTRY();
  MtkAudioNotesInitialize();
  NTSTATUS S=MtkPortClsInitialize(&DriverOwner,D,R,AddDevice,Unload);
- if(S==STATUS_SUCCESS)D->MajorFunction[IRP_MJ_PNP]=DispatchPnp;
+ if(S==STATUS_SUCCESS){
+  KeInitializeMutex(&SpeechGate,0);
+  D->MajorFunction[IRP_MJ_PNP]=DispatchPnp;
+  D->MajorFunction[IRP_MJ_DEVICE_CONTROL]=DispatchControl;
+  D->MajorFunction[IRP_MJ_CLEANUP]=DispatchFileEnd;
+  D->MajorFunction[IRP_MJ_CLOSE]=DispatchFileEnd;
+ }
  return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "resource.h"
+LANGUAGE 0x12, 0x01
+1 24 "Phone.manifest"
+ICON_PHONE ICON "Cellular.ico"
+
+DLG_PHONE DIALOGEX 0, 0, 220, 350
+// Caption, system menu, resize, minimize and maximize. Content laid out in DIPs.
+STYLE 0x80CF0840
+CAPTION "전화와 메시지"
+FONT 10, "Malgun Gothic", 400, 0, 129
+BEGIN
+END

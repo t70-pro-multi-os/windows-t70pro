@@ -64,7 +64,8 @@ typedef struct {
   void (*Complete)(void *Context, uint32_t Tag, AT_RESULT Result,
                    uint32_t ErrorCode, uint32_t Flags);
   /* Unsolicited result code. Pdu is the second line of +CMT/+CDS/+CBM,
-     otherwise NULL. */
+     otherwise NULL. Carrier failures during unrelated commands are URCs.
+     Line and Pdu are only valid for the duration of this callback. */
   void (*Urc)(void *Context, const char *Line, size_t Length, const char *Pdu,
               size_t PduLength);
 } AT_ENGINE_IO;

@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/22/2026,0.3.3.18']
+assert driver_ver == ['12/26/2026,0.3.3.20']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
@@ -279,12 +279,23 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     subprocess.run([sys.executable, str(root/'RenderDiagDecodeTest.py'), str(decoder)],
                    input=sample, check=True, text=True)
 
+    bringup = Path(tmp)/'AfeBringup.o'
+    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                  '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                  '-c', str(root/'AfeBringup.c'), '-o', str(bringup)], check=True)
+    exe = Path(tmp) / 'SpeechPathTest'
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                  '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                  '-I'+str(root/'Tests/include'), str(root/'SpeechPath.cpp'),
+                  str(root/'SpeechPathTest.cpp'), str(bringup), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
     exe = Path(tmp) / 'AudioDriverTest'
     compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
-                      'AudioExportOwner','AnalogJack','AudioCyclicStart','AudioDriverTest')],
+                      'AudioExportOwner','AnalogJack','AudioCyclicStart','SpeechPath','AudioDriverTest')],
                     str(render_diag), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -592,7 +603,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
-                      'AudioExportOwner', 'AudioCyclicStart',
+                      'AudioExportOwner', 'AudioCyclicStart', 'SpeechPath',
                       'WaveCyclicService', 'WaveCyclicBuffer', 'CaptureMiniport', 'AnalogJack', 'MicTopology',
                       'AudioCapture', 'FmTopology', 'FmCapture', 'AfeDl1Interrupt', 'AudioDuplexTest')],
                     str(render_diag), *fm_objects, *capture_objects, '-o', str(exe)], check=True)

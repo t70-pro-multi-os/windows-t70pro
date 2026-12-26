@@ -310,7 +310,8 @@ static void Settings(void) {
   static const char *const Commands[] = {
       "AT+CMER=1,0,0,2,0", "AT+ESIMS=1",    "AT+ESADM=3",  "AT+EBOOT=0", "AT+EFUN=0",
       "AT+EREG=3",         "AT+EGREG=3",    "AT+CGEREP=1,0", "AT+EIAREG=1", "AT+ECSQ=1",
-      "AT+EDALLOW=1",      "AT+EDALLOW=2,1", "AT+ECNCFG=1,1,,0"};
+      "AT+EDALLOW=1",      "AT+EDALLOW=2,1", "AT+ECNCFG=1,1,,0",
+      "AT+CLIP=1",         "AT+CIREG=2"};
   for (size_t I = 0; I < sizeof(Commands) / sizeof(Commands[0]); ++I) Expect(Commands[I], OK);
   Expect(Config.RadioOff ? "AT+EFUN=0" : "AT+EFUN=1", OK);
   Expect("AT+CFUN?", Config.RadioOff ? "+CFUN: 4\r\n" OK : "+CFUN: 1\r\n" OK);
@@ -333,6 +334,8 @@ static void SmsSetup(void) {
   Expect("AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
   Expect("AT+CSCA?", "+CSCA: \"+15550100\",145\r\n" OK);
 }
+
+static void ImsQuery(void) { Expect("AT+CIREG?", "+CIREG: 2,0,0\r\n" OK); }
 
 static void Operator(void) {
   Expect("AT+COPS=3,2", OK);
@@ -358,6 +361,7 @@ static void Start(void) {
   Subscriber();
   AttachDefault();
   SmsSetup();
+  ImsQuery();
   Registration();
   Expect("AT+ECSQ", "+ECSQ: 21,99,-284,1,1,-40,-360,4096,1,3\r\n" OK);
   Idle();
@@ -951,6 +955,7 @@ static void CheckLteAttach(void) {
   Subscriber();
   ATTACH("Internet");
   SmsSetup();
+  ImsQuery();
   Registration();
   Expect("AT+ECSQ", OK);
   AttachConfig(MBIM_LTE_ATTACH_OPERATION_RESTORE_FACTORY, 0, 1, First);
@@ -1048,6 +1053,7 @@ static void CheckRadio(void) {
   Set(MBIM_CID_RADIO_STATE, &On, 1);
   Expect("AT+EFUN=1", OK);
   assert(Answer(MBIM_STATUS_SUCCESS));
+  ImsQuery();
   Registration();
   Idle();
   Bearer();
@@ -1250,6 +1256,7 @@ static void CheckPin(void) {
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
   AttachDefault();
   SmsSetup();
+  ImsQuery();
   Registration();
   Bearer();
   Discard();
@@ -1393,6 +1400,7 @@ static void CheckInterruptedConnect(void) {
   Subscriber();
   AttachDefault();
   SmsSetup();
+  ImsQuery();
   Registration();
   Expect("AT+ECSQ", "+ECSQ: 21,99,-284,1,1,-40,-360,4096,1,3\r\n" OK);
   Discard();
@@ -1428,6 +1436,7 @@ static void CheckSms(void) {
   AttachDefault();
   Expect("AT+CMGF=0", OK);
   Expect("AT+CNMI=1,1,0,0,1", "+CMS ERROR: 314\r\n");
+  ImsQuery();
   Registration();
   Expect("AT+ECSQ", OK);
   Idle();
@@ -1494,6 +1503,308 @@ static void CheckSms(void) {
   Idle();
 }
 
+_Static_assert(sizeof(MDM_PHONE_REQUEST) == 44, "phone request ABI");
+_Static_assert(sizeof(MDM_PHONE_STATUS) == 68, "phone status ABI");
+
+static MDM_PHONE_STATUS PhoneStatus(void) {
+  MDM_PHONE_STATUS S;
+  MbimCorePhoneStatus(&Core, &S);
+  assert(S.Version == 1 && S.Sequence && S.Number[31] == 0);
+  assert(S.SmsReady == Core.SmsReady && S.SmsStorageKnown == Core.SmsStorageKnown);
+  return S;
+}
+
+static bool PhoneRequest(uint32_t Action, const char *Number) {
+  MDM_PHONE_REQUEST R = {.Version = 1, .Action = Action, .Sequence = PhoneStatus().Sequence};
+  if (Number) {
+    assert(strlen(Number) < sizeof(R.Number));
+    memcpy(R.Number, Number, strlen(Number));
+  }
+  return MbimCorePhoneRequest(&Core, &R, ++Now);
+}
+
+static void CheckPhoneIms(void) {
+  Initialize();
+  Modem("RING\r\n+CIREGU: 1\r\n");
+  assert(!PhoneRequest(4, NULL) && !PhoneStatus().Ims && !PhoneStatus().State);
+  Start();
+  MDM_PHONE_STATUS S = PhoneStatus();
+  assert(S.Ims == 1 && S.SmsReady && S.SmsStorageKnown && !S.SmsEvents);
+  assert(!PhoneRequest(1, "555") && !PhoneRequest(2, NULL) && !PhoneRequest(3, NULL));
+  /* A vendor report has no portable bit layout. Confirm registration with
+     the standard read command, committing the answer only on success. */
+  Modem("+EIMSREG");
+  Idle();
+  Modem("INFO: 1,0\r\n");
+  Expect("AT+CIREG?", "+CIREG: 2,1,1\r\n");
+  assert(PhoneStatus().Ims == 1);
+  Modem(OK);
+  assert(PhoneStatus().Ims == 2 && PhoneStatus().Sequence != S.Sequence);
+  Modem("+CIREGU: 2,0\r\n+CIREGU: -1\r\n");
+  assert(PhoneStatus().Ims == 2);
+  assert(PhoneRequest(4, NULL) && PhoneStatus().Pending == 4);
+  Expect("AT+CIREG?", "+CIREG: 2,1\r\n+CIREGU: 0,1\r\n" OK);
+  Expect("AT+CLCCS", OK);
+  S = PhoneStatus();
+  assert(S.Ims == 1 && !S.Pending && !S.Result && !S.State);
+  assert(PhoneRequest(4, NULL));
+  Expect("AT+CIREG?", "+CIREG: 1,1\r\nERROR\r\n");
+  Expect("AT+CLCCS", OK);
+  assert(!PhoneStatus().Ims && PhoneStatus().Result == AtResultError);
+  Modem("+CIREGU: 1,\"1\"\r\n");
+  MDM_PHONE_REQUEST R = {.Version = 1, .Action = 1, .Sequence = S.Sequence, .Number = "555"};
+  assert(!MbimCorePhoneRequest(&Core, &R, ++Now)); /* stale */
+  R.Sequence = PhoneStatus().Sequence;
+  R.Version = 2;
+  assert(!MbimCorePhoneRequest(&Core, &R, ++Now));
+  R.Version = 1;
+  memset(R.Number, '5', sizeof(R.Number));
+  assert(!MbimCorePhoneRequest(&Core, &R, ++Now)); /* unterminated */
+  assert(!PhoneRequest(0, NULL) && !PhoneRequest(5, NULL) && !PhoneRequest(4, "5"));
+  assert(!PhoneRequest(1, "") && !PhoneRequest(1, "+") && !PhoneRequest(1, "+5+5"));
+  assert(!PhoneRequest(1, "5;") && !PhoneRequest(1, "*5#") && !PhoneRequest(1, "5\rAT"));
+  Idle();
+}
+
+#define LIST_RING "+CLCCS: 3,1,0,0,0,1,5,0\r\n"
+#define LIST_ACTIVE "+CLCCS: 3,1,1,1,\"m=audio\",0,6,0\r\n"
+
+static void CheckPhoneIncoming(void) {
+  Start();
+  Discard();
+  Modem("+CRING: FAX\r\n+CLIP: \"555\",129\r\n+ECPI: 8,0\r\n");
+  assert(!PhoneStatus().State && !PhoneStatus().Number[0]);
+  Modem("+CRING: VOICE\r\n+CLIP: \"555\",145,,,\"\",1\r\n");
+  assert(PhoneStatus().State == 1 && !PhoneStatus().Number[0]);
+  Modem("RING\r\n+CLIP: \"555\",145\r\n+ECPI: 3,0,0\r\n");
+  assert(!strcmp(PhoneStatus().Number, "+555"));
+  assert(!PhoneRequest(1, "555") && PhoneRequest(2, NULL));
+  assert(PhoneStatus().Pending == 2 && !PhoneRequest(3, NULL));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("ATA", "+ECPI: 3,6,0\r\n+ESPEECH: 1\r\n" OK);
+  assert(PhoneStatus().State == 1); /* neither URC nor ATA OK proves connection */
+  Expect("AT+CLCCS", LIST_ACTIVE);
+  assert(PhoneStatus().State == 1);
+  Modem(OK);
+  assert(PhoneStatus().State == 3 && !PhoneStatus().Pending && !PhoneStatus().Result);
+  assert(!strcmp(PhoneStatus().Number, "+555"));
+  assert(!PhoneRequest(2, NULL) && PhoneRequest(3, NULL));
+  Expect("AT+CLCCS", LIST_ACTIVE OK);
+  assert(PhoneStatus().State == 4);
+  Expect("AT+CHLD=13", OK);
+  assert(PhoneStatus().State == 4);
+  Expect("AT+CLCCS", OK);
+  assert(!PhoneStatus().State && !PhoneStatus().Result && !PhoneStatus().Number[0]);
+  Modem("RING\r\n+CLIP: \"555\",129\r\n");
+  assert(PhoneRequest(3, NULL));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("AT+CHLD=0", "NO CARRIER\r\n");
+  assert(!PhoneStatus().State && !PhoneStatus().Result && !PhoneStatus().Number[0]);
+  Idle();
+  /* A final error cannot publish tentative call rows. Multiple calls,
+     a mismatched index and an event in the middle of a query fail closed. */
+  Modem("+ECPI: 3,0\r\n");
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCCS", LIST_ACTIVE "+CME ERROR: 3\r\n");
+  assert(PhoneStatus().State == 1 && PhoneStatus().Result);
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCCS", "ERROR\r\n");
+  Expect("AT+CLCC", "+CLCC: 3,1,4,0,0\r\n+CLCC: 2,0,0,0,0\r\n" OK);
+  assert(PhoneStatus().State == 1 && PhoneStatus().Result);
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCC", "+CLCC: 2,1,4,0,0\r\n" OK);
+  assert(PhoneStatus().Result == AtResultAborted);
+  assert(PhoneRequest(3, NULL));
+  Expect("AT+CLCC", "+CLCC: 2,1,4,0,0\r\nNO CARRIER\r\nRING\r\n" OK);
+  assert(PhoneStatus().State == 1 && !PhoneStatus().Pending && PhoneStatus().Result);
+  Idle();
+  Modem("NO CARRIER\r\n");
+  assert(!PhoneStatus().State);
+}
+
+static void CheckPhoneDial(void) {
+  Start();
+  Modem("+CIREGU: 1\r\n");
+  assert(PhoneRequest(1, "+555"));
+  Expect("AT+CLCCS", "+CME ERROR: 4\r\n");
+  Expect("AT+CLCC", OK);
+  assert(PhoneStatus().State == 2 && PhoneStatus().Pending == 1);
+  Expect("ATD+555;", "OK\r\n");
+  assert(PhoneStatus().State == 2);
+  Expect("AT+CLCC", "+CLCC: 1,0,3,0,0\r\n" OK);
+  assert(PhoneStatus().State == 2 && !PhoneStatus().Pending);
+  assert(!strcmp(PhoneStatus().Number, "+555"));
+  assert(MbimCoreNextDeadline(&Core) == Core.CallCheckAt);
+  Tick(2000);
+  Expect("AT+CLCC", "+CLCC: 1,0,2,0,0\r\n" OK);
+  Modem("+ECPI: 1,6,0\r\n");
+  assert(PhoneStatus().State == 2);
+  Expect("AT+CLCC", "+CLCC: 1,0,0,0,0\r\n" OK);
+  assert(PhoneStatus().State == 3);
+  Modem("+ECPI: 1,133,0\r\n");
+  assert(!PhoneStatus().State && !PhoneStatus().Number[0] && !PhoneStatus().Result);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCC", OK);
+  Expect("ATD555;", "BUSY\r\n");
+  assert(!PhoneStatus().State && PhoneStatus().Result == AtResultBusy);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCC", OK);
+  Expect("ATD555;", "NO CARRIER\r\nRING\r\n");
+  assert(PhoneStatus().State == 1 && !PhoneStatus().Number[0]);
+  Modem("NO CARRIER\r\n");
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCC", OK);
+  Expect("ATD555;", OK);
+  Expect("AT+CLCC", OK); /* command accepted but no call */
+  assert(!PhoneStatus().State && PhoneStatus().Result == AtResultNoCarrier);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCC", "+CLCC: 1,0,0,1,0\r\n" OK); /* data */
+  assert(!PhoneStatus().State && PhoneStatus().Result);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCC", "+CLCC: 1,0,0\r\n" OK);
+  assert(!PhoneStatus().State && PhoneStatus().Result);
+  Idle();
+}
+
+static void CheckPhoneSerialization(void) {
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Start();
+  Discard();
+  Query(MBIM_CID_SIGNAL_STATE);
+  Modem("+CMT: ,2\r\nRING\r\n+CLIP: \"555\",129\r\n");
+  assert(PhoneStatus().State == 1 && !PhoneStatus().SmsEvents);
+  assert(PhoneRequest(2, NULL));
+  assert(!strcmp(Port.LastAt, "AT+ECSQ"));
+  Modem("NO ANSWER\r\n");
+  assert(!PhoneStatus().State && !PhoneStatus().Pending && PhoneStatus().Result == AtResultAborted);
+  assert(Core.At.Active); /* not a final for this query */
+  Expect("AT+ECSQ", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Idle();
+
+  /* A phone operation can wait behind one owner of the AT port. */
+  Query(MBIM_CID_SIGNAL_STATE);
+  Modem("RING\r\n");
+  assert(PhoneRequest(3, NULL));
+  Expect("AT+ECSQ", "BUSY\r\n" OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  assert(!PhoneStatus().Pending && !PhoneStatus().State);
+  Query(MBIM_CID_SIGNAL_STATE);
+  Modem("RING\r\n");
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+ECSQ", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("ATA", "+CME ERROR: 3\r\n");
+  assert(PhoneStatus().State == 1 && PhoneStatus().Result == AtResultCmeError);
+  Modem("NO CARRIER\r\n+CIREGU: 1\r\n");
+  Query(MBIM_CID_VISIBLE_PROVIDERS);
+  assert(PhoneRequest(1, "555"));
+  assert(MbimCoreNextDeadline(&Core) == Core.PhoneQueueUntil);
+  Tick(5000);
+  assert(!PhoneStatus().Pending && PhoneStatus().Result == AtResultTimeout);
+  Expect("AT+COPS=?", OK);
+  Idle();
+
+  /* A list can go stale while it is being received. */
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCCS", "+CIREGU: 0\r\n" OK);
+  assert(!PhoneStatus().State && PhoneStatus().Result == AtResultAborted);
+  Modem("+CIREGU: 1\r\n");
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCCS", "+ECPI: 3,6,0\r\n" OK);
+  assert(PhoneStatus().Result == AtResultAborted);
+  Expect("AT+CLCCS", OK);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCCS", "+CLCC: 2,1,0,0,0\r\n" OK);
+  assert(PhoneStatus().Result == AtResultError);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCCS", "+CLCCS: 1,0,bad,0,0,1,6,0\r\n" OK);
+  assert(PhoneStatus().Result == AtResultError && !PhoneStatus().State);
+  assert(PhoneRequest(1, "555"));
+  char LongLine[AT_ENGINE_MAX_LINE + 2];
+  memset(LongLine, '0', sizeof(LongLine));
+  LongLine[sizeof(LongLine) - 2] = '\r';
+  LongLine[sizeof(LongLine) - 1] = 0;
+  Expect("AT+CLCCS", LongLine);
+  Modem(OK);
+  assert(PhoneStatus().Result == AtResultError);
+  assert(PhoneRequest(1, "555"));
+  Expect("AT+CLCCS", OK);
+  Expect("ATD555;", "");
+  Tick(30000);
+  assert(Core.At.Draining && !PhoneStatus().Pending && PhoneStatus().Result == AtResultTimeout);
+  assert(MbimCoreNextDeadline(&Core) == Core.At.DrainUntil);
+  Idle();
+  Modem(OK); /* late final, now recheck without a second ATD */
+  Expect("AT+CLCCS", OK);
+  Idle();
+  assert(!PhoneStatus().State);
+  Modem("RING\r\n");
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("ATA", "+CPIN: REMOVED\r\n");
+  MDM_PHONE_STATUS S = PhoneStatus();
+  assert(!S.Ims && !S.State && !S.Pending && !S.SmsReady && !S.SmsStorageKnown);
+  assert(!S.Number[0] && !PhoneRequest(2, NULL));
+  Modem("+CIREGU: 1\r\n+ECPI: 3,6\r\n+CMTI: \"SM\",1\r\n" OK);
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  assert(!PhoneStatus().State && !PhoneStatus().Ims && !PhoneStatus().SmsEvents);
+  Idle();
+
+  Start();
+  Modem("RING\r\n+CLIP: \"555\",129\r\n+CIREGU: 1\r\n");
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("ATA", "");
+  uint32_t Sequence = PhoneStatus().Sequence;
+  MbimCoreSetModemState(&Core, MbimModemOff, ++Now);
+  S = PhoneStatus();
+  assert(S.Sequence != Sequence && !S.State && !S.Pending && !S.Number[0] && !S.Ims);
+  assert(!S.SmsReady && !S.SmsStorageKnown && !Core.CallCheckAt);
+  Modem(OK "RING\r\n+CLIP: \"555\",129\r\n+CIREGU: 1\r\n");
+  assert(PhoneStatus().Sequence == S.Sequence && !PhoneRequest(1, "555"));
+  Idle();
+
+  Start();
+  Modem("RING\r\n+CIREGU: 1\r\n");
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", OK);
+  assert(!PhoneStatus().State && !PhoneStatus().Ims && !PhoneRequest(2, NULL));
+}
+
+static void CheckPhoneSms(void) {
+  Start();
+  Discard();
+  MDM_PHONE_STATUS S = PhoneStatus();
+  Modem("+CMTI: \"SM\",1\r\n+CMT: ,2\r\n0001\r\n");
+  assert(PhoneStatus().SmsEvents == 2 && PhoneStatus().Sequence != S.Sequence);
+  assert(!PhoneStatus().Number[0] && PhoneStatus().SmsReady && PhoneStatus().SmsStorageKnown);
+  Modem("+CMTI: \"SM\",invalid\r\n+CMT: ,2\r\nnot-hex\r\n+CDS: 1\r\n00\r\n");
+  assert(PhoneStatus().SmsEvents == 2);
+  Modem("+EIND: 1\r\n");
+  Expect("AT+CMGF=0", "ERROR\r\n");
+  assert(!PhoneStatus().SmsReady && !PhoneStatus().SmsStorageKnown);
+  Modem("+EIND: 1\r\n");
+  SmsSetup();
+  assert(PhoneStatus().SmsReady && PhoneStatus().SmsStorageKnown && PhoneStatus().SmsEvents == 2);
+  Modem("+EIND: 1\r\n");
+  Expect("AT+CMGF=0", OK);
+  Expect("AT+CNMI=1,1,0,0,1", OK);
+  Expect("AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
+  Expect("AT+CPMS?", "+CPMS: \"SM\",1,10\r\n");
+  assert(PhoneStatus().SmsReady && !PhoneStatus().SmsStorageKnown);
+  Modem("ERROR\r\n");
+  Expect("AT+CSCA?", OK);
+  assert(!PhoneStatus().SmsStorageKnown);
+  Command(Sms, MBIM_CID_SMS_CONFIGURATION, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+  Expect("AT+CPMS?", "+CPMS: \"SM\",11,10\r\n" OK);
+  Expect("AT+CSCA?", OK);
+  assert(!PhoneStatus().SmsStorageKnown);
+  Modem("+CPIN: REMOVED\r\n");
+  assert(!PhoneStatus().SmsReady && !PhoneStatus().SmsStorageKnown && !PhoneStatus().SmsEvents);
+}
+
 int main(void) {
   CheckAt();
   CheckDeadlines();
@@ -1518,6 +1829,11 @@ int main(void) {
   CheckSimRemovalDuringConnect();
   CheckInterruptedConnect();
   CheckSms();
-  puts("MBIM: start-up, identity, SIM, registration, LTE attach, signal, sessions, SMS and fragments passed");
+  CheckPhoneIms();
+  CheckPhoneIncoming();
+  CheckPhoneDial();
+  CheckPhoneSerialization();
+  CheckPhoneSms();
+  puts("MBIM: start-up, identity, SIM, registration, LTE attach, signal, sessions, SMS, IMS, calls and fragments passed");
   return 0;
 }

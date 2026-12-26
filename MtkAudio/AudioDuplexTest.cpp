@@ -974,6 +974,91 @@ int main(){
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);CheckReleased();
  }
 
+ // Hostless speech through the actual FDO dispatch, power and capture
+ // owner on a fresh adapter. No render/capture DMA pin is needed.
+ {
+  SpeechFixture=true;WiredFixture=true;
+  StartAdapter(R,StartIrp);Reg(0x010)=1;Reg(0x53c)=0x4e;
+  FILE_OBJECT A={},B={};
+  auto Command=[&](FILE_OBJECT &File,ULONG Action,ULONG Rate=0,ULONG Flags=0,
+                   ULONG Size=sizeof(MTK_SPEECH_REQUEST),ULONG Version=1)->NTSTATUS{
+   MTK_SPEECH_REQUEST Request={Version,Action,Rate,Flags};
+   _IRP I={};I.Stack.FileObject=&File;I.AssociatedIrp.SystemBuffer=&Request;
+   I.RequestorMode=UserMode;I.Tail.Overlay.Thread=PsGetCurrentThread();
+   I.Stack.Parameters.DeviceIoControl={IOCTL_MTK_SPEECH,Size,0};
+   const auto Before=Completed;
+   NTSTATUS Status=Driver.MajorFunction[IRP_MJ_DEVICE_CONTROL](ExpectedDevice,&I);
+   C(I.IoStatus.Status==Status&&!I.IoStatus.Information&&Completed==Before+1);
+   return Status;
+  };
+  auto Start=[&](){return Command(A,MTK_SPEECH_START,48000,MTK_SPEECH_MD1_PCM2_READY|MTK_SPEECH_SPEAKER);};
+  auto Idle=[&](){
+   C(!CodecOpen&&!SharedCapturePower&&!HeadphoneObject.Open&&!MicOn()&&!FmOn());
+   C(!Reg(0x20)&&!Reg(0x24)&&!Reg(0x2c)&&!Reg(0x30)&&!Reg(0x460)&&!Reg(0x464));
+   C(Reg(0x53c)==0x4e&&!(Reg(0x114)&1)&&!(Reg(0x124)&1)&&!Reg(0x470)&&!Reg(0x474));
+  };
+  auto End=[&](FILE_OBJECT &File,ULONG Major){
+   _IRP I={};I.Stack.FileObject=&File;
+   const unsigned Before=Forwarded;
+   C(Driver.MajorFunction[Major](ExpectedDevice,&I)==DispatchStatus&&Forwarded==Before+1);
+  };
+  C(Start()==STATUS_ACCESS_DENIED);SpeechAdmin=true;
+  SpeechRestricted=true;C(Start()==STATUS_ACCESS_DENIED);SpeechRestricted=false;
+  SpeechImpersonating=true;C(Start()==STATUS_ACCESS_DENIED);SpeechImpersonating=false;
+  C(Command(A,MTK_SPEECH_START,48000,3,15)==STATUS_INVALID_PARAMETER);
+  C(Command(A,MTK_SPEECH_START,48000,3,16,2)==STATUS_INVALID_PARAMETER);
+  C(Command(A,MTK_SPEECH_START,48000,7)==STATUS_INVALID_PARAMETER);
+  C(Command(A,MTK_SPEECH_START,48000,2)==STATUS_NOT_SUPPORTED);
+  C(Command(A,MTK_SPEECH_START,16000,3)==STATUS_NOT_SUPPORTED);
+  C(Command(A,MTK_SPEECH_START,48000,1)==STATUS_DEVICE_NOT_READY);
+  A.Flags=FO_CLEANUP_COMPLETE;C(Start()==STATUS_DEVICE_NOT_READY);A.Flags=0;
+  AmpProfiled=false;C(Start()==STATUS_DEVICE_NOT_READY);AmpProfiled=true;
+  Reg(0x53c)|=1;C(Start()!=0&&Reg(0x53c)==0x4f);Reg(0x53c)=0x4e;Idle();
+  AmpUpStatus=STATUS_IO_TIMEOUT;C(Start()==STATUS_IO_TIMEOUT);AmpUpStatus=0;Idle();
+  C(!Start()&&CodecOpen&&Reg(0x53c)==0x5f);
+  C(Reg(0x20)==0x4020&&Reg(0x24)==0x4040&&Reg(0x460)==8&&Reg(0x464)==16);
+  C(!Reg(0x470)&&!Reg(0x474)&&!Reg(0x1b00)&&!MicOn()&&Pmic[0x239a]==0x21);
+  C(Start()==STATUS_DEVICE_BUSY&&Command(B,MTK_SPEECH_STOP)==STATUS_DEVICE_BUSY);
+  End(B,IRP_MJ_CLEANUP);C(!Command(A,MTK_SPEECH_CHECK));
+  C(!Command(A,MTK_SPEECH_MUTE)&&!Reg(0x460)&&!Reg(0x464)&&Reg(0x20)==0x4020);
+  C(!Command(A,MTK_SPEECH_UNMUTE)&&Reg(0x460)==8&&Reg(0x464)==16);
+  C(Factory->Contract.Ready(Factory->Contract.Context)==STATUS_DEVICE_BUSY);
+  C(!Factory->Contract.Stopped(Factory->Contract.Context)&&!Command(A,MTK_SPEECH_CHECK));
+  CapturePin Blocked;C(!CaptureOpen(Blocked)&&CaptureRun(Blocked)==STATUS_DEVICE_BUSY);CaptureClose(Blocked);
+  End(A,IRP_MJ_CLEANUP);Idle();C(Command(A,MTK_SPEECH_CHECK)!=0);
+  C(!Start());End(A,IRP_MJ_CLOSE);Idle();
+  C(!Start());AmpDownStatus=STATUS_IO_TIMEOUT;
+  C(Command(A,MTK_SPEECH_STOP)==STATUS_IO_TIMEOUT&&Start()==STATUS_DEVICE_BUSY);
+  AmpDownStatus=0;C(!Command(A,MTK_SPEECH_STOP));Idle();
+  JackFlags=MTK_AUDIO_JACK_OUTPUT|MTK_AUDIO_JACK_MIC;JackEpoch++;
+  C(Start()==STATUS_DEVICE_NOT_READY);
+  C(Command(A,MTK_SPEECH_START,48000,1)==STATUS_DEVICE_NOT_READY);Idle();
+  Pmic[0x239c]=0x64;
+  C(!Command(A,MTK_SPEECH_START,48000,1)&&HeadphoneObject.Enabled&&Pmic[0x239c]==0x65);
+  C(Reg(0x2c)==0x4020&&Reg(0x30)==0x4040&&!Reg(0x20)&&!Reg(0x24));
+  JackFlags=0;JackEpoch++;
+  C(Command(A,MTK_SPEECH_CHECK)!=0&&Pmic[0x239c]==0x64);Idle();Pmic[0x239c]=0;
+  C(!Start());SetPower(PowerDeviceD3);Idle();
+  C(Start()==STATUS_DEVICE_NOT_READY);
+  SetPower(PowerDeviceD0);C(Command(A,MTK_SPEECH_CHECK)!=0);Idle();
+  C(!Start());C(!Command(A,MTK_SPEECH_STOP));Idle();
+  // Normal render and microphone work again after the call.
+  RenderPin RP;CapturePin CP;const LONG Released=RenderReleases();
+  RenderOpen(RP);C(!RenderRun(RP)&&Start()==STATUS_DEVICE_BUSY);
+  RenderStop(RP);RenderClose(RP);AwaitRenderReclaim(Released+1);
+  C(!CaptureOpen(CP)&&!CaptureRun(CP)&&Start()!=0&&MicOn());
+  CaptureStop(CP);CaptureClose(CP);Idle();
+  C(!Start());
+  _IRP StopIrp={};StopIrp.Stack.MinorFunction=IRP_MN_STOP_DEVICE;
+  C(Driver.MajorFunction[IRP_MJ_PNP](ExpectedDevice,&StopIrp)==DispatchStatus);
+  Idle();C(Start()==STATUS_DEVICE_NOT_READY);
+  DropFilters();
+  C(!MtkAudioCyclicRelease(DeviceState(ExpectedDevice)));CheckReleased();
+  C(!CodecOpen&&CodecOpens==CodecCloses&&Reg(0x53c)==0x4e);
+  SpeechFixture=false;WiredFixture=false;SpeechAdmin=false;
+  printf("Speech IOCTL: access, ownership, jack loss, mute, rollback, duplex exclusion, D3 and release passed\n");
+ }
+
  // AFE0._CRS contains no SPB connections when I2T1 is not ready. The
  // two independent capture paths must still work, including across D3.
  {

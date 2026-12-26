@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "AtEngine.h"
+#include "MdmPhone.h"
 
 #define MBIM_CORE_MIN_CONTROL_TRANSFER 64U
 #define MBIM_CORE_MAX_CONTROL_TRANSFER 4096U
@@ -138,6 +139,15 @@ typedef enum {
   MbimAtDataSim,
   MbimAtDataSettings,
   MbimAtAttachAccess,
+  MbimAtCallerId,
+  MbimAtImsReport,
+  MbimAtImsQuery,
+  MbimAtCallListExtended,
+  MbimAtCallList,
+  MbimAtDial,
+  MbimAtAnswer,
+  MbimAtReject,
+  MbimAtRelease,
   MbimAtCount
 } MBIM_AT_ID;
 
@@ -325,6 +335,15 @@ typedef struct {
   uint32_t SmsHeaderIndex;
   uint32_t SmsHeaderStatus;
   uint32_t SmsReference;
+  /* A list or IMS response is tentative until its final OK. */
+  uint32_t QuerySmsUsed;
+  uint32_t QuerySmsTotal;
+  uint32_t QueryIms;
+  uint32_t QueryCallId;
+  uint32_t QueryCallState;
+  uint32_t PreviousCallState;
+  bool QueryInvalid;
+  bool Superseded; /* a more recent call or IMS event won */
   uint32_t InterfaceId;
   MBIM_CORE_IP_INFO Ip;
 } MBIM_CORE_OP;
@@ -463,6 +482,15 @@ typedef struct {
   /* Data. */
   MBIM_CORE_SESSION Sessions[MBIM_CORE_MAX_SESSIONS];
 
+  /* Single-call control, private to the locked phone interface. */
+  MDM_PHONE_STATUS Phone;
+  uint32_t CallId;
+  bool UseClcc; /* CLCCS unsupported on this modem */
+  char QueuedDial[32];
+  uint32_t QueuedSequence;
+  uint64_t PhoneQueueUntil;
+  uint64_t CallCheckAt;
+
   /* SMS. */
   uint32_t SmsUsed;
   uint32_t SmsTotal;
@@ -505,6 +533,12 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs);
 /* Absolute millisecond time for the next tick, or UINT64_MAX when idle.
  * Returns zero when work is already due at Core->Now. */
 uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core);
+
+/* The same lock and time base as MbimCoreTick. True accepts a request for
+   asynchronous processing. Observe Pending, Result and State for completion. */
+void MbimCorePhoneStatus(const MBIM_CORE *Core, MDM_PHONE_STATUS *Status);
+bool MbimCorePhoneRequest(MBIM_CORE *Core, const MDM_PHONE_REQUEST *Request,
+                          uint64_t NowMs);
 
 void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot);
 
