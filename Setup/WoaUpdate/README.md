@@ -88,9 +88,11 @@ selector does not measure clock cycles.
 Each sample also records the board thermistor (`SKN0_C`) and the hottest
 chip sensor (`SOC0_C`) in degrees Celsius beside the CPFM rows. A question
 mark indicates an unavailable value. Compare loads and idle periods at the
-same temperatures. The firmware starts passive cooling at 85 C on the chip
-and at 56 C or 61 C on the board, depending on its thermal policy. A low
-clock on its own cannot identify the limiting factor.
+same temperatures. The progressive policy reduces the ceiling above 69 C on
+the chip and above 61 C on the board. At a peak chip temperature of 85 C
+both clusters use their lowest operating point. Earlier firmware used the
+85 C chip threshold without the gradual reduction and started board cooling
+at 56 C or 61 C. A low clock alone cannot identify the limiting factor.
 
 ## Mali framebuffer copy trial
 

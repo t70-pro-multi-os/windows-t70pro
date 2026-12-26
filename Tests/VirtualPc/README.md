@@ -79,6 +79,25 @@ TPM readiness via `Win32_Tpm.IsReadyInformation`. Each boot receives
 a fresh exchange volume, so a previous report cannot satisfy the checks.
 The temporary card and synthetic UFS disappear with the run.
 
+## CPU temperature response
+
+    python3 -B verify-thermal.py --card INSTALLED.qcow2 --qemu QEMU \
+        --board DIR/board.json --firmware BOOT.img --sha256 SHA256
+
+Use a shut-down Windows image with MtkCpu, MtkThermal, MtkSd and the
+battery-capable test agent installed. Use the T70 QEMU with the G3D1 board
+thermistor curve and per-bank LVTS deadlines. The test boots a temporary
+overlay and reads the normal CPFM and temperature interfaces. It records
+the temperatures Windows sees, since a QEMU input can differ from the
+reading after conversion by the board ADC.
+
+The test checks a sustained warm board, a gradual change in both Windows
+performance limits, both selectors held at their minimum at 85 C, and
+recovery after an overshoot. It compares limits during cooling because an
+idle CPU may stay slow even when the thermal ceiling has been released.
+The selected OPP is a register value. Physical clock, heat dissipation and
+the thermal response of the case need measurements on the tablet.
+
 ## Software rendering control
 
 On a Mac with the generic Windows base installed, run
