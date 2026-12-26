@@ -45,7 +45,7 @@ Stop-Process -Force -ErrorAction SilentlyContinue -Name sihost, explorer, ShellH
 Set-Location "$PSScriptRoot\adapter"
 Get-ChildItem *CA.cer | ForEach-Object { certutil -addstore -f Root $_.Name }
 Get-ChildItem *Publisher.cer | ForEach-Object { certutil -addstore -f TrustedPublisher $_.Name }
-.\register-vm.exe
+.\register-vm.exe --direct
 FILES
 $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
 $key = Get-ChildItem $class -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('MatchingDeviceId') -like 'ROOT\T70*LAB' }
