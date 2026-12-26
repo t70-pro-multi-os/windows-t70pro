@@ -901,6 +901,9 @@ public:
  // if that pin crossed the interlocked admission check just before START.
  volatile LONG SpeechReserved=0;
  bool SpeechReady=false,SpeechLive=false;
+ ULONGLONG SpeechDeadline=0;
+ // A hung controller must not hold the analog mic open indefinitely.
+ void RenewSpeech(){SpeechDeadline=KeQueryInterruptTime()+35000000ULL;}
  void *SpeechFile=nullptr; // identity only, cleared on file cleanup/close
  MTK_AUDIO_JACK_STATE SpeechJack={};
  MtkSpeechMic SpeechMic;
@@ -929,7 +932,7 @@ public:
  }
  NTSTATUS SpeechStop(bool AccessAfe){
   if(!SpeechBusy())return STATUS_SUCCESS;
-  SpeechLive=false;
+  SpeechLive=false;SpeechDeadline=0;
   // Silence MD1 and detach its taps first. Even on IRQ failure power down
   // the analog paths. Keep admission closed if any release is uncertain.
   NTSTATUS First=STATUS_SUCCESS;
@@ -953,7 +956,10 @@ public:
   return J.Sequence==SpeechJack.Sequence&&J.Flags==SpeechJack.Flags?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
  }
  NTSTATUS SpeechStart(void *File,const MTK_SPEECH_REQUEST &R){
-  if(!(R.Flags&MTK_SPEECH_MD1_PCM2_READY)||R.PcmRate!=48000)return STATUS_NOT_SUPPORTED;
+  const bool Probe=R.Action==MTK_SPEECH_PROBE;
+  if(Probe){
+   if(R.PcmRate||(R.Flags&~MTK_SPEECH_SPEAKER))return STATUS_INVALID_PARAMETER;
+  }else if(!(R.Flags&MTK_SPEECH_MD1_PCM2_READY)||R.PcmRate!=48000)return STATUS_NOT_SUPPORTED;
   if(R.Flags&~(MTK_SPEECH_MD1_PCM2_READY|MTK_SPEECH_SPEAKER))return STATUS_INVALID_PARAMETER;
   if(SpeechBusy()||Playing||Speaker()||HeadphoneActive())return STATUS_DEVICE_BUSY;
   if(!SpeechReady||!PowerRegistered||!Amplifiers||CaptureOnly||!Board.Irq.Initialized||
@@ -964,6 +970,7 @@ public:
   if(SpeechPath.Wired!=WantWired)return STATUS_DEVICE_NOT_READY;
   if(!SpeechPath.Wired&&(!MtkAudioAmplifiersProfiled(Amplifiers)||(SpeechJack.Flags&MTK_AUDIO_JACK_MIC)))
    return STATUS_DEVICE_NOT_READY;
+  if(Probe)return SpeechAfe(0);
   SpeechMic.Input=(SpeechJack.Flags&MTK_AUDIO_JACK_MIC)?MtkCaptureInputHeadset:MtkCaptureInputBuiltIn;
   InterlockedExchange(&SpeechReserved,1);SpeechFile=File;
   S=SpeechAfe(0);
@@ -985,7 +992,7 @@ public:
   if(!S)S=SpeechAfe(MTK_SPEECH_START);
   if(!S&&(!InD0()||CaptureAccess(this)!=STATUS_SUCCESS))S=STATUS_DEVICE_NOT_READY;
   if(S){NTSTATUS Cleanup=SpeechStop(true);return Cleanup?Cleanup:S;}
-  SpeechLive=true;Wake();return STATUS_SUCCESS;
+  RenewSpeech();SpeechLive=true;Wake();return STATUS_SUCCESS;
  }
  NTSTATUS SpeechRequest(void *File,const MTK_SPEECH_REQUEST *Request){
   // A null request is the file cleanup/close callback. It cannot affect
@@ -997,14 +1004,15 @@ public:
   }
   const auto &R=*Request;
   if(R.Version!=MTK_SPEECH_VERSION)return STATUS_INVALID_PARAMETER;
-  if(R.Action==MTK_SPEECH_START)return SpeechStart(File,R);
+  if(R.Action==MTK_SPEECH_START||R.Action==MTK_SPEECH_PROBE)return SpeechStart(File,R);
   if(R.Flags||R.PcmRate||R.Action<MTK_SPEECH_CHECK||R.Action>MTK_SPEECH_STOP)return STATUS_INVALID_PARAMETER;
   if(SpeechFile&&File!=SpeechFile)return STATUS_DEVICE_BUSY;
   if(!InD0()||CaptureAccess(this)!=STATUS_SUCCESS)return STATUS_DEVICE_NOT_READY;
   if(R.Action==MTK_SPEECH_STOP)return SpeechStop(true);
   if(!SpeechLive||SpeechFile!=File)return STATUS_DEVICE_NOT_READY;
-  NTSTATUS S=SpeechJackCheck();
+  NTSTATUS S=KeQueryInterruptTime()>=SpeechDeadline?STATUS_DEVICE_NOT_READY:SpeechJackCheck();
   if(!S)S=SpeechAfe(R.Action);
+  if(!S&&R.Action==MTK_SPEECH_CHECK)RenewSpeech();
   if(S){NTSTATUS Cleanup=SpeechStop(true);if(Cleanup)return Cleanup;}
   return S;
  }
@@ -1061,7 +1069,7 @@ public:
   Acquire(&OutputLock);
   if(SpeechLive&&InterlockedCompareExchange(&OutputMonitor,0,0)&&InD0()&&CaptureAccess(this)==STATUS_SUCCESS){
    // Never move a private conversation to the speaker after jack loss.
-   NTSTATUS S=SpeechJackCheck();
+   NTSTATUS S=KeQueryInterruptTime()>=SpeechDeadline?STATUS_DEVICE_NOT_READY:SpeechJackCheck();
    if(!S)S=SpeechAfe(MTK_SPEECH_CHECK);
    if(S){(void)SpeechStop(true);Note(MtkAudioStageSpeaker,S,0x53c,MTK_SPEECH_CHECK);}
    Drop(&OutputLock);return S?0:250;

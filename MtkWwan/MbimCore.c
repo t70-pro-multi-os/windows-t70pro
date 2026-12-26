@@ -2077,6 +2077,7 @@ static void PhoneReset(MBIM_CORE *C, bool ClearSms) {
   C->Phone.Sequence = Sequence;
   C->Phone.SmsEvents = ClearSms ? 0 : Events;
   C->CallId = 0;
+  C->VoiceValidUntil = 0;
   C->CallCheckAt = 0;
   C->Jobs &= ~(JOB_IMS_QUERY | JOB_CALL_QUERY);
   PhoneFinish(C, Interrupted ? AtResultAborted : AtResultOk);
@@ -2145,6 +2146,8 @@ static void PhoneState(MBIM_CORE *C, uint32_t State, uint32_t Id) {
     memset(C->Phone.Number, 0, sizeof(C->Phone.Number));
   }
   if (State != C->Phone.State || C->CallId != Id) {
+    if (++C->CallEpoch == 0) ++C->CallEpoch;
+    if (State != MDM_PHONE_STATE_ACTIVE) C->VoiceValidUntil = 0;
     C->Phone.State = State;
     C->CallId = Id;
     PhoneChanged(C);
@@ -2154,6 +2157,9 @@ static void PhoneState(MBIM_CORE *C, uint32_t State, uint32_t Id) {
     C->CallCheckAt = C->Now + PHONE_DIAL_POLL_MS;
   } else if (State == MDM_PHONE_STATE_RINGING) {
     C->CallCheckAt = C->Now + PHONE_RING_POLL_MS;
+  } else if (State == MDM_PHONE_STATE_ACTIVE) {
+    /* The AP must not run a microphone indefinitely on one old CLCC. */
+    C->CallCheckAt = C->Now + 4000U;
   }
 }
 
@@ -4495,6 +4501,9 @@ static void RunPhone(MBIM_CORE *C) {
       return;
     }
     if (Result || Op->QueryInvalid) {
+      C->VoiceValidUntil = 0;
+      if (C->Phone.State == MDM_PHONE_STATE_ACTIVE)
+        C->CallCheckAt = C->Now + 4000U;
       if (!Result) {
         Result = AtResultError;
       }
@@ -4503,6 +4512,8 @@ static void RunPhone(MBIM_CORE *C) {
       }
       break;
     }
+    C->VoiceValidUntil = Op->QueryCallState == MDM_PHONE_STATE_ACTIVE && Op->QueryCallId
+                             ? C->Now + 10000U : 0;
     if (!Action || Action == MDM_PHONE_ACTION_REFRESH || Op->Step == After) {
       if (Op->Step == After) {
         if (Action == MDM_PHONE_ACTION_HANGUP) {

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ INC = SDK / "microsoft.windows.sdk.cpp/c/Include/10.0.26100.0"
 LIB = SDK / "microsoft.windows.sdk.cpp.arm64/c"
 CRT_INCLUDE = next((SDK / "msvc-crt-include").rglob("vcruntime.h")).parent
 CRT_LIB = next((SDK / "msvc-crt-desktop-arm64").rglob("libcmt.lib")).parent
-SOURCES = ("CallLogic.c", "Mobile.c", "PhoneDevice.c", "Phone.c", "SmsPdu.c", "Sms.c")
+SOURCES = ("CallLogic.c", "Mobile.c", "SpeechClient.c", "SpeechDevice.c", "PhoneDevice.c", "Phone.c", "SmsPdu.c", "Sms.c")
 LIBRARIES = ("kernel32.Lib", "User32.Lib", "Gdi32.Lib", "Ole32.Lib", "OleAut32.Lib",
              "AdvAPI32.Lib", "ComCtl32.Lib", "cfgmgr32.lib", "mbnapi_uuid.lib", "Uuid.Lib",
              "setupapi.lib", "shell32.lib", "dwmapi.lib")
@@ -96,6 +97,11 @@ def main():
             APP / "CallLogic.c", APP / "SmsPdu.c", modem / "MbimCore.c",
             modem / "AtEngine.c", APP / "Tests/IntegrationTest.c", "-o", integration)
         run(integration)
+        speech = work / "speech"
+        run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            APP / "SpeechClient.c", modem / "MdmVoice.c", APP / "Tests/VoiceTest.c", "-o", speech)
+        run(speech)
         includes = [CRT_INCLUDE, INC / "shared", INC / "um", INC / "ucrt"]
         overlay = work / "headers.json"
         overlay.write_text(json.dumps({"version": 0, "case-sensitive": False, "roots": [
@@ -113,6 +119,12 @@ def main():
             obj = work / (source + ".obj")
             run(*flags, "/Tc" + str(APP / source), "/Fo" + str(obj))
             objects.append(obj)
+        # Run the actual ARM64 device client against an in-memory KS filter
+        # and modem. The harness traps unexpected operating system imports.
+        driver = work / "MdmVoice.obj"
+        harness = work / "SpeechDeviceTest.obj"
+        run(*flags, "/GS-", "/Tc" + str(modem / "MdmVoice.c"), "/Fo" + str(driver))
+        run(*flags, "/GS-", "/Tc" + str(APP / "Tests/SpeechDeviceTest.c"), "/Fo" + str(harness))
         res = work / "Phone.res"
         icon(work / "Cellular.ico")
         run("llvm-rc", "/C", "65001", "/I", work, "/FO", res, "Phone.rc", cwd=APP)
@@ -124,6 +136,15 @@ def main():
             "/out:" + str(exe), *objects, res,
             *(libs[name.lower()] for name in LIBRARIES),
             CRT_LIB / "libcmt.lib", CRT_LIB / "libvcruntime.lib", LIB / "ucrt/arm64/libucrt.lib")
+        mock = work / "SpeechDeviceTest.exe"
+        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
+            "/opt:ref", "/entry:TestMain", "/out:" + str(mock), driver, harness,
+            work / "SpeechClient.c.obj", CRT_LIB / "libcmt.lib", CRT_LIB / "libvcruntime.lib",
+            LIB / "ucrt/arm64/libucrt.lib", libs["kernel32.lib"])
+        run(sys.executable, "-B", APP.parent / "test-request.py", mock, "--test-name", "SpeechDevice",
+            "--production-source", APP / "SpeechDevice.c", "--production-source", APP / "SpeechClient.c",
+            "--production-source", modem / "MdmVoice.c", "--test-source", APP / "Tests/SpeechDeviceTest.c",
+            "--report", work / "speech-device.json")
         verify(exe)
         out.mkdir()
         print("Cellular.exe ARM64 GUI, resources, imports and static CRT verified",

@@ -641,6 +641,10 @@ static MTK_MD_EVENT_ID Deliver(MDM_CONTROL *C, const MTK_CCIF_PACKET *Packet)
     case MDM_CCCI_SYSTEM_RX:
         SystemMessage(C, Packet->Data1, Packet->Reserved);
         break;
+    case MD_VOICE_RX:
+        if (!C->Hif.UseException && !C->ForceAsserted && C->Boot.State == MtkMdBootReady)
+            MdmVoiceReceive(&C->Voice, C->CcifPacket, Packet->Bytes, KeQueryInterruptTime() / 10000U);
+        break;
     case MDM_CCCI_AT_RX:
         C->AtReceive(C->Context, C->CcifPacket + 16, Packet->Bytes - 16);
         break;
@@ -695,7 +699,9 @@ static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
                     break;
                 }
                 More = TRUE;
-                Event->Id = Deliver(C, &Packet);
+                /* Never admit an audio ACK from a discontinuous stream. */
+                Event->Id = Status == MtkCcifHifSequenceGap && Packet.Channel == MD_VOICE_RX ?
+                            MtkMdEventNone : Deliver(C, &Packet);
                 Event->Bytes = Packet.Bytes;
                 Event->Data = C->CcifPacket;
                 if (Status == MtkCcifHifSequenceGap) {
@@ -1110,8 +1116,26 @@ NTSTATUS MdmControlStop(MDM_CONTROL *C)
     return Status;
 }
 
+VOICE_WRITE MdmControlVoiceSend(void *Context, uint8_t *Frame, uint32_t Bytes)
+{
+    MDM_CONTROL *C = Context;
+    if (C->Stopping || C->ForceAsserted || C->Hif.UseException || C->Boot.State != MtkMdBootReady ||
+        C->Fault != MtkMdEeNone || (Bytes != MD_VOICE_ON_BYTES && Bytes != MD_VOICE_OFF_BYTES))
+        return VoiceIoFailed;
+    MTK_CCIF_HIF_STATUS Result = MtkCcifHifSend(&C->Hif, &C->Ap, MD_VOICE_QUEUE, Frame, Bytes, 0);
+    if (Result == MtkCcifHifFull) return VoiceNoSpace;
+    if (Result == MtkCcifHifPosted) C->VoiceNotify = TRUE;
+    return Result == MtkCcifHifOk || Result == MtkCcifHifPosted ? VoicePosted : VoiceIoFailed;
+}
+
 BOOLEAN MdmControlService(MDM_CONTROL *C)
 {
+    /* Once enqueued, only retry the doorbell. Reposting SpeechOn would
+     * invalidate the one outstanding ACK rule. */
+    if (C->VoiceNotify && !C->Stopping && !C->Hif.UseException && C->Boot.State == MtkMdBootReady) {
+        MTK_CCCI_CCIF_STATUS Bell = MtkCcciCcifSend(&C->Ap, MD_VOICE_QUEUE);
+        if (Bell == MtkCcciCcifSuccess || Bell == MtkCcciCcifBusy) C->VoiceNotify = FALSE;
+    }
     MTK_MD_EVENT Event;
     /* A repeated handshake message is dropped: stock takes one only while it
      * starts the modem. */

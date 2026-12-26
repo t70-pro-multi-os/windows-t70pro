@@ -223,7 +223,7 @@ static void Paint(HWND w, HDC dc)
     for (int i = 0; i < S.count; ++i) PaintPart(back, S.items + i);
     if (UI.notice[0] && !UI.confirm) {
         /* The toast occupies the command bar, never an edit or call button. */
-        int y = PageNow() == Call ? S.h - 148 : S.h - 66;
+        int y = PageNow() == Call ? S.h * 3 / 5 - 66 : S.h - 66;
         Fill(back, Bounds(0, y, S.w, 66), 0x003f6e);
         Print(back, Bounds(16, y + 9, S.w - 32, 51), UI.notice, 15, White,
               DT_WORDBREAK | DT_END_ELLIPSIS, FALSE);
@@ -285,7 +285,8 @@ static void Relayout(HWND w)
     UI.offset = (r.right - px(S.w)) / 2;
     UI.offY = (r.bottom - px(S.h)) / 2;
     MobileView view = {
-        .page = PageNow(), .state = Radio.Status.State, .pending = Radio.Busy || Radio.Status.Pending,
+        .page = PageNow(), .state = Radio.Status.State, .audio = Radio.Audio.Phase,
+        .pending = Radio.Busy || Radio.Status.Pending,
         .unread = UI.unread, .empty = List()->count == 0, .viewing = UI.viewing,
         .confirm = UI.confirm != 0, .network = UI.network, .caller = UI.peer[0] ? UI.peer : L"발신자 정보 없음",
         .info = UI.callInfo, .question = UI.question, .accept = UI.accept
@@ -358,20 +359,47 @@ static void Ask(HWND w, unsigned action, PCWSTR text, PCWSTR accept)
 
 static void CallInfo(void)
 {
-    if (Radio.Status.State == Talking) {
-        DWORD sec = (GetTickCount() - UI.callStarted) / 1000;
-        StringCchPrintfW(UI.callInfo, countof(UI.callInfo),
-            L"%02lu:%02lu\n모뎀의 음성 경로를 확인하지 못했습니다.", sec / 60, sec % 60);
-    } else {
-        StringCchCopyW(UI.callInfo, countof(UI.callInfo),
-            L"통화 제어 시험용입니다. 음성은 아직 지원되지 않습니다.");
+    if (Radio.Status.State != Talking) {
+        StringCchCopyW(UI.callInfo, countof(UI.callInfo), Radio.Status.State == Ending ?
+                       L"통화를 종료하고 있습니다." : L"연결 후 이어폰이나 스피커를 선택하세요.");
+        return;
     }
+    DWORD sec = (GetTickCount() - UI.callStarted) / 1000;
+    const AUDIO_VIEW *a = &Radio.Audio;
+    PCWSTR output = a->Route == VOICE_SPEAKER ? L"스피커" : L"유선 이어폰";
+    PCWSTR text = L"출력을 선택하면 마이크가 켜집니다.";
+    if (a->Phase == AudioLive || a->Phase == AudioMuted) {
+        StringCchPrintfW(UI.callInfo, countof(UI.callInfo), L"%02lu:%02lu   %ls\n%ls", sec / 60, sec % 60,
+                         output, a->Phase == AudioMuted ? L"마이크 음소거" : L"마이크 켜짐");
+        return;
+    }
+    if (a->Phase == AudioWaiting) text = L"모뎀 음성 응답 대기 중 · 마이크 꺼짐";
+    else switch (a->Error) {
+    case LinkNoOutput: text = L"이어폰 연결과 오디오 장치를 확인하세요."; break;
+    case LinkNoModem: text = L"모뎀이 음성을 시작할 수 없습니다."; break;
+    case LinkTimeout: text = L"음성 연결 시간이 초과됐습니다."; break;
+    case LinkLost: case LinkStale: text = L"통화가 바뀌어 음성을 해제했습니다."; break;
+    case LinkNoAudio: text = L"오디오 연결을 확인한 후 다시 선택하세요."; break;
+    case LinkUnsupported: text = L"모뎀 음성 설정을 확인할 수 없습니다."; break;
+    case LinkRelease: text = L"음성 종료를 확인할 수 없습니다."; break;
+    default: break;
+    }
+    StringCchPrintfW(UI.callInfo, countof(UI.callInfo), L"%02lu:%02lu   음성 %ls\n%ls",
+                     sec / 60, sec % 60, a->Phase == AudioWaiting ? L"연결 중" :
+                     a->Error == LinkRelease ? L"확인 필요" : L"꺼짐", text);
 }
 
 static void UpdateCall(HWND w)
 {
     const MDM_PHONE_STATUS old = Radio.Status;
+    LINK_PHASE previousAudio = Radio.Audio.Phase;
     Radio = PhoneRead();
+    if (previousAudio != Radio.Audio.Phase) {
+        PCWSTR title = Radio.Audio.Phase == AudioLive ? L"마이크 켜짐 · 전화와 메시지" :
+                       Radio.Audio.Phase == AudioMuted ? L"마이크 음소거 · 전화와 메시지" :
+                       L"전화와 메시지";
+        SetWindowTextW(w, title);
+    }
     const MDM_PHONE_STATUS *s = &Radio.Status;
     PCWSTR service = s->Ims == MDM_PHONE_IMS_REGISTERED ? L"IMS 등록됨" :
                      s->Ims == MDM_PHONE_IMS_NOT_REGISTERED ? L"IMS 미등록" : L"IMS 확인 전";
@@ -544,10 +572,10 @@ static void CallAction(HWND w, unsigned action)
     }
     if (action == Dial) {
         StringCchPrintfW(prompt, countof(prompt),
-                        L"%ls 번호로 전화를 걸까요?\n\n통화료가 발생할 수 있습니다. 통화 제어 시험용이며 음성은 아직 지원되지 않습니다.", number);
+                        L"%ls 번호로 전화를 걸까요?\n\n통화료가 발생할 수 있습니다. 연결 후 이어폰이나 스피커를 선택하세요.", number);
         Ask(w, Dial, prompt, L"전화 걸기");
     } else if (action == Answer)
-        Ask(w, Answer, L"전화를 받을까요?\n\n현재는 통화 제어만 시험할 수 있습니다. 상대방에게 음성이 전달되지 않습니다.", L"전화 받기");
+        Ask(w, Answer, L"전화를 받을까요?\n\n연결 후 이어폰이나 스피커를 선택하면 마이크가 켜집니다.", L"전화 받기");
     else Submit(w);
 }
 
@@ -616,6 +644,12 @@ static void Activate(HWND w, int id)
     case AnswerButton: CallAction(w, Answer); break;
     case EndButton: CallAction(w, Hangup); break;
     case CheckStatus: CallAction(w, Refresh); break;
+    case UseWired: case UseSpeaker: case MuteMic: case UnmuteMic: case DisconnectAudio: {
+        LINK_COMMAND command = id == UseWired ? LinkWired : id == UseSpeaker ? LinkSpeaker :
+                               id == MuteMic ? LinkMute : id == UnmuteMic ? LinkUnmute : LinkStop;
+        if (!PhoneVoice(command, Radio.Status.Sequence)) Notice(w, L"통화 상태를 다시 확인하세요.");
+        break;
+    }
     case Backspace: Modify(w, 0); break;
     case ClearView:
         if (List()->count) Ask(w, Erase, UI.page == Recent ? L"이 앱의 최근 통화 기록을 지울까요?" :

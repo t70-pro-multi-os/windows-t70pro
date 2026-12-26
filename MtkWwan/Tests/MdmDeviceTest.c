@@ -333,6 +333,8 @@ static NTSTATUS Forward(PVOID G, WDFDEVICE Device, PIRP Irp)
     ++PassedThrough;
     return STATUS_NOT_SUPPORTED;
 }
+static ULONG IssuerId(PIRP Irp) { MUST(Irp->RequestorMode == UserMode); return 21; }
+IMPORT(IoGetRequestorProcessId, IssuerId);
 IMPORT(IoGetRequestorProcess, Issuer);
 IMPORT(SeCaptureSubjectContextEx, Capture);
 IMPORT(SeReleaseSubjectContext, Release);
@@ -720,6 +722,7 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
 #define UNUSED(Type, Name, Arguments, Result) Type Name Arguments { MUST(FALSE); return Result; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
+UNUSED(VOICE_WRITE, MdmControlVoiceSend, (void *Context, uint8_t *Frame, uint32_t Bytes), VoiceIoFailed)
 UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Length), false)
 UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
 UNUSED(void, MdmDataSetSession, (MDM_DATA *Data, ULONG Session, BOOLEAN Connected), )
@@ -977,6 +980,29 @@ static int PhoneRequests(void)
     CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_DEVICE_NOT_READY && Accepted == 1);
     Model.Active = Model.Ready = Model.Control.Stopping = 0;
     CHECK(Completed == 11 && !Captured && !Irp.IoStatus.Information && !Locked);
+    union { VOICE_REQUEST In; VOICE_REPLY Out; } Voice;
+    Irp.AssociatedIrp.SystemBuffer = &Voice;
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_VOICE;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(Voice.In);
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(Voice.Out);
+    Model.Active = Model.Ready = 1;
+    Voice.In = (VOICE_REQUEST){VOICE_VERSION, VOICE_BEGIN, 17, VOICE_WIRED, 0};
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INVALID_DEVICE_STATE);
+    Model.Mbim.CallId = 1;
+    Model.Mbim.CallEpoch = 3;
+    Model.Mbim.VoiceValidUntil = NowMs() + 10000;
+    Model.Mbim.SwRadioOn = Model.Mbim.DesiredRadioOn = TRUE;
+    Model.Mbim.Phone.State = MDM_PHONE_STATE_ACTIVE;
+    IsAdmin = FALSE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_ACCESS_DENIED);
+    IsAdmin = TRUE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Voice.Out.Phase == VOICE_STARTING);
+    CHECK(Voice.Out.Lease && !Voice.Out.Rate && Irp.IoStatus.Information == sizeof(Voice.Out));
+    Voice.In = (VOICE_REQUEST){VOICE_VERSION, VOICE_KEEP, 0, VOICE_WIRED, Voice.Out.Lease};
+    Model.Mbim.CallEpoch++;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Voice.Out.Failure == VOICE_LOST_CALL);
+    RtlZeroMemory(&Model.Mbim, sizeof(Model.Mbim));
+    Model.Active = Model.Ready = 0;
     return Broken;
 }
 

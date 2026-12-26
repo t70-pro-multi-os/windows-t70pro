@@ -7,17 +7,14 @@ analog microphone to MD1 through PCM2 and routes the first MD1 receive
 channel to both sides of one output. It supplies no call signaling and
 allocates no host stream, sample buffer or DMA interrupt for speech.
 
-Start only after a trusted modem controller has **independently confirmed**
-an active MD1 speech session with the bidirectional PCM2 link at 48 kHz,
-mode B, 32 BCK cycles and the dual TX slots. Set
-`MTK_SPEECH_MD1_PCM2_READY` only with that confirmation. Neither a call state
-nor the network codec rate establishes the AP link configuration. The supplied
-AFE driver has no independent MD readiness signal. Leave the flag clear when
-that proof is missing. START then returns `STATUS_NOT_SUPPORTED` before any
-hardware access. The request is a controller assertion, not a modem handshake.
-Report success to the user only at the appropriate level. A successful IOCTL
-establishes AP setup and register readback. It cannot establish voice quality,
-received speech, carrier audio, DSP tuning or echo cancellation.
+[Cellular](../PhoneApp/README.md) opens the selected output only after a
+successful preflight, a current single active call and the matching modem
+reply to its [48 kHz speech request](../MtkWwan/VOICE.md). The PCM2 DAI
+is set to mode B, 32 BCK cycles and dual TX slots. The modem acknowledges
+the request ID. It does not return a measurement of the PCM clock or audio.
+`MTK_SPEECH_MD1_PCM2_READY` carries this controller assertion to the AFE.
+A successful START and CHECK confirm AP register readback. Neither step
+measures speech quality, carrier audio, DSP tuning or echo cancellation.
 
 ## Controller contract
 
@@ -36,16 +33,15 @@ The driver requires a direct user-mode request from an unrestricted
 Provide the user's call and microphone indicators in the controller. This
 path runs without WASAPI and bypasses software session volume and mute.
 
-The ABI is `SpeechIo.h`, with exactly 16 input bytes and no output. Keep the
-same handle for the call. Before START and periodically while connected
-(e.g. every 10 seconds), query
+The ABI is `SpeechIo.h` with 16 input bytes and no output. Keep the
+same handle for the call. Cellular uses a
 [KSPROPERTY_PIN_CTYPES](https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-pin-ctypes)
-on this handle to engage PortCls. The MtkWave filter has two pin factories.
-The private IOCTL bypasses PortCls. The adapter's
-[idle timer](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/audio-device-class-inactivity-timer-implementation)
-is 30 seconds on battery. Follow each in-call property query with CHECK and
-stop on any failure or lost modem confirmation. System sleep may still end
-the route. Resume requires fresh confirmation and an explicit new START.
+query to engage PortCls before PROBE, before START and every ten seconds
+while active. MtkWave has two pin factories. The controller issues CHECK
+approximately every 200 ms. Each successful client CHECK renews a 3.5 s
+lease. The driver's own 250 ms jack checks never extend that deadline.
+Stop on lost confirmation, removal or failure. System sleep ends the
+route. Resuming a call requires a new explicit selection.
 
 ```cpp
 #include <windows.h>
@@ -75,6 +71,7 @@ bool Speech(HANDLE wave, const MTK_SPEECH_REQUEST& input) {
 
 | Action | PcmRate | Flags | Behavior |
 | --- | --- | --- | --- |
+| PROBE | 0 | 0 or SPEAKER | Verify the selected route and idle AFE before requesting modem speech. No mic power or reservation. |
 | START | 48000 | MD1_PCM2_READY | Require wired output. Use its microphone when present, otherwise built-in. |
 | START | 48000 | MD1_PCM2_READY plus SPEAKER | Require unplugged output and both profiled AW88261 targets. Use the built-in mic. |
 | CHECK | 0 | 0 | Verify owner, live state, jack, clocks, source, PCM2 and mixer selections. |

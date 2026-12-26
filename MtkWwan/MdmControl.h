@@ -16,6 +16,7 @@
 #include "MdRuntime.h"
 #include "MdmDiag.h"
 #include "MdmFs.h"
+#include "MdmVoice.h"
 #include "MdmPlatform.h"
 
 typedef struct {
@@ -54,7 +55,8 @@ typedef struct {
     volatile LONG Stopping, Watchdog, Interrupts, Pending;
     MTK_CCCI_CCIF_LINE_STATE CcifLines[2];
     BOOLEAN NeedsPowerOff, CcifPowered, Cold, CcifReady, ForceAsserted;
-    BOOLEAN TxPowerRequested;
+    BOOLEAN TxPowerRequested, VoiceNotify;
+    MDM_VOICE Voice;
     uint32_t RpcReplyBytes; /* Rpc.Reply waits for room in the ring */
     uint32_t StopStep;      /* the MTK_MD_POWER_STEP that failed at the stop */
     MDM_FS_TRANSPORT Fs;
@@ -88,5 +90,6 @@ BOOLEAN MdmControlInterrupt(MDM_CONTROL *Control, unsigned Line);
 BOOLEAN MdmControlService(MDM_CONTROL *Control);
 /* Control->Diag with the current server counters. */
 const MDM_DIAG *MdmControlDiag(MDM_CONTROL *Control);
+VOICE_WRITE MdmControlVoiceSend(void *Context, uint8_t *Frame, uint32_t Bytes);
 bool MdmControlSendAt(MDM_CONTROL *Control, const uint8_t *Data, size_t Length);
 #endif

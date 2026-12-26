@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PhoneDevice.h"
+#include "SpeechDevice.h"
 #include <cfgmgr32.h>
 #include <winioctl.h>
 #include <wchar.h>
@@ -11,6 +12,8 @@ static SRWLOCK Lock = SRWLOCK_INIT;
 static HANDLE Stop, Wake, Worker;
 static PhoneView View;
 static MDM_PHONE_REQUEST Next;
+static LINK_COMMAND NextVoice;
+static uint32_t VoiceSequence;
 
 static DWORD OpenPhone(HANDLE *file)
 {
@@ -52,13 +55,26 @@ static DWORD WINAPI Monitor(void *parameter)
 {
     HWND window = parameter;
     HANDLE wait[2] = {Stop, Wake};
+    SPEECH_DEVICE speech = {0};
     DWORD delay = 0;
     for (;;) {
         DWORD event = WaitForMultipleObjects(2, wait, FALSE, delay);
-        if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) return 0;
+        if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) {
+            if (speech.Client.Open) {
+                HANDLE file;
+                OpenPhone(&file);
+                SpeechDeviceUpdate(&speech, file, NULL, LinkStop, 0);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            }
+            return 0;
+        }
         MDM_PHONE_REQUEST request;
         AcquireSRWLockExclusive(&Lock);
         request = Next;
+        const LINK_COMMAND voice = NextVoice;
+        const uint32_t sequence = VoiceSequence;
+        NextVoice = LinkPoll;
+        VoiceSequence = 0;
         SecureZeroMemory(&Next, sizeof(Next));
         ReleaseSRWLockExclusive(&Lock);
 
@@ -68,18 +84,26 @@ static DWORD WINAPI Monitor(void *parameter)
         DWORD actionError = error;
         if (!error) {
             if (request.Action && WaitForSingleObject(Stop, 0) == WAIT_TIMEOUT) {
+                if (request.Action == MDM_PHONE_ACTION_HANGUP)
+                    SpeechDeviceUpdate(&speech, file, NULL, LinkStop, 0);
                 DWORD size;
                 if (!DeviceIoControl(file, IOCTL_MDM_PHONE_REQUEST, &request, sizeof(request),
                                      NULL, 0, &size, NULL))
                     actionError = GetLastError();
             }
             error = Query(file, &status);
-            CloseHandle(file);
         }
         if (error) SecureZeroMemory(&status, sizeof(status));
+        BOOL stopping = WaitForSingleObject(Stop, 0) != WAIT_TIMEOUT;
+        SpeechDeviceUpdate(&speech, file, error || stopping ? NULL : &status,
+                           stopping ? LinkStop : voice, sequence);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         AcquireSRWLockExclusive(&Lock);
-        BOOL notify = !delay || request.Action || View.Error != error ||
+        BOOL notify = !delay || request.Action || voice != LinkPoll || View.Error != error ||
+                      memcmp(&View.Audio, &speech.Client.View, sizeof(View.Audio)) ||
                       memcmp(&View.Status, &status, sizeof(status));
+        View.Audio = speech.Client.View;
+        if (voice != LinkPoll) View.Busy = FALSE;
         View.Status = status;
         View.Error = error;
         if (request.Action) {
@@ -88,7 +112,8 @@ static DWORD WINAPI Monitor(void *parameter)
             View.Busy = FALSE;
         }
         ReleaseSRWLockExclusive(&Lock);
-        delay = error ? 3500 : status.State || status.Pending ? 400 : 1200;
+        delay = error ? 3500 : speech.Client.View.Phase == AudioWaiting ? 75 :
+                speech.Client.Open ? 200 : status.State || status.Pending ? 400 : 1200;
         SecureZeroMemory(&request, sizeof(request));
         SecureZeroMemory(&status, sizeof(status));
         if (notify) PostMessageW(window, PHONE_UPDATE, 0, 0);
@@ -113,6 +138,22 @@ BOOL PhoneSubmit(const MDM_PHONE_REQUEST *request)
               CallAvailable(&View.Status, request->Action);
     if (ok) {
         Next = *request;
+        View.Busy = TRUE;
+        SetEvent(Wake);
+    }
+    ReleaseSRWLockExclusive(&Lock);
+    return ok;
+}
+
+BOOL PhoneVoice(LINK_COMMAND command, uint32_t sequence)
+{
+    if (!Worker || command < LinkWired || command > LinkStop) return FALSE;
+    AcquireSRWLockExclusive(&Lock);
+    BOOL ok = !View.Error && !View.Busy && !View.CommandDone &&
+              View.Status.State == Talking && !View.Status.Pending && View.Status.Sequence == sequence;
+    if (ok) {
+        NextVoice = command;
+        VoiceSequence = sequence;
         View.Busy = TRUE;
         SetEvent(Wake);
     }

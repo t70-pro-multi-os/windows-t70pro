@@ -14,10 +14,11 @@
 #define MTK_SPEECH_MUTE 3u
 #define MTK_SPEECH_UNMUTE 4u
 #define MTK_SPEECH_STOP 5u
+#define MTK_SPEECH_PROBE 6u /* route flag only; no reservation or register write */
 #define MTK_SPEECH_MD1_PCM2_READY 1u
 #define MTK_SPEECH_SPEAKER 2u /* Explicit consent for the public speaker route. */
 typedef struct {
  uint32_t Version,Action;
- uint32_t PcmRate,Flags; /* START only, otherwise both zero. */
+ uint32_t PcmRate,Flags; /* Rate only for START. PROBE takes only the route. */
 } MTK_SPEECH_REQUEST;
 #endif

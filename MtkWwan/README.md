@@ -26,11 +26,11 @@ restart after a Windows power transition.
 
 ## Cellular calls and messages
 
-[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for a single voice call. MBIM continues to advertise no native Windows voice line. There is no TAPI provider. A [nonempty reference string](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/netadaptercx-limitations) keeps NDIS from claiming opens of the phone interface. The preprocessor forwards other IOCTLs, checks the requesting token and the two exact buffered layouts, and serializes with the ordinary MBIM control lock. The interface never takes arbitrary serial commands.
+[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for a single voice call. MBIM continues to advertise no native Windows voice line. There is no TAPI provider. A [nonempty reference string](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/netadaptercx-limitations) keeps NDIS from claiming opens of the phone interface. The preprocessor forwards other IOCTLs, checks the requesting token and the fixed buffered layouts, and serializes with the ordinary MBIM control lock. The interface never takes arbitrary serial commands.
 
 A request only indicates user intent. The queue revalidates the sequence and the call list before acting. An unsolicited call or SIM change can invalidate a pending request. The modem reports registration using CIREG and progress through unsolicited events and CLCCS or CLCC. Registration queries do not establish an operator-specific IMS bearer. Diagnostics on the phone interface report SMS setup and store availability and a count of indications. No number, URI or message body is added to the registry snapshot.
 
-The stock audio HAL supplies separate MD speech setup. Its SpeechDriverNormal::SpeechOnByApplication sends a configured 128-byte payload with operation 0x2f20 and the speech-off path uses 0x2f21. The current control channel does not negotiate that payload or verify a bidirectional 48 kHz PCM2 session. Neither a call list nor an ESPEECH event is evidence for that format. See the [audio path contract](../MtkAudio/SPEECH.md).
+[MD1 speech](VOICE.md) uses PCM control channels 4 and 5 on the existing CCIF transport. It starts only on an explicit audio request for a confirmed call. Cellular checks the paired response before enabling the [PCM2 audio path](../MtkAudio/SPEECH.md). These exchanges have been exercised offline.
 
 ## Screen-off operation in S0
 

@@ -9,12 +9,13 @@ static void LayoutChecks(void)
     unsigned cases = 0;
     for (int w = 320; w <= 488; w += 7) {
         for (int h = 540; h <= 860; h += 10) {
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < 20; ++i) {
                 MobileView v = {.page = i < 10 ? (enum Page)(i / 2) : Call,
                     .empty = (i & 1) != 0, .viewing = i == 7, .unread = true,
                     .pending = i == 14, .confirm = i == 15,
                     .bubbleWidth = (w - 320) * 4, .bubbleHeight = (h - 540) * 3, .outgoing = w % 2 == 0,
-                    .state = i < 10 ? Ringing : (unsigned)(i - 10) % 4 + 1};
+                    .audio = i >= 16 ? (LINK_PHASE)(i - 16) : AudioOff,
+                    .state = i < 10 ? Ringing : i >= 16 ? Talking : (unsigned)(i - 10) % 4 + 1};
                 Screen s = {.w = w, .h = h};
                 Layout(&s, &v);
                 assert(s.count > 0 && s.count <= 64);
@@ -40,6 +41,13 @@ static void LayoutChecks(void)
                 } else if (v.page == Call) {
                     assert((FindPart(&s, AnswerButton) != NULL) == (v.state == Ringing && !v.pending));
                     assert(!FindPart(&s, DialButton));
+                    if (v.state == Talking && !v.pending) {
+                        assert(FindPart(&s, EndButton));
+                        if (v.audio == AudioOff) assert(FindPart(&s, UseSpeaker) && FindPart(&s, UseWired));
+                        else assert(FindPart(&s, DisconnectAudio) && !FindPart(&s, UseSpeaker));
+                        assert(!!FindPart(&s, MuteMic) == (v.audio == AudioLive));
+                        assert(!!FindPart(&s, UnmuteMic) == (v.audio == AudioMuted));
+                    } else assert(!FindPart(&s, UseSpeaker) && !FindPart(&s, UseWired));
                 }
                 ++cases;
             }

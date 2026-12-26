@@ -485,6 +485,8 @@ typedef struct {
   /* Single-call control, private to the locked phone interface. */
   MDM_PHONE_STATUS Phone;
   uint32_t CallId;
+  uint32_t CallEpoch; /* independent of changing SMS and IMS indications */
+  uint64_t VoiceValidUntil; /* last unambiguous active modem list, plus grace */
   bool UseClcc; /* CLCCS unsupported on this modem */
   char QueuedDial[32];
   uint32_t QueuedSequence;

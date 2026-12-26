@@ -385,6 +385,7 @@ static void Publish(uint32_t Queue, uint32_t Channel, uint32_t Data1, uint32_t R
     MTK_CCCI_SHARED_RING *R = Ring(Queue);
     const uint32_t Aligned = (16 + Bytes + 7) & ~7U;
     uint32_t Frame[32] = {0xaabbaabb, 16 + Bytes, 0, Data1, Channel, Reserved};
+    if ((Channel & 0xffffU) == 4 && Bytes == 0) Frame[2] = UINT32_MAX;
     memcpy(Frame + 6, Payload, Bytes);
     Frame[2 + Aligned / 4] = Frame[3 + Aligned / 4] = 0xccddeeff;
     for (uint32_t I = 0; I < 16 + Aligned; ++I)
@@ -557,6 +558,24 @@ static int Service(void)
     CHECK(Take(0) == 16 && M[1] == 0x117 && M[3] == 0x5678);
     CHECK(Take(0) == 16 && M[1] == 0x10e && M[3] == 1 && !Take(0)); /* SWTP_NO_TX_POWER */
     CHECK(MdmControlSendAt(&C, (const uint8_t *)"AT\r", 3) && Take(5) == 19 && M[1] == 19 && (M[2] & 0xffff) == 12);
+
+    /* Exercise the real queue, channel sequence and speech ACK delivery. */
+    VOICE_REQUEST Request = {VOICE_VERSION, VOICE_BEGIN, 10, VOICE_WIRED, 0};
+    VOICE_REPLY Reply;
+    uint64_t Now = Clock / 10000U;
+    CHECK(MdmVoiceRequest(&C.Voice, 1, 10, 20, &Request, &Reply, Now));
+    MdmVoiceService(&C.Voice, 1, Now, MdmControlVoiceSend, &C);
+    CHECK(Take(0) == 150 && !M[0] && M[1] == 150 && M[2] == 0x80000005 &&
+          M[3] == 0x2f200086 && M[4] == 0x0019a2a2 && M[5] == 128);
+    CHECK(((uint8_t *)M)[24] == 3 && ((uint8_t *)M)[32] == 6 && C.Voice.Step == VoiceWaitOn);
+    Publish(0, 4, 0xaf2b0000, 0, "", 0);
+    CHECK(MdmControlService(&C) && C.Voice.Step == VoiceWaitOn);
+    Publish(0, 4, 0xaf200000, 0, "", 0);
+    CHECK(MdmControlService(&C) && C.Voice.Step == VoiceRunning);
+    MdmVoiceService(&C.Voice, 0, Now, MdmControlVoiceSend, &C);
+    CHECK(Take(0) == 16 && M[0] == UINT32_MAX && M[1] == 0x2f210000 && M[2] == 0x80010005 && !M[3]);
+    Publish(0, 4, 0xaf210000, 0, "", 0);
+    CHECK(MdmControlService(&C) && C.Voice.Step == VoiceIdle && !Take(0));
 
     /* A full RPC ring holds the answer and the next request, no other port. */
     MTK_CCCI_SHARED_RING *R = Ring(1);

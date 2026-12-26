@@ -31,6 +31,8 @@ acf="$(realpath ../..)/analysis/stock-binaries/vendor_a_firmware/aw882xx_acf.bin
 "$python" MtkAudio/build.py --output-dir "$out/audio" --stock-acf "$acf"
 ```
 
+For a differential test, set VENDOR_IMG to the existing stock vendor.img in the Android vendor inputs, then run `"$python" MtkWwan/Tests/VoiceHalTest.py "$VENDOR_IMG"`. This requires dump.erofs. It reads the matching library into memory, emulates its serializers using fixed route and controller inputs, and compares wired and speaker frames with the driver. No vendor binary is saved. See [the protocol notes](../MtkWwan/VOICE.md) for the modeled assumptions.
+
 The executable is `app/Cellular.exe`. The modem and audio packages are unsigned. Do not distribute the stock fixture. The build does not install anything. Remove the temporary build outputs after verification.
 
-The app build checks touch targets and call actions, connects the production UI command builder and SMS decoder to the simulated modem, and verifies ARM64 PE imports, icon, dialog and manifest. The SMS suite separately exercises the COM backend under ARM64 emulation. Host and emulated tests have no radio, live SMS, actual Windows COM service, audio hardware or interactive Windows desktop. A successful build does not verify these on the tablet.
+The app build checks touch targets and call actions, connects the production UI command builder and SMS decoder to the simulated modem, and verifies ARM64 PE imports, icon, dialog and manifest. The build also runs the voice lease tests and an ARM64 simulation of the KS filter and modem interface. The SMS suite separately exercises the COM backend under ARM64 emulation. Host and emulated tests have no radio, live SMS, actual Windows COM service, audio hardware or interactive Windows desktop. A successful build does not verify these on the tablet.

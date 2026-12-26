@@ -1622,6 +1622,32 @@ static void CheckPhoneIncoming(void) {
   assert(!PhoneStatus().State);
 }
 
+static void CheckActiveVoiceLifetime(void) {
+  Start();
+  Discard();
+  Modem("RING\r\n");
+  assert(PhoneRequest(2, NULL));
+  Expect("AT+CLCCS", LIST_RING OK);
+  Expect("ATA", OK);
+  assert(!Core.VoiceValidUntil);
+  Expect("AT+CLCCS", LIST_ACTIVE OK);
+  uint32_t epoch = Core.CallEpoch;
+  uint64_t proof = Core.VoiceValidUntil;
+  assert(epoch && proof > Now && Core.CallCheckAt > Now);
+  Tick(4000);
+  Expect("AT+CLCCS", LIST_ACTIVE OK);
+  assert(Core.CallEpoch == epoch && Core.VoiceValidUntil > proof);
+  Tick(4000);
+  Expect("AT+CLCCS", LIST_ACTIVE LIST_RING OK);
+  assert(!Core.VoiceValidUntil && Core.CallCheckAt > Now);
+  Tick(4000);
+  Expect("AT+CLCCS", LIST_ACTIVE OK);
+  assert(Core.VoiceValidUntil > Now);
+  Modem("NO CARRIER\r\n");
+  assert(!Core.VoiceValidUntil && epoch != Core.CallEpoch && !Core.CallCheckAt);
+  Idle();
+}
+
 static void CheckPhoneDial(void) {
   Start();
   Modem("+CIREGU: 1\r\n");
@@ -1832,6 +1858,7 @@ int main(void) {
   CheckPhoneIms();
   CheckPhoneIncoming();
   CheckPhoneDial();
+  CheckActiveVoiceLifetime();
   CheckPhoneSerialization();
   CheckPhoneSms();
   puts("MBIM: start-up, identity, SIM, registration, LTE attach, signal, sessions, SMS, IMS, calls and fragments passed");

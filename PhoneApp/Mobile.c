@@ -61,7 +61,24 @@ void Layout(Screen *s, const MobileView *v)
         add(s, 0, 20, 22, w - 40, 32, 18, White, Blue, Title, phase, NULL);
         add(s, 0, 20, 64, w - 40, 56, 35, White, Blue, Title, v->caller, NULL);
         add(s, 0, 0, 125, w, h * 3 / 5 - 125, 84, White, Blue, Glyph, NULL, L"\uE77B");
-        add(s, 0, 18, h * 3 / 5 + 12, w - 36, h * 2 / 5 - 98, 16, Gray, Black, Label, v->info, NULL);
+        const int panel = h * 3 / 5;
+        add(s, 0, 18, panel + 8, w - 36, h - panel - 142, 15,
+            v->audio == AudioLive ? Tint : White, Black, Label, v->info, NULL);
+        if (v->state == Talking && !v->pending) {
+            int width = (w - 36) / 2;
+            if (v->audio == AudioOff) {
+                add(s, UseWired, 16, h - 133, width, 50, 16, White, Tile, Primary, L"유선 이어폰", NULL);
+                add(s, UseSpeaker, w - width - 16, h - 133, width, 50, 16, White, Tile, Primary, L"스피커", NULL);
+            } else {
+                bool muted = v->audio == AudioMuted;
+                if (v->audio != AudioWaiting)
+                    add(s, muted ? UnmuteMic : MuteMic, 16, h - 133, width, 50, 16, White,
+                        muted ? Blue : Tile, Primary, muted ? L"음소거 해제" : L"음소거", NULL);
+                add(s, DisconnectAudio, v->audio == AudioWaiting ? 16 : w - width - 16, h - 133,
+                    v->audio == AudioWaiting ? w - 32 : width, 50, 16, White, Tile, Primary,
+                    v->audio == AudioWaiting ? L"연결 취소" : L"음성 끄기", NULL);
+            }
+        }
         if (v->state == Ringing && !v->pending)
             pair(s, AnswerButton, EndButton, Blue, Red, L"받기", L"거절", L"\uE717", L"\uE778");
         else

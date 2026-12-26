@@ -24,7 +24,7 @@ NETCX = "2.5"
 MBBCX = "1.0"
 PLATFORM = ROOT / "Silicon/MediaTek/MediaTekPkg/Include"
 SOURCES = (
-    "MdmDevice", "MdmControl", "MdmData", "MdmFs", "MdmDisk", "MdmBattery", "MdmPlatform", "FsTransport",
+    "MdmDevice", "MdmControl", "MdmVoice", "MdmData", "MdmFs", "MdmDisk", "MdmBattery", "MdmPlatform", "FsTransport",
     "FsServer", "CcciCcifCore", "CcifHif", "CcciRing", "LkCcciTags", "MdCcb", "MdSmem", "MdRuntime", "MdPower",
     "MdBoot", "MdRpc", "MdException", "MdImage", "Ext4Read", "MbimCore", "AtEngine",
     "DpmaifDescriptor", "DpmaifRing", "DpmaifHwCore", "DpmaifTxPacket", "DpmaifSgCore",
@@ -138,10 +138,10 @@ def main():
                     "CcciCcifCore")
         emulate("DPMAIF I/O and power lease", "Tests/MdmDataIoTest", "DpmaifHwCore")
         emulate("shared-memory layout diagnostics", "Tests/MdSmemFailureTest", "MdSmem", "MdCcb", "LkCcciTags")
-        emulate("modem start, services, exception and stop", "Tests/MdmControlTest", "MdBoot", "MdPower",
+        emulate("modem start, services, exception and stop", "Tests/MdmControlTest", "MdmVoice", "MdBoot", "MdPower",
                 "MdException", "MdRpc", "MdRuntime", "MdSmem", "MdCcb", "LkCcciTags", "CcifHif", "CcciRing",
                 "CcciCcifCore", "FsTransport", "FsServer")
-        emulate("driver object, modem thread and stop order", "Tests/MdmDeviceTest", "MdException")
+        emulate("driver object, modem thread and stop order", "Tests/MdmDeviceTest", "MdException", "MdmVoice")
 
         package = work / "package"
         package.mkdir()
@@ -159,7 +159,7 @@ def main():
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))
         symbols = linkmap.read_text()
         for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
-                     "MbimCorePhoneStatus", "MbimCorePhoneRequest",
+                     "MbimCorePhoneStatus", "MbimCorePhoneRequest", "MdmVoiceService", "MdmVoiceReceive",
                      "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt",
                      "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply", "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
             if name not in symbols:

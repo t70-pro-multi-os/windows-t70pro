@@ -562,6 +562,17 @@ static void NotifyQueues(MDM_DEVICE *D, ULONG Rx, BOOLEAN Tx)
     }
 }
 
+/* A call slot may be reused without an intervening host poll. The epoch
+ * changes when the modem reports a new call, even if the slot is the same. */
+static uint32_t VoiceCall(const MDM_DEVICE *D, uint64_t Now)
+{
+    const MBIM_CORE *C = &D->Mbim;
+    return C->Phone.State == MDM_PHONE_STATE_ACTIVE && C->CallId &&
+           C->Phone.Pending != MDM_PHONE_ACTION_HANGUP && C->SwRadioOn &&
+           C->DesiredRadioOn && !C->SimAbsent && Now < C->VoiceValidUntil &&
+           !D->Control.ForceAsserted && D->Control.Fault == MtkMdEeNone ? C->CallEpoch : 0;
+}
+
 /* NetAdapterCx shares this FDO with the networking stack. Intercept only
  * these two buffered requests. Do not replace its queue, file object policy
  * or SDDL. Check the issuing thread even if a handle has been duplicated. */
@@ -581,11 +592,15 @@ static BOOLEAN PhoneCallerAllowed(PIRP Irp)
     return Allowed;
 }
 
+C_ASSERT(sizeof(VOICE_REQUEST) == 24);
+C_ASSERT(sizeof(VOICE_REPLY) == 32);
+
 static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
 {
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
-    if (Code != IOCTL_MDM_PHONE_STATUS && Code != IOCTL_MDM_PHONE_REQUEST) {
+    const BOOLEAN Voice = Code == IOCTL_MDM_VOICE;
+    if (!Voice && Code != IOCTL_MDM_PHONE_STATUS && Code != IOCTL_MDM_PHONE_REQUEST) {
         IoSkipCurrentIrpStackLocation(Irp);
         return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
     }
@@ -597,8 +612,8 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
     Irp->IoStatus.Information = 0;
     if (!PhoneCallerAllowed(Irp))
         goto Complete;
-    if (!Buffer || In != (Query ? 0 : sizeof(MDM_PHONE_REQUEST)) ||
-        Out != (Query ? sizeof(MDM_PHONE_STATUS) : 0)) {
+    if (!Buffer || In != (Voice ? sizeof(VOICE_REQUEST) : Query ? 0 : sizeof(MDM_PHONE_REQUEST)) ||
+        Out != (Voice ? sizeof(VOICE_REPLY) : Query ? sizeof(MDM_PHONE_STATUS) : 0)) {
         Status = STATUS_INFO_LENGTH_MISMATCH;
         goto Complete;
     }
@@ -610,7 +625,20 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
     if (D->Active && D->Ready && !D->Control.Stopping) {
         MDM_PHONE_STATUS Snapshot = {0};
         MbimCorePhoneStatus(&D->Mbim, &Snapshot);
-        if (Query) {
+        if (Voice) {
+            const VOICE_REQUEST Request = *(const VOICE_REQUEST *)Buffer;
+            VOICE_REPLY Reply;
+            const uint64_t Now = NowMs();
+            const uint32_t Owner = IoGetRequestorProcessId(Irp);
+            if (MdmVoiceRequest(&D->Control.Voice, VoiceCall(D, Now), Snapshot.Sequence,
+                                Owner, &Request, &Reply, Now)) {
+                RtlCopyMemory(Buffer, &Reply, sizeof(Reply));
+                Irp->IoStatus.Information = sizeof(Reply);
+                Status = STATUS_SUCCESS;
+            } else Status = STATUS_INVALID_DEVICE_STATE;
+            if (Request.Action != VOICE_KEEP || D->Control.Voice.Step == VoicePostOff)
+                KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+        } else if (Query) {
             RtlCopyMemory(Buffer, &Snapshot, sizeof(Snapshot));
             Irp->IoStatus.Information = sizeof(Snapshot);
             Status = STATUS_SUCCESS;
@@ -1101,7 +1129,11 @@ static uint64_t ControlDeadline(MDM_DEVICE *D, uint64_t Now)
     uint64_t Due = MbimCoreNextDeadline(&D->Mbim);
     if (D->CoolingRetryMs && D->CoolingRetryMs < Due)
         Due = D->CoolingRetryMs;
-    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested;
+    uint64_t VoiceDue = MdmVoiceDeadline(&C->Voice);
+    if (VoiceDue < Due) Due = VoiceDue;
+    if (C->Voice.Step == VoiceRunning && D->Mbim.VoiceValidUntil < Due)
+        Due = D->Mbim.VoiceValidUntil;
+    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify;
     for (unsigned I = 0; !Retry && I < MTK_FS_SLOTS; ++I)
         Retry = C->Fs.Slots[I].ReplyOffset < C->Fs.Slots[I].ReplyBytes;
     if (Retry && Due > Now + MDM_POLL_MS)
@@ -1133,6 +1165,9 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
     const uint64_t Now = NowMs();
     if (Good) {
         MbimCoreTick(&D->Mbim, Now);
+        MdmVoiceService(&D->Control.Voice, VoiceCall(D, Now), Now, MdmControlVoiceSend, &D->Control);
+        if (D->Control.Voice.Step == VoiceIdle || D->Control.Voice.Step == VoiceQuarantined)
+            D->Control.VoiceNotify = FALSE;
         ServiceCooling(D, Now);
         UpdateRadioReference(D);
         *Due = ControlDeadline(D, Now);
@@ -1265,6 +1300,8 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     WdfWaitLockAcquire(D->ControlLock, NULL);
     RtlZeroMemory(&D->Cooling, sizeof(D->Cooling));
     D->CoolingRetryMs = 0;
+    MdmVoiceReset(&D->Control.Voice);
+    D->Control.VoiceNotify = FALSE;
     ++D->D0Entries;
     D->RadioHoldStatus = STATUS_SUCCESS;
     MbimCoreSetModemState(&D->Mbim, MbimModemBooting, NowMs());
@@ -1312,6 +1349,7 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     RecordProgress(D);
     WdfWorkItemFlush(D->Diagnostics.Work);
     WdfWaitLockAcquire(D->ControlLock, NULL);
+    MdmVoiceReset(&D->Control.Voice);
     MbimCoreSetModemState(&D->Mbim, MbimModemOff, NowMs());
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);

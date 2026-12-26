@@ -1015,7 +1015,14 @@ int main(){
   AmpProfiled=false;C(Start()==STATUS_DEVICE_NOT_READY);AmpProfiled=true;
   Reg(0x53c)|=1;C(Start()!=0&&Reg(0x53c)==0x4f);Reg(0x53c)=0x4e;Idle();
   AmpUpStatus=STATUS_IO_TIMEOUT;C(Start()==STATUS_IO_TIMEOUT);AmpUpStatus=0;Idle();
+  C(!Command(A,MTK_SPEECH_PROBE,0,MTK_SPEECH_SPEAKER));Idle();
+  C(Command(A,MTK_SPEECH_PROBE,0,0)==STATUS_DEVICE_NOT_READY);Idle();
+  C(Command(A,MTK_SPEECH_PROBE,48000,3)==STATUS_INVALID_PARAMETER);Idle();
+  C(!Start());Clock+=36000000;
+  C(Command(A,MTK_SPEECH_CHECK)!=0);Idle();
   C(!Start()&&CodecOpen&&Reg(0x53c)==0x5f);
+  Clock+=20000000;C(!Command(A,MTK_SPEECH_CHECK));
+  Clock+=20000000;C(!Command(A,MTK_SPEECH_CHECK));
   C(Reg(0x20)==0x4020&&Reg(0x24)==0x4040&&Reg(0x460)==8&&Reg(0x464)==16);
   C(!Reg(0x470)&&!Reg(0x474)&&!Reg(0x1b00)&&!MicOn()&&Pmic[0x239a]==0x21);
   C(Start()==STATUS_DEVICE_BUSY&&Command(B,MTK_SPEECH_STOP)==STATUS_DEVICE_BUSY);

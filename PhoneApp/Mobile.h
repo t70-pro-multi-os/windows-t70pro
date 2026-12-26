@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #pragma once
 #include "CallLogic.h"
+#include "SpeechClient.h"
 
 enum Page { Keypad, Messages, Recent, Compose, Call };
 enum Command {
     PhoneTab = 101, TextTab, Return, DialButton, AnswerButton, EndButton, Backspace,
     History, BackToKeypad, CheckStatus, NewText, Sync, ClearView, SendText, ToText, ToDial,
-    ConfirmYes, ConfirmNo, Digit = 150, NumberEdit = 180, BodyEdit, Rows, ReadText
+    ConfirmYes, ConfirmNo, UseWired, UseSpeaker, MuteMic, UnmuteMic, DisconnectAudio,
+    Digit = 150, NumberEdit = 180, BodyEdit, Rows, ReadText
 };
 enum Style { Title, Label, Key, CommandBar, Glyph, Primary, Field, Pane, Line };
 enum { Black = 0, Tile = 0x202020, Bar = 0x191919, White = 0xffffff, Blue = 0x0078d7,
@@ -19,6 +21,7 @@ typedef struct {
 typedef struct {
     enum Page page;
     unsigned state;
+    LINK_PHASE audio;
     bool pending, unread, empty, viewing, confirm, outgoing;
     int bubbleWidth, bubbleHeight;
     const wchar_t *network, *caller, *info, *question, *accept;
