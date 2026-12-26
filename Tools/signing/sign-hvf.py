@@ -6,6 +6,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -15,6 +16,37 @@ SERVICE_FAT_MIB = 1024
 SIGN_TIMEOUT_SEC = 300
 BINARY_EXTS = ('.sys', '.dll')
 HAL_EXT_FILES = ('T70HALEXT.pfx', 'T70HALEXT.pass')
+
+
+# Microsoft WinTrust.h, SPC_PE_IMAGE_PAGE_HASHES_V2_OBJID.
+PAGE_HASH_OID = bytes.fromhex('06 0a 2b 06 01 04 01 82 37 02 03 02')
+GRAPHICS = frozenset(('maliwddm', 'mtkvcu'))
+
+
+def has_page_hashes(path: Path) -> bool:
+    """Presence check for the SHA-256 page list in a signed PE. SignTool
+    verifies both the Authenticode signature and the actual page values."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[:2] != b'MZ':
+        return False
+    pe = int.from_bytes(data[60:64], 'little')
+    if pe < 64 or pe + 24 > len(data) or data[pe:pe + 4] != b'PE\0\0':
+        return False
+    opt = pe + 24
+    size = int.from_bytes(data[pe + 20:pe + 22], 'little')
+    directory = {b'\x0b\x01': 96, b'\x0b\x02': 112}.get(data[opt:opt + 2])
+    if not directory or size < directory + 40 or opt + size > len(data):
+        return False
+    if int.from_bytes(data[opt + directory - 4:opt + directory], 'little') < 5:
+        return False
+    # IMAGE_DIRECTORY_ENTRY_SECURITY is a file offset, not an RVA.
+    offset, length = struct.unpack_from('<II', data, opt + directory + 32)
+    if offset < opt + size or offset % 8 or length < 8 or offset + length > len(data):
+        return False
+    n, revision, kind = struct.unpack_from('<IHH', data, offset)
+    if revision != 0x200 or kind != 2 or n < 8 or n > length:
+        return False
+    return PAGE_HASH_OID in data[offset + 8:offset + n]
 
 
 def is_hal_extension(name):
@@ -138,10 +170,14 @@ def stage_packages(drivers_in: Path, stage_drivers: Path, names: list[str]):
         # winload loads a HAL extension only when its own signer carries the
         # HAL Extension EKU; the catalog stays signed by the publisher.
         sign_hal = '"%TOOLS%\\signtool.exe" sign /fd SHA256 /f "%ROOT%\\T70HALEXT.pfx" /p "!HALPASS!"'
+        # The protected video renderer checks individual UMD pages (CI 3002).
+        # Keep catalog, HAL extension and unrelated driver policies unchanged.
+        pages = ' /ph' if name.casefold() in GRAPHICS else ''
+        verify_pages = ' /v /ph' if pages else ''
         hal_binaries = [b for b in binaries if is_hal_extension(b)]
         lines = []
         for b in binaries:
-            lines.append(f'{sign_hal if b in hal_binaries else sign_pfx} "{b}" >> "%LOG%" 2>&1')
+            lines.append(f'{sign_hal if b in hal_binaries else sign_pfx + pages} "{b}" >> "%LOG%" 2>&1')
             lines.append(f'if errorlevel 1 (echo FAIL sign {b} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
         lines.append(f'"%TOOLS%\\makecat.exe" package.cdf > "%OUT%\\{name}-makecat.log" 2>&1')
         lines.append(f'if errorlevel 1 (echo FAIL makecat rc=!errorlevel! >> "%LOG%" & exit /b 1)')
@@ -156,7 +192,7 @@ def stage_packages(drivers_in: Path, stage_drivers: Path, names: list[str]):
         for b in binaries:
             if b in hal_binaries:
                 continue
-            lines.append(f'"%TOOLS%\\signtool.exe" verify /pa "{b}" >> "%LOG%" 2>&1')
+            lines.append(f'"%TOOLS%\\signtool.exe" verify /pa{verify_pages} "{b}" >> "%LOG%" 2>&1')
             lines.append(f'if errorlevel 1 (echo FAIL verify {b} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
         lines.append('exit /b 0')
         (dst / 'sign.cmd').write_bytes(crlf('\n'.join(lines) + '\n'))
@@ -359,6 +395,11 @@ def main():
     # Remove service image containing PFX/pass immediately
     service_img.unlink()
     shutil.rmtree(stage)
+    for name in a.drivers:
+        if name.casefold() in GRAPHICS:
+            for binary in (out_signed / name).iterdir():
+                if binary.suffix.lower() in BINARY_EXTS and not has_page_hashes(binary):
+                    sys.exit(f'Missing SHA-256 page hashes: {name}/{binary.name}')
     print(f'SIGNED_DRIVERS_READY: {out_signed} ({len(a.drivers)} packages)', flush=True)
 
 

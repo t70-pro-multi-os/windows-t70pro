@@ -29,6 +29,20 @@ GNSS 꾸러미의 순정 파일(`libmnl.so`, `MNL_Config.xml`)은 순정 vendor_
 Mali 쌍(maliwddm, mtkvcu)은 wddm-mali-g52 CI의 Mesa UMD 묶음이 필요해서 넣지 않는다.
 아래는 이 명령이 쓰는 단계와 새 CA로 서명하는 옛 방법이다.
 
+### 그래픽 드라이버의 페이지 해시
+
+`maliwddm`과 `mtkvcu`의 PE 파일은 격리 WinPE에서 SignTool `sign /ph`로
+서명하고 `verify /pa /v /ph`로 검증한다. PE 인증서의 SHA-256 페이지 해시
+항목도 별도로 검사한다. 카탈로그 서명과 카탈로그 구성원 검증은 기존과 같다.
+일반 드라이버와 별도 HAL 확장에는 새 옵션을 적용하지 않는다.
+`python3 -B Windows/Tools/signing/test-page-hashes.py`는 인증서 없이 실행할 수 있다.
+
+실기 104에서 PlayReady 영상 재생 시 `maliumd.dll`의 페이지 해시를 찾지 못했다는
+Code Integrity 3002가 발생했다. 105는 이 누락을 고친 시험 서명본이다.
+[SignTool의 페이지 해시](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/signtool)와
+[보호 미디어 경로의 서명 요건](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/introduction-to-test-signing)은
+각각 검증해야 한다. 시험 서명만으로 보호 미디어 인증을 보장할 수 없다.
+
 ## 새 시험 CA로 빌더에서 서명
 
 빌더 VM(OrbStack `builder`)에서 Windows 드라이버 패키지 20개를 매번 새 시험 CA로
