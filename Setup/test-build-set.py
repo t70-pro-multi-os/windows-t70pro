@@ -47,7 +47,7 @@ class SetRuleTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = Path(tmp.name).resolve()     # /var is a link on macOS; the builder resolves its paths
 
     def refused(self, function, *arguments):
         with self.assertRaises(SystemExit) as stop:
