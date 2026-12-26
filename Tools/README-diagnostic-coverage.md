@@ -62,3 +62,64 @@ collected records with controlled tests and a Windows report before closing
 a row. Preserve the separate known-good EFI and do not require test signing or
 driver installation merely to run a read-only collector.
 
+## T70 runtime checks on Windows
+
+Build the standalone diagnostics on the Linux builder from the Windows checkout.
+The SDK and static CRT come from `prepare-toolchain.py`.
+
+```sh
+python3 -B Tools/build-checks.py --output-dir "$HOME/out/t70-tpm" --emulated
+```
+
+Run `Check-T70.cmd` from the output folder on the local Windows desktop.
+It runs all four programs and records their exit codes, selected GPU settings
+and the disk roles in `T70Checks.txt`. The script exits with 1 if any check
+is unconfirmed. Each program writes a separate report next to the executable.
+Use a writable folder on the SD card. No driver installation, TPM provisioning, firmware update or
+registry edits are part of these checks. `Checks.sha256` covers the nine
+diagnostic files. The CPU and display collectors are separate optional tools.
+Their launchers may ask for elevation to read the driver counters.
+
+`T70Checks.txt` includes `SDBootAndReadOnlyUFS` and the result of
+[Win32_Tpm.IsReadyInformation](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-tpm-isreadyinformation).
+If Windows cannot report readiness, check the permissions and the individual
+TPM report before interpreting the result. No call to clear or initialize
+the TPM is made.
+
+* `T70TpmCheck.exe` checks `MSFT0101` and `HANA67C0`, their problem codes,
+  resource ranges, TPM2 and PRMT entries, NV save counters and a public TPM
+  manufacturer query through TBS. The emulated manufacturer is `0x454D5520`.
+  Neither the key material nor the NV files are collected. `T70CheckMask`
+  sums the failed checks. Bit values 1, 4 and 8 indicate a TBS/manufacturer,
+  TPM2 or PRMT failure respectively. Values 16 and 32 identify a missing or
+  stopped TPM device or NV helper, 64 an unknown or unsuccessful save state.
+  Exit code 2 means the report could not be written.
+* `T70GraphicsCheck.exe` tests native ARM64. With `--emulated` the build also
+  produces `T70GraphicsCheck-x64.exe` and `T70GraphicsCheck-x86.exe`. Run all
+  three from the tablet's local Windows desktop. Each process architecture has
+  its own Mali DLL and a separate report. A remote session or system service
+  does not establish that the local display uses the Mali driver.
+* `Collect-T70Display.ps1` records `RamMb`, `FwGpuSegment` and `SegmentMb`
+  from the miniport trace when available. Firmware choice 0 leaves the
+  registry setting in control, 1 requests automatic sizing and 1024, 1536
+  or 2048 specify a limit in MiB. The active limit and DXGI shared system
+  memory describe different quantities.
+
+Each graphics API runs in a fresh process. The check uses a hidden window
+and off-screen surfaces. It records HRESULTs, loaded DLLs, exported adapter
+entry points, and mismatch counts for a 32 by 32 red target with a blue square.
+`UnconfirmedMask` adds the bits for the paths that could not be confirmed.
+
+| Bit | Path | Required evidence |
+|---|---|---|
+| 1 | DirectDraw 7 | Driver BLT capability, two video-memory surfaces and a matching copy |
+| 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback |
+| 4 | Direct2D | D3D11 hardware device, D2D hardware target and matching DXGI texture readback |
+
+All three paths also require the corresponding Mali DLL and the appropriate
+adapter entry point. A software adapter can produce correct pixels. This test
+does not count physical GPU jobs or prove that every operation ran in hardware.
+A missing report, an application failure, or a timeout needs investigation.
+
+For the Windows interfaces see [DirectDraw capabilities](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdraw7-getcaps)
+and [Direct3D 9 readback](https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-getrendertargetdata).

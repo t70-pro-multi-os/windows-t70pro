@@ -3,7 +3,7 @@
 param([ValidateRange(1,60)][int]$Seconds = 15)
 $ErrorActionPreference = 'Stop'
 $CounterNames = @(
- 'Build','ScanOutAtStart','ScanOutSetting','ScanOutSoc','ScanOutIommu','Mt6789Resources','Mt6789Guard',
+ 'Build','RamMb','FwGpuSegment','SegmentMb','ScanOutAtStart','ScanOutSetting','ScanOutSoc','ScanOutIommu','Mt6789Resources','Mt6789Guard',
  'PanelDepth','PanelLevelFirmware','PanelBrightnessInterface','PanelState','Backlight','BacklightDuty',
  'BacklightEnable','BacklightOff','BacklightSets','BacklightRamps','AdapterPowerState','VsyncPeriod100ns',
  'TimingPixelRate','TdrCount','T_VisibleOff','T_VisibleOn','T_SourceVisible','T_FlipsInvisible',
@@ -39,6 +39,16 @@ function Get-T70DisplayChanges([System.Collections.IDictionary]$Current,[System.
         if ($null -eq $Previous -or -not $Previous.Contains($name) -or [uint32]$Previous[$name] -ne $value) {
             if ($name -in @('CommitRotation','UpdatePathRotation','T_Rotation')) {
                 $changes.Add(('{0}={1}deg' -f $name,$value))
+            } elseif ($name -in @('RamMb','SegmentMb')) {
+                $changes.Add(('{0}={1} MiB' -f $name,$value))
+            } elseif ($name -eq 'FwGpuSegment') {
+                $choice = switch ($value) {
+                    0 { 'driver setting' }
+                    1 { 'automatic' }
+                    {$_ -in @(1024,1536,2048)} { "$_ MiB" }
+                    default { 'unrecognized' }
+                }
+                $changes.Add(('FwGpuSegment={0} ({1})' -f $value,$choice))
             } elseif ($name -eq 'ScanOutAtStart') {
                 $changes.Add(('ScanOutAtStart=0x{0:X8} mode={1} reason={2}' -f $value,($value -band 255),($value -shr 8)))
             } else { $changes.Add(('{0}=0x{1:X8}' -f $name,$value)) }

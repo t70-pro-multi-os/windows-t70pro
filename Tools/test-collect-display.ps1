@@ -51,6 +51,17 @@ $b[0]=0
 $bad=$false
 try { ConvertFrom-T70DisplayRing $b } catch { $bad=$true }
 if (!$bad) { throw 'Invalid header was accepted.' }
+$limits = [ordered]@{RamMb=7881; FwGpuSegment=1; SegmentMb=2048; UnknownField=7}
+if ((@(Get-T70DisplayChanges $limits $null) -join ',') -ne 'RamMb=7881 MiB,FwGpuSegment=1 (automatic),SegmentMb=2048 MiB') {
+    throw 'GPU memory values or firmware automatic mode were lost.'
+}
+foreach ($v in @(0,1024,1536,2048,9)) {
+    $changed = [ordered]@{RamMb=7881; FwGpuSegment=$v; SegmentMb=2048}
+    $label = if (!$v) { 'driver setting' } elseif ($v -eq 9) { 'unrecognized' } else { "$v MiB" }
+    if ((@(Get-T70DisplayChanges $changed $limits) -join ',') -ne "FwGpuSegment=$v ($label)") {
+        throw 'GPU policy, legacy fallback or change filtering was misreported.'
+    }
+}
 $old = [ordered]@{Build=96; ScanOutAtStart=2}
 $new = [ordered]@{Build=96; ScanOutAtStart=256; Private=123}
 $delta = @(Get-T70DisplayChanges $new $old)

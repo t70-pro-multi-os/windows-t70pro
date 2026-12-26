@@ -16,6 +16,13 @@
 
 static FILE *report;
 
+// Keep collecting after a failed check. A TBS reply by itself cannot prove
+// that the SD helper started or that the firmware exposes the expected TPM.
+enum {
+    CHECK_TBS = 1, CHECK_REPORT = 2, CHECK_TPM2 = 4, CHECK_PRMT = 8,
+    CHECK_TPM_DEVICE = 16, CHECK_NV_DEVICE = 32, CHECK_NV_SAVE = 64
+};
+
 static void resources(DEVINST device, ULONG kind, const char *name)
 {
     LOG_CONF config;
@@ -47,7 +54,7 @@ static void resources(DEVINST device, ULONG kind, const char *name)
     CM_Free_Log_Conf_Handle(config);
 }
 
-static void nvCounters(DEVINST device)
+static BOOL nvCounters(DEVINST device)
 {
     static const char *const names[] = {
         "Result", "Status", "RamSequence", "FileSequence", "WrittenFile",
@@ -58,32 +65,40 @@ static void nvCounters(DEVINST device)
         RegDisposition_OpenExisting, &key, CM_REGISTRY_HARDWARE);
     if (err != CR_SUCCESS) {
         fprintf(report, "NV metadata CR=0x%lx\n", err);
-        return;
+        return FALSE;
     }
+    BOOL current = FALSE, ok = FALSE;
     for (size_t i = 0; i < ARRAYSIZE(names); ++i) {
         ULONGLONG value = 0;
         DWORD length = sizeof(value);
         LSTATUS status = RegGetValueA(key, NULL, names[i], RRF_RT_REG_DWORD | RRF_RT_REG_QWORD,
                                       NULL, &value, &length);
-        if (status == ERROR_SUCCESS)
+        if (status == ERROR_SUCCESS) {
             fprintf(report, "%s=%llu (0x%llx)\n", names[i], value, value);
-        else if (i == 0)
-            fprintf(report, "NV result unavailable win32=%ld\n", status);
+            if (i == 0) current = value == 1 || value == 2;
+            if (i == 1) ok = value == 0;
+        } else if (i < 2) {
+            fprintf(report, "NV %s unavailable win32=%ld\n", names[i], status);
+        }
     }
     RegCloseKey(key);
+    return current && ok;
 }
 
-static void deviceInfo(WCHAR *id, BOOL helper)
+static int deviceInfo(WCHAR *id, BOOL helper)
 {
     fprintf(report, "\n[%ls]\n", id);
     DEVINST device;
+    int failure = helper ? CHECK_NV_DEVICE : CHECK_TPM_DEVICE;
     CONFIGRET err = CM_Locate_DevNodeW(&device, id, CM_LOCATE_DEVNODE_NORMAL);
     if (err != CR_SUCCESS) {
         fprintf(report, "Locate CR=0x%lx\n", err);
-        return;
+        return failure;
     }
     ULONG flags, problem;
     err = CM_Get_DevNode_Status(&flags, &problem, device, 0);
+    if (err == CR_SUCCESS && !problem && (flags & DN_STARTED))
+        failure = 0;
     if (err == CR_SUCCESS)
         fprintf(report, "ProblemCode=%lu flags=0x%08lx\n", problem, flags);
     else
@@ -104,43 +119,49 @@ static void deviceInfo(WCHAR *id, BOOL helper)
         fprintf(report, "Service=%ls\n", service);
     resources(device, BOOT_LOG_CONF, "boot");
     resources(device, ALLOC_LOG_CONF, "allocated");
-    if (helper)
-        nvCounters(device);
+    if (helper && !nvCounters(device))
+        failure |= CHECK_NV_SAVE;
+    return failure;
 }
 
-static void devices(void)
+static int devices(void)
 {
     static const WCHAR tpm[] = L"ACPI\\MSFT0101\\";
     static const WCHAR nv[] = L"ACPI\\HANA67C0\\";
     ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
     ULONG count;
+    int failure = CHECK_TPM_DEVICE | CHECK_NV_DEVICE;
     CONFIGRET err = CM_Get_Device_ID_List_SizeW(&count, L"ACPI", flags);
     if (err != CR_SUCCESS || count < 2) {
         fprintf(report, "ACPI device count unavailable CR=0x%lx\n", err);
-        return;
+        return failure;
     }
     WCHAR *ids = calloc(count, sizeof(*ids));
     if (!ids) {
         fputs("ACPI list allocation failed\n", report);
-        return;
+        return failure;
     }
     err = CM_Get_Device_ID_ListW(L"ACPI", ids, count, flags);
     if (err == CR_SUCCESS) {
         unsigned tpmCount = 0, nvCount = 0;
+        failure = 0;
         for (WCHAR *id = ids; *id; id += wcslen(id) + 1) {
             if (!_wcsnicmp(id, tpm, ARRAYSIZE(tpm) - 1)) {
-                deviceInfo(id, FALSE);
+                failure |= deviceInfo(id, FALSE);
                 ++tpmCount;
             } else if (!_wcsnicmp(id, nv, ARRAYSIZE(nv) - 1)) {
-                deviceInfo(id, TRUE);
+                failure |= deviceInfo(id, TRUE);
                 ++nvCount;
             }
         }
         fprintf(report, "Present: MSFT0101=%u HANA67C0=%u\n", tpmCount, nvCount);
+        if (tpmCount != 1) failure |= CHECK_TPM_DEVICE;
+        if (nvCount != 1) failure |= CHECK_NV_DEVICE;
     } else {
         fprintf(report, "ACPI device list failed CR=0x%lx\n", err);
     }
     free(ids);
+    return failure;
 }
 
 // ACPI fields in PRMT are packed. Use copies for unaligned values.
@@ -193,34 +214,35 @@ static BOOL prmHandlers(const BYTE *table, DWORD size)
         offset += length;
     }
     fprintf(report, "PRMT modules=%lu START=%u SYNC=%u\n", modules, starts, syncs);
-    return TRUE;
+    return starts == 1 && syncs == 1;
 }
 
-static void firmware(const char *name)
+static BOOL firmware(const char *name)
 {
     static BYTE table[65536];
     DWORD length = GetSystemFirmwareTable('ACPI', le32((const BYTE *)name), table, sizeof(table));
     if (!length) {
         fprintf(report, "%s unavailable win32=%lu\n", name, GetLastError());
-        return;
+        return FALSE;
     }
     if (length < 36 || length > sizeof(table) || memcmp(table, name, 4) || le32(table + 4) != length) {
         fprintf(report, "%s unexpected header or length (%lu)\n", name, length);
-        return;
+        return FALSE;
     }
     BYTE checksum = 0;
     for (DWORD i = 0; i < length; ++i)
         checksum += table[i];
     fprintf(report, "%s revision=%u bytes=%lu checksum=%u\n", name, table[8], length, checksum);
     if (checksum)
-        return;
+        return FALSE;
     if (strcmp(name, "PRMT") == 0) {
-        if (!prmHandlers(table, length))
-            fprintf(report, "PRMT layout unsupported\n");
+        return prmHandlers(table, length);
     } else if (length >= 52) {
         fprintf(report, "StartMethod=%lu T70ControlAreaMatch=%d\n", le32(table + 48),
                 le32(table + 40) == 0x43f5f000 && le32(table + 44) == 0);
+        return le32(table + 48) == 2 && le32(table + 40) == 0x43f5f000 && le32(table + 44) == 0;
     }
+    return FALSE;
 }
 
 static DWORD be32(const BYTE *p)
@@ -264,7 +286,7 @@ static int readManufacturer(void)
         be32(reply + 15) != 1 || be32(reply + 19) != 0x105)
         return 1;
     fprintf(report, "Manufacturer=0x%08lx\n", be32(reply + 23));
-    return 0;
+    return info.tpmVersion == 2 && be32(reply + 23) == 0x454d5520 ? 0 : CHECK_TBS;
 }
 
 int wmain(void)
@@ -275,15 +297,17 @@ int wmain(void)
     if (!file || wcscpy_s(file + 1, ARRAYSIZE(path) - (file + 1 - path), L"T70TpmCheck.txt") ||
         _wfopen_s(&report, path, L"w") != 0) {
         fputs("Cannot create T70TpmCheck.txt beside the executable.\n", stderr);
-        return 2;
+        return CHECK_REPORT;
     }
-    firmware("TPM2");
-    firmware("PRMT");
-    devices();
-    int result = readManufacturer();
+    int result = 0;
+    if (!firmware("TPM2")) result |= CHECK_TPM2;
+    if (!firmware("PRMT")) result |= CHECK_PRMT;
+    result |= devices();
+    result |= readManufacturer();
+    fprintf(report, "T70CheckMask=%d\n", result);
     int writeFailed = ferror(report);
     if (fclose(report) != 0 || writeFailed)
-        return 2;
+        return CHECK_REPORT;
     wprintf(L"Saved %ls\n", path);
     return result;
 }
