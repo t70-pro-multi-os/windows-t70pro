@@ -124,61 +124,66 @@ public static class T70InstallApi {
 '@
     }
 
-    try {
-        $plan = [T70InstallApi]::ActivePlan()
-        $gMax0 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334028'
-        $gMin0 = [guid]'0cc5b647-c1df-4637-891a-dec35c318583'
-        $gMax1 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334029'
-        $gMin1 = [guid]'0cc5b647-c1df-4637-891a-dec35c318584'
-        $gSched = [guid]'93b8b6dc-0698-4d1c-9ee4-0644e900c85d'
-        $gShort = [guid]'bae08b81-2d5e-4688-ad6a-13243356654b'
-        $gInc0 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35d'
-        $gDec0 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a6'
-        $gInc1 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35e'
-        $gDec1 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a7'
-        $gEpp0 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
-        $gEpp1 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6864'
-        $cpuChanged = $false
-        foreach ($ac in @($true, $false)) {
-            $hi0 = [T70InstallApi]::ReadCpu($plan, $gMax0, $ac)
-            $lo0 = [T70InstallApi]::ReadCpu($plan, $gMin0, $ac)
-            if ($hi0 -ge 0 -and $lo0 -ge 0 -and $lo0 -lt $hi0) {
-                if ([T70InstallApi]::WriteCpu($plan, $gMin0, $ac, [uint32]$hi0)) { $cpuChanged = $true }
-            }
-            $hi1 = [T70InstallApi]::ReadCpu($plan, $gMax1, $ac)
-            $lo1 = [T70InstallApi]::ReadCpu($plan, $gMin1, $ac)
-            if ($hi1 -ge 0 -and $lo1 -ge 0 -and $lo1 -lt $hi1) {
-                if ([T70InstallApi]::WriteCpu($plan, $gMin1, $ac, [uint32]$hi1)) { $cpuChanged = $true }
-            }
-            foreach ($g in @($gSched, $gShort)) {
-                $cur = [T70InstallApi]::ReadCpu($plan, $g, $ac)
-                if ($cur -ge 0 -and $cur -ne 2) {
-                    if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 2)) { $cpuChanged = $true }
+    $packages = @(Get-ChildItem -LiteralPath $driversDir -Recurse -File -Filter '*.inf' |
+        Where-Object { -not $_.Name.StartsWith('._') } | ForEach-Object { $_.Name })
+    $sdProtection = $packages.Count -eq 2 -and $packages -contains 'MtkUfs.inf' -and $packages -contains 'EmuTpmNv.inf'
+    if (-not $sdProtection) {
+        try {
+            $plan = [T70InstallApi]::ActivePlan()
+            $gMax0 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334028'
+            $gMin0 = [guid]'0cc5b647-c1df-4637-891a-dec35c318583'
+            $gMax1 = [guid]'ea062031-0e34-4ff1-9b6d-eb1059334029'
+            $gMin1 = [guid]'0cc5b647-c1df-4637-891a-dec35c318584'
+            $gSched = [guid]'93b8b6dc-0698-4d1c-9ee4-0644e900c85d'
+            $gShort = [guid]'bae08b81-2d5e-4688-ad6a-13243356654b'
+            $gInc0 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35d'
+            $gDec0 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a6'
+            $gInc1 = [guid]'06cadf0e-64ed-448a-8927-ce7bf90eb35e'
+            $gDec1 = [guid]'12a0ab44-fe28-4fa9-b3bd-4b64f44960a7'
+            $gEpp0 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
+            $gEpp1 = [guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6864'
+            $cpuChanged = $false
+            foreach ($ac in @($true, $false)) {
+                $hi0 = [T70InstallApi]::ReadCpu($plan, $gMax0, $ac)
+                $lo0 = [T70InstallApi]::ReadCpu($plan, $gMin0, $ac)
+                if ($hi0 -ge 0 -and $lo0 -ge 0 -and $lo0 -lt $hi0) {
+                    if ([T70InstallApi]::WriteCpu($plan, $gMin0, $ac, [uint32]$hi0)) { $cpuChanged = $true }
+                }
+                $hi1 = [T70InstallApi]::ReadCpu($plan, $gMax1, $ac)
+                $lo1 = [T70InstallApi]::ReadCpu($plan, $gMin1, $ac)
+                if ($hi1 -ge 0 -and $lo1 -ge 0 -and $lo1 -lt $hi1) {
+                    if ([T70InstallApi]::WriteCpu($plan, $gMin1, $ac, [uint32]$hi1)) { $cpuChanged = $true }
+                }
+                foreach ($g in @($gSched, $gShort)) {
+                    $cur = [T70InstallApi]::ReadCpu($plan, $g, $ac)
+                    if ($cur -ge 0 -and $cur -ne 2) {
+                        if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 2)) { $cpuChanged = $true }
+                    }
+                }
+                $inc0 = [T70InstallApi]::ReadCpu($plan, $gInc0, $ac)
+                $dec0 = [T70InstallApi]::ReadCpu($plan, $gDec0, $ac)
+                if ($inc0 -gt 40 -and $dec0 -ge 0 -and $dec0 -lt 40) {
+                    if ([T70InstallApi]::WriteCpu($plan, $gInc0, $ac, 40)) { $cpuChanged = $true }
+                }
+                $inc1 = [T70InstallApi]::ReadCpu($plan, $gInc1, $ac)
+                $dec1 = [T70InstallApi]::ReadCpu($plan, $gDec1, $ac)
+                if ($inc1 -gt 40 -and $dec1 -ge 0 -and $dec1 -lt 40) {
+                    if ([T70InstallApi]::WriteCpu($plan, $gInc1, $ac, 40)) { $cpuChanged = $true }
+                }
+                foreach ($g in @($gEpp0, $gEpp1)) {
+                    $epp = [T70InstallApi]::ReadCpu($plan, $g, $ac)
+                    if ($epp -gt 33) {
+                        if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 33)) { $cpuChanged = $true }
+                    }
                 }
             }
-            $inc0 = [T70InstallApi]::ReadCpu($plan, $gInc0, $ac)
-            $dec0 = [T70InstallApi]::ReadCpu($plan, $gDec0, $ac)
-            if ($inc0 -gt 40 -and $dec0 -ge 0 -and $dec0 -lt 40) {
-                if ([T70InstallApi]::WriteCpu($plan, $gInc0, $ac, 40)) { $cpuChanged = $true }
+            if ($cpuChanged) {
+                [T70InstallApi]::ApplyPlan($plan)
+                Write-Host 'CPU 파킹 해제 및 스케줄링 정책 적용 완료.'
             }
-            $inc1 = [T70InstallApi]::ReadCpu($plan, $gInc1, $ac)
-            $dec1 = [T70InstallApi]::ReadCpu($plan, $gDec1, $ac)
-            if ($inc1 -gt 40 -and $dec1 -ge 0 -and $dec1 -lt 40) {
-                if ([T70InstallApi]::WriteCpu($plan, $gInc1, $ac, 40)) { $cpuChanged = $true }
-            }
-            foreach ($g in @($gEpp0, $gEpp1)) {
-                $epp = [T70InstallApi]::ReadCpu($plan, $g, $ac)
-                if ($epp -gt 33) {
-                    if ([T70InstallApi]::WriteCpu($plan, $g, $ac, 33)) { $cpuChanged = $true }
-                }
-            }
+        } catch {
+            Write-Warning "CPU 정책 적용 생략: $($_.Exception.Message)"
         }
-        if ($cpuChanged) {
-            [T70InstallApi]::ApplyPlan($plan)
-            Write-Host 'CPU 파킹 해제 및 스케줄링 정책 적용 완료.'
-        }
-    } catch {
-        Write-Warning "CPU 정책 적용 생략: $($_.Exception.Message)"
     }
 
     foreach ($pair in @('Root,T70Pro-Setup-Test-CA.cer','TrustedPublisher,T70Pro-Setup-Test-Publisher.cer','Root,T70HALROOT.cer','TrustedPublisher,T70HALEXT.cer')) {
@@ -200,13 +205,15 @@ public static class T70InstallApi {
     }
     if ($infs -eq 0) { throw '설치할 INF 파일이 없습니다.' }
 
-    $gpuKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
-    try {
-        foreach ($v in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) { $gpuKey.DeleteValue($v, $false) }
-        $gpuKey.Flush()
-    } finally { $gpuKey.Close() }
+    if (-not $sdProtection) {
+        $gpuKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
+        try {
+            foreach ($v in @('Mt6789Probation','Mt6789ProbationBoots','Mt6789ProbationBuild')) { $gpuKey.DeleteValue($v, $false) }
+            $gpuKey.Flush()
+        } finally { $gpuKey.Close() }
 
-    & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
+        & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
+    }
 
     Write-Host "드라이버 ${infs}개 설치 예약 중..."
     [int]$reboot = 0

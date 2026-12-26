@@ -12,6 +12,10 @@ python3 Windows/Setup/build-signed-update.py --name t70-woaupdate-YYYYMMDD \
   --iso <Windows 11 ARM64 ISO> --sign-dir <인증서 폴더> [--tablet phablet@ubuntu-phablet]
 ```
 
+microSD에 Windows를 이미 설치한 기기는 위 명령에 `--sd-protection`을 추가하면
+MtkUfs와 EmuTpmNv만 묶는다. 이 두 드라이버용 `Install.cmd`는 CPU 전원 정책과
+그래픽·시계 설정 단계를 건너뛴다. TPM 시작에는 PRM을 승인하는 펌웨어도 필요하다.
+
 Pass `--gpu-drivers <directory>` to include the T70 packages from the same
 wddm-mali-g52 CI build. Place the `maliwddm` and `mtkvcu` directories in that
 directory. The update uses this project's signing certificate for both packages.

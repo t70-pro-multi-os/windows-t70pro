@@ -424,6 +424,21 @@ class SetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Incomplete GPU'):
             index(self.root)
 
+    def test_sd_protection_pair(self):
+        shutil.rmtree(self.root / "Drivers")
+        self.add_driver("MtkUfs")
+        with self.assertRaisesRegex(ValueError, "requires MtkGpio"):
+            index(self.root)
+        self.add_driver("EmuTpmNv")
+        self.assertEqual(index(self.root)[1], 2)
+        driver = self.root / "Drivers/EmuTpmNv/EmuTpmNv.sys"
+        driver.rename(driver.with_name("unrelated.sys"))
+        with self.assertRaisesRegex(ValueError, "missing matching"):
+            index(self.root)
+        self.add_driver("MtkUsb")
+        with self.assertRaisesRegex(ValueError, "requires MtkGpio"):
+            index(self.root)
+
     def test_graphics_only_set(self):
         # The two packages of one build, for a Windows that has the other drivers.
         for name in ('MtkUsb', 'MtkGpio', 'MtkBattery'):

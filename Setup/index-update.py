@@ -162,8 +162,14 @@ def build_index(root):
             files.append(path)
     # A graphics set is the display and the video driver of one build, for a
     # Windows that has the other drivers.
-    graphics_only = {name for name in seen if name.endswith(".inf")} == {"maliwddm.inf", "mtkvcu.inf"}
-    if not graphics_only:
+    infs = {name for name in seen if name.endswith(".inf")}
+    graphics_only = infs == {"maliwddm.inf", "mtkvcu.inf"}
+    sd_protection = infs == {"mtkufs.inf", "emutpmnv.inf"}
+    if sd_protection:
+        for stem in ("mtkufs", "emutpmnv"):
+            if stem + ".sys" not in seen or seen[stem + ".sys"].parent != seen[stem + ".inf"].parent:
+                raise ValueError(f"{stem}: missing matching driver binary")
+    if not graphics_only and not sd_protection:
         if "mtkgpio.inf" not in seen:
             raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
         if "mtkusb.inf" not in seen:

@@ -21,6 +21,8 @@ Use --gpu-drivers with a directory containing the two T70 packages (maliwddm and
 mtkvcu) of one wddm-mali-g52 build: of its CI, or of its tools/build-mt6789-arm64.py,
 whose source.json then goes into Set.txt and the report. With --graphics-only the
 set is these two packages alone, for a Windows that has the other drivers.
+Use --sd-protection for an existing SD installation. It builds just the UFS
+and TPM NV drivers without needing any stock firmware files.
 """
 import argparse, hashlib, json, re, runpy, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -265,13 +267,21 @@ def gpu_source(root):
             + f", user-mode files {source['user_mode']}")
 
 
-def build(out, python, stock):
+def sd_packages():
+    return {name: PACKAGES[name] for name in ("MtkUfs", "EmuTpmNv")}
+
+
+def build(out, python, stock, folders=None):
     repo = on_builder(REPO)
     # The AW88261 amplifiers play only with their register profile: the stock
     # driver loads it with request_firmware("aw882xx_acf.bin") (aw882xx.c).
     # The audio build stages the stock file and checks its SHA-256.
-    extra = {"MtkAudio": ["--stock-acf", on_builder(stock / "aw882xx_acf.bin")]}
+    extra = {}
+    if folders is None or "MtkAudio" in folders:
+        extra["MtkAudio"] = ["--stock-acf", on_builder(stock / "aw882xx_acf.bin")]
     for folder, argv in BUILDS.items():
+        if folders is not None and folder not in folders:
+            continue
         target = out / "build" / folder
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists() or target.is_symlink():
@@ -398,12 +408,16 @@ def main():
                         help="stock vendor_a erofs image with the GNSS engine files")
     parser.add_argument("--gpu-drivers", type=Path,
                         help="directory containing the T70 maliwddm and mtkvcu packages of one build")
+    parser.add_argument("--sd-protection", action="store_true",
+                        help="only MtkUfs and EmuTpmNv for Windows already installed on the SD card")
     parser.add_argument("--graphics-only", action="store_true",
                         help="only the --gpu-drivers packages, for a Windows that has the other drivers")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.name):
         parser.error("--name must be a plain folder name")
+    if args.sd_protection and (args.graphics_only or args.gpu_drivers):
+        parser.error("--sd-protection only builds the SD protection pair")
     if args.graphics_only and not args.gpu_drivers:
         parser.error("--graphics-only needs --gpu-drivers")
     home = builder("echo $HOME").stdout.strip()
@@ -415,6 +429,8 @@ def main():
         if path.exists() or path.is_symlink():
             parser.error(f"{path} exists")
     packages, graphics = {} if args.graphics_only else dict(PACKAGES), None
+    if args.sd_protection:
+        packages = sd_packages()
     if args.gpu_drivers:
         packages.update(gpu_packages(args.gpu_drivers.resolve()))
         graphics = gpu_source(args.gpu_drivers.resolve())
@@ -430,13 +446,15 @@ def main():
     dirty = bool(subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "status", "--porcelain"],
                                 text=True, capture_output=True).stdout.strip())
     stock = args.stock_firmware.resolve()
-    for path in () if args.graphics_only else (stock / "aw882xx_acf.bin", args.stock_vendor):
+    for path in () if args.graphics_only or args.sd_protection else (stock / "aw882xx_acf.bin", args.stock_vendor):
         if not path.is_file():
             parser.error(f"missing {path}")
-    if not args.graphics_only:
+    if not args.graphics_only and not args.sd_protection:
         check_tree()
     (out / "build").mkdir(parents=True)
-    if not args.graphics_only:
+    if args.sd_protection:
+        build(out, args.builder_python, stock, {folder for folder, _ in packages.values()})
+    elif not args.graphics_only:
         build(out, args.builder_python, stock)
         stage_gnss(out, args.builder_python, args.stock_vendor)
     versions = assemble(out, stock, packages)

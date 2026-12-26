@@ -54,6 +54,21 @@ class SetRuleTests(unittest.TestCase):
             function(*arguments)
         return str(stop.exception)
 
+    def test_sd_pair_builds_only_ufs_and_tpm_without_stock_files(self):
+        packages = BUILDER['sd_packages']()
+        self.assertEqual(set(packages), {'MtkUfs', 'EmuTpmNv'})
+        folders = {folder for folder, _ in packages.values()}
+        commands = []
+        def builder(command, log):
+            commands.append(command)
+            return type('Result', (), {'returncode': 0, 'stdout': ''})()
+        # A path outside the mount cannot be passed to the builder.
+        with patch.dict(GLOBALS, MOUNT=self.tmp, REPO=self.tmp / 'src', builder=builder):
+            BUILDER['build'](self.tmp / 'out', 'python3', self.tmp.parent / 'no-stock', folders)
+        self.assertEqual(len(commands), 2)
+        self.assertEqual({c.split('Windows/build.py ')[1].split(' --output-dir ')[0] for c in commands},
+                         {'--ufs', '--tpm-nv'})
+
     def test_signing_does_not_change_what_is_compared(self):
         digest = BUILDER['content_digest']
         code = bytes(range(1, 252))                      # not a multiple of 8: signtool pads
