@@ -1,28 +1,18 @@
 # WoaUpdate
 
-Double-click `Install.cmd` in `C:\WoaUpdate`. Windows asks for administrator approval when needed.
-Diagnostics, display restore and driver removal use
-the same prompt. Cancel to stop before any changes. An elevated console
-runs the commands directly. `Stage-Set.ps1 -VerifyOnly` runs without elevation.
+Double-click `Install.cmd` and restart Windows. Windows asks for administrator
+approval; Cancel stops before any change. `/quiet` leaves out the key press at
+the end. The exit code is 0 on success and 1223 after Cancel.
 
-The installer first prints the name of the set from `Set.txt`, the folder it runs from and
-one line per package with the version in the set and the newest version of the
-same INF in the driver store, then how many packages are new, newer, the same
-or older. Windows selects the most recent `DriverVer` date, then the highest
-version
-([How Windows Selects Drivers](https://learn.microsoft.com/windows-hardware/drivers/install/overview-of-the-driver-selection-process)),
-so an older package has no effect. If the set has older packages and none that
-is newer or not installed yet, the run stops before it changes anything.
-Otherwise it goes on and names the drivers that stay as they are;
-`/repair-radios` always goes on. To go back to an older set on purpose, first
-remove the newer packages with `pnputil /delete-driver oemNN.inf /uninstall`;
-the table shows the `oemNN.inf` names. The window waits for a key at the
-end. Use `/quiet` as the last argument to skip that pause. UAC still
-applies. Run unattended jobs from an elevated process. The exit code
-is 0 on success and 1223 when you cancel the Windows prompt.
+`Install.cmd` is one file and needs only `Certs` and `Drivers` beside it. It
 
-`Logs\install-<time>.log` in the same folder keeps all of this and ends with a
-line that names the set and the result.
+1. refuses a graphics driver without its video driver, of another version than
+   it, or older than the one the tablet runs,
+2. puts back the CPU power settings of older sets ("CPU power settings" below),
+3. adds the certificates of `Certs`,
+4. takes out of the driver store what an earlier run left there unused
+   ("After an interrupted run" below),
+5. hands all packages to Windows as one set.
 
 ## Checking full-screen flashes
 
@@ -188,18 +178,43 @@ commands do the same first, so values of a watchdog trace do not stay behind.
 
 ## How the set is installed
 
-Windows stages the set, then makes matching packages available at shutdown.
-Use Restart to boot the existing firmware first. Success means Windows
-accepted the set. Check the actual device versions after restart.
+Windows stages the set and gives the devices their drivers at the next
+restart. Use Restart, not Shut down. Success means that Windows accepted the
+set. Check the versions of the devices after the restart.
 
 The driver set uses the directory form of
 [DiInstallDriverW](https://learn.microsoft.com/windows/win32/api/newdev/nf-newdev-diinstalldriverw)
 with DIIRFLAG_INSTALL_AS_SET. There is no immediate rebind, forced replacement
 or automatic restart. An error stops the run. There is no live-install fallback.
+Of two versions of one driver Windows takes the one with the later `DriverVer`
+date, then the higher version
+([How Windows Selects Drivers](https://learn.microsoft.com/windows-hardware/drivers/install/overview-of-the-driver-selection-process)),
+so an older package of a set has no effect.
 
-maliwddm and mtkvcu follow rules of their own ("The graphics driver" below).
-Where one is not met, the run leaves these two out, logs why and installs the
-rest of the set.
+### After an interrupted run
+
+Windows installs a set from the packages that are new to its driver store. One
+that is there already, and does not wait for the restart, it passes over and
+still reports success (`already imported and is not currently pending` in
+`setupapi.dev.log`). Two things leave a package in that state:
+
+- a run that ended after the import and before Windows had marked the package
+  for the restart. A tablet kept graphics 104 that way through two more
+  installations of the set with 105,
+- `Roll Back Driver` in Device Manager. The newer package stays in the store.
+
+So the installer compares each package with the store. If the store holds the
+same one while a present device that it is for runs an older version, another
+driver or none, or lacks the extension INF, the package leaves the store with
+`pnputil /delete-driver` and comes in again with the set. Windows refuses that
+for a package in use, and nothing is forced. A device that already runs the
+same or a newer version is left alone, and so is a package without a device.
+
+Both cases were made on a Windows 11 26300 guest: the first with
+`pnputil /add-driver` for devices with the IDs of mtkvcu and MtkUfsPower, the
+second by rolling back the test adapter of wddm-mali-g52. Without the step the
+set was accepted with no restart pending and the older drivers stayed. With it
+the restart brought the newer ones.
 
 The HANA67AC USB host reports the Type-C input to HANA67AE (BAT0).
 BAT0 owns the SC89890H and both output pins. Source power requires the
@@ -212,10 +227,14 @@ new device IDs, so Windows has an input driver available at first boot.
 
 ## The graphics driver
 
-The standalone installer requires matching maliwddm (display) and mtkvcu
-(video) versions. It checks the active HANA678E device before staging. The
-full set includes MtkSpm for GPU power. A graphics-only set needs MtkSpm
-already installed.
+A set has maliwddm (display) and mtkvcu (video) together, in one version. The
+installer checks both and the HANA678E device before it changes anything. A
+graphics-only set needs MtkSpm, the GPU's power, already installed.
+
+To go back, open Device Manager, Display adapters, Properties, Driver, Roll
+Back Driver, and restart. A guest with the test adapter of wddm-mali-g52 went
+back that way and forward again with the installer. The tablet has not been
+tried yet.
 
 Run the installer once and restart Windows. A successful graphics update
 removes the old limit on the number of starts. There is no follow-up step.
@@ -226,10 +245,29 @@ Ways to switch the driver off without a working Windows are in the driver's
 repository, wddm-mali-g52, `tools/device-round/README.md`, "When the tablet
 hangs".
 
-## Recovering unbound radio devices
+## Stage-Set.ps1
 
-After restarting, run `Install.cmd /repair-radios` if Windows still shows
-Code 28 for the WLAN or modem. This mode uses the verified package for a
+The installer of earlier sets. It is no longer part of a set; its rules and
+tests are kept here. `Stage-Set.ps1 -VerifyOnly` runs without elevation.
+
+It first prints the name of the set from `Set.txt`, the folder it runs from and
+one line per package with the version in the set and the newest version of the
+same INF in the driver store, then how many packages are new, newer, the same
+or older. If the set has older packages and none that
+is newer or not installed yet, the run stops before it changes anything.
+Otherwise it goes on and names the drivers that stay as they are;
+`-RepairRadios` always goes on. To go back to an older set on purpose, first
+remove the newer packages with `pnputil /delete-driver oemNN.inf /uninstall`;
+the table shows the `oemNN.inf` names.
+
+`Logs\install-<time>.log` in the same folder keeps all of this and ends with a
+line that names the set and the result.
+
+Where maliwddm and mtkvcu miss one of their rules, it leaves these two out,
+logs why and installs the rest of the set.
+
+`-RepairRadios`, after a restart, is for a WLAN or modem that still shows
+Code 28. This mode uses the verified package for a
 present HANA67B0 or HANA67B8 device, lets Windows select the driver by rank,
 and checks the expected service and device status afterward. The log records
 a restart request or any device that still needs attention. Resolve a WCN0

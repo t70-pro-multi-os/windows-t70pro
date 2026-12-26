@@ -130,6 +130,66 @@ function Reset-T70CpuPolicy {
     return $changed
 }
 
+function Read-T70Inf([string]$Inf) {
+    $text = [IO.File]::ReadAllText($Inf)
+    if ($text -notmatch '(?im)^\s*DriverVer\s*=\s*(\d+/\d+/\d+)\s*,\s*(\d+\.\d+\.\d+\.\d+)\s*(?:;.*)?$') {
+        throw "드라이버 버전을 읽지 못했습니다. $Inf"
+    }
+    $date = [datetime]::ParseExact($Matches[1], 'M/d/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $version = [version]$Matches[2]
+    $extension = if ($text -match '(?im)^\s*ExtensionId\s*=\s*(\{[0-9a-f-]+\})') { $Matches[1] } else { '' }
+    $ids = @([regex]::Matches($text, '(?m)^[^;=\[\r\n]+=[^;,\r\n]+,([^;\r\n]+)') |
+        ForEach-Object { $_.Groups[1].Value.Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\\' })
+    return @{Date=$date; Version=$version; Extension=$extension; Ids=$ids}
+}
+
+# Windows installs a set from the packages that are new to its driver store and
+# passes over one that is there already. A run that was cut off after the
+# import, or a driver rolled back since, leaves such a package behind, and the
+# device keeps the older driver however often the set is installed. A package
+# that the store holds while its device runs an older driver leaves the store,
+# so it comes in again with the set. Windows refuses that for one in use.
+function Remove-T70PassedOver($Drivers) {
+    $held = @{}
+    $stored = @{}
+    foreach ($p in Get-WindowsDriver -Online -ErrorAction Stop) {
+        $stored[[string]$p.Driver] = [string]$p.OriginalFileName
+        if (@($Drivers | ForEach-Object { $_.Name }) -contains [IO.Path]::GetFileName($p.OriginalFileName)) {
+            $held[(Get-FileHash -LiteralPath $p.OriginalFileName -Algorithm SHA256).Hash] = [string]$p.Driver
+        }
+    }
+    $devices = $null
+    foreach ($inf in $Drivers) {
+        $name = $held[(Get-FileHash -LiteralPath $inf.FullName -Algorithm SHA256).Hash]
+        if (-not $name) { continue }
+        $new = Read-T70Inf $inf.FullName
+        if ($null -eq $devices) { $devices = @(Get-PnpDevice -PresentOnly -ErrorAction Stop) }
+        $behind = $false
+        foreach ($d in $devices) {
+            $match = @(@($d.HardwareID) + @($d.CompatibleID) | Where-Object { $_ -and $new.Ids -contains $_ })
+            if (-not $match.Count) { continue }
+            $now = @{}
+            foreach ($p in Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath','DEVPKEY_Device_ExtendedConfigurationIds' -ErrorAction Stop) {
+                $now[$p.KeyName] = $p.Data
+            }
+            $used = if ($new.Extension) {
+                @($now['DEVPKEY_Device_ExtendedConfigurationIds'] | Where-Object { $_ } | ForEach-Object { ([string]$_).Split(':')[0] })
+            } else { @([string]$now['DEVPKEY_Device_DriverInfPath']) }
+            $served = $false
+            foreach ($u in $used) {
+                if (-not $stored[$u]) { continue }
+                $old = Read-T70Inf $stored[$u]
+                if ($old.Extension -eq $new.Extension -and ($old.Date -gt $new.Date -or
+                    ($old.Date -eq $new.Date -and $old.Version -ge $new.Version))) { $served = $true }
+            }
+            if (-not $served) { $behind = $true }
+        }
+        if (-not $behind) { continue }
+        & (Join-Path $env:SystemRoot 'System32\pnputil.exe') /delete-driver $name | Out-Null
+        if ($LASTEXITCODE -eq 0) { $inf.Name } else { Write-Warning "이미 들어 있는 드라이버를 다시 넣지 못했습니다. $($inf.Name)" }
+    }
+}
+
 function Open-T70GpuKey {
     return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters', $true)
 }
@@ -277,6 +337,13 @@ public static class T70InstallApi {
 
     if (-not $pairOnly) {
         & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
+    }
+
+    try {
+        $again = @(Remove-T70PassedOver $drivers)
+        if ($again.Count) { Write-Host "전에 들어갔지만 적용되지 않은 드라이버를 다시 설치합니다: $($again -join ', ')" }
+    } catch {
+        Write-Warning "적용되지 않은 드라이버 확인 생략: $($_.Exception.Message)"
     }
 
     Write-Host "드라이버 ${infs}개 설치 예약 중..."

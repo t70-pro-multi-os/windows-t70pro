@@ -133,5 +133,65 @@ try {
     $null = Invoke-T70Stage 'test' $true
     Check ($mock.Values.Count -eq 1 -and $mock.Values.Mt6789GuardOverride -eq 1) 'no limit on repeat'
     Check ([T70InstallApi]::Calls -eq 4) 'one staging call per install'
+    # A package the driver store holds while its device runs an older driver.
+    $script:gone = @(); $script:used = @()
+    function Test-Pnputil { $script:gone += $args[1]; $global:LASTEXITCODE = [int]($script:used -contains $args[1]) }
+    $text = ${function:Remove-T70PassedOver}.ToString()
+    $tool = "& (Join-Path `$env:SystemRoot 'System32\pnputil.exe')"
+    Check ($text.Contains("$tool /delete-driver `$name")) 'only the package leaves, and never by force'
+    Check ($text -notmatch '/force|/uninstall') 'a package in use stays'
+    ${function:Remove-T70PassedOver} = [scriptblock]::Create($text.Replace($tool, 'Test-Pnputil'))
+    function Inf([string]$Path, [string]$Version, [string]$Id, [string]$Extension) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+        $lines = @('[Version]', "DriverVer = $Version ; built", $(if ($Extension) { "ExtensionId={$Extension}" }), '[Models.NTarm64]',
+            "%Name% = Install.NT, $Id ; device", '[Install.NT]', 'AddReg=One, Two', '[Strings]', 'Name="a, b\c"')
+        [IO.File]::WriteAllText($Path, ($lines -join "`r`n"), [Text.Encoding]::Unicode)
+        return Get-Item $Path
+    }
+    function Get-WindowsDriver { param([switch]$Online,$ErrorAction)
+        Get-ChildItem -LiteralPath $store -Directory | ForEach-Object {
+            [pscustomobject]@{Driver="$($_.Name).inf";OriginalFileName=(Get-ChildItem -LiteralPath $_.FullName -Filter '*.inf').FullName} } }
+    function Get-PnpDevice { param([switch]$PresentOnly,$ErrorAction)
+        if (-not $PresentOnly) { throw 'devices that are gone must not count' }
+        [pscustomobject]@{InstanceId='ACPI\HANA1\0';HardwareID=@('ACPI\VEN_HANA&DEV_1','ACPI\hana1');CompatibleID=$null}
+        [pscustomobject]@{InstanceId='ACPI\HANA2\0';HardwareID=$null;CompatibleID=@('ACPI\HANA2')} }
+    function Get-PnpDeviceProperty { param($InstanceId,$KeyName,$ErrorAction)
+        Check ($InstanceId -eq 'ACPI\HANA1\0') 'only a device of the package is asked'
+        @{KeyName='DEVPKEY_Device_DriverInfPath';Data=$script:bound}
+        @{KeyName='DEVPKEY_Device_ExtendedConfigurationIds';Data=$script:extensions} }
+    $set = [IO.Directory]::CreateDirectory((Join-Path $folder.FullName 'set')).FullName
+    $store = Join-Path $folder.FullName 'store'
+    $one = Inf "$set/one.inf" '12/26/2026,1.0.105.0' 'ACPI\HANA1'
+    $none = Inf "$set/none.inf" '12/26/2026,1.0.105.0' 'ACPI\HANA3'
+    $null = Inf "$store/oem1/one.inf" '12/26/2026,1.0.104.0' 'ACPI\HANA1'
+    $null = Inf "$store/oem9/one.inf" '12/25/2026,1.0.200.0' 'ACPI\HANA1'
+    $null = Inf "$store/oem8/one.inf" '12/26/2026,1.0.106.0' 'ACPI\HANA1'
+    $script:bound = 'oem1.inf'
+    Check (@(Remove-T70PassedOver @($one,$none)).Count -eq 0) 'a new package comes in by itself'
+    function Hold($Inf, [string]$As) { Copy-Item $Inf.FullName (Join-Path ([IO.Directory]::CreateDirectory("$store/$As")).FullName $Inf.Name) }
+    Hold $one 'oem2'; Hold $none 'oem3'
+    foreach ($behind in 'oem1.inf','oem9.inf','basicdisplay.inf',$null) {
+        $script:gone = @(); $script:bound = $behind
+        Check ("$(Remove-T70PassedOver @($one,$none))" -eq 'one.inf' -and "$gone" -eq 'oem2.inf') "comes in again over '$behind'"
+    }
+    foreach ($served in 'oem2.inf','oem8.inf') {
+        $script:gone = @(); $script:bound = $served
+        Check (@(Remove-T70PassedOver @($one,$none)).Count -eq 0 -and -not $gone.Count) "stays under $served"
+    }
+    $script:bound = 'oem1.inf'; $script:used = @('oem2.inf')
+    Check (@(Remove-T70PassedOver @($one) 3>$null).Count -eq 0) 'a refusal is not reported as done'
+    $script:used = @()
+    $more = Inf "$set/more.inf" '12/22/2026,0.2.6.5' 'ACPI\HANA1' 'a9de8512-55ce-4a61-ab3f-6f8cc0b25470'
+    Hold $more 'oem4'
+    $null = Inf "$store/oem5/more.inf" '12/26/2026,9.0.0.0' 'ACPI\HANA1' '00000000-55ce-4a61-ab3f-6f8cc0b25470'
+    $null = Inf "$store/oem6/more.inf" '12/23/2026,0.2.6.6' 'ACPI\HANA1' 'a9de8512-55ce-4a61-ab3f-6f8cc0b25470'
+    foreach ($lacks in $null,'oem5.inf:acpi\hana1,Install.NT') {
+        $script:extensions = $lacks
+        Check ("$(Remove-T70PassedOver @($more))" -eq 'more.inf') 'an extension the device lacks comes in again'
+    }
+    foreach ($has in 'oem4.inf:acpi\hana1,Install.NT','oem6.inf:acpi\hana1,Install.NT') {
+        $script:extensions = @('oem5.inf:acpi\hana1,Install.NT',$has)
+        Check (@(Remove-T70PassedOver @($more)).Count -eq 0) 'an extension on the device stays'
+    }
     'Standalone installer tests passed'
 } finally { $folder.Delete($true) }
