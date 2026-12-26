@@ -76,9 +76,9 @@ It runs all four programs and records their exit codes, selected GPU settings
 and the disk roles in `T70Checks.txt`. The script exits with 1 if any check
 is unconfirmed. Each program writes a separate report next to the executable.
 Use a writable folder on the SD card. No driver installation, TPM provisioning, firmware update or
-registry edits are part of these checks. `Checks.sha256` covers the nine
-diagnostic files. The CPU and display collectors are separate optional tools.
-Their launchers may ask for elevation to read the driver counters.
+registry edits are part of these checks. `Checks.sha256` covers the files of each diagnostic release. The CPU,
+display and media launchers are separate optional tools. The CPU and display
+collectors may ask for elevation to read the driver counters.
 
 `T70Checks.txt` includes `SDBootAndReadOnlyUFS` and the result of
 [Win32_Tpm.IsReadyInformation](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-tpm-isreadyinformation).
@@ -121,6 +121,46 @@ All three paths also require the corresponding Mali DLL and the appropriate
 adapter entry point. A software adapter can produce correct pixels. This test
 does not count physical GPU jobs or prove that every operation ran in hardware.
 A missing report, an application failure, or a timeout needs investigation.
+
+### CPU sampling
+
+Run `Collect-T70Cpu.cmd` on the local desktop. The signed CPFM and NTC0
+interfaces require administrator read access. The collector samples parking,
+the selected frequency for each cluster, the board thermistor and the peak
+SoC temperature once a second. A separate worker uses one language-neutral
+[PDH query](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhaddenglishcounterw)
+for processor time, utility, Windows-reported frequency, limits, interrupts
+and DPC time. The PDH timestamp is recorded separately. Missing counters
+are printed as `?`. They do not stall the controller and thermal samples.
+
+### Protected video in Microsoft Edge
+
+`Test-T70Media.cmd` runs the opt-in `-PlaySamples` mode. It opens a local
+Edge test window and uses Shaka Player 4.16.12 with a pinned integrity
+digest from Google's CDN. The player requests temporary playback sessions
+for the public [Shaka demo](https://github.com/shaka-project/shaka-player/blob/main/demo/common/assets.js)
+and Microsoft [PlayReady CENC](https://learn.microsoft.com/en-us/playready/advanced/testcontent/playready-2x-test-content)
+and [CBCS](https://learn.microsoft.com/en-us/playready/advanced/testcontent/playready-4x-test-content)
+streams. It requests only the video tracks. AAC is a capability check.
+Leave the window visible until all tests finish. There is no Netflix sign-in
+or account access. The browser's CDM handles licensing directly with the
+demo providers. Local reports contain no media samples, license messages
+or DRM identifiers. Running the PowerShell file without `-PlaySamples` limits
+the test to platform and browser capabilities.
+
+A pass requires an active encrypted stream at the selected track width, an
+updated session for the expected DRM system, attached MediaKeys, at least
+six seconds of playback and at least 30 presented frames. Edge may report a
+different display width due to pixel aspect ratio. A usable license by itself
+does not prove that a frame was decoded. Exit 1 means partial success, 2 means
+no successful playback or an incomplete browser test. `Mali.CI3002` counts
+Code Integrity page-hash errors for the Mali Direct3D DLLs in the test window.
+An unavailable log is not equivalent to a zero count.
+
+Widevine, software PlayReady and hardware PlayReady have distinct requirements.
+The Windows driver does not claim a hardware-protected decoder, SL3000 or
+certification. The results describe these samples only. A streaming service
+selects its own DRM system, codec, resolution and output protection policy.
 
 For the Windows interfaces see [DirectDraw capabilities](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdraw7-getcaps)
 and [Direct3D 9 readback](https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-getrendertargetdata).

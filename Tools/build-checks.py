@@ -84,6 +84,9 @@ if __name__ == '__main__':
                 for ext in ('cmd', 'ps1'):
                     item = HERE / f'Collect-T70{kind}.{ext}'
                     (stage / item.name).write_bytes(item.read_bytes())
+            for ext in ('cmd', 'ps1'):
+                media = HERE / f'Test-T70Media.{ext}'
+                (stage / media.name).write_bytes(media.read_bytes())
             entries = [f'{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}\n'
                        for item in sorted(stage.iterdir())]
             (stage / 'Checks.sha256').write_text(''.join(entries), encoding='ascii')
