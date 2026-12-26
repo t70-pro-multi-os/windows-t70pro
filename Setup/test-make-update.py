@@ -21,16 +21,23 @@ def reject(fn, reason):
         raise AssertionError('did not reject: ' + reason)
 
 
+def verify_update_index(payload, expected_packages):
+    data, count = update['INDEX']['build_index'](payload)
+    assert (payload/'Files.sha256').read_bytes() == data and count == expected_packages
+    # Stage-Set.ps1 belonged to the legacy kit. Check every entry point
+    # the current standalone update actually promises to ship.
+    assert 'Install.cmd' in update['INDEX']['TEMPLATE']
+    for template in update['INDEX']['TEMPLATE']:
+        launcher = payload/template
+        assert launcher.is_file() and not launcher.is_symlink() and launcher.stat().st_size, template
+
+
 def test(release):
     original = update['verify_files'](release)
     source = release/'payload/Drivers'
     packages, versions = update['package_inventory'](release/'payload')
-    embedded = release/'payload/Files.sha256'
-    if embedded.is_file():
-        data, count = update['INDEX']['build_index'](release/'payload')
-        assert embedded.read_bytes() == data and count == len(packages)
-        assert (release/'payload/Install.cmd').is_file()
-        assert (release/'payload/Stage-Set.ps1').is_file()
+    if (release/'payload/Files.sha256').is_file():
+        verify_update_index(release/'payload', len(packages))
     features, installed = set(), {}
     boot, tables, ids = kit['paired_firmware'](release/'boot_b.img', features=features, installed_hashes=installed)
     assert {'himax_pen', 'scp_sensors', 'rear_focus', 'radio_temperature'} <= features

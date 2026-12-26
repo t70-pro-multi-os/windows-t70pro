@@ -328,6 +328,11 @@ class StageSetTests(unittest.TestCase):
                   + b''.join(f'{file}=1\r\n'.encode() for file in extra))
 
     def verify(self):
+        # Stage-Set is the legacy verifier. The standalone Install.cmd no
+        # longer ships it or the two cleanup files its own index requires.
+        self.file('Remove-Old.ps1', b'# legacy verifier fixture\r\n')
+        self.file('Remove.txt', b'')
+        (self.set / 'Stage-Set.ps1').symlink_to(HERE / 'WoaUpdate/Stage-Set.ps1')
         for name in ('T70Pro-Setup-Test-CA.cer', 'T70Pro-Setup-Test-Publisher.cer'):
             self.file('Certs/' + name)
         INDEX['write_update_files'](self.set, 't70-woaupdate-20261222x', 'Source: Windows abc')
@@ -336,7 +341,7 @@ class StageSetTests(unittest.TestCase):
     def verify_only(self):
         result = subprocess.run([PWSH, '-NoProfile', '-File', self.set / 'Stage-Set.ps1', '-VerifyOnly'],
                                 capture_output=True, text=True, env=dict(ENV, TMPDIR=str(self.base)))
-        return result.returncode, result.stdout
+        return result.returncode, result.stdout + result.stderr
 
     def test_verify_only(self):
         for name, hid, version in (('MtkUsb', 'HANA67AC', '0.3.14.19'), ('MtkGpio', 'HANA678A', '0.1.7.12'),

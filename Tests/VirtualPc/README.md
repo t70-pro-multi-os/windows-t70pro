@@ -65,6 +65,10 @@ Use the boot-driver card prepared by `run-t70.py`, an update made with
         --firmware RELEASE_CLANGPDB/T70Pro-UEFI-boot.img \
         --card BASE/sets/NAME-boot-HASH.qcow2 --kit OUT/WoaUpdate --probe OUT/T70TpmCheck.exe
 
+By default the installer must match the checkout. For an archived set,
+`--installer-sha256` accepts the digest of the installer from the corresponding
+verified source revision. The package index is still checked.
+
 The first boot stages both drivers on a disposable overlay. Boots two
 and three attach a writable synthetic 4 KiB LU2. Windows must see 61
 partitions on the read-only UFS and boot from the writable SD. The test

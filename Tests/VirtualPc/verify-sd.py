@@ -109,6 +109,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for option in ('card', 'board', 'qemu', 'firmware', 'kit', 'probe'):
         ap.add_argument('--' + option, type=Path, required=True)
+    ap.add_argument('--installer-sha256', help='independently verified Install.cmd hash for a previous set')
     ap.add_argument('--timeout', type=int, default=1500, help='seconds per boot')
     ap.add_argument('--accel', default='hvf', choices=('hvf', 'tcg'))
     args = ap.parse_args()
@@ -118,7 +119,13 @@ def main():
         require(f.read(4) == b'QFI\xfb', 'card must be a serviced QCOW2 base')
     data, count = SETUP['INDEX']['build_index'](args.kit)
     require(data == (args.kit / 'Files.sha256').read_bytes() and count == 2, 'invalid driver set')
-    require((args.kit / 'Install.cmd').read_bytes() == (SETUP['SETUP'] / 'WoaUpdate/Install.cmd').read_bytes(),
+    # Files.sha256 covers the packages and certificates. Pin the installer
+    # separately, including when replaying a set from an earlier revision.
+    expected = args.installer_sha256
+    if expected is None:
+        expected = hashlib.sha256((SETUP['SETUP'] / 'WoaUpdate/Install.cmd').read_bytes()).hexdigest()
+    launcher = args.kit / 'Install.cmd'
+    require(not launcher.is_symlink() and hashlib.sha256(launcher.read_bytes()).hexdigest() == expected,
             'unexpected installer')
     packages = SETUP['set_versions'](args.kit / 'Drivers')
     require(set(packages) == DEVICES.keys(), 'only the SD protection set can run here')
