@@ -21,7 +21,7 @@ typedef struct {
     wchar_t text[161];
     uint16_t reference;
     uint32_t index;
-    uint8_t refBytes, total, part, dcs, submit, draft, alpha;
+    uint8_t refBytes, total, part, dcs, submit, draft, alpha, flash, incoming;
 } SMS_PART;
 
 // Validate and prepare the entire message before submitting any part.
@@ -29,6 +29,9 @@ typedef struct {
 unsigned SmsPduEncode(const wchar_t *number, const wchar_t *text, uint8_t reference,
                       SMS_SUBMIT *out);
 int SmsPduDecode(const wchar_t *hex, size_t chars, SMS_PART *out);
+// The SIM IOCTL transports the complete binary PDU including the SMSC field.
+int SmsPduDecodeBytes(const uint8_t *bytes, size_t count, SMS_PART *out);
+unsigned SmsPduToBytes(const SMS_SUBMIT *part, uint8_t *bytes);
 
 // A bounded, transient reassembly pool for interleaved deliveries.
 typedef struct {
@@ -39,3 +42,7 @@ typedef struct {
 // Output must hold SMS_MAX_TEXT + 1 characters. 1 complete, 0 waiting,
 // -1 conflicting or excessive fragments. Pass the monotonic time in ms.
 int SmsPduJoin(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *out);
+// For the displayed record, return the index of part 1 and preserve a
+// new-message indication on any part, even if a refresh found the rest.
+int SmsPduJoinIndexed(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *out,
+                      uint32_t *firstIndex, int *incoming);

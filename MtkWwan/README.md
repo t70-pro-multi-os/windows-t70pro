@@ -19,10 +19,11 @@ and network state and drops active data sessions. It drains any AT command in
 progress before handling new requests. The SIM event notifications trigger a
 fresh subscriber query.
 
-The qualification here is the ARM64 package build, ACPI resource comparison,
-and host exercises with synthetic modem traffic. Hardware qualification
-covers cold boot, SIM and carrier registration, data in both directions, and
-restart after a Windows power transition.
+The ARM64 package build, ACPI resource comparison and host tests use synthetic modem traffic. Device qualification for this revision still needs cold boot, both SIM slots, registration, data, calls and SMS, and recovery after a power transition.
+
+## Dual SIM
+
+MtkMdm 0.1.5.36 connects two slot-specific clients to one [multiplexed UART](SIM-MUX.md). See [DSDS](DSDS.md) for the Android reference, the Windows data executor, slot selection and recovery behavior.
 
 ## Cellular calls and messages
 

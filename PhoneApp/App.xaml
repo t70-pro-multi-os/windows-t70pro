@@ -1,0 +1,99 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<Application x:Class="Cellular.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" ShutdownMode="OnExplicitShutdown">
+  <Application.Resources>
+    <SolidColorBrush x:Key="Accent" Color="#0078D7"/>
+    <SolidColorBrush x:Key="Ink" Color="#42AEFF"/>
+    <SolidColorBrush x:Key="Quiet" Color="#B3B3B3"/>
+    <SolidColorBrush x:Key="Surface" Color="#1F1F1F"/>
+    <FontFamily x:Key="Symbols">Segoe MDL2 Assets</FontFamily>
+    <Style TargetType="Button">
+      <Setter Property="MinHeight" Value="42"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="FontSize" Value="16"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Padding" Value="6,3"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" x:Name="Panel">
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="Center" RecognizesAccessKey="False"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Panel" Property="Background" Value="#383838"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Panel" Property="BorderBrush" Value="{StaticResource Ink}"/>
+                <Setter TargetName="Panel" Property="BorderThickness" Value="1"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Panel" Property="Background" Value="#005A9E"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Panel" Property="Opacity" Value=".4"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Icon" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="FontFamily" Value="{StaticResource Symbols}"/>
+      <Setter Property="FontSize" Value="21"/>
+      <Setter Property="Width" Value="56"/>
+      <Setter Property="MinHeight" Value="48"/>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{StaticResource Quiet}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Grid Background="Transparent" x:Name="Panel">
+              <StackPanel VerticalAlignment="Center" Margin="0,1,0,4">
+                <TextBlock FontFamily="{StaticResource Symbols}" Text="{TemplateBinding Tag}" FontSize="19" HorizontalAlignment="Center" Margin="0,0,0,5"/>
+                <ContentPresenter HorizontalAlignment="Center" TextElement.FontSize="13.5"/>
+              </StackPanel>
+              <Border x:Name="Line" Background="{StaticResource Accent}" Height="2.5" Margin="4,0" VerticalAlignment="Bottom" Visibility="Collapsed"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+                <Setter TargetName="Line" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Panel" Property="Background" Value="#353535"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="SelectionBrush" Value="{StaticResource Accent}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource Ink}"/>
+      <Setter Property="Background" Value="Black"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Padding" Value="6,4"/>
+      <Setter Property="MinHeight" Value="40"/>
+      <Setter Property="FontSize" Value="18"/>
+      <Setter Property="SpellCheck.IsEnabled" Value="False"/>
+    </Style>
+    <Style x:Key="Box" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+      <Setter Property="BorderThickness" Value="2"/>
+      <Setter Property="BorderBrush" Value="#888888"/>
+      <Style.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="ScrollViewer">
+      <Setter Property="PanningMode" Value="VerticalOnly"/>
+      <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+    </Style>
+  </Application.Resources>
+</Application>

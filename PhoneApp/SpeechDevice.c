@@ -5,6 +5,9 @@
 #include <ks.h>
 #include <wchar.h>
 
+C_ASSERT(sizeof(SIM_VOICE) == 32);
+C_ASSERT(sizeof(VOICE_REPLY) == 32);
+
 /* SDK STATIC_* macros expand to a flat list. Preserve the GUID.Data4 array. */
 #define KS_GUID_PARTS(a,b,c,...) {a,b,c,{__VA_ARGS__}}
 #define KS_GUID(value) KS_GUID_PARTS(value)
@@ -100,18 +103,33 @@ static bool WaveControl(void *context, const MTK_SPEECH_REQUEST *input)
 static bool Exchange(void *context, const VOICE_REQUEST *input, VOICE_REPLY *reply)
 {
     SPEECH_DEVICE *d = context;
-    VOICE_REQUEST request = *input;
+    if (d->Modem == INVALID_HANDLE_VALUE || d->Line.Target.Slot >= SIM_COUNT) return false;
+    SIM_VOICE request = {d->Line.Target, *input};
     DWORD bytes = 0;
-    return d->Modem != INVALID_HANDLE_VALUE &&
-           DeviceIoControl(d->Modem, IOCTL_MDM_VOICE, &request, sizeof(request),
+    if (d->Line.Legacy) {
+        return !request.Target.Slot &&
+               DeviceIoControl(d->Modem, IOCTL_MDM_VOICE, &request.Request, sizeof(request.Request),
+                               reply, sizeof(*reply), &bytes, NULL) && bytes == sizeof(*reply);
+    }
+    return DeviceIoControl(d->Modem, IOCTL_MDM_SIM_VOICE, &request, sizeof(request),
                            reply, sizeof(*reply), &bytes, NULL) && bytes == sizeof(*reply);
 }
 
-void SpeechDeviceUpdate(SPEECH_DEVICE *d, HANDLE modem, const MDM_PHONE_STATUS *phone,
-                        LINK_COMMAND command, uint32_t sequence)
+void SpeechDeviceUpdate(SPEECH_DEVICE *d, HANDLE modem, PhoneLine line,
+                        const MDM_PHONE_STATUS *phone, LINK_COMMAND command, uint32_t sequence)
 {
     SPEECH_PORT io = {d, WaveOpen, Exchange, WaveControl, WaveClose};
     d->Modem = modem;
-    SpeechClientStep(&d->Client, &io, phone, command, sequence, GetTickCount64());
+    const bool attached = d->Client.Open || d->Client.Lease;
+    if (!phone || modem == INVALID_HANDLE_VALUE || line.Target.Slot >= SIM_COUNT ||
+        (line.Legacy && line.Target.Slot) || (attached && !SameLine(d->Line, line))) {
+        /* Close the actual microphone first, even when a new call has the
+         * same public sequence. Never start a route on the replacement. */
+        SpeechClientStep(&d->Client, &io, NULL, LinkStop, 0, GetTickCount64());
+        if (phone && !d->Client.View.Error) d->Client.View.Error = LinkStale;
+    } else {
+        if (!attached) d->Line = line;
+        SpeechClientStep(&d->Client, &io, phone, command, sequence, GetTickCount64());
+    }
     d->Modem = INVALID_HANDLE_VALUE;
 }

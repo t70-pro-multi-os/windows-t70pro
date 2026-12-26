@@ -291,6 +291,27 @@ static int decode(const uint8_t *p, size_t size, SMS_PART *out)
     return 1;
 }
 
+int SmsPduDecodeBytes(const uint8_t *bytes, size_t count, SMS_PART *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (bytes && count <= SMS_MAX_PDU && decode(bytes, count, out)) return 1;
+    wipe(out, sizeof(*out));
+    return 0;
+}
+
+unsigned SmsPduToBytes(const SMS_SUBMIT *part, uint8_t *bytes)
+{
+    if (!part || !bytes || !part->tpduBytes || part->tpduBytes >= SMS_MAX_PDU) return 0;
+    unsigned n = 1u + part->tpduBytes;
+    for (unsigned i = 0; i < n; ++i) {
+        int a = nibble(part->hex[2 * i]), b = nibble(part->hex[2 * i + 1]);
+        if (a < 0 || b < 0) return 0;
+        bytes[i] = (uint8_t)(16 * a + b);
+    }
+    return !bytes[0] && !part->hex[n * 2] ? n : 0;
+}
+
 int SmsPduDecode(const wchar_t *hex, size_t chars, SMS_PART *out)
 {
     uint8_t bytes[SMS_MAX_PDU];
@@ -315,12 +336,19 @@ static int sameGroup(const SMS_PART *a, const SMS_PART *b)
     return a->total == b->total && a->reference == b->reference &&
            a->refBytes == b->refBytes && a->dcs == b->dcs &&
            a->submit == b->submit && a->draft == b->draft &&
-           a->alpha == b->alpha && !wcscmp(a->peer, b->peer);
+           a->alpha == b->alpha && a->flash == b->flash && !wcscmp(a->peer, b->peer);
 }
 
 int SmsPduJoin(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *out)
 {
+    return SmsPduJoinIndexed(inbox, part, now, out, NULL, NULL);
+}
+
+int SmsPduJoinIndexed(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *out,
+                      uint32_t *firstIndex, int *incoming)
+{
     SMS_PART *order[SMS_MAX_PARTS] = {0}, *slot = NULL;
+    if (firstIndex) *firstIndex = part->index;
     if (!part->part || part->part > part->total) return -1;
     if (part->total == 1) {
         memcpy(out, part->text, sizeof(part->text));
@@ -338,7 +366,10 @@ int SmsPduJoin(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *ou
     }
     SMS_PART *previous = order[part->part - 1];
     if (previous) {
-        if (!wcscmp(previous->text, part->text)) return 0;
+        if (!wcscmp(previous->text, part->text)) {
+            if (incoming && *incoming) previous->incoming = 1;
+            return 0;
+        }
         // A reused reference with conflicting payload is ambiguous.
         for (unsigned i = 0; i < part->total; ++i)
             if (order[i]) wipe(order[i], sizeof(*slot));
@@ -346,14 +377,17 @@ int SmsPduJoin(SMS_INBOX *inbox, const SMS_PART *part, uint64_t now, wchar_t *ou
     }
     if (!slot) return -1;
     *slot = *part;
+    slot->incoming = incoming && *incoming;
     inbox->arrived[slot - inbox->parts] = now;
     order[part->part - 1] = slot;
     for (unsigned i = 0; i < part->total; ++i)
         if (!order[i]) return 0;
 
+    if (firstIndex) *firstIndex = order[0]->index;
     size_t used = 0;
     int ok = 1;
     for (unsigned i = 0; i < part->total; ++i) {
+        if (incoming && order[i]->incoming) *incoming = 1;
         size_t len = wcslen(order[i]->text);
         if (len > SMS_MAX_TEXT - used) ok = -1;
         else if (ok > 0) {

@@ -13,6 +13,7 @@
 #include "MdmControl.h"
 #include "MdmData.h"
 #include "MbimCore.h"
+#include "SimMux.h"
 
 #define MDM_POLL_MS 10U
 #define MDM_CONTROL_MTU 4096U
@@ -22,7 +23,7 @@
 typedef struct {
     WDFWORKITEM Work;
     BOOLEAN Scheduled, StartPending, ProgressPending;
-    ULONG SavedRadioWanted;
+    ULONG SavedRadioWanted, SavedSlot;
     BOOLEAN RadioHeld;
     NTSTATUS HoldStatus;
     ULONGLONG StartUptimeMs;
@@ -49,7 +50,10 @@ typedef struct {
     MTK_MD_COOLING Cooling;
     ULONGLONG CoolingRetryMs;
     MDM_DATA Data;
-    MBIM_CORE Mbim;
+    MBIM_CORE Mbim, Second;
+    MBIM_ROUTES Routes;
+    SIM_MUX Mux;
+    ULONG VoiceSlot;
     MDM_DIAGNOSTICS Diagnostics;
     KSPIN_LOCK ObjectLock;
     NETADAPTER Adapters[MDM_MAX_SESSIONS];

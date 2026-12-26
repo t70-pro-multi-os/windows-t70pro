@@ -15,6 +15,7 @@ static unsigned checks;
 static int run(void)
 {
     SMS_PART part, other;
+    uint8_t raw[SMS_MAX_PDU];
     // Synthetic DELIVER. Alphanumeric originator, then nonempty SMSC,
     // international odd-length numeric sender, UCS-2 and a line break.
     CHECK(DECODE(L"000009D0C8329BFD0600006212100000000005C8329BFD06"));
@@ -30,6 +31,17 @@ static int run(void)
     CHECK(SmsPduEncode(L"+1-23", L"한글", 1, wire) == 1);
     CHECK(!wcscmp(wire[0].hex, L"000100039121F3000804D55CAE00"));
     CHECK(wire[0].tpduBytes == 13);
+    CHECK(SmsPduToBytes(wire, raw) == 14 && !raw[0] && raw[1] == 1);
+    CHECK(SmsPduDecodeBytes(raw, 14, &part) && part.submit && !wcscmp(part.text, L"한글"));
+    for (size_t n = 0; n < 14; ++n) CHECK(!SmsPduDecodeBytes(raw, n, &part));
+    CHECK(!SmsPduDecodeBytes(NULL, 14, &part));
+    CHECK(!SmsPduDecodeBytes(raw, SMS_MAX_PDU + 1, &part));
+    wire[0].hex[0] = L'F';
+    CHECK(!SmsPduToBytes(wire, raw));
+    wire[0].hex[0] = L'X';
+    CHECK(!SmsPduToBytes(wire, raw));
+    wire[0].tpduBytes = SMS_MAX_PDU;
+    CHECK(!SmsPduToBytes(wire, raw));
     CHECK(SmsPduEncode(L"12 34", L"Hello", 1, wire) == 1);
     CHECK(!wcscmp(wire[0].hex, L"00010004812143000005C8329BFD06"));
     CHECK(DECODE(L"001100048121430000AA05C8329BFD06"));
@@ -62,6 +74,16 @@ static int run(void)
     other.text[0] = L'글';
     CHECK(SmsPduJoin(&box, &other, 1800011, joined) == -1);
     memset(&box, 0, sizeof(box));
+    CHECK(DECODE(L"0040038121F30000621210000000000805000334020182"));
+    int fresh = 1;
+    uint32_t firstIndex = 0;
+    part.index = 12;
+    CHECK(!SmsPduJoinIndexed(&box, &part, 1, joined, &firstIndex, &fresh));
+    CHECK(DECODE(L"0040038121F30000621210000000000805000334020284"));
+    part.index = 23;
+    fresh = 0;
+    CHECK(SmsPduJoinIndexed(&box, &part, 2, joined, &firstIndex, &fresh) == 1);
+    CHECK(fresh && firstIndex == 12 && !wcscmp(joined, L"AB"));
 
     for (unsigned width = 0; width < 3; ++width) {
         unsigned single = width == 0 ? 160 : width == 1 ? 80 : 70;
@@ -74,6 +96,12 @@ static int run(void)
             for (unsigned i = n; i > 0; --i) {
                 CHECK((wire[i - 1].tpduBytes + 1u) * 2 == wcslen(wire[i - 1].hex));
                 CHECK(DECODE(wire[i - 1].hex) && part.total == n && part.part == i);
+                unsigned bytes = SmsPduToBytes(&wire[i - 1], raw);
+                CHECK(bytes == wire[i - 1].tpduBytes + 1u && bytes <= sizeof(raw));
+                CHECK(SmsPduDecodeBytes(raw, bytes, &other));
+                CHECK(!wcscmp(part.peer, other.peer) && !wcscmp(part.text, other.text) &&
+                      part.part == other.part && part.total == other.total &&
+                      part.reference == other.reference && part.submit == other.submit);
                 CHECK(part.submit && part.dcs == (width == 2 ? 8 : 0));
                 CHECK(!wcscmp(part.peer, L"+123"));
                 CHECK(SmsPduJoin(&box, &part, len, joined) == (i == 1));

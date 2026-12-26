@@ -4,6 +4,7 @@
 #endif
 #include "Sms.h"
 #include "SmsPdu.h"
+#include "SmsSim.h"
 #include <devguid.h>
 #include <setupapi.h>
 #include <ocidl.h>
@@ -27,36 +28,63 @@ typedef struct SMS_EVENT {
     SMS_PART parts[];
 } SMS_EVENT;
 
+// Only this owned copy is delivered to the GUI. No borrowed COM pointers,
+// caller buffers or process addresses are placed in a posted message.
+typedef struct SMS_NOTE {
+    struct SMS_NOTE *next;
+    SMS_DISPLAY data;
+    BOOL incoming;
+    uint32_t epoch;
+    WCHAR peer[SMS_MAX_PEER];
+    WCHAR line[];
+} SMS_NOTE;
+
 typedef struct {
     IMbnSmsEvents sink;
     LONG refs;
     WCHAR adapter[40]; // NetCfgInstanceId of the embedded adapter, immutable after Advise.
 
-    // Only this queue crosses apartments. No COM or UI calls while holding
-    // the lock except a nonblocking, pointer-free wakeup to the private HWND.
+    // Short exchanges only. No I/O, COM calls, or synchronous notifications
+    // under the lock. The GUI and the worker each own a reference.
     SRWLOCK lock;
     HWND bridge;
+    HANDLE wake, worker;
+    SMS_NOTE *notes, *last;
+    unsigned noteCount;
+    BOOL refresh, sending, legacy, lostCompletion, wakeMissed;
+    unsigned launch;
+    SIM_TARGET sendTarget;
+    BOOL sendLegacy;
+    uint32_t epoch[SIM_COUNT], generation[SIM_COUNT], sendEpoch, readyMask;
     SMS_EVENT *head, *tail;
     unsigned queued;
     BOOL lost, stopped, startingRead, reading;
     ULONG readId;
 
-    // Everything below runs on the application's STA.
+    // Only the GUI uses these fields.
     HWND window;
     UINT message;
     DWORD thread;
+    BOOL dispatching;
+    uint8_t reference;
+
+    // The worker owns both transports. It initializes COM only on the
+    // verified legacy path. The GUI never waits for a driver or COM call.
+    SMS_SIM sim;
+    HRESULT lastError;
+    BOOL com;
+    ULONGLONG sentAt;
     IMbnInterfaceManager *manager;
     IMbnSms *sms;
     IConnectionPoint *point;
     DWORD cookie;
-    BOOL advised, busy;
+    BOOL advised;
     BOOL wantAll, wantNew, seen, shown, incoming;
     ULONG currentIndex;
     MBN_SMS_FILTER pending;
     ULONG sendId;
     unsigned sent, total;
-    uint8_t reference;
-    SMS_INBOX inbox;
+    SMS_INBOX inbox[SIM_COUNT];
     SMS_SUBMIT outgoing[SMS_MAX_PARTS];
     WCHAR line[SMS_MAX_TEXT + 64];
 } SMS_SESSION;
@@ -182,6 +210,7 @@ static ULONG STDMETHODCALLTYPE release(IMbnSmsEvents *self)
     SMS_SESSION *s = (SMS_SESSION *)self;
     ULONG refs = (ULONG)InterlockedDecrement(&s->refs);
     if (!refs) {
+        if (s->wake) CloseHandle(s->wake);
         SecureZeroMemory(s, sizeof(*s));
         HeapFree(GetProcessHeap(), 0, s);
     }
@@ -218,7 +247,7 @@ static void enqueue(SMS_SESSION *s, SMS_EVENT *e)
             s->tail = e;
             e = NULL;
         }
-        PostMessageW(s->bridge, SMS_WAKE, 0, 0);
+        SetEvent(s->wake);
     }
     ReleaseSRWLockExclusive(&s->lock);
     freeEvent(e);
@@ -237,6 +266,7 @@ static BOOL readPart(IUnknown *item, BOOL flash, SMS_PART *part)
     if (ok) {
         ULONG index = 0;
         part->draft = (status == MBN_MSG_STATUS_DRAFT);
+        part->flash = (uint8_t)flash;
         if (!flash && SUCCEEDED(IMbnSmsReadMsgPdu_get_Index(msg, &index)))
             part->index = index;
     }
@@ -360,25 +390,74 @@ static HRESULT subscribe(SMS_SESSION *s)
     return hr;
 }
 
-static void sendLine(SMS_SESSION *s, const WCHAR *line, BOOL incoming)
+static BOOL running(SMS_SESSION *s)
 {
-    if (active == s && GetCurrentThreadId() == s->thread) {
-        display.line = line;
-        SendMessageW(s->window, s->message, incoming ? 1 : 0, (LPARAM)line);
+    AcquireSRWLockExclusive(&s->lock);
+    BOOL alive = !s->stopped;
+    ReleaseSRWLockExclusive(&s->lock);
+    return alive;
+}
+
+static void freeNote(SMS_NOTE *note)
+{
+    if (!note) return;
+    SecureZeroMemory(note, sizeof(*note) + (wcslen(note->line) + 1) * sizeof(WCHAR));
+    HeapFree(GetProcessHeap(), 0, note);
+}
+
+static void present(SMS_SESSION *s, SMS_DISPLAY data, BOOL incoming)
+{
+    size_t bytes = (wcslen(data.line) + 1) * sizeof(WCHAR);
+    SMS_NOTE *note = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*note) + bytes);
+    if (note) {
+        note->data = data;
+        note->incoming = incoming;
+        memcpy(note->line, data.line, bytes);
+        note->data.line = note->line;
+        if (data.peer) {
+            StringCchCopyW(note->peer, ARRAYSIZE(note->peer), data.peer);
+            note->data.peer = note->peer;
+            note->data.body = note->line + (data.body - data.line);
+        }
     }
-    display = (SMS_DISPLAY){0};
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->bridge && !s->stopped) {
+        if (!note && data.completed) s->lostCompletion = TRUE;
+        if (note && (s->noteCount < MAX_BATCH * SIM_COUNT || data.completed)) {
+            note->epoch = s->epoch[data.slot];
+            if (s->last) s->last->next = note;
+            else s->notes = note;
+            s->last = note;
+            ++s->noteCount;
+            note = NULL;
+        }
+        s->wakeMissed = !PostMessageW(s->bridge, SMS_WAKE, 0, 0);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    freeNote(note);
+}
+
+static void notifySlot(SMS_SESSION *s, unsigned slot, const WCHAR *line, HRESULT hr)
+{
+    present(s, (SMS_DISPLAY){.slot = slot, .line = line, .result = hr}, FALSE);
 }
 
 static void notify(SMS_SESSION *s, const WCHAR *line)
 {
-    sendLine(s, line, FALSE);
+    notifySlot(s, 0, line, S_OK);
+}
+
+static void failureOn(SMS_SESSION *s, unsigned slot, const WCHAR *operation, HRESULT hr)
+{
+    WCHAR text[128];
+    StringCchPrintfW(text, ARRAYSIZE(text), L"SIM%u %ls 실패 (0x%08lX)",
+                     slot + 1, operation, (ULONG)hr);
+    notifySlot(s, slot, text, hr);
 }
 
 static void failure(SMS_SESSION *s, const WCHAR *operation, HRESULT hr)
 {
-    WCHAR text[112];
-    StringCchPrintfW(text, ARRAYSIZE(text), L"%ls 실패 (0x%08lX)", operation, (ULONG)hr);
-    notify(s, text);
+    failureOn(s, 0, operation, hr);
 }
 
 static HRESULT requestRead(SMS_SESSION *s, MBN_SMS_FILTER filter)
@@ -416,7 +495,7 @@ static void changed(SMS_SESSION *s)
 {
     MBN_SMS_STATUS_INFO info = {0};
     HRESULT hr = IMbnSms_GetSmsStatus(s->sms, &info);
-    if (active != s) return;
+    if (!running(s)) return;
     if (FAILED(hr)) {
         failure(s, L"문자 상태 확인", hr);
         return;
@@ -425,12 +504,30 @@ static void changed(SMS_SESSION *s)
         notify(s, L"문자 저장 공간이 가득 찼습니다.");
     // MtkMdm indicates an index but its later store status query reports
     // just full/none. Fall back to unread if the service lost the index.
-    if (active == s) {
+    if (running(s)) {
         ULONG index = (info.flag & MBN_SMS_FLAG_NEW_MESSAGE) ? info.messageIndex : 0;
         MBN_SMS_FILTER filter = {index ? MBN_SMS_FLAG_INDEX : MBN_SMS_FLAG_NEW, index};
         hr = requestRead(s, filter);
         if (FAILED(hr)) failure(s, L"새 문자 조회", hr);
     }
+}
+
+static int showPart(SMS_SESSION *s, unsigned slot, const SMS_PART *part, BOOL incoming)
+{
+    const WCHAR *label = part->flash ? L"즉시 수신" : part->draft ? L"임시 저장" :
+                         part->submit ? L"보낸 문자" : L"받은 문자";
+    StringCchPrintfW(s->line, 64, L"%ls [%ls] ", label, part->peer);
+    WCHAR *body = s->line + wcslen(s->line);
+    uint32_t first = 0;
+    int state = SmsPduJoinIndexed(&s->inbox[slot], part, GetTickCount64(), body, &first, &incoming);
+    if (state > 0) {
+        SMS_DISPLAY data = {.line = s->line, .peer = part->peer, .body = body,
+            .sent = part->submit, .draft = part->draft, .alpha = part->alpha,
+            .index = first, .slot = slot};
+        present(s, data, !part->submit && !part->draft && incoming);
+    }
+    SecureZeroMemory(s->line, sizeof(s->line));
+    return state;
 }
 
 static void showMessages(SMS_SESSION *s, SMS_EVENT *e)
@@ -439,22 +536,10 @@ static void showMessages(SMS_SESSION *s, SMS_EVENT *e)
         failure(s, L"문자 읽기", e->result);
         return;
     }
-    for (ULONG i = 0; active == s && i < e->count; ++i) {
-        const SMS_PART *part = &e->parts[i];
-        const WCHAR *label = e->kind == FLASH ? L"즉시 수신" : part->draft ? L"임시 저장" :
-                             part->submit ? L"보낸 문자" : L"받은 문자";
-        StringCchPrintfW(s->line, 64, L"%ls [%ls] ", label, part->peer);
-        WCHAR *body = s->line + wcslen(s->line);
-        int state = SmsPduJoin(&s->inbox, part, GetTickCount64(), body);
-        if (state > 0) {
-            if (e->kind == READ_RESULT) s->shown = TRUE;
-            display = (SMS_DISPLAY){.peer = part->peer, .body = body,
-                .sent = part->submit, .draft = part->draft, .alpha = part->alpha, .index = part->index};
-            sendLine(s, s->line, !part->submit && !part->draft &&
-                     (e->kind == FLASH || s->incoming));
-        }
+    for (ULONG i = 0; running(s) && i < e->count; ++i) {
+        int state = showPart(s, 0, &e->parts[i], e->kind == FLASH || s->incoming);
+        if (state > 0 && e->kind == READ_RESULT) s->shown = TRUE;
         if (state < 0) e->skipped = TRUE;
-        SecureZeroMemory(s->line, sizeof(s->line));
     }
     if (e->skipped) notify(s, L"지원하지 않는 형식이거나 손상된 문자를 건너뛰었습니다.");
 }
@@ -463,7 +548,7 @@ static void readResult(SMS_SESSION *s, SMS_EVENT *e)
 {
     if (!s->reading || e->request != s->readId) return;
     showMessages(s, e);
-    if (active != s) return;
+    if (!running(s)) return;
     if (e->count) s->seen = TRUE;
     if (e->skipped) s->shown = TRUE;
     if (SUCCEEDED(e->result) && e->more) return;
@@ -473,7 +558,7 @@ static void readResult(SMS_SESSION *s, SMS_EVENT *e)
     if (SUCCEEDED(e->result) && !s->shown && !s->incoming)
         notify(s, s->seen ? L"분할 문자의 나머지 조각을 기다리고 있습니다." :
                             L"조회된 문자가 없습니다.");
-    while (active == s && !s->reading && (s->wantNew || s->wantAll)) {
+    while (running(s) && !s->reading && (s->wantNew || s->wantAll)) {
         MBN_SMS_FILTER filter = {MBN_SMS_FLAG_ALL, MBN_MESSAGE_INDEX_NONE};
         if (s->wantNew) {
             s->wantNew = FALSE;
@@ -484,83 +569,68 @@ static void readResult(SMS_SESSION *s, SMS_EVENT *e)
     }
 }
 
-static HRESULT submitNext(SMS_SESSION *s)
+static void finishSend(SMS_SESSION *s, HRESULT hr)
 {
-    SMS_SUBMIT *part = &s->outgoing[s->sent];
-    HRESULT hr = IMbnSms_SmsSendPdu(s->sms, part->hex, part->tpduBytes, &s->sendId);
-    SecureZeroMemory(part, sizeof(*part));
-    return hr;
-}
-
-static void clearSend(SMS_SESSION *s)
-{
-    SecureZeroMemory(s->outgoing, sizeof(s->outgoing));
-    s->sent = s->total = 0;
-}
-
-static void sendResult(SMS_SESSION *s, const SMS_EVENT *e)
-{
-    if (!s->total || s->sendId != e->request) return;
-    HRESULT hr = e->result;
-    if (SUCCEEDED(hr) && ++s->sent < s->total) {
-        hr = submitNext(s);
-        if (SUCCEEDED(hr)) return;
-    }
     WCHAR line[128];
     if (FAILED(hr))
         StringCchPrintfW(line, ARRAYSIZE(line),
-            L"문자 전송 중단 (%u/%u건 성공, 0x%08lX)", s->sent, s->total, (ULONG)hr);
+            L"SIM%u 문자 전송 중단 (%u/%u건 성공, 0x%08lX)",
+            s->sendTarget.Slot + 1, s->sent, s->total, (ULONG)hr);
     else
-        StringCchPrintfW(line, ARRAYSIZE(line), L"문자 전송 완료 (%u건)", s->sent);
-    clearSend(s);
-    display = (SMS_DISPLAY){.completed = TRUE, .result = hr};
-    notify(s, line);
+        StringCchPrintfW(line, ARRAYSIZE(line), L"SIM%u 문자 전송 완료 (%u건)",
+                         s->sendTarget.Slot + 1, s->sent);
+    SecureZeroMemory(s->outgoing, sizeof(s->outgoing));
+    s->sent = s->total = 0;
+    present(s, (SMS_DISPLAY){.line = line, .slot = s->sendTarget.Slot, .completed = TRUE,
+                              .result = hr}, FALSE);
 }
 
-// All callers run on the GUI thread. COM can pump messages inside any call,
-// including Advise. Delay destruction until the outermost operation returns.
-static void closeSession(SMS_SESSION *s)
+static void submitMbn(SMS_SESSION *s)
 {
-    AcquireSRWLockExclusive(&s->lock);
-    HWND bridge = s->bridge;
-    s->bridge = NULL;
-    SMS_EVENT *pending = s->head;
-    s->head = s->tail = NULL;
-    ReleaseSRWLockExclusive(&s->lock);
-    if (bridge) DestroyWindow(bridge);
-    while (pending) {
-        SMS_EVENT *next = pending->next;
-        freeEvent(pending);
-        pending = next;
+    if (!running(s)) return;
+    // MBN has no slot selector. Confirm that the old phone protocol is
+    // still in force before submitting each segment on its single line.
+    if (!s->sendLegacy || s->sendTarget.Slot || s->sendTarget.Generation ||
+        SmsSimPoll(&s->sim) != S_FALSE) {
+        SmsSimClose(&s->sim);
+        finishSend(s, HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED));
+        return;
     }
-    clearSend(s);
-    SecureZeroMemory(&s->inbox, sizeof(s->inbox));
+    if (!running(s)) return;
+    SMS_SUBMIT *part = &s->outgoing[s->sent];
+    s->sentAt = GetTickCount64();
+    HRESULT hr = IMbnSms_SmsSendPdu(s->sms, part->hex, part->tpduBytes, &s->sendId);
+    SecureZeroMemory(part, sizeof(*part));
+    if (FAILED(hr)) finishSend(s, hr);
+}
+
+static void closeMbn(SMS_SESSION *s)
+{
     if (s->advised) IConnectionPoint_Unadvise(s->point, s->cookie);
     if (s->point) IConnectionPoint_Release(s->point);
     if (s->sms) IMbnSms_Release(s->sms);
     if (s->manager) IMbnInterfaceManager_Release(s->manager);
-    release(&s->sink);
+    s->advised = FALSE;
+    s->point = NULL;
+    s->sms = NULL;
+    s->manager = NULL;
 }
 
-static void leave(SMS_SESSION *s)
+static HRESULT startMbn(SMS_SESSION *s)
 {
-    if (active != s) {
-        closeSession(s);
-        return;
+    if (!s->com) {
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(hr)) return hr;
+        s->com = TRUE;
     }
-    s->busy = FALSE;
-    // Recover a wake consumed by a nested STA message pump.
-    AcquireSRWLockExclusive(&s->lock);
-    if (s->head || s->lost) PostMessageW(s->bridge, SMS_WAKE, 0, 0);
-    ReleaseSRWLockExclusive(&s->lock);
+    HRESULT hr = openModem(s);
+    if (SUCCEEDED(hr) && running(s)) hr = subscribe(s);
+    if (FAILED(hr)) closeMbn(s);
+    return hr;
 }
 
-static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l)
+static void drainMbn(SMS_SESSION *s)
 {
-    if (message != SMS_WAKE) return DefWindowProcW(hwnd, message, w, l);
-    SMS_SESSION *s = active;
-    if (!s || s->bridge != hwnd || s->busy) return 0;
-    s->busy = TRUE;
     AcquireSRWLockExclusive(&s->lock);
     SMS_EVENT *list = s->head;
     s->head = s->tail = NULL;
@@ -570,24 +640,225 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     s->lost = FALSE;
     ReleaseSRWLockExclusive(&s->lock);
     if (lost) {
-        clearSend(s);
+        if (s->total) finishSend(s, E_OUTOFMEMORY);
         s->wantAll = s->wantNew = FALSE;
-        notify(s, L"문자 알림을 처리하지 못했습니다. 전송 결과를 확인할 수 없습니다.");
+        notify(s, L"문자 알림을 처리하지 못했습니다.");
     }
     while (list) {
         SMS_EVENT *e = list;
         list = list->next;
-        if (active == s && !lost) {
+        if (running(s) && !lost) {
             switch (e->kind) {
             case READ_RESULT: readResult(s, e); break;
             case FLASH: showMessages(s, e); break;
             case STORE_CHANGED: changed(s); break;
-            case SEND_RESULT: sendResult(s, e); break;
+            case SEND_RESULT:
+                if (!s->total || s->sendId != e->request) break;
+                if (FAILED(e->result) || ++s->sent == s->total) finishSend(s, e->result);
+                else submitMbn(s);
+                break;
             }
         }
         freeEvent(e);
     }
-    leave(s);
+}
+
+static DWORD stepSlot(SMS_SESSION *s, unsigned slot)
+{
+    SMS_SLOT *line = &s->sim.slots[slot];
+    BOOL sending = s->total && s->sendTarget.Slot == slot;
+    if (sending && (s->sendLegacy || s->sendEpoch != line->epoch ||
+                    s->sendTarget.Generation != line->generation || !line->registered)) {
+        // A pending read can share this slot with a queued send. Only
+        // invalidate the in-flight send here. Never retarget its next part.
+        if (line->op.action == SIM_SMS_SEND) line->op = (SMS_TRANSFER){0};
+        finishSend(s, HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED));
+        sending = FALSE;
+    }
+    if (!line->ready || !running(s)) return 1200;
+    SMS_RESULT r;
+    HRESULT hr = SmsSimStep(&s->sim, slot, sending ? &s->sendTarget : NULL,
+                            sending ? &s->outgoing[s->sent] : NULL, &r);
+    if (r.action == SIM_SMS_SEND) {
+        // WAITING is a ticket, not permission to issue the segment twice.
+        SecureZeroMemory(&s->outgoing[s->sent], sizeof(SMS_SUBMIT));
+        if (FAILED(hr) || (hr == S_OK && ++s->sent == s->total)) finishSend(s, hr);
+    } else if (FAILED(hr)) {
+        failureOn(s, slot, L"문자 조회", hr);
+    } else if (hr == S_OK) {
+        if (r.empty && r.action == SIM_SMS_ALL)
+            notifySlot(s, slot, slot ? L"SIM2에 저장된 문자가 없습니다." :
+                                       L"SIM1에 저장된 문자가 없습니다.", S_OK);
+        if (r.part.total && showPart(s, slot, &r.part, r.incoming) < 0)
+            r.skipped = TRUE;
+        if (r.skipped) notifySlot(s, slot, L"손상되었거나 지원하지 않는 문자를 건너뛰었습니다.",
+                                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+    }
+    SecureZeroMemory(&r, sizeof(r));
+    if (line->op.action) return line->op.count ? 0 : 100;
+    if (line->index || line->unread || line->all || (s->total && s->sendTarget.Slot == slot)) return 0;
+    return 1200;
+}
+
+// Take commands before polling. A send is pinned to the slot epoch observed
+// by the GUI and is revalidated against fresh status before every segment.
+static DWORD workerTick(SMS_SESSION *s)
+{
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->stopped) {
+        ReleaseSRWLockExclusive(&s->lock);
+        return 0;
+    }
+    BOOL refresh = s->refresh;
+    s->refresh = FALSE;
+    BOOL launching = s->launch != 0;
+    if (launching) {
+        s->total = s->launch;
+        s->launch = 0;
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+
+    if (!s->legacy) {
+        HRESULT hr = SmsSimPoll(&s->sim);
+        BOOL legacy = hr == S_FALSE;
+        if (legacy && running(s)) hr = startMbn(s);
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < SIM_COUNT; ++i) {
+            const SMS_SLOT *line = &s->sim.slots[i];
+            if (s->epoch[i] != line->epoch)
+                SecureZeroMemory(&s->inbox[i], sizeof(s->inbox[i]));
+            if (line->registered) mask |= 1u << i;
+        }
+        AcquireSRWLockExclusive(&s->lock);
+        for (unsigned i = 0; i < SIM_COUNT; ++i) {
+            s->epoch[i] = s->sim.slots[i].epoch;
+            s->generation[i] = s->sim.slots[i].generation;
+        }
+        s->legacy = legacy && SUCCEEDED(hr);
+        s->readyMask = s->legacy ? 1 : mask;
+        ReleaseSRWLockExclusive(&s->lock);
+        if (FAILED(hr)) {
+            if (s->total) finishSend(s, hr);
+            if (s->lastError != hr || refresh) failure(s, L"문자 연결", hr);
+            s->lastError = hr;
+            return 3500;
+        }
+        s->lastError = S_OK;
+    }
+    if (s->legacy) {
+        if (launching) submitMbn(s);
+        if (refresh && running(s)) {
+            MBN_SMS_FILTER filter = {MBN_SMS_FLAG_ALL, MBN_MESSAGE_INDEX_NONE};
+            HRESULT hr = requestRead(s, filter);
+            if (FAILED(hr)) failure(s, L"문자 조회", hr);
+        }
+        drainMbn(s);
+        if (s->total && GetTickCount64() - s->sentAt > 120000)
+            finishSend(s, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        return s->total ? 1000 : INFINITE;
+    }
+    DWORD delay = 1200;
+    BOOL any = FALSE;
+    for (unsigned i = 0; i < SIM_COUNT; ++i) {
+        SMS_SLOT *line = &s->sim.slots[i];
+        if (refresh && line->ready) line->all = TRUE;
+        any |= line->ready;
+        DWORD next = stepSlot(s, i);
+        if (next < delay) delay = next;
+    }
+    if (refresh && !any) notify(s, L"문자를 조회할 수 있는 SIM이 없습니다.");
+    return delay;
+}
+
+static void finishWorker(SMS_SESSION *s)
+{
+    AcquireSRWLockExclusive(&s->lock);
+    BOOL normalStop = s->stopped;
+    s->stopped = TRUE;
+    s->readyMask = 0;
+    if (!normalStop && s->bridge && s->sending && (s->launch || s->total)) {
+        s->lostCompletion = TRUE;
+        PostMessageW(s->bridge, SMS_WAKE, 0, 0);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    closeMbn(s);
+    drainMbn(s);
+    if (s->com) CoUninitialize();
+    SmsSimClose(&s->sim);
+    // On an unexpected wait failure the GUI may still be encoding a
+    // message. The final reference release clears the entire allocation.
+    if (normalStop) SecureZeroMemory(s->outgoing, sizeof(s->outgoing));
+    SecureZeroMemory(s->inbox, sizeof(s->inbox));
+    release(&s->sink);
+}
+
+static DWORD WINAPI monitor(void *context)
+{
+    SMS_SESSION *s = context;
+    while (running(s)) {
+        DWORD delay = workerTick(s);
+        AcquireSRWLockExclusive(&s->lock);
+        if (s->bridge && s->wakeMissed) {
+            // Retry only the pointer-free UI wake if the GUI queue was full.
+            s->wakeMissed = !PostMessageW(s->bridge, SMS_WAKE, 0, 0);
+            if (s->wakeMissed && delay > 100) delay = 100;
+        }
+        ReleaseSRWLockExclusive(&s->lock);
+        if (WaitForSingleObject(s->wake, delay) == WAIT_FAILED) break;
+    }
+    finishWorker(s);
+    return 0;
+}
+
+// This is the only path that calls the dialog. The private window receives
+// pointer-free wakes. Dropping a session or replacing a SIM invalidates queued
+// content. A completion always releases the GUI's pending-send state.
+static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l)
+{
+    if (message != SMS_WAKE) return DefWindowProcW(hwnd, message, w, l);
+    SMS_SESSION *s = active;
+    if (!s || s->bridge != hwnd || s->dispatching) return 0;
+    retain(&s->sink);
+    s->dispatching = TRUE;
+    AcquireSRWLockExclusive(&s->lock);
+    SMS_NOTE *list = s->notes;
+    s->notes = s->last = NULL;
+    s->noteCount = 0;
+    s->wakeMissed = FALSE;
+    BOOL lost = s->lostCompletion;
+    s->lostCompletion = FALSE;
+    ReleaseSRWLockExclusive(&s->lock);
+    while (list) {
+        SMS_NOTE *note = list;
+        list = list->next;
+        AcquireSRWLockExclusive(&s->lock);
+        BOOL current = s->epoch[note->data.slot] == note->epoch;
+        if (note->data.completed) s->sending = FALSE;
+        ReleaseSRWLockExclusive(&s->lock);
+        if (active == s && (current || note->data.completed)) {
+            display = note->data;
+            SendMessageW(s->window, s->message, note->incoming ? 1 : 0, (LPARAM)display.line);
+            display = (SMS_DISPLAY){0};
+        }
+        freeNote(note);
+    }
+    if (active == s && lost) {
+        AcquireSRWLockExclusive(&s->lock);
+        s->sending = FALSE;
+        ReleaseSRWLockExclusive(&s->lock);
+        display = (SMS_DISPLAY){.line = L"전송 결과를 확인할 수 없습니다.", .slot = s->sendTarget.Slot,
+                                .completed = TRUE, .result = E_OUTOFMEMORY};
+        SendMessageW(s->window, s->message, 0, (LPARAM)display.line);
+        display = (SMS_DISPLAY){0};
+    }
+    s->dispatching = FALSE;
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->bridge && (s->notes || s->lostCompletion)) {
+        s->wakeMissed = !PostMessageW(s->bridge, SMS_WAKE, 0, 0);
+        if (s->wakeMissed) SetEvent(s->wake);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    release(&s->sink);
     return 0;
 }
 
@@ -605,30 +876,31 @@ HRESULT SmsStart(HWND window, UINT message)
     s->message = message;
     s->thread = GetCurrentThreadId();
     s->reference = (uint8_t)GetTickCount64();
-    s->busy = TRUE;
-    active = s;
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = dispatch;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = bridgeClass;
-    HRESULT hr = S_OK;
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-        hr = HRESULT_FROM_WIN32(GetLastError());
-    if (SUCCEEDED(hr)) {
-        s->bridge = CreateWindowExW(0, bridgeClass, NULL, 0, 0, 0, 0, 0,
-                                    HWND_MESSAGE, NULL, wc.hInstance, NULL);
-        if (!s->bridge) {
-            DWORD error = GetLastError();
-            hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
-        }
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) goto fail;
+    s->bridge = CreateWindowExW(0, bridgeClass, NULL, 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    if (!s->bridge) goto fail;
+    s->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->wake) goto fail;
+    retain(&s->sink);
+    s->worker = CreateThread(NULL, 0, monitor, s, 0, NULL);
+    if (!s->worker) {
+        release(&s->sink);
+        goto fail;
     }
-    if (SUCCEEDED(hr)) hr = openModem(s);
-    if (SUCCEEDED(hr) && active == s) hr = subscribe(s);
-    if (active != s) hr = E_ABORT;
-    else if (FAILED(hr)) active = NULL;
-    leave(s);
-    return hr;
+    active = s;
+    return S_OK;
+fail: {
+        DWORD error = GetLastError();
+        if (s->bridge) DestroyWindow(s->bridge);
+        release(&s->sink);
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    }
 }
 
 void SmsStop(void)
@@ -638,8 +910,22 @@ void SmsStop(void)
     active = NULL;
     AcquireSRWLockExclusive(&s->lock);
     s->stopped = TRUE;
+    HWND bridge = s->bridge;
+    s->bridge = NULL;
+    SMS_NOTE *list = s->notes;
+    s->notes = s->last = NULL;
+    SetEvent(s->wake);
     ReleaseSRWLockExclusive(&s->lock);
-    if (!s->busy) closeSession(s);
+    CancelSynchronousIo(s->worker);
+    CloseHandle(s->worker);
+    DestroyWindow(bridge);
+    while (list) {
+        SMS_NOTE *next = list->next;
+        freeNote(list);
+        list = next;
+    }
+    // The worker releases its own reference when outstanding I/O unwinds.
+    release(&s->sink);
 }
 
 HRESULT SmsRefresh(void)
@@ -647,25 +933,72 @@ HRESULT SmsRefresh(void)
     SMS_SESSION *s = active;
     if (!s) return CO_E_NOTINITIALIZED;
     if (GetCurrentThreadId() != s->thread) return RPC_E_WRONG_THREAD;
-    if (s->busy) return HRESULT_FROM_WIN32(ERROR_BUSY);
-    s->busy = TRUE;
-    MBN_SMS_FILTER filter = {MBN_SMS_FLAG_ALL, MBN_MESSAGE_INDEX_NONE};
-    HRESULT hr = requestRead(s, filter);
-    leave(s);
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->stopped) {
+        ReleaseSRWLockExclusive(&s->lock);
+        return E_ABORT;
+    }
+    HRESULT hr = s->refresh || s->reading ? S_FALSE : S_OK;
+    s->refresh = TRUE;
+    SetEvent(s->wake);
+    ReleaseSRWLockExclusive(&s->lock);
     return hr;
+}
+
+static HRESULT queueText(unsigned slot, BOOL checked, BOOL legacy, ULONG generation,
+                         const WCHAR *number, const WCHAR *text)
+{
+    SMS_SESSION *s = active;
+    if (slot >= SIM_COUNT) return E_INVALIDARG;
+    if (!s) return CO_E_NOTINITIALIZED;
+    if (GetCurrentThreadId() != s->thread) return RPC_E_WRONG_THREAD;
+    AcquireSRWLockExclusive(&s->lock);
+    HRESULT hr = S_OK;
+    if (s->sending) hr = HRESULT_FROM_WIN32(ERROR_BUSY);
+    else if (slot && s->legacy) hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    else if (!(s->readyMask & (1u << slot))) hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+    else if (checked && (s->legacy != legacy || s->generation[slot] != generation))
+        hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    if (!checked) {
+        legacy = s->legacy;
+        generation = s->generation[slot];
+    }
+    uint32_t epoch = s->epoch[slot];
+    ReleaseSRWLockExclusive(&s->lock);
+    if (FAILED(hr)) return hr;
+    // Only this STA produces sends. No worker accesses the payload until
+    // launch is published. Never hold the shared lock while encoding.
+    unsigned count = SmsPduEncode(number, text, ++s->reference, s->outgoing);
+    if (!count) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&s->lock);
+    if (epoch != s->epoch[slot] || legacy != s->legacy || generation != s->generation[slot] ||
+        !(s->readyMask & (1u << slot))) {
+        hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    } else {
+        s->sending = TRUE;
+        s->sendTarget = (SIM_TARGET){slot, generation};
+        s->sendLegacy = legacy;
+        s->sendEpoch = epoch;
+        s->launch = count;
+        SetEvent(s->wake);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    if (FAILED(hr)) SecureZeroMemory(s->outgoing, sizeof(s->outgoing));
+    return hr;
+}
+
+HRESULT SmsSendChecked(unsigned slot, BOOL legacy, ULONG generation,
+                       const WCHAR *number, const WCHAR *text)
+{
+    return queueText(slot, TRUE, legacy, generation, number, text);
+}
+
+HRESULT SmsSendOn(unsigned slot, const WCHAR *number, const WCHAR *text)
+{
+    return queueText(slot, FALSE, FALSE, 0, number, text);
 }
 
 HRESULT SmsSend(const WCHAR *number, const WCHAR *text)
 {
-    SMS_SESSION *s = active;
-    if (!s) return CO_E_NOTINITIALIZED;
-    if (GetCurrentThreadId() != s->thread) return RPC_E_WRONG_THREAD;
-    if (s->busy || s->total) return HRESULT_FROM_WIN32(ERROR_BUSY);
-    s->total = SmsPduEncode(number, text, ++s->reference, s->outgoing);
-    if (!s->total) return E_INVALIDARG;
-    s->busy = TRUE;
-    HRESULT hr = submitNext(s);
-    if (FAILED(hr)) clearSend(s);
-    leave(s);
-    return hr;
+    return SmsSendOn(0, number, text);
 }

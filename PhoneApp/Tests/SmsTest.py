@@ -46,18 +46,21 @@ with tempfile.TemporaryDirectory(prefix="cellular-sms-", dir=out.parent) as fold
     link = ['lld-link', '/nologo', '/machine:arm64', '/nodefaultlib', '/opt:ref', '/noimplib',
             cmt / 'libcmt.lib', cmt / 'libvcruntime.lib', ucrt / 'libucrt.lib',
             *[libs / f for f in ('kernel32.Lib', 'User32.Lib', 'AdvAPI32.Lib', 'SetupAPI.Lib',
-                                 'Ole32.Lib', 'OleAut32.Lib', 'Uuid.Lib', 'mbnapi_uuid.lib')]]
-    for name in ('Sms', 'SmsPdu'):
+                                 'Ole32.Lib', 'OleAut32.Lib', 'Uuid.Lib', 'mbnapi_uuid.lib', 'cfgmgr32.lib')]]
+    for name in ('Sms', 'SmsPdu', 'SmsSim'):
         run(*cc, '/GS', '/Tc' + str(app / (name + '.c')), '/Fo' + name + '.obj')
-    # Force all four public entry points into the link. This probe is never loaded.
-    run(*link, '/dll', '/noentry', '/out:probe.dll', 'Sms.obj', 'SmsPdu.obj',
-        *['/export:Sms' + name for name in ('Start', 'Refresh', 'Send', 'Stop')])
+    # Force all public entry points into the link. This probe is never loaded.
+    run(*link, '/dll', '/noentry', '/out:probe.dll', 'Sms.obj', 'SmsPdu.obj', 'SmsSim.obj',
+        *['/export:Sms' + name for name in ('Start', 'Refresh', 'Send', 'SendOn', 'SendChecked', 'Display', 'Stop')])
     print('SMS production ARM64 compile and link passed', flush=True)
 
     run(*cc, '/GS-', '/Tc' + str(tests / 'SmsMbnTest.c'), '/Fo:mock.obj')
-    run(*link, '/subsystem:native', '/entry:TestMain', '/out:mock.exe', 'mock.obj', 'SmsPdu.obj')
     python = windows.parents[1] / '.venv/bin/python'
-    run(python, '-B', windows / 'test-request.py', tmp / 'mock.exe', '--test-name', 'Sms',
-        '--production-source', app / 'Sms.c', '--production-source', app / 'SmsPdu.c',
-        '--test-source', tests / 'SmsMbnTest.c', '--report', tmp / 'mock.json')
-    print('SMS ARM64 mocked MBN and UI checks passed')
+    for entry, name in [('TestMain', 'SmsMbn'), ('TestSim', 'SmsSim')]:
+        image = tmp / (name + '.exe')
+        run(*link, '/subsystem:native', '/entry:' + entry, '/out:' + str(image), 'mock.obj', 'SmsPdu.obj')
+        run(python, '-B', windows / 'test-request.py', image, '--test-name', name,
+            '--production-source', app / 'Sms.c', '--production-source', app / 'SmsPdu.c',
+            '--production-source', app / 'SmsSim.c', '--test-source', tests / 'SmsFake.h',
+            '--test-source', tests / 'SmsMbnTest.c', '--report', tmp / (name + '.json'))
+    print('SMS ARM64 mocked dual SIM, MBN and UI checks passed')

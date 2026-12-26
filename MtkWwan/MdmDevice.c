@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntifs.h>
+#include <bcrypt.h>
 #include "MdmDeviceContext.h"
 #include "MdmPhoneIo.h"
+#include "MbimProtocol.h"
 #include "../Tools/T70NetTx.h"
 #define T70_TRACE_DRIVER "MtkMdm"
 #include "../Tools/T70DriverTrace.h"
@@ -283,13 +285,18 @@ static void QueueReadyRecord(MDM_DEVICE *D, ULONGLONG UptimeMs)
 /* Serialize producers at the snapshot. Compare to the last queued state,
  * including one currently being written. Packet counts alone only require
  * a final update at D0 exit. */
+static MBIM_CORE *HostLine(MDM_DEVICE *D)
+{
+    return D->Routes.DataSlot ? &D->Second : &D->Mbim;
+}
+
 static void RecordProgress(MDM_DEVICE *D)
 {
     MBIM_CORE_SNAPSHOT Mbim;
     MDM_DATA_SNAPSHOT Data;
     MDM_DIAGNOSTICS *Log = &D->Diagnostics;
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    MbimCoreGetSnapshot(&D->Mbim, &Mbim);
+    MbimCoreGetSnapshot(HostLine(D), &Mbim);
     MdmDataGetSnapshot(&D->Data, &Data);
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
@@ -320,6 +327,13 @@ static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const M
         ULONG Off = !Mbim->RadioWanted;
         if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Off, sizeof(Off))))
             D->Diagnostics.SavedRadioWanted = Mbim->RadioWanted;
+    }
+    if (Mbim->SlotCount == SIM_COUNT && !Mbim->SwitchError &&
+        Mbim->DataSlot != D->Diagnostics.SavedSlot) {
+        ULONG Slot = Mbim->DataSlot;
+        RtlInitUnicodeString(&Name, L"MtkMdmDataSlot");
+        if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Slot, sizeof(Slot))))
+            D->Diagnostics.SavedSlot = Slot;
     }
     WriteRegDword(Key, L"MtkMdmRadioHeld", Held);
     WriteRegDword(Key, L"MtkMdmRadioHoldStatus", (ULONG)HoldStatus);
@@ -375,7 +389,7 @@ static uint64_t NowMs(void)
 static void UpdateRadioReference(MDM_DEVICE *D)
 {
     const BOOLEAN Wanted = D->Active &&
-        (D->Mbim.DesiredRadioOn || D->Mbim.SwRadioOn || D->SessionMask != 0);
+        (HostLine(D)->DesiredRadioOn || D->Mbim.SwRadioOn || D->Second.SwRadioOn || D->SessionMask != 0);
     if (Wanted == D->RadioHeld)
         return;
     if (Wanted) {
@@ -438,16 +452,67 @@ static VOID CoolingChanged(PVOID Context, ULONG Percentage)
         KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
 }
 
-static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
+static bool UartWrite(void *Context, const uint8_t *Bytes, size_t Length)
 {
     MDM_DEVICE *D = Context;
     return MdmControlSendAt(&D->Control, Bytes, Length);
 }
 
-static void AtReceive(void *Context, const uint8_t *Bytes, uint32_t Length)
+static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
+{
+    return SimMuxWrite(&((MDM_DEVICE *)Context)->Mux, 0, Bytes, Length);
+}
+
+static bool AtWriteSecond(void *Context, const uint8_t *Bytes, size_t Length)
+{
+    return SimMuxWrite(&((MDM_DEVICE *)Context)->Mux, 1, Bytes, Length);
+}
+
+static void AtResponse(void *Context, unsigned Slot, const uint8_t *Bytes, size_t Length)
 {
     MDM_DEVICE *D = Context;
-    MbimCoreAtReceive(&D->Mbim, Bytes, Length, NowMs());
+    if (Slot < SIM_COUNT) MbimCoreAtReceive(D->Routes.Lines[Slot], Bytes, Length, NowMs());
+}
+
+static void AtNotice(void *Context, unsigned Slot, const uint8_t *Bytes, size_t Length)
+{
+    MDM_DEVICE *D = Context;
+    if (Slot < SIM_COUNT) MbimLineUrc(D->Routes.Lines[Slot], Bytes, Length, NowMs());
+}
+
+static void AtReceive(void *Context, const uint8_t *Bytes, uint32_t Length)
+{
+    SimMuxFeed(&((MDM_DEVICE *)Context)->Mux, Bytes, Length, NowMs());
+}
+
+/* No AT text can enter the framed link before negotiation. All transitions
+ * and DLCI callbacks are serialized on the existing control plane. */
+static void StartLines(MDM_DEVICE *D, uint64_t Now)
+{
+    unsigned Count = SimMuxSlots(&D->Mux);
+    if (!Count || D->Routes.Available) return;
+    D->Routes.Available = Count;
+    if (Count == 1 && D->Routes.DataSlot) {
+        /* A remembered SIM2 must never activate a different data plan. */
+        D->Routes.SwitchError = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        D->Routes.Uncertain = true;
+    }
+    D->Mbim.DesiredRadioOn = HostLine(D)->DesiredRadioOn;
+    MbimCoreSetModemState(&D->Mbim, MbimModemReady, Now);
+}
+
+static void LinesState(MDM_DEVICE *D, MBIM_CORE_MODEM_STATE State, uint64_t Now)
+{
+    D->Routes.Available = D->Routes.SwitchStep = D->Routes.SwitchError = 0;
+    D->Routes.HostRequest = D->Routes.Uncertain = D->Routes.DualRadio = false;
+    RtlZeroMemory(D->Routes.LastSlotState, sizeof(D->Routes.LastSlotState));
+    RtlZeroMemory(&D->Mux, sizeof(D->Mux));
+    D->Mux.Context = D;
+    D->Mux.Write = UartWrite;
+    D->Mux.Receive = AtResponse;
+    D->Mux.Urc = AtNotice;
+    MbimCoreSetModemState(&D->Second, State, Now);
+    MbimCoreSetModemState(&D->Mbim, State, Now);
 }
 
 static void ResponseReady(void *Context)
@@ -566,7 +631,9 @@ static void NotifyQueues(MDM_DEVICE *D, ULONG Rx, BOOLEAN Tx)
  * changes when the modem reports a new call, even if the slot is the same. */
 static uint32_t VoiceCall(const MDM_DEVICE *D, uint64_t Now)
 {
-    const MBIM_CORE *C = &D->Mbim;
+    const MBIM_CORE *C = D->VoiceSlot ? &D->Second : &D->Mbim;
+    const MBIM_CORE *Other = D->VoiceSlot ? &D->Mbim : &D->Second;
+    if (Other->Phone.State == MDM_PHONE_STATE_ACTIVE || D->Routes.SwitchStep) return 0;
     return C->Phone.State == MDM_PHONE_STATE_ACTIVE && C->CallId &&
            C->Phone.Pending != MDM_PHONE_ACTION_HANGUP && C->SwRadioOn &&
            C->DesiredRadioOn && !C->SimAbsent && Now < C->VoiceValidUntil &&
@@ -599,8 +666,19 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
 {
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
-    const BOOLEAN Voice = Code == IOCTL_MDM_VOICE;
-    if (!Voice && Code != IOCTL_MDM_PHONE_STATUS && Code != IOCTL_MDM_PHONE_REQUEST) {
+    const BOOLEAN TaggedVoice = Code == IOCTL_MDM_SIM_VOICE;
+    const BOOLEAN Voice = Code == IOCTL_MDM_VOICE || TaggedVoice;
+    ULONG RequiredIn = 0, RequiredOut = 0;
+    switch (Code) {
+    case IOCTL_MDM_PHONE_STATUS: RequiredOut = sizeof(MDM_PHONE_STATUS); break;
+    case IOCTL_MDM_PHONE_REQUEST: RequiredIn = sizeof(MDM_PHONE_REQUEST); break;
+    case IOCTL_MDM_VOICE: RequiredIn = sizeof(VOICE_REQUEST); RequiredOut = sizeof(VOICE_REPLY); break;
+    case IOCTL_MDM_SIM_VOICE: RequiredIn = sizeof(SIM_VOICE); RequiredOut = sizeof(VOICE_REPLY); break;
+    case IOCTL_MDM_SIM_STATUS: RequiredOut = sizeof(SIM_STATUS); break;
+    case IOCTL_MDM_SIM_SMS: RequiredIn = sizeof(SIM_SMS_REQUEST); RequiredOut = sizeof(SIM_SMS_REPLY); break;
+    case IOCTL_MDM_SIM_CALL: RequiredIn = sizeof(SIM_CALL); break;
+    case IOCTL_MDM_SIM_DATA: RequiredIn = sizeof(SIM_TARGET); break;
+    default:
         IoSkipCurrentIrpStackLocation(Irp);
         return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
     }
@@ -612,8 +690,7 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
     Irp->IoStatus.Information = 0;
     if (!PhoneCallerAllowed(Irp))
         goto Complete;
-    if (!Buffer || In != (Voice ? sizeof(VOICE_REQUEST) : Query ? 0 : sizeof(MDM_PHONE_REQUEST)) ||
-        Out != (Voice ? sizeof(VOICE_REPLY) : Query ? sizeof(MDM_PHONE_STATUS) : 0)) {
+    if (!Buffer || In != RequiredIn || Out != RequiredOut) {
         Status = STATUS_INFO_LENGTH_MISMATCH;
         goto Complete;
     }
@@ -623,10 +700,55 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
      * The modem thread and D0 exit serialize with us on ControlLock. */
     WdfWaitLockAcquire(D->ControlLock, NULL);
     if (D->Active && D->Ready && !D->Control.Stopping) {
+        MBIM_ROUTES *R = &D->Routes;
+        if (Code == IOCTL_MDM_SIM_STATUS) {
+            MbimLinesStatus(R, Buffer);
+            Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = sizeof(SIM_STATUS);
+            goto Unlock;
+        }
+        const BOOLEAN Tagged = TaggedVoice || Code == IOCTL_MDM_SIM_CALL ||
+                               Code == IOCTL_MDM_SIM_DATA || Code == IOCTL_MDM_SIM_SMS;
+        SIM_TARGET Target = {0, D->Mbim.LineGeneration};
+        if (Tagged) {
+            RtlCopyMemory(&Target, Buffer, sizeof(Target));
+            if (Target.Slot >= R->Available || Target.Slot >= SIM_COUNT ||
+                R->Lines[Target.Slot]->LineGeneration != Target.Generation) {
+                Status = STATUS_RETRY;
+                goto Unlock;
+            }
+        }
+        MBIM_CORE *Line = Target.Slot ? &D->Second : &D->Mbim;
+        if (Code == IOCTL_MDM_SIM_CALL || Code == IOCTL_MDM_SIM_DATA || Code == IOCTL_MDM_SIM_SMS) {
+            bool Ok;
+            if (Code == IOCTL_MDM_SIM_CALL)
+                Ok = MbimLineCall(R, Buffer, NowMs());
+            else if (Code == IOCTL_MDM_SIM_DATA)
+                Ok = !D->SessionMask && D->Control.Voice.Step == VoiceIdle &&
+                     MbimLinesSelect(R, Target, NowMs());
+            else {
+                SIM_SMS_REQUEST Input;
+                RtlCopyMemory(&Input, Buffer, sizeof(Input));
+                Ok = MbimLineSms(Line, IoGetRequestorProcessId(Irp), &Input, Buffer, NowMs());
+                RtlSecureZeroMemory(&Input, sizeof(Input));
+                if (Ok) Irp->IoStatus.Information = sizeof(SIM_SMS_REPLY);
+            }
+            if (Ok) KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+            Status = Ok ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+            goto Unlock;
+        }
         MDM_PHONE_STATUS Snapshot = {0};
-        MbimCorePhoneStatus(&D->Mbim, &Snapshot);
+        MbimCorePhoneStatus(Line, &Snapshot);
         if (Voice) {
-            const VOICE_REQUEST Request = *(const VOICE_REQUEST *)Buffer;
+            const VOICE_REQUEST Request = TaggedVoice ?
+                ((const SIM_VOICE *)Buffer)->Request : *(const VOICE_REQUEST *)Buffer;
+            if (Request.Action == VOICE_BEGIN && D->Control.Voice.Step == VoiceIdle)
+                D->VoiceSlot = Target.Slot;
+            if (D->VoiceSlot != Target.Slot) {
+                Status = STATUS_INVALID_DEVICE_STATE;
+                RtlSecureZeroMemory(&Snapshot, sizeof(Snapshot));
+                goto Unlock;
+            }
             VOICE_REPLY Reply;
             const uint64_t Now = NowMs();
             const uint32_t Owner = IoGetRequestorProcessId(Irp);
@@ -648,7 +770,9 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
                 Status = STATUS_REVISION_MISMATCH;
             else if (Request->Sequence != Snapshot.Sequence)
                 Status = STATUS_RETRY;
-            else if (MbimCorePhoneRequest(&D->Mbim, Request, NowMs())) {
+            else if (!R->SwitchStep && (Request->Action != MDM_PHONE_ACTION_DIAL ||
+                      (!D->Second.Phone.State && !D->Second.Phone.Pending)) &&
+                     MbimCorePhoneRequest(&D->Mbim, Request, NowMs())) {
                 KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
                 Status = STATUS_SUCCESS; /* accepted, not a network result */
             } else
@@ -656,6 +780,7 @@ static NTSTATUS PhoneIo(WDFDEVICE Device, PIRP Irp)
         }
         RtlSecureZeroMemory(&Snapshot, sizeof(Snapshot));
     }
+Unlock:
     WdfWaitLockRelease(D->ControlLock);
 Complete:
     Irp->IoStatus.Status = Status;
@@ -669,7 +794,7 @@ static VOID SendFragment(WDFDEVICE Device, MBBREQUEST Request)
     size_t Bytes;
     const void *Buffer = MbbRequestGetBuffer(Request, &Bytes);
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    MBIM_CORE_RESULT Result = MbimCoreSubmitFragment(&D->Mbim, Buffer, Bytes, NowMs());
+    MBIM_CORE_RESULT Result = MbimCoreSubmitFragment(HostLine(D), Buffer, Bytes, NowMs());
     UpdateRadioReference(D);
     WdfWaitLockRelease(D->ControlLock);
     ControlChanged(D);
@@ -684,7 +809,7 @@ static VOID ReceiveFragment(WDFDEVICE Device, MBBREQUEST Request)
     bool More = false;
     void *Buffer = MbbRequestGetBuffer(Request, &Capacity);
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    MBIM_CORE_RESULT Result = MbimCoreFetchResponse(&D->Mbim, Buffer, Capacity, &Bytes, &More);
+    MBIM_CORE_RESULT Result = MbimCoreFetchResponse(HostLine(D), Buffer, Capacity, &Bytes, &More);
     WdfWaitLockRelease(D->ControlLock);
     ControlChanged(D);
     NTSTATUS Status = Result == MbimCoreOk ? STATUS_SUCCESS :
@@ -1127,12 +1252,17 @@ static uint64_t ControlDeadline(MDM_DEVICE *D, uint64_t Now)
 {
     const MDM_CONTROL *C = &D->Control;
     uint64_t Due = MbimCoreNextDeadline(&D->Mbim);
+    uint64_t Secondary = MbimCoreNextDeadline(&D->Second);
+    uint64_t MuxDue = SimMuxDeadline(&D->Mux);
+    if (Secondary < Due) Due = Secondary;
+    if (MuxDue < Due) Due = MuxDue;
     if (D->CoolingRetryMs && D->CoolingRetryMs < Due)
         Due = D->CoolingRetryMs;
     uint64_t VoiceDue = MdmVoiceDeadline(&C->Voice);
     if (VoiceDue < Due) Due = VoiceDue;
-    if (C->Voice.Step == VoiceRunning && D->Mbim.VoiceValidUntil < Due)
-        Due = D->Mbim.VoiceValidUntil;
+    const MBIM_CORE *Line = D->VoiceSlot ? &D->Second : &D->Mbim;
+    if (C->Voice.Step == VoiceRunning && Line->VoiceValidUntil < Due)
+        Due = Line->VoiceValidUntil;
     BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify;
     for (unsigned I = 0; !Retry && I < MTK_FS_SLOTS; ++I)
         Retry = C->Fs.Slots[I].ReplyOffset < C->Fs.Slots[I].ReplyBytes;
@@ -1161,10 +1291,20 @@ static void WaitForControl(MDM_DEVICE *D, uint64_t Due)
 static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
 {
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    const BOOLEAN Good = !D->Data.Failed && MdmControlService(&D->Control);
+    BOOLEAN Good = !D->Data.Failed && MdmControlService(&D->Control);
     const uint64_t Now = NowMs();
     if (Good) {
+        SimMuxTick(&D->Mux, Now);
+        if (SimMuxFailed(&D->Mux)) Good = FALSE;
+    }
+    if (Good) {
+        StartLines(D, Now);
         MbimCoreTick(&D->Mbim, Now);
+        if (D->Routes.Available == SIM_COUNT && D->Mbim.InitDone &&
+            D->Second.ModemState == MbimModemBooting)
+            MbimCoreSetModemState(&D->Second, MbimModemReady, Now);
+        MbimCoreTick(&D->Second, Now);
+        MbimLinesUpdate(&D->Routes, Now);
         MdmVoiceService(&D->Control.Voice, VoiceCall(D, Now), Now, MdmControlVoiceSend, &D->Control);
         if (D->Control.Voice.Step == VoiceIdle || D->Control.Voice.Step == VoiceQuarantined)
             D->Control.VoiceNotify = FALSE;
@@ -1173,7 +1313,7 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
         *Due = ControlDeadline(D, Now);
     } else {
         InterlockedExchange(&D->Ready, 0);
-        MbimCoreSetModemState(&D->Mbim, MbimModemFailed, Now);
+        LinesState(D, MbimModemFailed, Now);
     }
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
@@ -1189,7 +1329,10 @@ static void RunModem(MDM_DEVICE *D)
     if (!D->Active)
         return;
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
+    if (NT_SUCCESS(Status)) {
+        SimMuxStart(&D->Mux, NowMs());
+        StartLines(D, NowMs());
+    } else LinesState(D, MbimModemFailed, NowMs());
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
@@ -1273,9 +1416,9 @@ static VOID ServiceWork(WDFWORKITEM Item)
         WdfWaitLockRelease(D->ControlLock);
         return;
     }
-    MbimCoreTick(&D->Mbim, NowMs());
+    MbimCoreTick(HostLine(D), NowMs());
     UpdateRadioReference(D);
-    uint64_t Due = MbimCoreNextDeadline(&D->Mbim);
+    uint64_t Due = MbimCoreNextDeadline(HostLine(D));
     WdfWaitLockRelease(D->ControlLock);
     if (Due != UINT64_MAX)
         ArmServiceAt(D, Due);
@@ -1304,7 +1447,7 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     D->Control.VoiceNotify = FALSE;
     ++D->D0Entries;
     D->RadioHoldStatus = STATUS_SUCCESS;
-    MbimCoreSetModemState(&D->Mbim, MbimModemBooting, NowMs());
+    LinesState(D, MbimModemBooting, NowMs());
     UpdateRadioReference(D);
     WdfWaitLockRelease(D->ControlLock);
     OBJECT_ATTRIBUTES Attributes;
@@ -1350,7 +1493,7 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     WdfWorkItemFlush(D->Diagnostics.Work);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MdmVoiceReset(&D->Control.Voice);
-    MbimCoreSetModemState(&D->Mbim, MbimModemOff, NowMs());
+    LinesState(D, MbimModemOff, NowMs());
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
     /* The modem thread has ended, so nothing can power the modem again. The order
@@ -1462,10 +1605,28 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     D->Control.FenceInterrupts = FenceInterrupts;
     D->Control.Report = Report;
     WDFKEY Key;
-    ULONG RadioOff = 0; /* no value yet: never switched off */
+    ULONG RadioOff = 0, DataSlot = 0;
+    ULONGLONG ModemId = 0;
+    DECLARE_CONST_UNICODE_STRING(SlotName, L"MtkMdmDataSlot");
+    DECLARE_CONST_UNICODE_STRING(IdName, L"MtkMdmModemId");
     DECLARE_CONST_UNICODE_STRING(RadioName, L"MtkMdmRadioOff");
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
         (void)WdfRegistryQueryULong(Key, &RadioName, &RadioOff);
+        (void)WdfRegistryQueryULong(Key, &SlotName, &DataSlot);
+        ULONG Bytes = 0, Type = 0;
+        if (!NT_SUCCESS(WdfRegistryQueryValue(Key, &IdName, sizeof(ModemId), &ModemId, &Bytes, &Type)) ||
+            Bytes != sizeof(ModemId) || Type != REG_QWORD)
+            ModemId = 0;
+        WdfRegistryClose(Key);
+    }
+    /* A locally generated modem ID survives card changes. Never use an
+     * equipment or subscriber number as a Windows slot identifier. */
+    if (!ModemId &&
+        NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        if (!NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&ModemId, sizeof(ModemId), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ||
+            !NT_SUCCESS(WdfRegistryAssignValue(Key, &IdName, REG_QWORD, sizeof(ModemId), &ModemId)))
+            ModemId = 0;
         WdfRegistryClose(Key);
     }
     D->Diagnostics.SavedRadioWanted = !RadioOff;
@@ -1474,6 +1635,10 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
                              .RadioOff = RadioOff != 0};
     MBIM_CORE_IO Io = {D, AtWrite, ResponseReady, SessionChanged, PacketStats};
     MbimCoreInitialize(&D->Mbim, &Mbim, &Io);
+    Io.AtWrite = AtWriteSecond;
+    MbimCoreInitialize(&D->Second, &Mbim, &Io);
+    MbimLinesInitialize(&D->Routes, &D->Mbim, &D->Second, ModemId);
+    D->Routes.DataSlot = D->Diagnostics.SavedSlot = DataSlot < SIM_COUNT ? DataSlot : 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&Attr);
     Attr.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attr, &D->ControlLock);

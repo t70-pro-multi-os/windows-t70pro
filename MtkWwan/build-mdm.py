@@ -24,7 +24,7 @@ NETCX = "2.5"
 MBBCX = "1.0"
 PLATFORM = ROOT / "Silicon/MediaTek/MediaTekPkg/Include"
 SOURCES = (
-    "MdmDevice", "MdmControl", "MdmVoice", "MdmData", "MdmFs", "MdmDisk", "MdmBattery", "MdmPlatform", "FsTransport",
+    "MdmDevice", "MdmControl", "MdmVoice", "SimMux", "MdmData", "MdmFs", "MdmDisk", "MdmBattery", "MdmPlatform", "FsTransport",
     "FsServer", "CcciCcifCore", "CcifHif", "CcciRing", "LkCcciTags", "MdCcb", "MdSmem", "MdRuntime", "MdPower",
     "MdBoot", "MdRpc", "MdException", "MdImage", "Ext4Read", "MbimCore", "AtEngine",
     "DpmaifDescriptor", "DpmaifRing", "DpmaifHwCore", "DpmaifTxPacket", "DpmaifSgCore",
@@ -160,6 +160,7 @@ def main():
         symbols = linkmap.read_text()
         for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
                      "MbimCorePhoneStatus", "MbimCorePhoneRequest", "MdmVoiceService", "MdmVoiceReceive",
+                     "SimMuxStart", "SimMuxFeed", "SimMuxWrite", "MbimLinesSelect", "MbimLineSms",
                      "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt",
                      "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply", "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
             if name not in symbols:

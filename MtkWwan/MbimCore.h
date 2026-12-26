@@ -21,7 +21,7 @@
 #include <stdint.h>
 
 #include "AtEngine.h"
-#include "MdmPhone.h"
+#include "SimIo.h"
 
 #define MBIM_CORE_MIN_CONTROL_TRANSFER 64U
 #define MBIM_CORE_MAX_CONTROL_TRANSFER 4096U
@@ -148,6 +148,9 @@ typedef enum {
   MbimAtAnswer,
   MbimAtReject,
   MbimAtRelease,
+  MbimAtBothOn,
+  MbimAtSelectData,
+  MbimAtDenyData,
   MbimAtCount
 } MBIM_AT_ID;
 
@@ -230,6 +233,7 @@ typedef struct {
 
 typedef struct {
   uint32_t TransactionId;
+  uint32_t AppTicket; /* local SMS request, never an MBIM transaction */
   uint32_t Routine;
   uint32_t SimGeneration;
   uint32_t Service; /* 0 basic connect, 1 SMS, 2 basic connect extensions */
@@ -381,12 +385,26 @@ typedef struct {
   uint32_t AttachAccess;   /* the modem took the LTE attach access point */
   uint32_t LastInitAtId; /* MBIM_AT_ID, zero before the first AT command */
   uint32_t InitFlags;
+  uint32_t DataSlot, SlotCount, SimState[2], Registered[2], SwitchError;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
+  uint32_t Ticket, Owner, State, Error, Count;
+  uint64_t Expire;
+  MBIM_CORE_SMS_RECORD Records[MBIM_CORE_SMS_RECORDS];
+} MBIM_APP_SMS;
+
+struct _MBIM_ROUTES;
+typedef struct {
+  struct _MBIM_ROUTES *Routes;
+  uint32_t Slot, LineGeneration, LastSmsIndex;
+  uint64_t FlashUntil;
+  MBIM_CORE_SMS_RECORD Flash;
+  MBIM_APP_SMS Inbox;
   MBIM_CORE_CONFIG Config;
   MBIM_CORE_IO Io;
   AT_ENGINE At;
+  AT_ENGINE Notifications; /* separate URC DLCI, with its own partial lines */
   uint64_t Now;
   uint32_t AtSeq;
 
@@ -505,6 +523,30 @@ typedef struct {
 
   MBIM_CORE_SNAPSHOT Stats;
 } MBIM_CORE;
+
+/* Physical slots keep all subscriber, SMS, IMS and call state. Windows
+ * owns a single movable data function. Both slots use the control lock. */
+typedef struct _MBIM_ROUTES {
+  MBIM_CORE *Lines[SIM_COUNT];
+  uint32_t Available, DataSlot, LastSlotState[SIM_COUNT], SwitchError;
+  uint32_t NextSlot, SwitchGeneration, SwitchStep;
+  uint32_t OriginalGeneration, ControlSlot;
+  uint64_t SwitchDue;
+  bool DualRadio;
+
+  bool HostRequest, Uncertain;
+  MBIM_CORE_COMMAND Mapping;
+  uint64_t ModemId;
+} MBIM_ROUTES;
+
+void MbimLinesInitialize(MBIM_ROUTES *Routes, MBIM_CORE *First, MBIM_CORE *Second, uint64_t ModemId);
+void MbimLinesStatus(const MBIM_ROUTES *Routes, SIM_STATUS *Status);
+void MbimLinesUpdate(MBIM_ROUTES *Routes, uint64_t Now);
+void MbimLineUrc(MBIM_CORE *Core, const uint8_t *Bytes, size_t Length, uint64_t Now);
+bool MbimLinesSelect(MBIM_ROUTES *Routes, SIM_TARGET Target, uint64_t Now);
+bool MbimLineSms(MBIM_CORE *Core, uint32_t Owner, const SIM_SMS_REQUEST *Request,
+                 SIM_SMS_REPLY *Reply, uint64_t Now);
+bool MbimLineCall(MBIM_ROUTES *Routes, const SIM_CALL *Call, uint64_t Now);
 
 void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config,
                         const MBIM_CORE_IO *Io);

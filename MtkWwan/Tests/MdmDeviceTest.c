@@ -372,6 +372,16 @@ static NTSTATUS DriverCreate(PVOID G, PDRIVER_OBJECT Object, PCUNICODE_STRING Pa
     Add = Config->EvtDriverDeviceAdd;
     return STATUS_SUCCESS;
 }
+static NTSTATUS ReadModemId(PVOID G, WDFKEY Key, PCUNICODE_STRING Name,
+                             ULONG Length, PVOID Out, PULONG Bytes, PULONG Type)
+{
+    (void)G; (void)Key;
+    MUST(Length == 8 && SameName(Name->Buffer, L"MtkMdmModemId"));
+    *Bytes = 8; *Type = REG_QWORD; *(ULONGLONG *)Out = 33;
+    return STATUS_SUCCESS;
+}
+#include <bcrypt.h>
+#define BCryptGenRandom(Algorithm, Data, Bytes, Flags) (RtlFillMemory(Data, Bytes, 0x5a), STATUS_SUCCESS)
 static VOID SetPnp(PVOID G, PWDFDEVICE_INIT Init, PWDF_PNPPOWER_EVENT_CALLBACKS Callbacks)
 {
     (void)G; (void)Init;
@@ -394,6 +404,7 @@ static PVOID FASTCALL ContextOf(PVOID G, WDFOBJECT Handle)
 static NTSTATUS QueryRadio(PVOID G, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value)
 {
     (void)G; (void)Key;
+    if (SameName(Name->Buffer, L"MtkMdmDataSlot")) { *Value = 0; return STATUS_SUCCESS; }
     MUST(SameName(Name->Buffer, L"MtkMdmRadioOff"));
     *Value = 1;
     return STATUS_SUCCESS;
@@ -531,7 +542,7 @@ static void Bind(void)
         ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, AssignPreprocessor), ENTRY(DeviceCreate, DeviceCreate),
         ENTRY(DeviceCreateDeviceInterface, RegisterPhone), ENTRY(DeviceWdmDispatchPreprocessedIrp, Forward),
         ENTRY(ObjectGetTypedContextWorker, ContextOf), ENTRY(DeviceOpenRegistryKey, Succeed),
-        ENTRY(RegistryQueryULong, QueryRadio), ENTRY(RegistryClose, Succeed), ENTRY(WaitLockCreate, LockCreate),
+        ENTRY(RegistryQueryValue, ReadModemId), ENTRY(RegistryQueryULong, QueryRadio), ENTRY(RegistryClose, Succeed), ENTRY(WaitLockCreate, LockCreate),
         ENTRY(WaitLockAcquire, LockAcquire), ENTRY(WaitLockRelease, LockRelease), ENTRY(WorkItemCreate, ItemCreate),
         ENTRY(WorkItemEnqueue, ItemQueue), ENTRY(WorkItemFlush, ItemFlush), ENTRY(WorkItemGetParentObject, ParentOf),
         ENTRY(TimerCreate, TimerCreate), ENTRY(TimerStart, TimerStart), ENTRY(TimerStop, TimerStop),
@@ -682,12 +693,13 @@ void MdmDataGetSnapshot(MDM_DATA *Data, MDM_DATA_SNAPSHOT *Snapshot)
 
 void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config, const MBIM_CORE_IO *Io)
 {
-    MUST(Core == &Model.Mbim && Config->RadioOff && Io->Context == &Model);
+    MUST((Core == &Model.Mbim || Core == &Model.Second) && Config->RadioOff && Io->Context == &Model);
 }
 void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State, uint64_t Now)
 {
     (void)Core; (void)Now;
     MUST(Locked);
+    if (Core == &Model.Second) return;
     Modem = State;
     if (State == MbimModemReady)
         OnReady();
@@ -696,10 +708,11 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t Now)
 {
     (void)Core; (void)Now;
     MUST(Locked && Modem != MbimModemOff);
-    ++Ticks;
+    if (Core != &Model.Second) ++Ticks;
 }
 uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core)
 {
+    if (Core == &Model.Second) return UINT64_MAX;
     MUST(Core == &Model.Mbim && Locked);
     return DueAt;
 }
@@ -722,6 +735,43 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
 #define UNUSED(Type, Name, Arguments, Result) Type Name Arguments { MUST(FALSE); return Result; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
+void MbimLinesInitialize(MBIM_ROUTES *R, MBIM_CORE *A, MBIM_CORE *B, uint64_t Id)
+{
+    MUST(Id == 33 && A == &Model.Mbim && B == &Model.Second);
+    R->Lines[0] = A; R->Lines[1] = B;
+}
+void MbimLinesUpdate(MBIM_ROUTES *R, uint64_t Now) { MUST(Locked && R == &Model.Routes); }
+void SimMuxStart(SIM_MUX *M, uint64_t Now) { MUST(Locked && M->Context == &Model && M->Write && M->Urc); }
+void SimMuxTick(SIM_MUX *M, uint64_t Now) { MUST(Locked); }
+uint64_t SimMuxDeadline(const SIM_MUX *M) { return UINT64_MAX; }
+unsigned SimMuxSlots(const SIM_MUX *M) { return 1; }
+bool SimMuxFailed(const SIM_MUX *M) { return false; }
+UNUSED(bool, SimMuxWrite, (SIM_MUX *M, unsigned S, const uint8_t *B, size_t N), false)
+UNUSED(void, SimMuxFeed, (SIM_MUX *M, const uint8_t *B, size_t N, uint64_t Now), )
+UNUSED(void, MbimLineUrc, (MBIM_CORE *C,const uint8_t *B,size_t N,uint64_t Now), )
+void MbimLinesStatus(const MBIM_ROUTES *R, SIM_STATUS *S)
+{
+    MUST(Locked && R == &Model.Routes);
+    *S = (SIM_STATUS){.Version=SIM_IO_VERSION,.Flags=SIM_DUAL};
+    S->Lines[1].Generation = R->Lines[1]->LineGeneration;
+}
+bool MbimLineCall(MBIM_ROUTES *R, const SIM_CALL *Call, uint64_t Now)
+{
+    MUST(Locked && R == &Model.Routes && Call->Target.Slot == 1 && Now == NowMs());
+    return Call->Request.Action == MDM_PHONE_ACTION_ANSWER;
+}
+bool MbimLinesSelect(MBIM_ROUTES *R, SIM_TARGET T, uint64_t Now)
+{
+    MUST(Locked && R == &Model.Routes && T.Slot == 1 && T.Generation == 9);
+    return true;
+}
+bool MbimLineSms(MBIM_CORE *C, uint32_t Owner, const SIM_SMS_REQUEST *I, SIM_SMS_REPLY *Reply, uint64_t Now)
+{
+    MUST(Locked && C == &Model.Second && I->Target.Slot == 1 && Owner == 21 &&
+         (const void *)I != (void *)Reply && I->Action == SIM_SMS_ALL);
+    *Reply = (SIM_SMS_REPLY){.Ticket = 5, .State = SIM_SMS_WAITING};
+    return true;
+}
 UNUSED(VOICE_WRITE, MdmControlVoiceSend, (void *Context, uint8_t *Frame, uint32_t Bytes), VoiceIoFailed)
 UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Length), false)
 UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
@@ -919,7 +969,7 @@ static int Load(void)
 
 void MbimCorePhoneStatus(const MBIM_CORE *Core, MDM_PHONE_STATUS *Status)
 {
-    MUST(Core == &Model.Mbim && Locked);
+    MUST((Core == &Model.Mbim || Core == &Model.Second) && Locked);
     *Status = (MDM_PHONE_STATUS){.Version = 1, .Sequence = 17, .State = 1, .SmsEvents = 6};
 }
 bool MbimCorePhoneRequest(MBIM_CORE *Core, const MDM_PHONE_REQUEST *Request, uint64_t Now)
@@ -1002,6 +1052,52 @@ static int PhoneRequests(void)
     Model.Mbim.CallEpoch++;
     CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Voice.Out.Failure == VOICE_LOST_CALL);
     RtlZeroMemory(&Model.Mbim, sizeof(Model.Mbim));
+    Model.Routes.Available = SIM_COUNT;
+    Model.Second.LineGeneration = 9;
+    union { SIM_STATUS State; SIM_TARGET Target; SIM_CALL Call; SIM_VOICE Audio;
+            VOICE_REPLY Result; SIM_SMS_REQUEST Sms; SIM_SMS_REPLY Reply; } Lines;
+    Irp.AssociatedIrp.SystemBuffer = &Lines;
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_STATUS;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = 0;
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(SIM_STATUS);
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Irp.IoStatus.Information == sizeof(SIM_STATUS));
+    CHECK(Lines.State.Flags == SIM_DUAL && Lines.State.Lines[1].Generation == 9);
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_DATA;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(SIM_TARGET);
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = 0;
+    Lines.Target = (SIM_TARGET){1, 8};
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_RETRY);
+    Lines.Target = (SIM_TARGET){1, 9};
+    Model.SessionMask = 1;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INVALID_DEVICE_STATE);
+    Model.SessionMask = 0;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS);
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_CALL;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(SIM_CALL);
+    Lines.Call = (SIM_CALL){{1,9},{1,MDM_PHONE_ACTION_ANSWER,17,{0}}};
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS);
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_SMS;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(SIM_SMS_REQUEST);
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(SIM_SMS_REPLY);
+    Lines.Sms = (SIM_SMS_REQUEST){.Target={1,9},.Action=SIM_SMS_ALL};
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Lines.Reply.Ticket == 5 &&
+          Irp.IoStatus.Information == sizeof(SIM_SMS_REPLY));
+    Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_VOICE;
+    Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(SIM_VOICE);
+    Stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(VOICE_REPLY);
+    Lines.Audio = (SIM_VOICE){{1,9},{VOICE_VERSION,VOICE_BEGIN,17,VOICE_WIRED,0}};
+    Model.Second.CallId = 1;
+    Model.Second.CallEpoch = 1;
+    Model.Second.VoiceValidUntil = NowMs() + 5000;
+    Model.Second.SwRadioOn = Model.Second.DesiredRadioOn = true;
+    Model.Second.Phone.State = MDM_PHONE_STATE_ACTIVE;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS && Lines.Result.Phase == VOICE_STARTING &&
+          Model.VoiceSlot == 1);
+    Lines.Audio = (SIM_VOICE){{0,0},{VOICE_VERSION,VOICE_KEEP,0,VOICE_WIRED,Lines.Result.Lease}};
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INVALID_DEVICE_STATE);
+    RtlZeroMemory(&Model.Second, sizeof(Model.Second));
+    Model.Routes.Available = Model.VoiceSlot = 0;
+    MdmVoiceReset(&Model.Control.Voice);
     Model.Active = Model.Ready = 0;
     return Broken;
 }

@@ -2,6 +2,10 @@
 
 Use the existing Windows repository in its parent firmware checkout on the Linux ARM64 builder. Run these commands at the Windows repository root. Keep the working tree and all toolchain inputs shared with the existing driver builds.
 
+## WPF SDK
+
+Use the shared Linux ARM64 SDK in `~/work/dotnet`. Restore [Microsoft .NET SDK 10.0.405](https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-arm64.tar.gz) from the official archive if absent. Match the SHA-512 from the [release metadata](https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json) before extracting. The verified SDK payload digest was `edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb`. Remove the temporary archive after extracting it. The build uses NuGet.org to restore the matching Windows Desktop and win-arm64 runtime packs. `EnableWindowsTargeting` is enabled for the cross-build. SDK state and NuGet packages stay with the shared SDK. Project intermediates and the published application go under the chosen output directory.
+
 ## Inputs
 
 Use the SDK and WDK 10.0.26100 packages pinned in `prepare-toolchain.py`, Clang with the MSVC target, LLD, LLVM tools including llvm-rc, GCC with ASan and UBSan, and the existing Python environment with pefile, Unicorn and Pillow. Restore the following Visual Studio 2022 14.44.35207 payloads if missing. Each link includes the archive SHA-256 in the directory immediately preceding the file name. Verify the digest before extracting the Contents/VC/Tools/MSVC tree into its directory.
@@ -23,6 +27,7 @@ python="$(realpath ../..)/.venv/bin/python"
 acf="$(realpath ../..)/analysis/stock-binaries/vendor_a_firmware/aw882xx_acf.bin"
 "$python" PhoneApp/build.py --output-dir "$out/app"
 "$python" PhoneApp/Tests/SmsTest.py
+"$python" PhoneApp/Tests/BridgeTest.py
 "$python" MtkWwan/test-package.py
 "$python" MtkWwan/test-ring.py
 "$python" MtkWwan/build-mdm.py --test-cooling --output-dir "$out/mdm"
@@ -35,4 +40,10 @@ For a differential test, set VENDOR_IMG to the existing stock vendor.img in the 
 
 The executable is `app/Cellular.exe`. The modem and audio packages are unsigned. Do not distribute the stock fixture. The build does not install anything. Remove the temporary build outputs after verification.
 
-The app build checks touch targets and call actions, connects the production UI command builder and SMS decoder to the simulated modem, and verifies ARM64 PE imports, icon, dialog and manifest. The build also runs the voice lease tests and an ARM64 simulation of the KS filter and modem interface. The SMS suite separately exercises the COM backend under ARM64 emulation. Host and emulated tests have no radio, live SMS, actual Windows COM service, audio hardware or interactive Windows desktop. A successful build does not verify these on the tablet.
+The app build tests call actions, simulated voice leases, the ARM64 KS interface and the native bridge. It checks the Windows GUI apphost, icon, DPI and privilege manifest, the bundled desktop runtime and the exact native DLL. The SMS and bridge suites exercise per-slot calls, messages and the managed/native ABI under mocks. This is an independent app. Do not use the setup kit's /register command.
+
+## Optional UI checks
+
+Use `"$python" PhoneApp/build.py --preview-test --output-dir "$out/ui"` to produce a separate test executable. Run `Preview.exe` only in a disposable Windows ARM64 test environment with Korean and Segoe fonts. The test uses the production WPF visual tree with synthetic SIM states and writes six PNGs in its current directory. The test entry point does not open the phone interface. Never ship that build. The preview was also exercised with ARM64 Wine, Xvfb, the Korean Windows fonts and ReadyToRun disabled in the disposable test environment. Wine needed full bundle extraction for that test. Normal publication extracts only native dependencies.
+
+Neither emulation nor rendering proves device registration, live SMS delivery, audible speech or Windows screen-off behavior. Remove the temporary render environment and test outputs once reviewed.

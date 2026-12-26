@@ -1,43 +1,72 @@
 # Windows desktop SMS backend
 
-Build `Sms.c` and `SmsPdu.c` as C with the app's ARM64 SDK 26100 flags,
-including `/MT /utf-8`. Link the static CRT and `kernel32.Lib`, `User32.Lib`,
-`AdvAPI32.Lib`, `SetupAPI.Lib`, `Ole32.Lib`, `OleAut32.Lib`, `Uuid.Lib` and
-`mbnapi_uuid.lib`. The dialog gets structured message details through `SmsDisplay` during notification. Borrowed fields expire when it returns.
+Build `Sms.c`, `SmsSim.c` and `SmsPdu.c` as C with the app's ARM64 SDK
+26100 flags, including `/MT /utf-8`. Use the static CRT and the existing
+`kernel32.Lib`, `User32.Lib`, `AdvAPI32.Lib`, `SetupAPI.Lib`, `cfgmgr32.lib`,
+`Ole32.Lib`, `OleAut32.Lib`, `Uuid.Lib` and `mbnapi_uuid.lib`.
 
-## Lifetime and notifications
+## Lifetime and dialog integration
 
-Call all four functions on the window's STA between COM initialization and
-shutdown. Keep the normal thread message loop running, including messages
-for the backend's private message-only window.
+Use the dialog thread for the public API in `Sms.h`. Keep the message
+loop running for the private message-only window too. A worker owns
+device discovery, synchronous driver I/O and any legacy COM objects.
+It posts pointer-free wakes. The dialog thread calls
+`SendMessageW(window, message, wParam, lParam)` with the single-line
+text and exposes `SmsDisplay(lParam)` only during that call.
 
 | Call | Behavior |
 | --- | --- |
-| `SmsStart(window, message)` | Select the single present ACPI network adapter with hardware ID `ACPI\HANA67B8` and service `MtkMdm`. Open its `NetCfgInstanceId` through the MBN manager, require GSM PDU send and receive support, then subscribe. No automatic history read or send. |
-| `SmsRefresh()` | Request all stored messages. A read already in progress queues the refresh and returns `S_FALSE`. The modem may mark messages as read. Each explicit refresh can display the same history again. |
-| `SmsSend(number, text)` | Call only for an explicit user send. `S_OK` means the first segment was submitted. A second simultaneous send returns `HRESULT_FROM_WIN32(ERROR_BUSY)`. |
-| `SmsStop()` | Call before destroying the receiving window. Discard pending work, unadvise and release COM objects. An already submitted segment may still be transmitted. |
+| `SmsStart(window, message)` | Start asynchronous discovery. Success means the worker started. Connection failures appear as status lines. |
+| `SmsRefresh()` | Request all stored records on each ready SIM. Repeated pending requests coalesce. Reading may mark messages as read. |
+| `SmsSendOn(slot, number, text)` | Queue an explicit user send for SIM1 (0) or SIM2 (1). A successful return acknowledges queuing. Wait for `completed` and check `result`. An unready or unregistered line returns `ERROR_NOT_READY` as an HRESULT. |
+| `SmsSend(number, text)` | Same as `SmsSendOn(0, number, text)` regardless of the data SIM. |
+| `SmsStop()` | Detach the dialog before window destruction and signal cancellation. The worker retains its buffers until I/O unwinds. An already submitted segment may still be transmitted. |
 
-Immediate errors are returned to the caller. Asynchronous results arrive
-on the STA via `SendMessageW(window, message, wParam, lParam)`. Copy the
-borrowed single-line UTF-16 string during the handler. Only new incoming
-and flash messages have `wParam == 1`. History, errors and send results
-have zero. No message content or identifiers are logged or persisted by
-the backend. Its queue, outgoing PDUs and incomplete messages are held
-in memory and cleared on stop. The GUI owns any copies it makes.
+Copy any needed fields of `SMS_DISPLAY` before the handler returns.
+`slot` accompanies messages and send completions. Only incoming and
+flash messages have `wParam == 1`. The first segment supplies the
+stable store index of a multipart message. The dialog can key history
+by slot and nonzero index. The backend logs no message contents or
+identifiers. The dialog owns and clears its copies.
 
-The [MBN event subscription](https://learn.microsoft.com/en-us/windows/win32/api/mbnapi/nn-mbnapi-imbnsmsevents)
-covers every interface. The sink filters by interface, takes a local copy
-of the decoded messages and posts a pointer-free wakeup to the STA. The
-STA checks request IDs and handles [all read batches](https://learn.microsoft.com/en-us/windows/win32/api/mbnapi/nf-mbnapi-imbnsmsevents-onsmsreadcomplete).
-A store change requests the indicated index or unread messages if the
-index is unavailable. MtkMdm's store-status query can return only the
-full flag even after a new-message indication. Flash messages come directly
-from the event. No SMS configuration, deletion, radio or SIM changes are requested.
+## Driver and legacy paths
 
-The current `MtkWwan/MbimCore.c` stores at most `MBIM_CORE_SMS_RECORDS`
-(64) records for a list request. The GUI can receive all pages supplied
-by Windows, but a larger modem store may yield a truncated history.
+The worker opens the single present `MdmPhoneInterface` with shared
+read/write access and probes [SIM status](../MtkWwan/SimIo.h). This
+uses the driver's existing caller checks. It never requests an elevation,
+a data switch, radio changes, SMS deletion or subscriber information.
+The status buffer is cleared after extracting readiness, registration,
+generation and SMS event metadata.
+
+- Each usable slot has its own event baseline, receive history, ticket,
+  and reassembly pool. Idle polls run every 1.2 seconds. Event increases
+  request the indicated one-based index, including the flash sentinel.
+  Bursts and missing indices trigger an unread query. A pending indication
+  is preserved when a history read finds the same record first.
+- Each request carries its slot and the current generation. The worker
+  polls a pending ticket every 100 ms, then reads all zero-based offsets.
+  A submission is never replayed. A mismatched ticket, failed I/O, removal,
+  status loss, remapping, registration loss or a two-minute ticket timeout
+  ends the affected send. A fresh user request is required to send again.
+- A generation or mapping change clears pending work, incomplete messages,
+  queued display content and the affected slot's recent record fingerprints.
+  The 128-entry in-memory cache distinguishes index reuse by PDU contents.
+  An explicit refresh can restore history after the dialog clears its list.
+- Only `ERROR_INVALID_FUNCTION` or `ERROR_NOT_SUPPORTED` from the initial
+  SIM status control plus a successful old phone status probe allow MBN.
+  Once the SIM control has answered, this session cannot downgrade. Denied
+  access, missing devices, multiple interfaces and malformed responses
+  leave sending disabled. The legacy path supports SIM1 only.
+- Legacy MBN selects the single embedded ACPI network adapter matching
+  `MtkMdm.inf` and uses its `NetCfgInstanceId`. The worker subscribes to
+  [MBN events](https://learn.microsoft.com/en-us/windows/win32/api/mbnapi/nn-mbnapi-imbnsmsevents)
+  and checks the source interface and request IDs across
+  [all read batches](https://learn.microsoft.com/en-us/windows/win32/api/mbnapi/nf-mbnapi-imbnsmsevents-onsmsreadcomplete).
+
+The driver in [MbimCore.c](../MtkWwan/MbimCore.c) buffers at most
+`MBIM_CORE_SMS_RECORDS` (64) records per list request. Larger stores
+can yield truncated history. Only the latest flash PDU is available
+between polls.
 
 ## Encoding and limits
 
@@ -64,12 +93,14 @@ by Windows, but a larger modem store may yield a truncated history.
 ## Offline verification
 
 Run `python3 -B PhoneApp/Tests/SmsTest.py` from the Windows repository on the
-builder. It uses the existing toolchain and Unicorn environment. The host
-suite runs synthetic PDU cases with ASan and UBSan. A link probe keeps
-all four production entry points. A separate ARM64 image exercises the
-backend with SDK vtables, synthetic callbacks and a simulated UI queue.
-The existing emulator traps any attempted OS imports. Temporary files
-are scoped to an automatically removed directory under `~/out`.
+builder. The host suite exercises synthetic hex and binary PDUs under ASan
+and UBSan. A link probe includes all public entry points. Two ARM64 Unicorn
+runs exercise the legacy MBN vtables and the dual-SIM IOCTL path with a
+deterministic worker and window queue. They cover mixed multipart streams,
+reused indices, stale generations, denied access, ticket polling, failed
+sends, callback lifetime and shutdown. Unexpected OS imports trap.
+Temporary files are scoped to an automatically removed directory under
+`~/out`.
 
 The [desktop MBN APIs](https://learn.microsoft.com/en-us/windows/win32/api/mbnapi/nn-mbnapi-imbnsms)
 are legacy APIs. Windows service availability, permissions, adapter mapping,

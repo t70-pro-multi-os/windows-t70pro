@@ -116,9 +116,15 @@ with tempfile.TemporaryDirectory(prefix='woa-ccci-ring-') as directory:
                         *(str(here / source) for source in sources), str(here / "Tests" / (name + ".c")),
                         "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-    mbim_exe = Path(directory) / "MbimTransportTest"
-    subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    str(here / "MbimCore.c"), str(here / "AtEngine.c"),
-                    str(here / "Tests/MbimTransportTest.c"), "-o", str(mbim_exe)], check=True)
-    subprocess.run([str(mbim_exe)], check=True)
+    for name, sources in (
+        ("MbimTransportTest", ("MbimCore", "AtEngine")),
+        ("SimMuxTest", ("SimMux",)),
+        ("SimWireTest", ("SimMux", "MbimCore", "AtEngine")),
+        ("DualCoreTest", ("MbimCore", "AtEngine")),
+    ):
+        binary = Path(directory) / name
+        subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        *(here / (source + ".c") for source in sources),
+                        here / "Tests" / (name + ".c"), "-o", binary], check=True)
+        subprocess.run([binary], check=True)
