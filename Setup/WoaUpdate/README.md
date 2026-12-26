@@ -79,8 +79,23 @@ The chip's own value comes with the driver: `MtkCpu.inf` (0.1.5.12) sets the
 Windows default of that floor to 0 in the Balanced and Power saver plans and
 leaves High performance at 100. Microsoft leaves
 [this tuning](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configure-processor-power-management-options)
-to the SoC vendor, and its image carries values for Qualcomm chips only. A
-value written into the plan by hand still wins over the default.
+to the SoC vendor, and its image carries values for Qualcomm chips only: 80
+for all of them and 0 for the 8cx Gen3. The MT6789 gets 0 because the stock
+kernel has no such floor either: each cluster has a cpufreq policy of its
+own. A value written into the plan by hand still wins over the default.
+
+This has a price beside a busy A76 thread. New work starts on an A55 core,
+now at the clock of that cluster's own load. Medians on the virtual tablet,
+where N ms of work is N ms at the top clock of an A76:
+
+| Work beside an A76 thread | Floor 100 | Floor 0 |
+| --- | --- | --- |
+| 8 ms | 11-14 ms | 15-16 ms |
+| 25 ms | 35-37 ms | 40-45 ms |
+| 80 ms | 101-111 ms | 116-148 ms |
+
+Work that starts alone takes the same time with both, and with every core
+busy both clusters reach their top clock.
 
 ## Checking CPU use
 
