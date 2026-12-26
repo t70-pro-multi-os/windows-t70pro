@@ -126,7 +126,7 @@ looks like that of a broken driver.
 | Bit | Path | Required evidence |
 |---|---|---|
 | 1 | DirectDraw 7 | Driver BLT capability, two video-memory surfaces and a matching copy; color fill, color key, stretch and a copy to a window; Direct3D 7 in the x86 check |
-| 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback; drawing with fixed function and shaders 2.0 and 3.0, textures, dynamic buffers, depth, stencil, blending, multisampling, YUY2, an occlusion query and Present |
+| 2 | Direct3D 9 | HAL device with hardware vertex processing and matching render-target readback; drawing with fixed function and shaders 2.0 and 3.0, textures, dynamic buffers, depth, stencil, blending, multisampling, YUY2, an occlusion query and Present; surfaces shared between Direct3D 9Ex and 11, and 9Ex flips |
 | 4 | Direct2D | D3D11 hardware device, D2D hardware target and matching DXGI texture readback |
 
 All three paths also require the corresponding Mali DLL and the appropriate

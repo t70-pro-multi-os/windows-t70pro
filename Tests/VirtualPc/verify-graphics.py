@@ -103,7 +103,7 @@ def verify(work, base, tools):
         assert text.count('pixels=1024 mismatches=0') == 3 and 'vendor=0x1414' in text, text
         # The drawing steps are right when Microsoft's renderer draws them.
         steps = re.findall('^draw (.+): (.+)$', text, re.M)
-        assert len(steps) == (28 if stem.endswith('x86') else 26), text
+        assert len(steps) == (31 if stem.endswith('x86') else 29), text
         assert {result for _, result in steps} == {'ok', 'not offered by this adapter'}, text
         assert [how for how, result in steps if result != 'ok'] == ['YUY2 to RGB'], text
         assert text.count('MaliPathAndPixels=unconfirmed') == 3 and 'UnconfirmedMask=7' in text, text

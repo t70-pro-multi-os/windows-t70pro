@@ -12,7 +12,6 @@
 #include <d3d11.h>
 #include <d2d1.h>
 #include <dwmapi.h>
-#include <float.h>
 #include <objbase.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -713,6 +712,123 @@ struct Nine {
     }
 };
 
+// ---- Direct3D 9Ex: surfaces shared with Direct3D 11, and flips -----------------------
+
+static bool read11(const char *how, ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *from) {
+    Ref<ID3D11Texture2D> stage;
+    D3D11_TEXTURE2D_DESC t;
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    from->GetDesc(&t);
+    t.Usage = D3D11_USAGE_STAGING;
+    t.BindFlags = t.MiscFlags = 0;
+    t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    TRY(device->CreateTexture2D(&t, nullptr, &stage.p));
+    context->CopyResource(stage.p, from);
+    TRY(context->Map(stage.p, 0, D3D11_MAP_READ, 0, &m));
+    bool ok = drawn(how, m.pData, m.RowPitch);
+    context->Unmap(stage.p, 0);
+    return ok;
+}
+
+static HWND makeWindow() {
+    // Nothing paints it but the API, and its pixels are the desktop's.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW type = {};
+    type.lpfnWndProc = DefWindowProcW;
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = L"T70GraphicsCheck";
+    RegisterClassW(&type);
+    return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"T70 graphics check",
+                           WS_POPUP, 0, 0, side, side, nullptr, nullptr, type.hInstance, nullptr);
+}
+
+struct Ex {
+    Ref<IDirect3D9Ex> api;
+    Ref<IDirect3DDevice9Ex> device;
+    bool make(const char *how, HWND window, D3DSWAPEFFECT effect, UINT buffers) {
+        D3DPRESENT_PARAMETERS p = {};
+        p.BackBufferWidth = p.BackBufferHeight = side;
+        p.BackBufferFormat = D3DFMT_X8R8G8B8;
+        p.BackBufferCount = buffers;
+        p.SwapEffect = effect;
+        p.hDeviceWindow = window;
+        p.Windowed = TRUE;
+        TRY(Direct3DCreate9Ex(D3D_SDK_VERSION, &api.p));
+        TRY(api->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &p,
+                                nullptr, &device.p));
+        return true;
+    }
+    bool picture(const char *how, IDirect3DSurface9 *to) {
+        const RECT square = { 8, 8, 24, 24 };
+        TRY(device->ColorFill(to, nullptr, red));
+        TRY(device->ColorFill(to, &square, blue));
+        return true;
+    }
+};
+
+// DWM shows the buffers themselves in turn, without a copy. A window that has
+// had flips takes no copies afterwards, so this one is its own.
+static bool flipped(const char *how) {
+    struct Window {
+        HWND handle = makeWindow();
+        ~Window() { DestroyWindow(handle); }
+    } window;
+    Ex ex;
+    if (!ex.make(how, window.handle, D3DSWAPEFFECT_FLIPEX, 2)) return false;
+    Shown shown(window.handle);
+    for (int i = 0; i < 3; i++) {
+        Ref<IDirect3DSurface9> back;
+        TRY(ex.device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back.p));
+        if (!ex.picture(how, back.p)) return false;
+        TRY(ex.device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0));
+    }
+    return shown.compare(how);
+}
+
+// WPF, browsers and video players hand surfaces to another API or process.
+static bool shared(const char *how, HWND window, bool from11) {
+    Ex ex;
+    Ref<IDirect3DTexture9> texture, other;
+    Ref<IDirect3DSurface9> surface, picture9;
+    Ref<IDirect3DQuery9> query;
+    Ref<ID3D11Device> device11;
+    Ref<ID3D11DeviceContext> context;
+    Ref<ID3D11Texture2D> texture11of9, source;
+    HANDLE handle = nullptr;
+    HRESULT hr = S_FALSE;
+    if (!ex.make(how, window, D3DSWAPEFFECT_DISCARD, 1)) return false;
+    IDirect3DDevice9Ex *device = ex.device.p;
+    TRY(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                          D3D11_SDK_VERSION, &device11.p, nullptr, &context.p));
+    TRY(device->CreateTexture(side, side, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture.p, &handle));
+    TRY(texture->GetSurfaceLevel(0, &surface.p));
+    TRY(device11->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)&texture11of9.p));
+    if (from11) {
+        DWORD picture[side][side];
+        for (UINT y = 0; y < side; y++) for (UINT x = 0; x < side; x++) picture[y][x] = inside(x, y) ? blue : red;
+        const D3D11_SUBRESOURCE_DATA texels = { picture, sizeof(picture[0]), 0 };
+        const D3D11_TEXTURE2D_DESC t = { side, side, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED };
+        Ref<IDXGIResource> shareable;
+        TRY(device11->CreateTexture2D(&t, &texels, &source.p));
+        context->Flush();
+        TRY(source->QueryInterface(IID_PPV_ARGS(&shareable.p)));
+        TRY(shareable->GetSharedHandle(&handle));
+        TRY(device->CreateTexture(side, side, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &other.p, &handle));
+        TRY(other->GetSurfaceLevel(0, &picture9.p));
+        TRY(device->StretchRect(picture9.p, nullptr, surface.p, nullptr, D3DTEXF_NONE));
+    } else if (!ex.picture(how, surface.p)) return false;
+    // Nothing else says when the other API may read.
+    TRY(device->CreateQuery(D3DQUERYTYPE_EVENT, &query.p));
+    TRY(query->Issue(D3DISSUE_END));
+    for (int i = 0; i < 2000 && hr == S_FALSE; i++) {
+        hr = query->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+        if (hr == S_FALSE) Sleep(1);
+    }
+    TRY(hr == S_FALSE ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : hr);
+    return read11(how, device11.p, context.p, texture11of9.p);
+}
+
 static bool d3d9(HWND window) {
     Ref<IDirect3D9> api;
     api.p = Direct3DCreate9(D3D_SDK_VERSION);
@@ -743,6 +859,9 @@ static bool d3d9(HWND window) {
     bool match = pixels(rect.pBits, rect.Pitch);
     STEP("UnlockRect", cpu->UnlockRect());
     match &= Nine{ api.p, device.p, color.p, cpu.p, window }.everything();
+    match &= shared("9Ex surface opened by Direct3D 11", window, false);
+    match &= shared("Direct3D 11 surface opened by 9Ex", window, true);
+    match &= flipped("9Ex flips to a window");
     HRESULT after = device->TestCooperativeLevel();
     fprintf(logFile, "device after drawing=0x%08lx\n", (unsigned long)after);
     return mali("OpenAdapter") && match && complete && after == D3D_OK && id.VendorId != 0x1414;
@@ -833,15 +952,7 @@ static int probe(const wchar_t *mode, const wchar_t *report) {
         fclose(logFile);
         return 2;
     }
-    // Nothing paints it but the API, and its pixels are the desktop's.
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    WNDCLASSW type = {};
-    type.lpfnWndProc = DefWindowProcW;
-    type.hInstance = GetModuleHandleW(nullptr);
-    type.lpszClassName = L"T70GraphicsCheck";
-    RegisterClassW(&type);
-    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"T70 graphics check",
-                                  WS_POPUP, 0, 0, side, side, nullptr, nullptr, type.hInstance, nullptr);
+    HWND window = makeWindow();
     bool ok = false;
     if (!wcscmp(mode, L"Direct2D")) ok = d2d();
     else if (!window) fprintf(logFile, "CreateWindow failed, Win32=%lu\n", GetLastError());
