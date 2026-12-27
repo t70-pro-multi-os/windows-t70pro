@@ -8,8 +8,8 @@
  * Integer only (the kernel build uses general registers only) and free of
  * allocation: the caller owns every buffer, including the plan scratch.
  *
- * Raw input -> black level -> white balance x colour matrix x digital gain
- * (one 3x3 Q12 matrix) -> gamma LUT -> 8-bit RGB -> BT.601/BT.709 limited
+ * Raw input -> black level -> bounded white balance -> colour matrix
+ * and digital gain -> gamma LUT -> 8-bit RGB -> BT.601/BT.709 limited
  * range NV12 or YUY2. When the source has at least as many 2x2 Bayer quads
  * as output pixels in both directions, every output pixel is the mean of
  * the quads it covers (no demosaic interpolation, no aliasing at the bin
@@ -90,7 +90,9 @@ typedef struct {
     uint32_t Binned;             /* 1: quad box mean, 0: bilinear demosaic */
     uint32_t SourceColumns;      /* quads (binned) or pixels across the crop */
     uint32_t SourceRows;
-    int32_t Matrix[9];           /* Q12, maps black-subtracted 10-bit to 0..4095 */
+    uint16_t Balance[3];         /* per-channel Q8 white balance before the CCM */
+    uint32_t WhiteQ8;            /* black-subtracted sensor white, in Q8 */
+    int32_t Matrix[9];           /* Q12 CCM and digital gain, applied to Q8 samples */
     uint8_t Gamma[MTK_ISP_LINEAR_MAX + 1];
     uint16_t ColumnStart[MTK_ISP_MAX_OUTPUT_WIDTH];
     uint16_t ColumnCount[MTK_ISP_MAX_OUTPUT_WIDTH];

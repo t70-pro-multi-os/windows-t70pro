@@ -133,6 +133,20 @@ arrives after the pulse is taken unlit once exposure recovers. Torch is
 `SetFlash(TRUE, 0)` while the client runs; it is reapplied after each start
 and goes off with Stop and Close.
 
+## Colour near saturation
+
+Both the binned and demosaiced paths feed white-balanced Q8 samples to
+the same colour correction matrix. A saturated red or blue channel can
+otherwise drive green down through the matrix's negative coefficients.
+Clamp each product at the sensor white point before mixing channels.
+For gains below one, the common near-white component approaches white
+smoothly when all three source channels run out of headroom.
+
+The host tests use the OV13855 and OV08D10 tuning and include a 20-level
+exposure sweep, saturated white, actual magenta, gain changes, NV12 and
+YUY2, and both YUV matrices. The capture package version is 0.1.0.5.
+The camera hub and sensor setup are unchanged by this colour correction.
+
 ## Hub connection and removal
 
 `PostStart` registers for `GUID_DEVINTERFACE_MTK_CAMERA_HUB` arrivals with

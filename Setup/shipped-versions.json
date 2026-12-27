@@ -111,6 +111,9 @@
   },
   "12/22/2026,0.1.0.4": {
    "MtkCamera.sys": "716fe9f7b8727d93e3d0dee9199568dc0b9de48046cae1b3bcb75a89792b995a"
+  },
+  "12/27/2026,0.1.0.5": {
+   "MtkCamera.sys": "eee138d2e0c6bf082dd96475367e3bd8c73e707c5f476bec56cc0f59782a1a67"
   }
  },
  "MtkCameraHub": {

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CameraIsp.h"
+#include "CameraSensor.h"
 
 #include <assert.h>
 #include <math.h>
@@ -249,6 +250,12 @@ static void RejectsBadRequests(void)
     C = Identity; C.DigitalGain = 0;
     CHECK(MtkIspSetColour(&Plan, &C) == MtkIspInvalid);
     CHECK(memcmp(Before, Plan.Matrix, sizeof Before) == 0);
+    C = Identity;
+    C.GainR = 800;
+    C.Ccm[8] = -5000;
+    CHECK(MtkIspSetColour(&Plan, &C) == MtkIspInvalid);
+    CHECK(Plan.Balance[0] == 256 && Plan.Balance[1] == 256 && Plan.Balance[2] == 256);
+    CHECK(memcmp(Before, Plan.Matrix, sizeof Before) == 0);
 
     FRAME F;
     Allocate(&F, MtkIspNv12, 32, 24, 0);
@@ -313,6 +320,102 @@ static void WhiteMapsToWhite(void)
     CHECK(F.Out.Plane0[5] == 16 && F.Out.Plane1[2] == 128 && F.Out.Plane1[3] == 128);
     free(F.Buffer);
     free(Data);
+}
+
+/* A neutral emitter saturates all channels at high exposure. Green
+ * clips first on the fitted sensors. Above that point, extra red/blue
+ * must not drive the green row of the CCM back down. */
+static void SensorHighlights(void)
+{
+    for (unsigned Slot = 0; Slot < 2; ++Slot) {
+        const MTK_SENSOR_DESC *Sensor = MtkSensorCandidate(Slot, 1);
+        CHECK(Sensor && Sensor->Id == (Slot ? OV08D10_SENSOR_ID : OV13855_SENSOR_ID));
+        MTK_ISP_COLOUR Colour = Identity;
+        memcpy(Colour.Ccm, Sensor->Ccm, sizeof(Colour.Ccm));
+        for (int Binned = 0; Binned < 2; ++Binned) {
+            for (int Format = 0; Format < 2; ++Format) {
+                for (int Hd = 0; Hd < 2; ++Hd) {
+                    unsigned Side = Binned ? 16 : 32;
+                    MTK_ISP_GEOMETRY G = Geometry(32, 32, Side, Side, (MTK_ISP_PIXEL_FORMAT)Format);
+                    G.Bt709 = (uint8_t)Hd;
+                    CHECK(MtkIspPlan(&Plan, &G, &Colour, 32, 32) == MtkIspOk);
+                    FRAME F;
+                    Allocate(&F, G.Format, Side, Side, 6);
+                    const uint16_t Gains[][2] = {
+                        {Sensor->D65GainR, Sensor->D65GainB}, {512, 400}, {512, 512},
+                        {192, 640}, {1024, 1024}
+                    };
+                    for (unsigned I = 0; I < sizeof(Gains) / sizeof(Gains[0]); ++I) {
+                        Colour.GainR = Gains[I][0];
+                        Colour.GainB = Gains[I][1];
+                        CHECK(MtkIspSetColour(&Plan, &Colour) == MtkIspOk);
+                        const uint32_t White[3] = {959, 959, 959};
+                        const uint32_t Magenta[3] = {959, 0, 959};
+                        for (int Pink = 0; Pink <= 1; ++Pink) {
+                            MTK_ISP_RAW_FRAME Raw;
+                            uint8_t *Data = MakeRaw(MtkIspRawPacked10, MtkIspBayerBggr, 32, 32, 3,
+                                                    64, Flat, Pink ? Magenta : White, &Raw);
+                            CHECK(MtkIspConvert(&Plan, &Raw, &F.Out, 0, Side, &Scratch) == MtkIspOk);
+                            int Y = F.Out.Plane0[0];
+                            int U = Format == MtkIspNv12 ? F.Out.Plane1[0] : F.Out.Plane0[1];
+                            int V = Format == MtkIspNv12 ? F.Out.Plane1[1] : F.Out.Plane0[3];
+                            if (!Pink && (Y != 235 || U != 128 || V != 128))
+                                fprintf(stderr, "%s WB %u/256/%u, clipped white gave YUV=%d/%d/%d\n",
+                                        Sensor->Name, Colour.GainR, Colour.GainB, Y, U, V);
+                            if (Pink) CHECK(U > 165 && V > 178 && Y < 146);
+                            else CHECK(Y == 235 && U == 128 && V == 128);
+                            Guards(&F);
+                            free(Data);
+                        }
+                    }
+                    free(F.Buffer);
+                }
+            }
+        }
+    }
+}
+
+/* A neutral lamp through increasing exposure. The red and blue raw
+ * samples are lower than green before white balance. At high exposure
+ * each channel hits the physical white point at a different time. */
+static void ExposureSweep(void)
+{
+    const uint32_t Flux[] = {24, 128, 380, 600, 764, 880, 933, 950, 958, 959,
+                             960, 1008, 1140, 1330, 1490, 1750, 1850, 2048, 2400, 3900};
+    for (unsigned Slot = 0; Slot < 2; ++Slot) {
+        const MTK_SENSOR_DESC *D = MtkSensorCandidate(Slot, 1);
+        MTK_ISP_COLOUR C = Identity;
+        C.GainR = D->D65GainR;
+        C.GainB = D->D65GainB;
+        memcpy(C.Ccm, D->Ccm, sizeof(C.Ccm));
+        for (unsigned Binned = 0; Binned < 2; ++Binned) {
+            unsigned N = Binned ? 16 : 32;
+            MTK_ISP_GEOMETRY G = Geometry(32, 32, N, N, MtkIspNv12);
+            G.Bt709 = 1;
+            CHECK(MtkIspPlan(&Plan, &G, &C, 32, 32) == MtkIspOk);
+            FRAME F;
+            Allocate(&F, G.Format, N, N, 5);
+            int LastY = 0;
+            for (unsigned I = 0; I < sizeof(Flux)/sizeof(Flux[0]); ++I) {
+                uint32_t V = Flux[I];
+                const uint32_t Grey[3] = {(V*256u + C.GainR/2u)/C.GainR, V,
+                                          (V*256u + C.GainB/2u)/C.GainB};
+                MTK_ISP_RAW_FRAME Raw;
+                uint8_t *Data = MakeRaw(MtkIspRawPacked10, MtkIspBayerBggr, 32, 32, 5, 64,
+                                        Flat, Grey, &Raw);
+                CHECK(MtkIspConvert(&Plan, &Raw, &F.Out, 0, N, &Scratch) == MtkIspOk);
+                int Y = F.Out.Plane0[0];
+                CHECK(Y + 1 >= LastY);
+                CHECK(abs(Y - (int)round(16.0 + 219.0 * Srgb(V < 959 ? V/959.0 : 1))) <= 2);
+                CHECK(abs(F.Out.Plane1[0] - 128) <= 3 && abs(F.Out.Plane1[1] - 128) <= 3);
+                if (V >= 960) CHECK(Y == 235 && F.Out.Plane1[0] == 128 && F.Out.Plane1[1] == 128);
+                LastY = Y;
+                free(Data);
+            }
+            Guards(&F);
+            free(F.Buffer);
+        }
+    }
 }
 
 static void StatisticsAndAwb(void)
@@ -430,6 +533,8 @@ int main(void)
     RejectsBadRequests();
     GammaWithinOneLevel();
     WhiteMapsToWhite();
+    SensorHighlights();
+    ExposureSweep();
     StatisticsAndAwb();
     AutoExposure();
     printf("camera ISP: %u checks passed\n", Checks);

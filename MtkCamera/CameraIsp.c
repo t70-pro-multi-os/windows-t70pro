@@ -157,17 +157,23 @@ static MTK_ISP_STATUS BuildMatrix(MTK_ISP_PLAN *Plan, const MTK_ISP_COLOUR *Colo
 {
     const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
     uint32_t Range = (uint32_t)G->WhiteLevel - G->BlackLevel;
-    const uint16_t Gain[3] = {Colour->GainR, Colour->GainG, Colour->GainB};
     if (!Colour->GainR || !Colour->GainG || !Colour->GainB || !Colour->DigitalGain ||
         Colour->GainR > 4096u || Colour->GainG > 4096u || Colour->GainB > 4096u ||
         Colour->DigitalGain > 4096u)
         return MtkIspInvalid;
-    for (uint32_t I = 0; I < 9u; ++I) {
+    /* Validate the entire replacement before updating a live plan. */
+    for (uint32_t I = 0; I < 9u; ++I)
         if (Colour->Ccm[I] < -4096 || Colour->Ccm[I] > 4096) return MtkIspInvalid;
-        /* Ccm Q10 * gain Q8 * digital gain Q8 * 4095 / Range -> Q12 */
-        int64_t Numerator = (int64_t)Colour->Ccm[I] * Gain[I % 3u] * Colour->DigitalGain *
+    Plan->Balance[0] = Colour->GainR;
+    Plan->Balance[1] = Colour->GainG;
+    Plan->Balance[2] = Colour->GainB;
+    Plan->WhiteQ8 = Range << 8;
+    for (uint32_t I = 0; I < 9u; ++I) {
+        /* Keep the white-balance products in Q8 until after the matrix.
+         * Folding them into the CCM loses the channel saturation point. */
+        int64_t Numerator = (int64_t)Colour->Ccm[I] * Colour->DigitalGain *
             (int64_t)MTK_ISP_LINEAR_MAX * 4096;
-        int64_t Denominator = (int64_t)1024 * 256 * 256 * Range;
+        int64_t Denominator = (int64_t)1024 * 256 * Range;
         int64_t Value = Numerator >= 0 ? (Numerator + Denominator / 2) / Denominator
                                        : -((-Numerator + Denominator / 2) / Denominator);
         Plan->Matrix[I] = (int32_t)Value;
@@ -178,12 +184,7 @@ static MTK_ISP_STATUS BuildMatrix(MTK_ISP_PLAN *Plan, const MTK_ISP_COLOUR *Colo
 MTK_ISP_STATUS MtkIspSetColour(MTK_ISP_PLAN *Plan, const MTK_ISP_COLOUR *Colour)
 {
     if (!Plan || !Colour || !Plan->SourceColumns) return MtkIspInvalid;
-    int32_t Saved[9];
-    for (uint32_t I = 0; I < 9u; ++I) Saved[I] = Plan->Matrix[I];
-    MTK_ISP_STATUS Status = BuildMatrix(Plan, Colour);
-    if (Status != MtkIspOk)
-        for (uint32_t I = 0; I < 9u; ++I) Plan->Matrix[I] = Saved[I];
-    return Status;
+    return BuildMatrix(Plan, Colour);
 }
 
 MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
@@ -234,9 +235,31 @@ MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
 static void Transform(const MTK_ISP_PLAN *Plan, uint32_t R, uint32_t G, uint32_t B, uint8_t *Rgb)
 {
     const int32_t *M = Plan->Matrix;
-    int64_t Rl = ((int64_t)M[0] * R + (int64_t)M[1] * G + (int64_t)M[2] * B + 2048) >> 12;
-    int64_t Gl = ((int64_t)M[3] * R + (int64_t)M[4] * G + (int64_t)M[5] * B + 2048) >> 12;
-    int64_t Bl = ((int64_t)M[6] * R + (int64_t)M[7] * G + (int64_t)M[8] * B + 2048) >> 12;
+    const uint32_t White = Plan->WhiteQ8;
+    const uint32_t Range = White >> 8;
+    if (R > Range) R = Range;
+    if (G > Range) G = Range;
+    if (B > Range) B = Range;
+
+    /* A clipped emitter no longer carries colour ratios. Above-white
+     * R/B products would subtract from green in the OV08D10 CCM. Limit
+     * them first, and let an attenuated channel approach neutral as all
+     * three raw channels run out of headroom. At gains >= 1 the floor
+     * is inert. A single saturated colour never raises the other two. */
+    uint32_t Low = R < G ? R : G;
+    if (B < Low) Low = B;
+    uint32_t Floor = 2u * Low > Range ? (2u * Low - Range) << 8 : 0;
+    R *= Plan->Balance[0];
+    G *= Plan->Balance[1];
+    B *= Plan->Balance[2];
+    R = R < Floor ? Floor : R > White ? White : R;
+    G = G < Floor ? Floor : G > White ? White : G;
+    B = B < Floor ? Floor : B > White ? White : B;
+
+    const int64_t Half = 1ll << 19;
+    int64_t Rl = ((int64_t)M[0] * R + (int64_t)M[1] * G + (int64_t)M[2] * B + Half) >> 20;
+    int64_t Gl = ((int64_t)M[3] * R + (int64_t)M[4] * G + (int64_t)M[5] * B + Half) >> 20;
+    int64_t Bl = ((int64_t)M[6] * R + (int64_t)M[7] * G + (int64_t)M[8] * B + Half) >> 20;
     Rgb[0] = Plan->Gamma[Clamp32(Rl, MTK_ISP_LINEAR_MAX)];
     Rgb[1] = Plan->Gamma[Clamp32(Gl, MTK_ISP_LINEAR_MAX)];
     Rgb[2] = Plan->Gamma[Clamp32(Bl, MTK_ISP_LINEAR_MAX)];

@@ -49,7 +49,8 @@ def check_inf():
 
 def host_tests(work):
     results = {}
-    results["isp"] = wdk.host_test(work, "isp-test", [CAMERA / "CameraIspTest.c", CAMERA / "CameraIsp.c"])
+    results["isp"] = wdk.host_test(work, "isp-test", [CAMERA / "CameraIspTest.c", CAMERA / "CameraIsp.c",
+                                                    CAMERA / "CameraSensor.c", SENSORS / "MtkSensorTables.c"])
     results["soc"] = wdk.host_test(work, "soc-test", [CAMERA / "CameraSocTest.c", CAMERA / "CameraSoc.c"])
     results["sensor"] = wdk.host_test(work, "sensor-test", [CAMERA / "CameraSensorTest.c", CAMERA / "CameraSensor.c",
                                                             SENSORS / "MtkSensorTables.c"])
