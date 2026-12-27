@@ -1352,6 +1352,40 @@ CardDump(void)
     SimFirmware(TRUE);
     CHECK(PortPowerOn());
     SimDisk(192000000U, SdModeSdr104);
+
+    /* Modern Standby, 30 s idle and Fast Startup leave the live slot in D3
+     * before dumpsdport starts at HIGH_LEVEL without ACPI. HCLK and the MSDC1
+     * source must stay open through D3 (both SdSetVoltage(Off) and
+     * SdSetPower(FALSE)) so the dump copy can still write hiberfil.sys or a
+     * crash dump. */
+    for (ULONG Case = 0; Case < 2; ++Case) {
+        if (Case == 0) {
+            PortPowerDown();
+        } else {
+            CHECK(PortBus(SdSetPower, FALSE));
+        }
+        CHECK(Hclk && Source && !Slot->HostReady && Slot->HostClockOpen && SimHz() == 0);
+        Registers[MSDC_INTEN / 4] = 0;
+        Timer = Queued = FALSE;
+        Slot = (MTK_SD_SLOT *)DumpStorage;
+        RtlFillMemory(DumpStorage, sizeof(DumpStorage), 0);
+        Slot->CrashdumpMode = TRUE;
+        Irql = HIGH_LEVEL;
+        DumpPort = TRUE;
+        DumpHook = NULL;
+        CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, TRUE) == STATUS_SUCCESS);
+        Port.Caps.Supported.SDR104 = Port.Caps.Supported.SDR50 = 0;
+        CHECK(PortPowerOn() && Port.MaxKhz == 208000U && SimHz() == 24000000U && Sim.Mode == SdModeHigh);
+        CHECK(SimIo(TRUE, 0, 16, 0) == STATUS_SUCCESS && SimIo(FALSE, 0, 16, 0) == STATUS_SUCCESS);
+        CHECK(Irql == HIGH_LEVEL && !Timer && !Queued && Registers[MSDC_INTEN / 4] == 0);
+        Irql = PASSIVE_LEVEL;
+        DumpPort = FALSE;
+        Slot = Live;
+        Port.Caps = Caps;
+        SimFirmware(TRUE);
+        CHECK(PortPowerOn());
+        SimDisk(192000000U, SdModeSdr104);
+    }
 }
 
 static void

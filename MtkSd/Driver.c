@@ -3370,7 +3370,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
         if (!Slot->HostReady && !ResetController(Slot)) {
             return STATUS_DEVICE_NOT_READY;
         }
-        if (Slot->HostReady && !Slot->HostClockOpen) {
+        if (!Slot->CrashdumpMode && Slot->HostReady && !Slot->HostClockOpen) {
             if (!AcpiResult(Slot, "SCOP", true, 0, 1) ||
                 !AcpiResult(Slot, "SCOP", true, 2, 1)) {
                 return STATUS_IO_DEVICE_ERROR;
@@ -3407,12 +3407,10 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
         if (Status == STATUS_SUCCESS) {
             Slot->HostReady = FALSE;
         }
-        /* D3 is reached with the data engine quiesced, so the HCLK/source
-         * pair closes here; the D2 drain DPC still needs them (audit 25). */
-        if (Status == STATUS_SUCCESS && Slot->HostClockOpen &&
-            AcpiResult(Slot, "SCOP", true, 3, 1)) {
-            Slot->HostClockOpen = FALSE;
-        }
+        /* Keep HCLK and the MSDC1 source open through D3 (closed only in
+         * Cleanup): dumpsdport.sys runs at HIGH_LEVEL without ACPI, and a
+         * crash dump, Fast Startup or standby-to-hibernation transition can
+         * start while the live slot is already in D3. */
     }
     return Status;
 }
