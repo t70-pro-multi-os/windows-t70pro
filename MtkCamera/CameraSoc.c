@@ -247,16 +247,15 @@ MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *C, const MTK_CAM_SOC_IO *Io)
     return MtkCamOk;
 }
 
-int MtkCamSocSetDevinfo(MTK_CAM_SOC *C, const uint8_t *Data, uint32_t Bytes)
+int MtkCamSocSetCsiTrim(MTK_CAM_SOC *C, const uint8_t *Data, uint32_t Bytes)
 {
-    unsigned I, K; uint32_t Word[4] = {0, 0, 0, 0};
-    if (!Ready(C)) return 0;
-    for (I = 0; I < 3; I++) C->CsiTrim[I] = 0;
-    if (!Data || Bytes != MTK_CAM_DEVINFO_BYTES) return 0;
-    for (I = 0; I < 4; I++)
-        for (K = 0; K < 4; K++) Word[I] |= (uint32_t)Data[(I ? 0x1A8u + 4u * (I - 1u) : 0u) + K] << (8u * K);
-    if (Word[0] != (MTK_CAM_DEVINFO_BYTES - 4u) / 4u) return 0;
-    for (I = 0; I < 3; I++) C->CsiTrim[I] = Word[I + 1u];
+    if (!Ready(C) || C->PowerStarted || C->Powered || C->Streaming ||
+        !Data || Bytes != MTK_CAM_CSI_TRIM_BYTES) return 0;
+    for (unsigned Port = 0; Port < 3; ++Port) {
+        const uint8_t *Word = Data + Port * 4u;
+        C->CsiTrim[Port] = (uint32_t)Word[0] | (uint32_t)Word[1] << 8 |
+                           (uint32_t)Word[2] << 16 | (uint32_t)Word[3] << 24;
+    }
     return 1;
 }
 

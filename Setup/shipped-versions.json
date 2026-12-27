@@ -129,6 +129,9 @@
   },
   "12/27/2026,0.1.3.6": {
    "MtkCameraHub.sys": "30e9b628466b67be277290b0599557ff754b1632c1d94ab20ad8aea0a21c5123"
+  },
+  "12/28/2026,0.1.3.7": {
+   "MtkCameraHub.sys": "b1c42bdfd16de365ea0fc6c76e7843bae198b349394378a6152bed1b012b2ccd"
   }
  },
  "MtkConn": {
@@ -359,6 +362,11 @@
   },
   "12/25/2026,0.1.2.20": {
    "MtkSpm.sys": "8897317c4a2aa11e15e5676300100e030f2a24b64e5f22bfe16bdb907fb32e09"
+  }
+ },
+ "MtkSystTimer": {
+  "12/22/2026,0.1.0.1": {
+   "HalExtMtkSyst.dll": "15da03f86caca2ca630bbc027a48c4173f7b9d10749b997c7f6cbafdb523a55f"
   }
  },
  "MtkThermal": {

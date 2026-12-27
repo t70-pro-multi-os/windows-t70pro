@@ -337,14 +337,11 @@ static void TestReceiver(void)
     }
 }
 
-/* LK's devinfo table with the three trim words (synthetic codes). */
-static void Devinfo(uint8_t *D, uint32_t Count, const uint32_t Word[3])
+/* Three synthetic camera trim words as returned by CAMS.CTRM. */
+static void PackTrim(uint8_t D[MTK_CAM_CSI_TRIM_BYTES], const uint32_t Word[3])
 {
-    memset(D, 0xA5, MTK_CAM_DEVINFO_BYTES);
-    for (unsigned K = 0; K < 4; K++) {
-        D[K] = (uint8_t)(Count >> 8 * K);
-        for (unsigned P = 0; P < 3; P++) D[0x1A8 + 4 * P + K] = (uint8_t)(Word[P] >> 8 * K);
-    }
+    for (unsigned P = 0; P < 3; P++)
+        for (unsigned B = 0; B < 4; B++) D[P * 4 + B] = (uint8_t)(Word[P] >> (8u * B));
 }
 #define TRIM(A2, A3, A4, B2, B3, B4) \
     ((uint32_t)(A2) << 27 | (A3) << 22 | (A4) << 17 | (B2) << 12 | (B3) << 7 | (B4) << 2 | 3u)
@@ -356,13 +353,13 @@ static void TestTrim(void)
     static const uint32_t Word[3] = {TRIM(1, 2, 3, 31, 0, 21), 0, TRIM(0, 0, 0, 0, 0, 9)};
     static const uint32_t None[3] = {0, 0, 0};
     static const uint8_t Code[3][6] = {{1, 2, 3, 31, 0, 21}, {16, 16, 16, 16, 16, 16}, {0, 0, 0, 0, 0, 9}};
-    uint8_t D[MTK_CAM_DEVINFO_BYTES + 4]; MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4();
+    uint8_t D[MTK_CAM_CSI_TRIM_BYTES + 4]; MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4();
     Reset(); MtkCamSocInitialize(&S, &Io);
-    Devinfo(D, 220, Word);
-    CHECK(MtkCamSocSetDevinfo(&S, NULL, MTK_CAM_DEVINFO_BYTES) == 0 && MtkCamSocSetDevinfo(&S, D, 0) == 0);
-    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES - 4) == 0 && MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES + 4) == 0);
+    PackTrim(D, Word);
+    CHECK(!MtkCamSocSetCsiTrim(&S, NULL, MTK_CAM_CSI_TRIM_BYTES) && !MtkCamSocSetCsiTrim(&S, D, 0));
+    CHECK(!MtkCamSocSetCsiTrim(&S, D, sizeof(D) - 8) && !MtkCamSocSetCsiTrim(&S, D, sizeof(D)));
     CHECK(!S.CsiTrim[0] && !S.CsiTrim[1] && !S.CsiTrim[2]);
-    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 1);
+    CHECK(MtkCamSocSetCsiTrim(&S, D, MTK_CAM_CSI_TRIM_BYTES));
     CHECK(S.CsiTrim[0] == Word[0] && S.CsiTrim[1] == 0 && S.CsiTrim[2] == Word[2]);
     CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
     for (unsigned Port = 0; Port < 3; Port++) {
@@ -379,12 +376,10 @@ static void TestTrim(void)
         }
         CHECK(MtkCamSocStop(&S) == MtkCamOk);
     }
-    /* A table that is not LK's takes every port back to the default. */
-    Devinfo(D, 219, Word);
-    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 0 && !S.CsiTrim[0] && !S.CsiTrim[2]);
-    Devinfo(D, 220, None);
-    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 1 && !S.CsiTrim[0] && !S.CsiTrim[1] && !S.CsiTrim[2]);
+    PackTrim(D, None);
+    CHECK(!MtkCamSocSetCsiTrim(&S, D, MTK_CAM_CSI_TRIM_BYTES) && S.CsiTrim[0] == Word[0]);
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    CHECK(MtkCamSocSetCsiTrim(&S, D, MTK_CAM_CSI_TRIM_BYTES) && !S.CsiTrim[0] && !S.CsiTrim[1] && !S.CsiTrim[2]);
 }
 
 /* What a start without a frame reports. */

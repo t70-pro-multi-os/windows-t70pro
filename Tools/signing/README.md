@@ -100,5 +100,5 @@ python3 Windows/Tools/signing/sign-hvf.py \
 ```
 
 `--certs`에는 `T70ROOT.cer`, `T70TEST.cer`, `T70TEST.pfx`, `T70TEST.pass`(HAL 확장은
-`T70HALEXT.pfx`, `T70HALEXT.pass`도)가 있어야 한다. 이 폴더는 저장소, USB, 태블릿에
+`T70HALROOT.cer`, `T70HALEXT.cer`, `T70HALEXT.pfx`, `T70HALEXT.pass`도)가 있어야 한다. 이 폴더는 저장소, USB, 태블릿에
 두지 않는다. 끝나면 `--work` 폴더를 지운다.

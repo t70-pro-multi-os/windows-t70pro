@@ -61,6 +61,8 @@ static int ItfAdded, DevInterface;
 static uint8_t Line[HUB_GPIO], Muxed[HUB_FUNCTION];
 static unsigned GpioWrites, GpioOpens, I2cOpens, ClockPins, SetupGpios;
 static unsigned AcpiCalls, AuxPresence, AuxReadFailures;
+static unsigned TrimReply, TrimQueries;
+static const uint32_t CsiRearTrim = 0x88904c28u;
 static PMTK_CAMERA_CLIENT PresenceClient;
 static int AuxSensor, FailPresence;
 static unsigned LensWrites, LensPosition, LensInit, FailLens;
@@ -536,6 +538,24 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
         const ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER *A = In->BufferType.Buffer;
         ACPI_EVAL_OUTPUT_BUFFER *Reply = Out->BufferType.Buffer;
         CHECK(Code == IOCTL_ACPI_EVAL_METHOD && Bytes && !((TOBJ *)Ctx->Control)->Held);
+        if (In->BufferType.Length == sizeof(ACPI_EVAL_INPUT_BUFFER)) {
+            const ACPI_EVAL_INPUT_BUFFER *Request = In->BufferType.Buffer;
+            uint8_t Data[MTK_CAM_CSI_TRIM_BYTES] = {0};
+            const ULONG Start = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data);
+            CHECK(Request->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE && !memcmp(Request->MethodName, "CTRM", 4));
+            ++TrimQueries;
+            if (!TrimReply) return STATUS_NOT_SUPPORTED;
+            for (unsigned B = 0; B < 4; ++B) Data[4 + B] = (uint8_t)(CsiRearTrim >> (8u * B));
+            CHECK(Out->BufferType.Length >= Start + sizeof(Data));
+            Reply->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+            Reply->Count = 1;
+            Reply->Argument[0].Type = ACPI_METHOD_ARGUMENT_BUFFER;
+            Reply->Argument[0].DataLength = TrimReply == 1 ? sizeof(Data) : sizeof(Data) - 1;
+            Reply->Length = Start + sizeof(Data);
+            memcpy((uint8_t *)Reply + Start, Data, sizeof(Data));
+            *Bytes = Reply->Length;
+            return STATUS_SUCCESS;
+        }
         CHECK(In->BufferType.Length == sizeof(*A) && Out->BufferType.Length >= sizeof(*Reply));
         CHECK(A->Signature == ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER_SIGNATURE &&
               !memcmp(A->MethodName, "C2PR", 4) && A->IntegerArgument <= 1);
@@ -877,6 +897,7 @@ static void Fresh(void)
     memset(Line, 0, sizeof(Line)); memset(Muxed, 0, sizeof(Muxed)); memset(Regs, 0, sizeof(Regs));
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
+    TrimReply = TrimQueries = 0;
     PresenceClient = NULL;
     InterruptAtTimeout = DroppedOutput = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
@@ -917,6 +938,32 @@ static uint32_t Register(uint32_t Address)
         if (Registers[I].Address == Address) return Registers[I].Value;
     CHECK(!"register not recorded");
     return 0;
+}
+
+static void TestCsiCalibration(void)
+{
+    for (unsigned Case = 0; Case < 3; ++Case) {
+        Fresh();
+        Resources(HUB_BASE_GPIO, 0, 0);
+        TrimReply = Case;
+        CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+        CHECK(TrimQueries == 1);
+        CHECK(Ctx->Hub.Soc.CsiTrim[0] == 0 && Ctx->Hub.Soc.CsiTrim[2] == 0);
+        CHECK(Ctx->Hub.Soc.CsiTrim[1] == (Case == 1 ? CsiRearTrim : 0));
+        unsigned found = 0;
+        const MTK_CAMERA_HUB_DIAG_RECORD *RecordData = Record();
+        for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+            const MTK_CAMERA_HUB_DIAG_EVENT *Event = &RecordData->Events[I];
+            if (Event->Kind == MtkCameraHubEventCsiTrim) {
+                ++found;
+                CHECK(Event->Value == (Case == 1 ? 2u : 0u));
+                CHECK(Event->Status == (uint32_t)(Case == 0 ? STATUS_NOT_SUPPORTED :
+                                                  Case == 1 ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR));
+            }
+        }
+        CHECK(found == 1 && !M.Hang);
+        CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    }
 }
 
 static void TestHappyPath(void)
@@ -1669,6 +1716,7 @@ static void TestAuxiliary(void)
 int main(void)
 {
     (void)Io;
+    TestCsiCalibration();
     TestHappyPath();
     TestAuxiliary();
     TestGpioStartupFailures();

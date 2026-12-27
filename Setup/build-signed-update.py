@@ -23,6 +23,8 @@ whose source.json then goes into Set.txt and the report. With --graphics-only th
 set is these two packages alone, for a Windows that has the other drivers.
 Use --sd-protection for an existing SD installation. It builds just the UFS
 and TPM NV drivers without needing any stock firmware files.
+Use --with-systimer to include the always-on timer HAL extension. It needs
+T70HALROOT.cer, T70HALEXT.cer, T70HALEXT.pfx and T70HALEXT.pass in --sign-dir.
 """
 import argparse, hashlib, json, re, runpy, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -37,7 +39,7 @@ BUILDS = {
     "MtkI2c": ["Windows/build.py"],
     **{t: ["Windows/build.py", "--" + t] for t in (
         "sd", "cpu", "thermal", "buttons", "battery", "usb", "usb-connector", "gpio",
-        "himax", "ufs", "ufs-power", "spm", "pmic-wake", "tpm-nv")},
+        "himax", "ufs", "ufs-power", "spm", "pmic-wake", "tpm-nv", "systimer")},
     "MtkMdm": ["Windows/MtkWwan/build-mdm.py"],
     "MtkAudio": ["Windows/MtkAudio/build.py"],
     "MtkConn": ["Windows/MtkConn/build.py"],
@@ -67,8 +69,7 @@ PACKAGES = {
 }
 # The INFs of the checkout that this set leaves out, and why.
 EXCLUDED = {
-    "MtkSystTimer": "HAL extension: a set with it needs the T70HAL certificates of the release kit "
-                    "(index-update.py build_index)",
+    "MtkSystTimer": "optional HAL extension selected by --with-systimer",
     "MtkUsbMtpFunction": "installed with its responder T70UsbMtp.exe by the release kit "
                          "(make-kit.py check_mtp_package)",
     "MtkDisplay": "GPU0 takes one driver, maliwddm of --gpu-drivers or this one (index-update.py "
@@ -76,6 +77,7 @@ EXCLUDED = {
     "MtkWwan": "the HANA6797/HANA6798 miniport (build.py --wwan-driver) is in no set since m; the set's "
                "modem driver is MtkMdm of the same folder; the modem track decides",
 }
+SYSTIMER_CERTS = ("T70HALROOT.cer", "T70HALEXT.cer")
 SHIPPED = SETUP / "shipped-versions.json"
 GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
 
@@ -369,7 +371,10 @@ def sign(out, iso, sign_dir, packages):
 def kit(out, signed, packages, name, details):
     update = out / "WoaUpdate"
     (update / "Certs").mkdir(parents=True)
-    for cert in ("T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"):
+    certs = ("T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer")
+    if "MtkSystTimer" in packages:
+        certs += SYSTIMER_CERTS
+    for cert in certs:
         shutil.copy2(signed / cert, update / "Certs" / cert)
     for package in packages:
         shutil.copytree(signed / package, update / "Drivers" / package)
@@ -413,6 +418,8 @@ def main():
                         help="only MtkUfs and EmuTpmNv for Windows already installed on the SD card")
     parser.add_argument("--graphics-only", action="store_true",
                         help="only the --gpu-drivers packages, for a Windows that has the other drivers")
+    parser.add_argument("--with-systimer", action="store_true",
+                        help="include MtkSystTimer with its HAL extension test signer")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.name):
@@ -421,6 +428,8 @@ def main():
         parser.error("--sd-protection only builds the SD protection pair")
     if args.graphics_only and not args.gpu_drivers:
         parser.error("--graphics-only needs --gpu-drivers")
+    if args.with_systimer and (args.sd_protection or args.graphics_only):
+        parser.error("--with-systimer requires a full driver set")
     home = builder("echo $HOME").stdout.strip()
     out = MOUNT / home.lstrip("/") / "out" / args.name
     if out.is_symlink():
@@ -432,10 +441,15 @@ def main():
     packages, graphics = {} if args.graphics_only else dict(PACKAGES), None
     if args.sd_protection:
         packages = sd_packages()
+    if args.with_systimer:
+        packages["MtkSystTimer"] = ("systimer/MtkSystTimer", None)
     if args.gpu_drivers:
         packages.update(gpu_packages(args.gpu_drivers.resolve()))
         graphics = gpu_source(args.gpu_drivers.resolve())
-    for path in (args.iso, args.sign_dir / "T70TEST.pfx", args.sign_dir / "tools/signtool.exe"):
+    sign_inputs = ["T70TEST.pfx", "tools/signtool.exe"]
+    if args.with_systimer:
+        sign_inputs.extend((*SYSTIMER_CERTS, "T70HALEXT.pfx", "T70HALEXT.pass"))
+    for path in (args.iso, *(args.sign_dir / name for name in sign_inputs)):
         if not path.is_file():
             parser.error(f"missing {path}")
     head = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "rev-parse", "HEAD"],
@@ -456,7 +470,8 @@ def main():
     if args.sd_protection:
         build(out, args.builder_python, stock, {folder for folder, _ in packages.values()})
     elif not args.graphics_only:
-        build(out, args.builder_python, stock)
+        folders = BUILDS.keys() if args.with_systimer else BUILDS.keys() - {"systimer"}
+        build(out, args.builder_python, stock, folders)
         stage_gnss(out, args.builder_python, args.stock_vendor)
     versions = assemble(out, stock, packages)
     check_shipped(shipped(out.parent), set_versions(out / "unsigned"))

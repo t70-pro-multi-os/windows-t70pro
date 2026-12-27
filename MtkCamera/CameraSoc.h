@@ -105,12 +105,9 @@ typedef struct {
  * Stride * Height bytes, and the header right behind it. */
 #define MTK_CAM_FRAME_HEADER_BYTES 64u
 
-/* LK's devinfo table as the firmware passes it on (ACPI \_SB.DVIF, a copy of
- * /chosen atag,devinfo): a count of 220 and that many words, little endian.
- * The stock HAL reads the same bytes and takes the word at 0x1A8 + 4n as the
- * termination trim of CSI port n (SeninfDrvImp::init, libcam.halsensor.so
- * 0x558c0; getCsiEfuseData, 0x5e8c0). */
-#define MTK_CAM_DEVINFO_BYTES 884u
+/* CAMS.CTRM supplies LK's camera termination trim, one little-endian
+ * word per CSI port. Zero leaves that port's PHY defaults in place. */
+#define MTK_CAM_CSI_TRIM_BYTES 12u
 
 /* Interrupt result bits. CLAIMED: the CAMSV raised the line and the read
  * acknowledged it (or the source was masked); the ISR returns TRUE even when
@@ -141,9 +138,9 @@ typedef struct {
 } MTK_CAM_SOC;
 
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *Soc, const MTK_CAM_SOC_IO *Io);
-/* Takes the CSI termination trims from a devinfo table. Returns 0, and keeps
- * every port on the default, when Data is not that table. */
-int MtkCamSocSetDevinfo(MTK_CAM_SOC *Soc, const uint8_t *Data, uint32_t Bytes);
+/* Load the three calibration words before powering the camera domain.
+ * A missing or invalid payload leaves the initial PHY defaults in place. */
+int MtkCamSocSetCsiTrim(MTK_CAM_SOC *Soc, const uint8_t *Data, uint32_t Bytes);
 /* CAM power domain, camera clocks, SMI larb in physical bypass. On failure
  * call MtkCamSocPowerOff to unwind the partial sequence. */
 MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *Soc);

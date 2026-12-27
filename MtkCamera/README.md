@@ -45,11 +45,13 @@ function at each step. The receiver and CAMSV run before the sensor streams.
 CAMSV owns a queued buffer until its frame buffer control no longer counts
 it, and drops a frame that starts with none queued.
 
-Two things differ from stock. SENINF runs at 208 MHz (univpll_d6_d2), while
-the stock preloader selects 286 MHz (npupll_ck), so the settle and trail
-counts are converted to the same times. The termination trim of the CSI PHY
-from the efuse is not applied; the PHY uses the default the vendor library
-takes for a part without a trim.
+SENINF runs at 208 MHz (univpll_d6_d2). The stock preloader selects
+286 MHz (npupll_ck), so the settle and trail counts are converted to
+the same times. MtkCameraHub 0.1.3.7 reads three CSI termination trim
+words from the firmware's CAMS.CTRM method before starting the PHY.
+The method returns only the camera trim words from LK devinfo. Missing
+or invalid calibration keeps the vendor defaults. Hub diagnostic event
+14 reports the ACPI result and which CSI ports have a trim.
 
 ### CAMSV2 interrupt and frame recovery
 

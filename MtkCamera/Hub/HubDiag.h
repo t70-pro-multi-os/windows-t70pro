@@ -108,7 +108,8 @@ typedef enum {
   MtkCameraHubEventBuffers = 10,  /* Status NTSTATUS, Value bytes each */
   MtkCameraHubEventFocus = 11,    /* Detail actuator address, Value focus code */
   MtkCameraHubEventPresence = 12, /* Detail requested ACPI presence, Status NTSTATUS */
-  MtkCameraHubEventCamsv = 13     /* Error bits, Detail 1 startup retry, 2 live recovery */
+  MtkCameraHubEventCamsv = 13, /* Error bits, Detail 1 startup retry, 2 live recovery */
+  MtkCameraHubEventCsiTrim = 14 /* Status ACPI evaluation result, Value bit mask of trimmed CSI ports */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

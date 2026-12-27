@@ -1292,6 +1292,40 @@ static VOID HubTeardown(HUB_DEVICE *D) {
   D->Interrupt = NULL;
 }
 
+/* The ACPI method returns only CSI analog trims. Older firmware has no
+ * method or returns an empty buffer. Keep the PHY defaults in that case. */
+static NTSTATUS HubReadCsiTrim(HUB_DEVICE *D) {
+  ACPI_EVAL_INPUT_BUFFER In = {0};
+  union {
+    ACPI_EVAL_OUTPUT_BUFFER Header;
+    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + MTK_CAM_CSI_TRIM_BYTES];
+  } Reply = {0};
+  const ACPI_EVAL_OUTPUT_BUFFER *Out = &Reply.Header;
+  const ULONG Start = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data);
+  WDF_MEMORY_DESCRIPTOR Input, Output;
+  WDF_REQUEST_SEND_OPTIONS Options;
+  ULONG_PTR Returned = 0;
+
+  In.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+  RtlCopyMemory(In.MethodName, "CTRM", 4);
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &In, sizeof(In));
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Reply, sizeof(Reply));
+  WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_MS(200));
+  NTSTATUS Status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(D->Device), NULL,
+      IOCTL_ACPI_EVAL_METHOD, &Input, &Output, &Options, &Returned);
+  if (!NT_SUCCESS(Status)) return Status;
+  if (Returned < sizeof(*Out) || Returned > sizeof(Reply) ||
+      Out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Out->Count != 1 ||
+      Out->Length > Returned || Out->Length < Start ||
+      Out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
+      Out->Argument[0].DataLength > Out->Length - Start)
+    return STATUS_DEVICE_PROTOCOL_ERROR;
+  if (!Out->Argument[0].DataLength) return STATUS_NOT_SUPPORTED;
+  return MtkCamSocSetCsiTrim(&D->Hub.Soc, Out->Argument[0].Data, Out->Argument[0].DataLength) ?
+      STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
 /* ---- PnP and power ------------------------------------------------------------ */
 
 static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
@@ -1323,6 +1357,11 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
         STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
   }
   if (NT_SUCCESS(Status)) {
+    NTSTATUS Trim = HubReadCsiTrim(D);
+    ULONG TrimPorts = 0;
+    for (Slot = 0; Slot < MTK_CAMERA_SLOTS; ++Slot)
+      if (D->Hub.Soc.CsiTrim[Slot]) TrimPorts |= 1u << Slot;
+    HubDiagEvent(D, MtkCameraHubEventCsiTrim, 0xFF, 0, Trim, TrimPorts);
     WdfWaitLockAcquire(D->Control, NULL);
     D->CoreReady = TRUE;
     Status = HubStatus(MtkCamHubQuiesce(&D->Hub));

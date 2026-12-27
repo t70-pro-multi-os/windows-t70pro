@@ -15,7 +15,8 @@ from pathlib import Path
 SERVICE_FAT_MIB = 1024
 SIGN_TIMEOUT_SEC = 300
 BINARY_EXTS = ('.sys', '.dll')
-HAL_EXT_FILES = ('T70HALEXT.pfx', 'T70HALEXT.pass')
+HAL_EXT_PUBLIC = ('T70HALROOT.cer', 'T70HALEXT.cer')
+HAL_EXT_FILES = (*HAL_EXT_PUBLIC, 'T70HALEXT.pfx', 'T70HALEXT.pass')
 
 
 # Microsoft WinTrust.h, SPC_PE_IMAGE_PAGE_HASHES_V2_OBJID.
@@ -82,6 +83,16 @@ if errorlevel 1 (
     goto :End
 )
 echo import-test-cert succeeded >> "%LOG%"
+if exist "%ROOT%\T70HALEXT.pass" (
+    pushd "%ROOT%\HALTrust"
+    "%TOOLS%\import-test-cert.exe" >> "%LOG%" 2>&1
+    if errorlevel 1 (
+        popd
+        > "%OUT%\completion.txt" echo FAIL: import HAL test trust
+        goto :End
+    )
+    popd
+)
 
 for /d %%P in ("%ROOT%\Drivers\*") do (
     call :SignPkg "%%~fP" "%%~nxP"
@@ -190,8 +201,6 @@ def stage_packages(drivers_in: Path, stage_drivers: Path, names: list[str]):
             lines.append(f'"%TOOLS%\\signtool.exe" verify /pa /c "{cat}" "{f}" >> "%LOG%" 2>&1')
             lines.append(f'if errorlevel 1 (echo FAIL verify {f} with {cat} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
         for b in binaries:
-            if b in hal_binaries:
-                continue
             lines.append(f'"%TOOLS%\\signtool.exe" verify /pa{verify_pages} "{b}" >> "%LOG%" 2>&1')
             lines.append(f'if errorlevel 1 (echo FAIL verify {b} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
         lines.append('exit /b 0')
@@ -253,12 +262,21 @@ def main():
     for fn in ('T70ROOT.cer', 'T70TEST.cer', 'T70TEST.pfx', 'T70TEST.pass'):
         shutil.copyfile(certs / fn, stage / fn)
     stage_packages(drivers_in, stage / 'Drivers', a.drivers)
-    if any(is_hal_extension(f.name) for f in (stage / 'Drivers').rglob('*')):
-        missing = [fn for fn in HAL_EXT_FILES if not (certs / fn).is_file()]
+    with_hal = any(is_hal_extension(f.name) for f in (stage / 'Drivers').rglob('*'))
+    if with_hal:
+        missing = [name for name in HAL_EXT_FILES if not (certs / name).is_file()]
         if missing:
             raise SystemExit(f'HAL extension present but {missing} missing in {certs}')
-        for fn in HAL_EXT_FILES:
-            shutil.copyfile(certs / fn, stage / fn)
+        for name in HAL_EXT_FILES:
+            shutil.copyfile(certs / name, stage / name)
+        # Import the two public certificates inside this signing WinPE.
+        # Older approved helpers use either of the two filename pairs.
+        trust = stage / 'HALTrust'
+        trust.mkdir()
+        for name, aliases in zip(HAL_EXT_PUBLIC,
+                (('WOAROOT.cer', 'T70ROOT.cer'), ('WOATEST.cer', 'T70TEST.cer'))):
+            for alias in aliases:
+                shutil.copyfile(certs / name, trust / alias)
 
     # Build WinPE service disk
     service_img = work / 'sign-service.img'
@@ -387,6 +405,9 @@ def main():
                     sys.exit(f'Missing generated .cat for {name}')
             shutil.copyfile(certs / 'T70ROOT.cer', out_signed / 'T70Pro-Setup-Test-CA.cer')
             shutil.copyfile(certs / 'T70TEST.cer', out_signed / 'T70Pro-Setup-Test-Publisher.cer')
+            if with_hal:
+                for name in HAL_EXT_PUBLIC:
+                    shutil.copyfile(certs / name, out_signed / name)
         finally:
             mod.unmount_fat(svc_mnt)
     finally:
