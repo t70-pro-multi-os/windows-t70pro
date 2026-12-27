@@ -27,7 +27,9 @@ MtkMdm 0.1.5.36 connects two slot-specific clients to one [multiplexed UART](SIM
 
 ## Cellular calls and messages
 
-[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for a single voice call. MBIM continues to advertise no native Windows voice line. There is no TAPI provider. A [nonempty reference string](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/netadaptercx-limitations) keeps NDIS from claiming opens of the phone interface. The preprocessor forwards other IOCTLs, checks the requesting token and the fixed buffered layouts, and serializes with the ordinary MBIM control lock. The interface never takes arbitrary serial commands.
+[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for one voice call at a time. The MBIM function reports `MBIM_VOICE_CLASS_NO_VOICE`. The target Windows image lacks the RIL components for exposing a cellular line to PhoneSvc. TAPI providers register with TapiSrv. See [the Windows component check](../PhoneApp/RECOVERY.md#windows-phone-service).
+
+A [nonempty reference string](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/netadaptercx-limitations) keeps NDIS from claiming opens of the phone interface. The preprocessor forwards other IOCTLs, checks the requesting token and the fixed buffered layouts, and serializes with the ordinary MBIM control lock. The interface never takes arbitrary serial commands.
 
 A request only indicates user intent. The queue revalidates the sequence and the call list before acting. An unsolicited call or SIM change can invalidate a pending request. The modem reports registration using CIREG and progress through unsolicited events and CLCCS or CLCC. Registration queries do not establish an operator-specific IMS bearer. Diagnostics on the phone interface report SMS setup and store availability and a count of indications. No number, URI or message body is added to the registry snapshot.
 

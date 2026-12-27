@@ -14,6 +14,34 @@ Use the SDK and WDK 10.0.26100 packages pinned in `prepare-toolchain.py`, Clang 
 - [ARM64 desktop CRT](https://download.visualstudio.microsoft.com/download/pr/67cf767c-5e71-47c2-a54a-cd5631e28942/ba1aeca6d6470d2b3b318ec7bffb3e61f9a736cfb76d8a7d18e004a8e7c26651/Microsoft.VC.14.44.17.14.CRT.ARM64.Desktop.base.vsix) goes in `Toolchain/msvc-crt-desktop-arm64`.
 - Keep the read-only stock speaker fixture with the existing firmware inputs. Its expected SHA-256 is `4bb530416e53d20bdb4e42fd63a77e04c7d1aa26ced0c24404752bf967385bd5`. It is only used for the speaker tests and optional audio staging. Omit the fixture argument and the entire `--stock-acf` option if it is unavailable. The resulting audio package leaves the speakers disabled.
 
+## Windows Phone Service
+
+The Windows 11 ARM64 26300.9457 install image was inspected offline. Both Home and Pro register `PhoneSvc` with `PhoneService.dll` and `TapiSrv` with `tapisrv.dll` in the SYSTEM hive. Both include `PhoneProviders.dll` and `PhoneOm.dll`. Neither includes `MSRil.sys`, `RilProxy.dll`, `IhvRilProxy.dll`, or `CellularAPI.dll`. The service's internal factory loader uses COM. A public contract for supplying a modem-backed PhoneSvc line was not found in the Windows SDK or WDK. Microsoft documents the [IHV RIL requirement for mobile phone functions](https://learn.microsoft.com/en-us/windows-hardware/test/hlk/testref/mobile-broadband-testing-prerequisites) and [TAPI provider loading by TapiSrv](https://learn.microsoft.com/en-us/windows/win32/tapi/tapi-server) separately.
+
+Use native 64-bit PowerShell to check the services and files on the installed Windows build. These commands read system configuration and file presence.
+
+```powershell
+Get-Service -Name PhoneSvc, TapiSrv, WwanSvc, SmsRouter |
+    Select-Object Name, Status
+
+foreach ($name in 'PhoneSvc', 'TapiSrv') {
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$name\Parameters"
+    Get-ItemProperty -LiteralPath $key -Name ServiceDll |
+        Select-Object PSPath, ServiceDll
+}
+
+$system32 = Join-Path $env:SystemRoot 'System32'
+foreach ($file in 'PhoneService.dll', 'PhoneProviders.dll', 'PhoneOm.dll',
+                  'drivers\MSRil.sys', 'RilProxy.dll', 'IhvRilProxy.dll', 'CellularAPI.dll') {
+    [pscustomobject]@{
+        Component = $file
+        Present = Test-Path -LiteralPath (Join-Path $system32 $file) -PathType Leaf
+    }
+}
+```
+
+Service and file presence alone cannot establish that Windows enumerates a cellular line. A future integration needs to verify that PhoneSvc sees each physical SIM as a cellular line and that call and audio control work on each slot.
+
 ## Build and test
 
 Choose an unused output directory. The scripts refuse to overwrite packages. Use the repository environment with the shared toolchain already prepared.
