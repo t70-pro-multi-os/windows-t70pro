@@ -73,6 +73,7 @@ def build_index(root):
     files.extend(certs.iterdir())
     seen = {}
     camera_bindings = {}
+    modem_bindings = {}
     pmic_versions = {}
     gpu_drivers = []
     count = 0
@@ -123,6 +124,10 @@ def build_index(root):
             ids = {x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)}
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             camera_bindings[name] = (ids, tuple(map(int, version[1].split("."))) if version else ())
+        if name in {"mtkmdm.inf", "mtkmdmnet.inf"}:
+            rows = re.findall(r"(?im)^\s*%[^%\n]+%\s*=\s*Install\s*,\s*([^,;\s]+)\s*(?:;.*)?$", text)
+            ver = re.search(r"(?im)^\s*DriverVer\s*=\s*([^,\n]+),\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
+            modem_bindings[name] = (sorted(row.upper() for row in rows), ver.groups() if ver else ())
         if name in PMIC_CLIENT_VERSIONS or name in {"mtkspm.inf", "mtkmdm.inf"}:
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
             pmic_versions[name] = tuple(map(int, version[1].split("."))) if version else ()
@@ -199,6 +204,17 @@ def build_index(root):
             raise ValueError(
                 "WLAN package requires both WIFI_RAM_CODE_soc2_2_1d_1.bin and WIFI_RAM_CODE_soc2_2_1e_1.bin"
             )
+    # The modem parent publishes two children starting with the split
+    # driver. Never install a parent alone or mix executor interface versions.
+    if "mtkmdmnet.inf" in seen or pmic_versions.get("mtkmdm.inf", ()) >= (0, 1, 5, 39):
+        parent_ids, parent_ver = modem_bindings.get("mtkmdm.inf", ([], ()))
+        net_ids, net_ver = modem_bindings.get("mtkmdmnet.inf", ([], ()))
+        if (pmic_versions.get("mtkmdm.inf", ()) < (0, 1, 5, 39)
+                or parent_ids != [r"ACPI\HANA67B8"] or net_ids != [r"MTKMDM\EXEC0", r"MTKMDM\EXEC1"]
+                or not parent_ver or net_ver != parent_ver
+                or any(f"{stem}.sys" not in seen or seen[f"{stem}.sys"].parent != seen[f"{stem}.inf"].parent
+                       for stem in ("mtkmdm", "mtkmdmnet"))):
+            raise ValueError("Split modem requires matching MtkMdm and MtkMdmNet with both executors")
     if "mtkmdm.inf" in seen and "mtkspm.inf" not in seen:
         raise ValueError("Modem package requires MtkSpm")
     if pmic_versions.get("mtkmdm.inf", ()) >= (0, 1, 5, 24):

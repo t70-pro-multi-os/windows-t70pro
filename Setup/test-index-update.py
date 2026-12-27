@@ -364,6 +364,25 @@ class SetTests(unittest.TestCase):
                     index(self.root)
                 shutil.rmtree(inf.parent)
 
+    def test_split_modem_requires_parent_and_both_executors(self):
+        self.assertEqual(SIGNED['PACKAGES']['MtkMdmNet'][0], 'MtkMdm/MtkMdmNet')
+        for name in ('MtkSpm', 'MtkMdm', 'MtkMdmNet'):
+            self.add_driver(name)
+            inf = self.root / 'Drivers' / name / (name + '.inf')
+            inf.write_bytes((Path(__file__).resolve().parent.parent /
+                             ('MtkSpm' if name == 'MtkSpm' else 'MtkWwan') / inf.name).read_bytes())
+        self.assertEqual(index(self.root)[1], 6)
+        valid = inf.read_bytes()
+        for edited in (valid.replace(b'EXEC1', b'EXEC0'), valid.replace(b'EXEC0', b'OTHER'),
+                       valid.replace(b'DriverVer=', b'DriverVer=12/01/2026,0.1.5.39\n;')):
+            inf.write_bytes(edited)
+            with self.assertRaisesRegex(ValueError, "Split modem"):
+                index(self.root)
+        inf.write_bytes(valid)
+        shutil.rmtree(inf.parent)
+        with self.assertRaisesRegex(ValueError, "Split modem"):
+            index(self.root)
+
     def test_modem_requires_spm(self):
         self.add_driver("MtkMdm")
         with self.assertRaisesRegex(ValueError, "requires MtkSpm"):

@@ -57,6 +57,7 @@ PACKAGES = {
     "MtkUsbConnector": ("usb-connector", None), "MtkGpio": ("gpio", None),
     "HimaxTouch": ("himax", None), "MtkUfs": ("ufs", None), "MtkUfsPower": ("ufs-power", None),
     "MtkSpm": ("spm", None), "MtkPmicWake": ("pmic-wake", None), "MtkMdm": ("MtkMdm", None),
+    "MtkMdmNet": ("MtkMdm/MtkMdmNet", None),
     "MtkAudio": ("MtkAudio/package", None), "MtkConn": ("MtkConn", None),
     "MtkWlan": ("MtkWlan", None), "MtkBtif": ("MtkBtif", None),
     "MtkSensors": ("MtkSensors", None), "MtkFm": ("MtkFm", None),

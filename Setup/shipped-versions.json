@@ -123,6 +123,9 @@
   },
   "12/25/2026,0.1.3.5": {
    "MtkCameraHub.sys": "6b5a507f3d52deb6afb88366fa0af96968c12fc1f7d5eaac55191efe697ce632"
+  },
+  "12/27/2026,0.1.3.6": {
+   "MtkCameraHub.sys": "30e9b628466b67be277290b0599557ff754b1632c1d94ab20ad8aea0a21c5123"
   }
  },
  "MtkConn": {
@@ -262,6 +265,26 @@
   },
   "12/26/2026,0.1.5.36": {
    "MtkMdm.sys": "09829baf9d9b4e3981df5ac43ee0bc72a765456ddbe8ff3dea770c6affa50549"
+  },
+  "12/26/2026,0.1.5.39": {
+   "MtkMdm.sys": "0aab608f2f16d5ed5f58f245643a76f84b44dbb5d6342c74c1c853fbafd0fc37"
+  },
+  "12/26/2026,0.1.5.40": {
+   "MtkMdm.sys": "9e95faa820207795da2d9cd28b214d5df72d0f36ac463055b100d9e4d8c426f8"
+  },
+  "12/27/2026,0.1.5.41": {
+   "MtkMdm.sys": "cac8e5c638deea79e8c7b27cdf1d57e480caffca80fbb3a9252c4c352e767c0a"
+  }
+ },
+ "MtkMdmNet": {
+  "12/26/2026,0.1.5.39": {
+   "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
+  },
+  "12/26/2026,0.1.5.40": {
+   "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
+  },
+  "12/27/2026,0.1.5.41": {
+   "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
   }
  },
  "MtkPmicWake": {
@@ -290,6 +313,9 @@
   },
   "12/25/2026,0.2.15.13": {
    "MtkSd.sys": "25c7d4bec754a2def59a6057232dd620bda976b37cd41f51e60de45ec3cf9005"
+  },
+  "12/27/2026,0.2.15.14": {
+   "MtkSd.sys": "33cb31455afcf72c2242993d41fe069963f32bb1d30731875233de6f65f207e8"
   }
  },
  "MtkSensors": {
