@@ -40,6 +40,8 @@
 #define SNS_LIST_MS 100U      /* sensor_list.c:73 */
 #define SNS_LIST_ATTEMPTS 4U  /* sensor_list.c:123-128: three retries */
 #define SNS_SYNC_MS 10000U    /* timesync.c:217 */
+#define SNS_ORIENTATION_REFRESHES 3U
+#define SNS_ORIENTATION_RECHECK_MS 500U
 #define SNS_QUEUE 24U
 #define SNS_MAX_DATA 7U
 #define SNS_MAX_PROPERTIES 7U
@@ -136,6 +138,8 @@ struct _SNS_DEVICE {
     MTK_HUB_LINK Link;
     MTK_HUB_RING Rings[MtkHubPayloadCount];
     MTK_HUB_LIST List;
+    MTK_HUB_LIST ListReply;
+    unsigned OrientationRefreshes;
     uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
     BOOLEAN StartupPending; /* mapped, waiting for READY to bring the hub up */
@@ -725,12 +729,13 @@ static NTSTATUS SnsTimeSync(SNS_DEVICE *D)
     return SnsControl(D, 0, MtkHubTimeSync, Payload, MtkHubTimeSyncPayload(Payload, &Time));
 }
 
-/* Restore every stored calibration (stock restore path). */
-static VOID SnsRestoreConfig(SNS_DEVICE *D)
+/* Restore all known calibration on boot and only newly discovered entries in D0. */
+static VOID SnsRestoreConfig(SNS_DEVICE *D, BOOLEAN NewOnly)
 {
     for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
         MTK_HUB_CONFIG_LAYOUT Layout;
-        if (!D->CalValid[Type] || !MtkHubListHas(&D->List, Type) || !MtkHubConfigLayout(Type, &Layout)) continue;
+        if (!D->CalValid[Type] || !MtkHubListHas(&D->List, Type) ||
+            (NewOnly && SnsByHubType(D, Type)) || !MtkHubConfigLayout(Type, &Layout)) continue;
         (VOID)SnsControl(D, Type, MtkHubConfig, D->Cal[Type],
                          (uint8_t)(Layout.BiasBytes + Layout.CaliBytes + Layout.TempBytes));
     }
@@ -884,6 +889,7 @@ static VOID SnsLoadCalibration(SNS_DEVICE *D)
 
 static NTSTATUS SnsRestartHub(SNS_DEVICE *D);
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D);
+static VOID SnsStartTimeSync(SNS_DEVICE *D);
 static NTSTATUS SnsCreateSensors(SNS_DEVICE *D);
 
 /* Both stock ring layouts start with type, action, accuracy, timestamp
@@ -1080,7 +1086,7 @@ VOID SnsServiceWork(WDFWORKITEM Work)
             return;
         }
         if (D->StartupPending) (VOID)SnsContinueStartup(D);
-        else if (D->RestartPending) (VOID)SnsRestartHub(D);
+        else if (D->RestartPending && NT_SUCCESS(SnsRestartHub(D))) SnsStartTimeSync(D);
         Queue->Count = 0;
         if (D->HubUp) (VOID)SnsDrain(D, Queue);
         uint32_t Reports = D->Diag.Reports;
@@ -1128,31 +1134,56 @@ static BOOLEAN SnsWaitFlag(SNS_DEVICE *D, BOOLEAN *Flag, ULONG Ms)
 
 // ---- Bring-up --------------------------------------------------------------
 
-static NTSTATUS SnsReadList(SNS_DEVICE *D)
+static BOOLEAN SnsNeedsOrientationList(const SNS_DEVICE *D)
+{
+    return !MtkHubListHas(&D->List, MtkHubAccelerometer) ||
+           !MtkHubListHas(&D->List, MtkHubDeviceOrientation);
+}
+
+static BOOLEAN SnsReadListReply(SNS_DEVICE *D)
 {
     MTK_HUB_RING *Ring = &D->Rings[MtkHubPayloadList];
     const uint32_t Base = SnsShare[MtkHubPayloadList].Offset + MTK_HUB_RING_HEADER;
-    for (unsigned Attempt = 0; Attempt < SNS_LIST_ATTEMPTS; ++Attempt) {
-        uint32_t Total = 0, Offset = 0, Span = 0;
-        Ring->Read = 0;
-        SnsRingStoreRead(D, MtkHubPayloadList);
-        D->ListSeen = FALSE;
-        if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) || !SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) continue;
-        while (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Span) == MtkHubOk && Total + Span <= sizeof(D->ListBytes)) {
-            SnsReadWords(D, SnsAux, Base + Offset, D->ListBytes + Total, Span);
-            Total += Span;
-            MtkHubRingAdvance(Ring, Span);
+    uint32_t Offset, Bytes;
+
+    Ring->Read = 0;
+    SnsRingStoreRead(D, MtkHubPayloadList);
+    D->ListSeen = FALSE;
+    if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) ||
+        !SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS) || D->RestartPending) return FALSE;
+    /* A list reply starts at byte zero in its dedicated ring. Parse only
+     * complete records from a validated snapshot. */
+    if (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Bytes) != MtkHubOk ||
+        Offset != 0 || Bytes > sizeof(D->ListBytes)) return FALSE;
+    SnsReadWords(D, SnsAux, Base, D->ListBytes, Bytes);
+    MtkHubRingAdvance(Ring, Bytes);
+    SnsRingStoreRead(D, MtkHubPayloadList);
+    MtkHubListReset(&D->ListReply);
+    return MtkHubListParse(&D->ListReply, D->ListBytes, Bytes) == MtkHubOk;
+}
+
+static NTSTATUS SnsReadList(SNS_DEVICE *D, unsigned Attempts)
+{
+    BOOLEAN Received = FALSE;
+    for (unsigned Attempt = 0; Attempt < Attempts && !D->RestartPending; ++Attempt) {
+        if (!SnsReadListReply(D)) continue;
+        Received = TRUE;
+        for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
+            /* Valid partial replies may arrive in either order. A created
+             * sensor keeps its identity and units for this device lifetime. */
+            if (!MtkHubListHas(&D->ListReply, Type)) continue;
+            if (!MtkHubListHas(&D->List, Type)) ++D->List.Count;
+            else if (SnsSupported(&D->List, Type) || !SnsSupported(&D->ListReply, Type)) continue;
+            D->List.Gain[Type] = D->ListReply.Gain[Type];
+            RtlCopyMemory(D->List.Name[Type], D->ListReply.Name[Type], sizeof(D->List.Name[Type]));
+            RtlCopyMemory(D->List.Vendor[Type], D->ListReply.Vendor[Type], sizeof(D->List.Vendor[Type]));
+            D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
         }
-        SnsRingStoreRead(D, MtkHubPayloadList);
-        MtkHubListReset(&D->List);
-        if (MtkHubListParse(&D->List, D->ListBytes, Total) != MtkHubOk) continue;
-        D->Diag.ListCount = D->List.Count;
-        SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
-        for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
-            if (MtkHubListHas(&D->List, Type)) D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
-        return STATUS_SUCCESS;
+        if (!SnsNeedsOrientationList(D)) break;
     }
-    return STATUS_DEVICE_NOT_READY;
+    if (!Received || D->RestartPending) return STATUS_DEVICE_NOT_READY;
+    D->Diag.ListCount = D->List.Count;
+    return STATUS_SUCCESS;
 }
 
 /* One READY and up to five seconds for the answer (ready.c:76-85). Stock
@@ -1188,11 +1219,11 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
      * failed time-sync request (sensorhub driver and timesync.c). */
     SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
 
-    Status = SnsReadList(D);
+    Status = SnsReadList(D, SNS_LIST_ATTEMPTS);
     SnsStage(D, MtkSnsStageList, Status);
     if (!NT_SUCCESS(Status)) return Status;
 
-    SnsRestoreConfig(D);
+    SnsRestoreConfig(D, FALSE);
     SnsStage(D, MtkSnsStageConfig, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -1245,8 +1276,9 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     Status = SnsShareMemory(D);
     if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageShare, Status); return Status; }
     SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
-    SnsRestoreConfig(D);
+    SnsRestoreConfig(D, FALSE);
     Status = SnsResume(D);
+    D->OrientationRefreshes = SNS_ORIENTATION_REFRESHES;
     SnsStage(D, MtkSnsStageD0, Status);
     return Status;
 }
@@ -1792,12 +1824,20 @@ static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
     }
     D->HubUp = D->Running = NT_SUCCESS(Status);
     D->StartupPending = !D->HubUp;
+    if (D->HubUp) D->OrientationRefreshes = SNS_ORIENTATION_REFRESHES;
     return Status;
+}
+
+static BOOLEAN SnsOrientationDiscoveryPending(const SNS_DEVICE *D)
+{
+    return D->OrientationRefreshes &&
+           (!D->Sensors[MtkWinAccelerometer].Created || !D->Sensors[MtkWinSimpleOrientation].Created);
 }
 
 static VOID SnsStartTimeSync(SNS_DEVICE *D)
 {
-    WdfTimerStart(D->SyncTimer, WDF_REL_TIMEOUT_IN_MS(SNS_SYNC_MS));
+    const ULONG Ms = SnsOrientationDiscoveryPending(D) ? SNS_ORIENTATION_RECHECK_MS : SNS_SYNC_MS;
+    WdfTimerStart(D->SyncTimer, WDF_REL_TIMEOUT_IN_MS(Ms));
 }
 
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
@@ -1862,7 +1902,22 @@ VOID SnsSyncTimer(WDFTIMER Timer)
     SNS_DEVICE *D = SnsDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
     WdfWaitLockAcquire(D->Lock, NULL);
     if (D->InD0 && D->HubUp) {
-        if (SnsCanConfigure(D)) (VOID)SnsTimeSync(D);
+        if (SnsCanConfigure(D)) {
+            if (SnsOrientationDiscoveryPending(D)) {
+                /* dev_ori can register after the first list, including
+                 * after hibernation. Use the existing D0 timer and stop
+                 * requesting lists once both sensors are present. */
+                --D->OrientationRefreshes;
+                NTSTATUS Status = SnsNeedsOrientationList(D) ? SnsReadList(D, 1) : STATUS_SUCCESS;
+                if (NT_SUCCESS(Status)) {
+                    SnsRestoreConfig(D, TRUE);
+                    SnsStage(D, MtkSnsStageD0, SnsCreateSensors(D));
+                }
+                SnsQueueService(D);
+            } else {
+                (VOID)SnsTimeSync(D);
+            }
+        }
         SnsStartTimeSync(D);
     }
     WdfWaitLockRelease(D->Lock);

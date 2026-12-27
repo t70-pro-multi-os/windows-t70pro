@@ -149,6 +149,7 @@ static struct {
     unsigned AckCount;
     BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
     unsigned DropLists, DropAcks;
+    unsigned PartialOrientationLists;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
     signed char RefuseStatus;
@@ -292,6 +293,10 @@ static void AnswerList(void)
         if (Scp.LegacyList && I >= 20) continue;
         if (Scp.OnlyUnsupported && I != 0) continue;
         if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
+        if (Scp.PartialOrientationLists) {
+            const BOOLEAN Orientation = ListEntries[I].Type == MtkHubDeviceOrientation;
+            if (Orientation != (Scp.ListRequests >= Scp.PartialOrientationLists)) continue;
+        }
         UCHAR *E = Ring + MTK_HUB_RING_HEADER + Bytes;
         memset(E, 0, MTK_HUB_LIST_ENTRY_BYTES);
         E[0] = Scp.OnlyUnsupported ? 34 : ListEntries[I].Type;
@@ -471,7 +476,10 @@ static PVOID MockContext(PWDF_DRIVER_GLOBALS Gl, WDFOBJECT O, PCWDF_OBJECT_CONTE
 static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, LONGLONG Due)
 {
     (void)Gl;
-    CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == WDF_REL_TIMEOUT_IN_SEC(10) && DeviceContext.InD0 && DeviceContext.HubUp);
+    const BOOLEAN Discovering = DeviceContext.OrientationRefreshes &&
+        (!DeviceContext.Sensors[MtkWinAccelerometer].Created || !DeviceContext.Sensors[MtkWinSimpleOrientation].Created);
+    const LONGLONG ExpectedDue = Discovering ? WDF_REL_TIMEOUT_IN_MS(500) : WDF_REL_TIMEOUT_IN_SEC(10);
+    CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == ExpectedDue && DeviceContext.InD0 && DeviceContext.HubUp);
     BOOLEAN Pending = SyncDue != 0;
     SyncDue = Due;
     return Pending;
@@ -1058,12 +1066,65 @@ static void SimpleOrientationTest(void)
     CHECK(SnsStop(Sensor) == STATUS_SUCCESS && !Scp.Enabled[MtkHubDeviceOrientation]);
 }
 
+/* Some SCP replies contain only the sensors that have just registered.
+ * A later direction reply must not discard the earlier accelerometer. */
+static void PartialOrientationListTest(void)
+{
+    Fresh();
+    Scp.PartialOrientationLists = 2;
+    CHECK(Prepare() == STATUS_SUCCESS);
+    SENSOROBJECT Orientation = Object(MtkWinSimpleOrientation);
+    CHECK(Scp.ListRequests == 2 && Object(MtkWinAccelerometer) != NULL && Orientation != NULL);
+    if (!Orientation) {
+        (VOID)SnsReleaseHardware(DEV, TRANSLATED);
+        return;
+    }
+    CHECK(Diag()->ListMask[0] & (1U << MtkHubDeviceOrientation));
+    CHECK(Diag()->ListMask[0] & (1U << MtkHubAccelerometer));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinSimpleOrientation)) == STATUS_SUCCESS);
+    Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, 2, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinSimpleOrientation)] == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+static void LateOrientationListTest(void)
+{
+    Fresh();
+    Scp.PartialOrientationLists = SNS_LIST_ATTEMPTS + 1U;
+    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == SNS_LIST_ATTEMPTS);
+    CHECK(Object(MtkWinAccelerometer) && !Object(MtkWinSimpleOrientation));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SENSOROBJECT Acc = Object(MtkWinAccelerometer);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS);
+    SnsSyncTimer(SYNC_TIMER);
+    SENSOROBJECT Orientation = Object(MtkWinSimpleOrientation);
+    CHECK(Orientation && Object(MtkWinAccelerometer) == Acc && SensorCount == MtkWinSensorCount);
+    if (Orientation) {
+        CHECK(SnsStart(Orientation) == STATUS_SUCCESS);
+        Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, 1, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+        CHECK(Reports[Slot(MtkWinSimpleOrientation)] == 1);
+    }
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.ListRequests == SNS_LIST_ATTEMPTS + 1U);
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + 1U);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
 static void NoDeviceOrientationTest(void)
 {
     Fresh();
     Scp.NoDeviceOrientation = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
-    CHECK(Object(MtkWinAccelerometer) != NULL && Object(MtkWinSimpleOrientation) == NULL);
+    CHECK(Object(MtkWinAccelerometer) && !Object(MtkWinSimpleOrientation));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    for (unsigned Attempt = 0; Attempt <= SNS_ORIENTATION_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + SNS_ORIENTATION_REFRESHES);
+    CHECK(SensorCount == MtkWinSensorCount - 1 && !Object(MtkWinSimpleOrientation));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1254,6 +1315,25 @@ static void ReadyAgain(void)
     Scp.DataWrite = 0;
     QueueNotify(0, MtkHubNotifyReady, NULL);
     Fire();
+}
+
+static void OrientationAfterScpRestartTest(void)
+{
+    Fresh();
+    Scp.NoDeviceOrientation = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    for (unsigned Attempt = 0; Attempt < SNS_ORIENTATION_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && !Object(MtkWinSimpleOrientation));
+    const unsigned Requests = Scp.ListRequests;
+    SENSOROBJECT Acc = Object(MtkWinAccelerometer);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS);
+    ReadyAgain();
+    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_MS(500) && Scp.Enabled[MtkHubAccelerometer]);
+    Scp.NoDeviceOrientation = FALSE;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Object(MtkWinSimpleOrientation) && Object(MtkWinAccelerometer) == Acc);
+    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && Scp.ListRequests == Requests + 1U);
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
 /* Corrupt, stale and foreign acknowledgements arriving back to back do not
@@ -1734,7 +1814,10 @@ int TestMain(void)
     DelayedStartupTest();
     HibernateTest();
     TimeSyncTest();
+    PartialOrientationListTest();
+    LateOrientationListTest();
     NoDeviceOrientationTest();
+    OrientationAfterScpRestartTest();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinBarometer)], &GUID_SensorType_Barometer));
@@ -1865,7 +1948,7 @@ int TestMain(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.OnlyUnsupported = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && !SensorCount && Scp.ListRequests == 1);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && !SensorCount && Scp.ListRequests == SNS_LIST_ATTEMPTS);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.DropLists = 3;

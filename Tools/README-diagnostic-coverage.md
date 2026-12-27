@@ -80,6 +80,18 @@ registry edits are part of these checks. `Checks.sha256` covers the files of eac
 display and media launchers are separate optional tools. The CPU and display
 collectors may ask for elevation to read the driver counters.
 
+### Rear camera preference
+
+On the T70 Pro, run `Diagnostics\Set-T70RearCamera.cmd` as administrator to
+set `HANA67A9` as the default video camera interface. The tool requires exactly
+one active rear interface served by MtkCamera. It uses Windows SetupAPI and
+reads the default back from a new device information set. For a status check
+run `T70CameraPreference.exe --status`. Use `--front` to select the integrated
+front camera again. Apps that store or explicitly select a camera use their
+own settings, including the Change Camera control in Windows Camera.
+
+[Windows device interface preference](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdisetdeviceinterfacedefault)
+
 `T70Checks.txt` includes `SDBootAndReadOnlyUFS` and the result of
 [Win32_Tpm.IsReadyInformation](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-tpm-isreadyinformation).
 The readiness query requires local administrator rights. Without them the

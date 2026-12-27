@@ -44,9 +44,14 @@ and 27 before interpreting the start and enable masks.
 
 - Prepare: one READY and up to five seconds for the answer (`ready.c`),
   ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor
-  list (four 100 ms tries, the first valid reply is used, `sensor_list.c`),
-  stored calibration (`CONFIG`), then one SensorsCx sensor per listed hub
-  type.
+  list (up to four 100 ms replies, `sensor_list.c`), stored calibration
+  (`CONFIG`), then one SensorsCx object per supported type. When a reply
+  omits the accelerometer or `dev_ori`, combine the next valid list with
+  types found earlier. Existing sensor objects keep their identity and units.
+- While either sensor for auto-rotation is missing, the D0 timer requests up
+  to three additional lists at 500 ms intervals. Register a late sensor as
+  soon as it appears. An SCP restart also starts this check again. Then the
+  timer resumes the normal time sync interval.
 - A silent SCP leaves the device started without sensors. The driver does
   not reset the shared SCP as stock `ready.c` does after five seconds; a
   later READY interrupt continues the same steps.

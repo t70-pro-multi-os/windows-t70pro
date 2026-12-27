@@ -709,7 +709,8 @@ elif args.test_name=='MtkSensors':
               'sleep during discovery, bounded optional sensor polling, no duplicate enables',
               'acknowledgement timeout, retry, stale and refused acknowledgements, busy mailbox and corrupt ring',
               'aligned 32-bit register access and report dispatch outside the device lock',
-              'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access']
+              'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access',
+              'partial and late SCP orientation enumeration with a bounded D0 refresh after initial startup and SCP restart']
 elif args.test_name=='FmRadioApp':
     coverage=['band, raster, step, snap, frequency text and direct entry',
               'RDS character table, name cleaning and UTF-8/UTF-16 conversion',
