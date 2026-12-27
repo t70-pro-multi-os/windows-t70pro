@@ -3743,7 +3743,8 @@ static void RunSubscriber(MBIM_CORE *C) {
     return;
   case 2:
     if (C->Imsi[0] == '\0') {
-      C->Cpin = OpOk(C) ? CpinError : CpinFromError(Op->Result, Op->Error);
+      /* CPIN can be ready while the SIM still cannot return its IMSI. */
+      C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
       OpGoto(C, 4);
       return;
     }
@@ -3821,6 +3822,13 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     }
   }
   if (Set && OpOk(C)) {
+    if (On && !C->SwRadioOn &&
+        (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE ||
+         C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED)) {
+      C->SimBusyTries = 0;
+      C->SubscriberAt = 0;
+      C->Jobs |= JOB_SUBSCRIBER;
+    }
     C->SwRadioOn = On;
     C->DesiredRadioOn = On;
     if (TwoExec) {

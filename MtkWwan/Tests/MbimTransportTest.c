@@ -554,6 +554,53 @@ static void CheckBusySim(void) {
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
 }
 
+static void CheckSubscriberRecovery(void) {
+  const uint32_t Off = MBIM_RADIO_OFF, On = MBIM_RADIO_ON;
+  const uint8_t *Info;
+  Start();
+  Discard();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", OK);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Idle();
+  Tick(MBIM_CORE_SIM_BUSY_MS);
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "+CME ERROR: 100\r\n");
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_FAILURE);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Idle();
+
+  Set(MBIM_CID_RADIO_STATE, &On, 1);
+  Expect("AT+EFUN=1", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+}
+
 /* The access point list of one session, as APN sync writes it. */
 static void AccessPoints(void) {
   Expect("AT+EAPNLOCK=1", OK);
@@ -2063,6 +2110,7 @@ int main(void) {
   CheckSilentModem();
   CheckStart();
   CheckBusySim();
+  CheckSubscriberRecovery();
   CheckConnect();
   CheckAccessPoint();
   CheckRefusals();
