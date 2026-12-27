@@ -27,8 +27,8 @@
 #define EIND_MS 10000U
 #define AT_MS 5000U
 #define SETTLE_MS 1000U
-#define T1_MS 100U
-#define N2 3U
+#define T1_MS 500U
+#define N2 8U
 #define FRAME_MS 1000U
 #define UART_BYTES 1024U /* MdmControlSendAt */
 _Static_assert(SIM_MUX_N1 == 512U, "match the negotiated AT+CMUX frame size");
@@ -60,6 +60,32 @@ bool SimMuxFailed(const SIM_MUX *m)
     return m && m->Phase == MuxFailed;
 }
 
+void SimMuxGetDiag(const SIM_MUX *m, SIM_MUX_DIAG *out)
+{
+    if (!out) return;
+    if (!m) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    *out = m->Diag;
+    out->Phase = (uint32_t)m->Phase;
+    out->Opened = (uint32_t)m->Opened;
+    out->Attempts = (uint32_t)m->Attempts;
+    out->ReadySeen = m->ReadySeen ? 1U : 0U;
+}
+
+static void RecordRawByte(SIM_MUX *m, uint8_t b)
+{
+    if (m->Phase >= MuxDual) return;
+    if (m->Diag.RawBytes < SIM_MUX_RAW_TAIL_BYTES) {
+        m->Diag.RawTail[m->Diag.RawBytes] = b;
+    } else {
+        memmove(m->Diag.RawTail, m->Diag.RawTail + 1U, SIM_MUX_RAW_TAIL_BYTES - 1U);
+        m->Diag.RawTail[SIM_MUX_RAW_TAIL_BYTES - 1U] = b;
+    }
+    ++m->Diag.RawBytes;
+}
+
 uint64_t SimMuxDeadline(const SIM_MUX *m)
 {
     if (!m || m->Phase == MuxStopped) return UINT64_MAX;
@@ -75,8 +101,10 @@ static void ClearRx(SIM_MUX *m, bool flag)
     m->FrameDue = UINT64_MAX;
 }
 
-static void Finish(SIM_MUX *m, unsigned phase)
+static void Finish(SIM_MUX *m, unsigned phase, uint32_t reason)
 {
+    if (phase == MuxFailed && !m->Diag.FailReason)
+        m->Diag.FailReason = reason;
     m->Phase = phase;
     m->Due = m->FrameDue = UINT64_MAX;
     /* A completed frame can still be borrowed by Receive or Urc.
@@ -118,6 +146,7 @@ static bool Frame(SIM_MUX *m, unsigned dlci, bool command, uint8_t control,
     p[i++] = check; /* all outgoing data frames are UIH */
     p[i++] = FLAG;
     bool sent = m->Write(m->Context, p, i);
+    if (sent) ++m->Diag.TxFrames;
     memset(p, 0, i);
     return sent;
 }
@@ -137,7 +166,7 @@ bool SimMuxWrite(SIM_MUX *m, unsigned slot, const uint8_t *data, size_t length)
         if (!Frame(m, dlci, true, UIH, data + sent, n)) {
             /* A prefix on the modem must never be completed with the
              * next AT command. No retry of user data. */
-            if (sent) Finish(m, MuxFailed);
+            if (sent) Finish(m, MuxFailed, SimMuxFailWriteSplit);
             return false;
         }
         sent += n;
@@ -185,7 +214,7 @@ static void SendRaw(SIM_MUX *m, unsigned phase, uint64_t now)
     m->Phase = phase;
     m->Due = After(now, AT_MS);
     ClearRx(m, false);
-    if (!m->Write(m->Context, p, n)) Finish(m, MuxRaw);
+    if (!m->Write(m->Context, p, n)) Finish(m, MuxRaw, SimMuxFailNone);
 }
 
 void SimMuxStart(SIM_MUX *m, uint64_t now)
@@ -197,17 +226,45 @@ void SimMuxStart(SIM_MUX *m, uint64_t now)
     m->Phase = MuxWaitEind;
     m->FrameDue = UINT64_MAX;
     m->Due = After(now, EIND_MS);
-    if (!m->Write || !m->Receive) Finish(m, MuxFailed);
+    if (!m->Write || !m->Receive) Finish(m, MuxFailed, SimMuxFailCallbacks);
+}
+
+static void TrimRange(const SIM_MUX *m, size_t *start, size_t *len)
+{
+    size_t s = 0, e = m->Used;
+    while (s < e && (m->Rx[s] == ' ' || m->Rx[s] == '\t')) ++s;
+    while (e > s && (m->Rx[e - 1U] == ' ' || m->Rx[e - 1U] == '\t')) --e;
+    *start = s;
+    *len = e - s;
 }
 
 static bool Match(const SIM_MUX *m, const char *text)
 {
-    size_t i = 0;
-    while (i < m->Used && *text && m->Rx[i] == (uint8_t)*text) {
+    size_t s = 0, len = 0, i = 0;
+    TrimRange(m, &s, &len);
+    while (i < len && *text && m->Rx[s + i] == (uint8_t)*text) {
         ++i;
         ++text;
     }
-    return i == m->Used && !*text;
+    return i == len && !*text;
+}
+
+static bool StartsWith(const SIM_MUX *m, const char *prefix)
+{
+    size_t s = 0, len = 0, i = 0;
+    TrimRange(m, &s, &len);
+    while (prefix[i]) {
+        if (i >= len || m->Rx[s + i] != (uint8_t)prefix[i]) return false;
+        ++i;
+    }
+    return len > i;
+}
+
+static bool EndsWith(const SIM_MUX *m, const char *suffix)
+{
+    size_t slen = strlen(suffix);
+    if (m->Used < slen) return false;
+    return memcmp(m->Rx + (m->Used - slen), suffix, slen) == 0;
 }
 
 static void RawLine(SIM_MUX *m, uint64_t now)
@@ -218,7 +275,7 @@ static void RawLine(SIM_MUX *m, uint64_t now)
         } else if (m->Phase == MuxEnter) {
             m->ReadySeen = true;
         } else {
-            Finish(m, MuxFailed);
+            Finish(m, MuxFailed, SimMuxFailUnexpectedReady);
         }
     } else if (m->Phase == MuxWaitEind) {
         if (Match(m, "+EIND: 128") || Match(m, "+EIND:128"))
@@ -241,31 +298,59 @@ static void RawLine(SIM_MUX *m, uint64_t now)
             }
             break;
         }
-    } else if (Match(m, "ERROR") ||
-               (m->Used > 11U && memcmp(m->Rx, "+CME ERROR:", 11) == 0)) {
+    } else if (Match(m, "ERROR") || StartsWith(m, "+CME ERROR:")) {
         if (m->Phase == MuxProbe && m->Attempts < 2U)
             SendRaw(m, MuxProbe, now);
+        else if (m->ReadySeen || m->Phase == MuxSettle)
+            Finish(m, MuxFailed, SimMuxFailErrorAfterCommit);
         else
-            Finish(m, m->ReadySeen || m->Phase == MuxSettle ? MuxFailed : MuxRaw);
+            Finish(m, MuxRaw, SimMuxFailNone);
     }
 }
 
 static void RawByte(SIM_MUX *m, uint8_t b, uint64_t now)
 {
+    RecordRawByte(m, b);
+    if (b == '\0') return;
     if (b == '\r' || b == '\n') {
         if (m->Used && !m->Overflow) RawLine(m, now);
         ClearRx(m, false);
-    } else if (b == FLAG && m->Phase == MuxSettle) {
-        /* The peer is already framing after OK. */
+    } else if (b == FLAG && (m->Phase == MuxSettle || m->Phase == MuxEnter)) {
+        /* The peer is already framing after AT+CMUX. */
         ClearRx(m, true);
         Advance(m);
     } else if (b == FLAG) {
         /* Binary traffic here makes a subsequent ASCII ERROR ambiguous. */
-        Finish(m, MuxFailed);
+        Finish(m, MuxFailed, SimMuxFailFlagBeforeCommit);
+    } else if (b == '\t') {
+        if (m->Used == sizeof(m->Rx)) m->Overflow = true;
+        else if (!m->Overflow) m->Rx[m->Used++] = ' ';
     } else if (b < ' ' || b > '~' || m->Used == sizeof(m->Rx)) {
         m->Overflow = true;
     } else if (!m->Overflow) {
         m->Rx[m->Used++] = b;
+        /* MT6789 modems emit "+CMUX: READYOK" with no CR/LF before switching
+         * directly into 27.010 framing (stock gsm0710muxd chatCmux scans raw
+         * substrings without waiting for line terminators). */
+        if (m->Phase == MuxEnter || m->Phase == MuxSettle) {
+            if (EndsWith(m, "+CMUX: READY") || EndsWith(m, "+CMUX:READY")) {
+                if (m->Phase == MuxSettle) {
+                    ClearRx(m, false);
+                    Advance(m);
+                } else {
+                    m->ReadySeen = true;
+                    ClearRx(m, false);
+                }
+            } else if (m->Phase == MuxEnter && Match(m, "OK")) {
+                ClearRx(m, false);
+                if (m->ReadySeen) {
+                    Advance(m);
+                } else {
+                    m->Phase = MuxSettle;
+                    m->Due = After(now, SETTLE_MS);
+                }
+            }
+        }
     }
 }
 
@@ -300,7 +385,7 @@ static void Control(SIM_MUX *m, uint8_t *p, size_t n, unsigned pf)
             uint8_t ctrl = UIH;
             switch (type) {
             case MCC_MSC: {
-                if ((bytes != 2U && bytes != 3U) || (value[0] & 3U) != 3U) return;
+                if ((bytes != 2U && bytes != 3U) || !(value[0] & EA)) return;
                 unsigned index = Pipe(value[0] >> 2);
                 if (index && index < CHANNELS && !(index & 1U)) {
                     unsigned mask = 1U << ((index - 1U) / 2U);
@@ -327,8 +412,12 @@ static void Control(SIM_MUX *m, uint8_t *p, size_t n, unsigned pf)
                 break;
             }
             p[0] = (uint8_t)type;
-            if (!Frame(m, 0, true, ctrl, reply, length) || type == MCC_CLD) {
-                Finish(m, MuxFailed);
+            if (!Frame(m, 0, true, ctrl, reply, length)) {
+                Finish(m, MuxFailed, SimMuxFailControlWrite);
+                return;
+            }
+            if (type == MCC_CLD) {
+                Finish(m, MuxFailed, SimMuxFailControlCld);
                 return;
             }
         }
@@ -346,6 +435,12 @@ static void Dispatch(SIM_MUX *m, uint8_t *p, size_t bytes)
     unsigned control = m->Rx[1] & ~PF;
     bool opened = index < m->Opened;
     bool next = m->Phase == MuxOpening && index == m->Opened;
+    ++m->Diag.RxFrames;
+    if (m->Phase == MuxOpening || control != UIH) {
+        m->Diag.LastRxAddr = m->Rx[0];
+        m->Diag.LastRxCtrl = m->Rx[1];
+        m->Diag.LastRxLen = (uint32_t)bytes;
+    }
     if (control == UIH || control == UI) {
         if (!opened || !bytes) return;
         if (!dlci) {
@@ -358,17 +453,21 @@ static void Dispatch(SIM_MUX *m, uint8_t *p, size_t bytes)
         return;
     }
     if (bytes) return;
-    if (control == UA && response && pf && next && m->Posted) {
+    /* Stock gsm0710muxd (0xd870, 0xeab8, 0xec6c) matches UA on DLCI only
+     * without requiring C/R or P/F; MT6789 modems can clear C/R on UA. */
+    if (control == UA && next && m->Posted) {
+        ++m->Diag.UaSeen;
         ++m->Opened;
         Advance(m);
-    } else if (control == DM && response && (opened || next)) {
-        Finish(m, MuxFailed);
+    } else if (control == DM && (opened || next)) {
+        Finish(m, MuxFailed, SimMuxFailDm);
     } else if ((control == DISC || control == SABM) && !response && pf) {
         /* A peer request never substitutes for the UA to our own SABM. */
         bool accept = opened || (next && control == SABM);
-        if (!Frame(m, dlci, false, (accept ? UA : DM) | PF, NULL, 0) ||
-            (control == DISC && (opened || next)))
-            Finish(m, MuxFailed);
+        if (!Frame(m, dlci, false, (accept ? UA : DM) | PF, NULL, 0))
+            Finish(m, MuxFailed, SimMuxFailControlWrite);
+        else if (control == DISC && (opened || next))
+            Finish(m, MuxFailed, SimMuxFailDisc);
     }
 }
 
@@ -420,8 +519,14 @@ void SimMuxFeed(SIM_MUX *m, const uint8_t *data, size_t length, uint64_t now)
 {
     if (!m || !data || !length || m->Phase == MuxStopped) return;
     if (m->Phase == MuxEnter && now >= m->Due) {
-        Finish(m, MuxFailed);
-        return;
+        if (m->ReadySeen) {
+            ClearRx(m, false);
+            Advance(m);
+            OpenNext(m, now);
+        } else {
+            Finish(m, MuxFailed, SimMuxFailEnterTimeout);
+            return;
+        }
     }
     if (m->FrameDue != UINT64_MAX && now >= m->FrameDue) ClearRx(m, false);
     while (length && m->Phase != MuxStopped && m->Phase != MuxFailed) {
@@ -437,6 +542,7 @@ void SimMuxFeed(SIM_MUX *m, const uint8_t *data, size_t length, uint64_t now)
         uint8_t b = *data++;
         --length;
         if (m->Phase == MuxOpening || m->Phase == MuxDual) {
+            if (m->Phase == MuxOpening) RecordRawByte(m, b);
             FrameByte(m, b, now);
         } else {
             unsigned phase = m->Phase, attempts = m->Attempts;
@@ -463,14 +569,20 @@ void SimMuxTick(SIM_MUX *m, uint64_t now)
         break;
     case MuxProbe:
         if (m->Attempts < 2U) SendRaw(m, MuxProbe, now);
-        else Finish(m, MuxRaw);
+        else Finish(m, MuxRaw, SimMuxFailNone);
         break;
     case MuxEchoOff:
-        Finish(m, MuxRaw);
+        Finish(m, MuxRaw, SimMuxFailNone);
         break;
     case MuxEnter:
-        /* The final result might have been lost after switching modes. */
-        Finish(m, MuxFailed);
+        /* If +CMUX: READY already arrived, proceed to SABM framing. */
+        if (m->ReadySeen) {
+            ClearRx(m, false);
+            Advance(m);
+            OpenNext(m, now);
+        } else {
+            Finish(m, MuxFailed, SimMuxFailEnterTimeout);
+        }
         break;
     case MuxSettle:
         ClearRx(m, false);
@@ -482,7 +594,7 @@ void SimMuxTick(SIM_MUX *m, uint64_t now)
             ClearRx(m, false);
             OpenNext(m, now);
         } else {
-            Finish(m, MuxFailed);
+            Finish(m, MuxFailed, SimMuxFailOpenTimeout);
         }
         break;
     }

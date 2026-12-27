@@ -1831,6 +1831,230 @@ static void CheckPhoneSms(void) {
   assert(!PhoneStatus().SmsReady && !PhoneStatus().SmsStorageKnown && !PhoneStatus().SmsEvents);
 }
 
+static void SetProvisioned(uint32_t Id, const uint8_t *Type, const char *Apn,
+                           const char *User, const char *Password, uint32_t Compression,
+                           uint32_t Auth, const char *ProviderId) {
+  uint8_t Info[640] = {0};
+  size_t End = PutText(Info, 20, MBIM_SET_PROVISIONED_CONTEXT_FIXED_SIZE, Apn);
+  End = PutText(Info, 28, End, User);
+  End = PutText(Info, 36, End, Password);
+  End = PutText(Info, 52, End, ProviderId);
+  Put32(Info, Id);
+  memcpy(Info + 4, Type, 16);
+  Put32(Info + 44, Compression);
+  Put32(Info + 48, Auth);
+  Command(Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_SET, Info, End);
+}
+
+static const uint8_t *ProvisionedAt(const uint8_t *Info, uint32_t Index, uint32_t ExpectedId,
+                                    const uint8_t *ExpectedType, const char *Apn,
+                                    const char *User, const char *Password, uint32_t Auth) {
+  const uint32_t Off = Get32(Info + 4 + 8 * Index), Size = Get32(Info + 8 + 8 * Index);
+  const uint8_t *Ctx = Info + Off;
+  assert(Off >= 4 + 8 * Get32(Info) && Size >= MBIM_CONTEXT_FIXED_SIZE);
+  assert(Get32(Ctx) == ExpectedId && !memcmp(Ctx + 4, ExpectedType, 16));
+  assert(TextIs(Ctx, 20, Apn) && TextIs(Ctx, 28, User) && TextIs(Ctx, 36, Password));
+  assert(Get32(Ctx + 44) == MBIM_COMPRESSION_NONE && Get32(Ctx + 48) == Auth);
+  return Ctx;
+}
+
+static void CheckProvisionedContexts(void) {
+  static const uint8_t None[16] = MBIM_CONTEXT_TYPE_NONE_BYTES;
+  static const uint8_t Mms[16] = MBIM_CONTEXT_TYPE_MMS_BYTES;
+  const uint8_t *Info;
+  uint8_t Extra[4] = {0};
+
+  /* Before SIM initialization, Query and Set report NOT_INITIALIZED. */
+  Initialize();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  assert(Answer(MBIM_STATUS_NOT_INITIALIZED));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 0, 0, "");
+  assert(Answer(MBIM_STATUS_NOT_INITIALIZED));
+
+  /* Synthetic test PLMN 00101 starts with 0 contexts. */
+  Start();
+  Discard();
+  Command(Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_QUERY, Extra, sizeof(Extra));
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 0);
+
+  /* Set validation errors. */
+  Command(Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_SET, Extra, sizeof(Extra));
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", MBIM_COMPRESSION_ENABLE, 0, "");
+  assert(Answer(MBIM_STATUS_NO_DEVICE_SUPPORT));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 2, 0, "");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 0, MBIM_AUTH_PROTOCOL_MSCHAPV2, "");
+  assert(Answer(MBIM_STATUS_NO_DEVICE_SUPPORT));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 0, 0, "123");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 0, 0, "4500A");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "", "", 0, 0, "1234567");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, None, "", "", "", 0, 0, "");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+  SetProvisioned(99, None, "", "", "", 0, 0, "");
+  assert(Answer(MBIM_STATUS_INVALID_PARAMETERS));
+
+  /* Append, Query, Update, empty-APN Connect fallback, Delete and MEMORY_FULL. */
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "apn.one", "u1", "p1", 0, MBIM_AUTH_PROTOCOL_PAP, "45005");
+  assert(Answer(MBIM_STATUS_SUCCESS) && Get32(Message + 44) == 0);
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Mms, "mms.kr", "", "", 0, MBIM_AUTH_PROTOCOL_NONE, "");
+  assert(Answer(MBIM_STATUS_SUCCESS) && Get32(Message + 44) == 0);
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 2);
+  ProvisionedAt(Info, 0, 1, Internet, "apn.one", "u1", "p1", MBIM_AUTH_PROTOCOL_PAP);
+  ProvisionedAt(Info, 1, 2, Mms, "mms.kr", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  SetProvisioned(1, Internet, "apn.updated", "user2", "pass2", 0, MBIM_AUTH_PROTOCOL_CHAP, "45005");
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 2);
+  ProvisionedAt(Info, 0, 1, Internet, "apn.updated", "user2", "pass2", MBIM_AUTH_PROTOCOL_CHAP);
+
+  /* Empty APN in MBIM_CID_CONNECT falls back to the matching provisioned context. */
+  Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Internet, "", "", "",
+          MBIM_AUTH_PROTOCOL_NONE, MBIM_CONTEXT_IP_TYPE_DEFAULT);
+  Expect("AT+EAPNLOCK=1", OK);
+  Expect("AT+EAPNSET", OK);
+  Expect("AT+EAPNSET=\"apn.updated\",1,\"user2\",\"pass2\"", OK);
+  Expect(PARAMETERS("apn.updated", "2", "default", "IPV4V6", "2"), OK);
+  Expect("AT+EAPNLOCK=0", OK);
+  Expect("AT+EAPNACT=1,\"apn.updated\",\"default\",0",
+         "+EIF: 202,ifup,1,10.5.6.7,1450\r\n+CGEV: ME PDN ACT 7\r\n" OK);
+  Expect("AT+EIF=202, \"ifst\", \"up\", 1", OK);
+  Expect("AT+EPDN=7,\"ifst\",20", "+EPDN: 7, \"new\", 7, 202, 1450, 1, \"10.5.6.7\"\r\n" OK);
+  Expect("AT+CGCONTRDP=7", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Deactivate(0);
+  Expect("AT+EAPNACT=0,7,1", "+CGEV: ME PDN DEACT 7\r\n" OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Discard();
+
+  /* Delete context 1 and fill to MEMORY_FULL. */
+  SetProvisioned(1, None, "", "", "", 0, 0, "");
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 2, Mms, "mms.kr", "", "", MBIM_AUTH_PROTOCOL_NONE);
+  for (unsigned K = 0; K < MBIM_CORE_PROVISIONED_CONTEXTS - 1U; ++K) {
+    SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "fill.apn", "", "", 0, 0, "");
+    assert(Answer(MBIM_STATUS_SUCCESS));
+  }
+  SetProvisioned(MBIM_CONTEXT_ID_APPEND, Internet, "overflow.apn", "", "", 0, 0, "");
+  assert(Answer(MBIM_STATUS_MEMORY_FULL));
+
+  /* Carrier auto-provisioning (SKT 45005), +EIAREG auto-update, host override,
+     survival across modem reset, SIM removal, and SIM swap (KT 45008, LGU+ 45006). */
+  Modem("+CPIN: REMOVED\r\n");
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  assert(Answer(MBIM_STATUS_SIM_NOT_INSERTED));
+  Modem("+ESIMS: 1\r\n");
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "450050000000001\r\n" OK);
+  Expect("AT+ICCID?", "+ICCID: 8982050000000000001F\r\n" OK);
+  Expect("AT+CNUM", OK);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "lte.sktelecom.com", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  /* Live +EIAREG updates the auto-seeded entry (e.g. MVNO custom attach APN). */
+  Modem("+EIAREG: ME ATTACH \"mvno.skt.example\",IPV4V6,0\r\n");
+  Registration();
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "mvno.skt.example", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  /* Host-modified entry is NOT overwritten by later +EIAREG and survives modem reset. */
+  SetProvisioned(1, Internet, "user.custom.apn", "", "", 0, 0, "45005");
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Modem("+EIAREG: ME ATTACH \"mvno.skt.example\",IPV4V6,0\r\n");
+  Registration();
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "user.custom.apn", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  MbimCoreSetModemState(&Core, MbimModemFailed, ++Now);
+  MbimCoreSetModemState(&Core, MbimModemBooting, ++Now);
+  Modem("+EIND: 128\r\n");
+  MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  Handshake();
+  Settings();
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "450050000000001\r\n" OK);
+  Expect("AT+ICCID?", "+ICCID: 8982050000000000001F\r\n" OK);
+  Expect("AT+CNUM", OK);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Expect("AT+ECSQ", OK);
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "user.custom.apn", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  /* Swap to KT (45008) then LG U+ (45006): old SIM contexts reset and re-seed. */
+  Modem("+CPIN: REMOVED\r\n");
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  Modem("+ESIMS: 1\r\n");
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "450080000000002\r\n" OK);
+  Expect("AT+ICCID?", "+ICCID: 8982080000000000002F\r\n" OK);
+  Expect("AT+CNUM", OK);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "lte.ktfwing.com", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  Modem("+CPIN: REMOVED\r\n");
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  Modem("+ESIMS: 1\r\n");
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "450060000000003\r\n" OK);
+  Expect("AT+ICCID?", "+ICCID: 8982060000000000003F\r\n" OK);
+  Expect("AT+CNUM", OK);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+  Discard();
+  Query(MBIM_CID_PROVISIONED_CONTEXTS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1);
+  ProvisionedAt(Info, 0, 1, Internet, "internet.lguplus.co.kr", "", "", MBIM_AUTH_PROTOCOL_NONE);
+}
+
 int main(void) {
   CheckAt();
   CheckDeadlines();
@@ -1844,6 +2068,7 @@ int main(void) {
   CheckRefusals();
   CheckNetworkRelease();
   CheckLteAttach();
+  CheckProvisionedContexts();
   CheckServices();
   CheckPacketDetach();
   CheckRadio();

@@ -251,11 +251,16 @@ static void CheckRaw(void)
     Failed();
     Enter();
     Text("+CMUX: READY\r\n");
-    Expire(5000);
-    Failed();
+    Expire(5000); /* READY without OK still enters framing */
+    OpenAll();
     Enter();
     Text("OK\r\nERROR\r\n");
     Failed();
+    {
+        SIM_MUX_DIAG diag;
+        SimMuxGetDiag(&Mux, &diag);
+        assert(diag.FailReason == SimMuxFailErrorAfterCommit && diag.RawBytes > 0);
+    }
     Enter();
     Now += 5001;
     Text("ERROR\r\n");
@@ -267,6 +272,36 @@ static void CheckRaw(void)
     OpenAll();
     Enter();
     Text("OK\r\n+CMUX: READY\r\n");
+    OpenAll();
+    /* Framing flag arriving directly during MuxEnter starts framing cleanly. */
+    Enter();
+    Feed(Ua[0], 1);
+    Expect(Sabm[0], 6);
+    Feed(Ua[0], 6);
+    for (unsigned i = 1; i < 5; ++i) {
+        Expect(Sabm[i], 6);
+        Feed(Ua[i], 6);
+    }
+    assert(SimMuxSlots(&Mux) == 2 && !SimMuxFailed(&Mux));
+    /* Stray NUL and spaces around OK / +EIND: 128 do not break raw lines. */
+    Boot();
+    Feed("\0 +EIND: 128 \r\n", 15);
+    ExpectText("AT\r");
+    Feed("\0  OK \r\n", 8);
+    ExpectText("ATE0\r");
+    Text("OK\r\n");
+    ExpectText("AT+CMUX=0,0,5,512\r");
+    Text(" +CMUX: READY \r\n OK \r\n");
+    OpenAll();
+    /* Exact MT6789 real-hardware capture: "+CMUX: READYOK" with no CR/LF. */
+    Boot();
+    Text("+EIND: 128\r\n");
+    ExpectText("AT\r");
+    Text("AT\r\r\nOK\r\n");
+    ExpectText("ATE0\r");
+    Text("ATE0\r\r\nOK\r\n");
+    ExpectText("AT+CMUX=0,0,5,512\r");
+    Text("+CMUX: READYOK");
     OpenAll();
 }
 
@@ -280,38 +315,46 @@ static void CheckEstablish(void)
     badUa[4] ^= 1;
     Feed(badUa, sizeof(badUa));
     Feed(Ua[1], 6); /* out of order */
-    Peer(1, 0x73, NULL, 0); /* wrong C/R */
-    Peer(3, 0x63, NULL, 0); /* missing F */
     Peer(3, 0x73, "x", 1); /* UA with data */
     Quiet();
-    Expire(100);
+    Expire(500);
     Expect(Sabm[0], 6);
-    Feed(Ua, 12); /* second UA arrived before its SABM */
-    Feed(Ua[0], 6); /* duplicate */
+    /* MT6789 modems may clear C/R or P/F on UA (matching gsm0710muxd). */
+    Peer(1, 0x73, NULL, 0); /* DLCI 0 UA with C/R=0 */
     Expect(Sabm[1], 6);
-    Feed(Ua[1], 6);
+    Peer(0x0b, 0x63, NULL, 0); /* DLCI 2 UA with P/F=0 */
     Expect(Sabm[2], 6);
     Feed(Ua[2], 6);
     Expect(Sabm[3], 6);
     Peer(0x0d, 0xef, "OK", 2);
     Feed(Ua[3], 6);
     Expect(Sabm[4], 6);
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 8; ++i) {
         assert(!SimMuxSlots(&Mux));
-        Expire(100);
+        Expire(500);
         Expect(Sabm[4], 6);
     }
-    Expire(100);
+    Expire(500);
     Failed(); /* lost final channel after SIM1 opened, never raw */
+    {
+        SIM_MUX_DIAG diag;
+        SimMuxGetDiag(&Mux, &diag);
+        assert(diag.FailReason == SimMuxFailOpenTimeout && diag.Opened == 4 && diag.UaSeen == 4);
+    }
     Enter();
     Port.Reject = Port.Posts + 1;
     Text("+CMUX: READY\r\nOK\r\n");
     Feed(Ua[0], 6); /* cannot acknowledge an unsent request */
     Quiet();
-    Expire(100);
+    Expire(500);
     Expect(Sabm[0], 6);
     Peer(3, 0x1f, NULL, 0);
     Failed();
+    {
+        SIM_MUX_DIAG diag;
+        SimMuxGetDiag(&Mux, &diag);
+        assert(diag.FailReason == SimMuxFailDm);
+    }
 }
 
 static void CheckStreams(void)

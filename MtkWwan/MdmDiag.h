@@ -47,7 +47,8 @@ typedef enum {
     MdmDiagSubPowerStartPlatform = 20,
     MdmDiagSubServiceDataFailed = 21,
     MdmDiagSubServiceControlFault = 22,
-    MdmDiagSubPowerBootRails = 23
+    MdmDiagSubPowerBootRails = 23,
+    MdmDiagSubServiceMuxFailed = 24
 } MDM_DIAG_SUBSTEP;
 
 typedef enum {

@@ -1,22 +1,40 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #ifndef MTK_MDM_DEVICE_CONTEXT_H
 #define MTK_MDM_DEVICE_CONTEXT_H
-#define NDIS630 1
 #include <ntddk.h>
 #include <wdf.h>
-#include <netadaptercx.h>
-#include <net/virtualaddress.h>
-#include <mbbcx.h>
 #include <initguid.h>
 #include <poclass.h>
 #include <wdmguid.h>
+#include "MdmExecInterface.h"
 #include "MdmControl.h"
 #include "MdmData.h"
 #include "MbimCore.h"
 #include "SimMux.h"
 
 #define MDM_POLL_MS 10U
-#define MDM_CONTROL_MTU 4096U
+#define MDM_EXEC_SESSIONS (MDM_MAX_SESSIONS / SIM_COUNT)
+C_ASSERT(MDM_EXEC_SESSIONS == MDM_EXEC_MAX_SESSIONS);
+C_ASSERT(MDM_IP_MTU == MDM_EXEC_IP_MTU);
+
+typedef struct _MDM_DEVICE MDM_DEVICE;
+
+typedef struct {
+    BOOLEAN Attached;
+    BOOLEAN Active;
+    ULONG InFlight;
+    KEVENT DetachedEvent;
+    MDM_EXEC_CLIENT Client;
+    PVOID ClientCtx;
+    volatile LONG WantRadioHold;
+    volatile LONG RadioHoldSync;
+    volatile LONG Response, SessionMask, LinkChanged;
+} MDM_EXEC;
+
+typedef struct {
+    MDM_DEVICE *Device;
+    ULONG Slot;
+} MDM_IO_CTX;
 
 /* A single pending snapshot per kind. Protected by ObjectLock. Only the
  * PASSIVE worker accesses the registry while the modem is serving requests. */
@@ -30,9 +48,10 @@ typedef struct {
     MDM_DIAG Start;
     MBIM_CORE_SNAPSHOT Mbim;
     MDM_DATA_SNAPSHOT Data;
+    SIM_MUX_DIAG Mux;
 } MDM_DIAGNOSTICS;
 
-typedef struct {
+struct _MDM_DEVICE {
     WDFDEVICE Device;
     WDFWAITLOCK ControlLock;
     HANDLE Thread; /* ModemThread, from D0 entry to D0 exit */
@@ -52,16 +71,16 @@ typedef struct {
     MDM_DATA Data;
     MBIM_CORE Mbim, Second;
     MBIM_ROUTES Routes;
+    MDM_IO_CTX IoCtx[SIM_COUNT];
     SIM_MUX Mux;
+    SIM_MUX_DIAG LastMuxDiag;
+    BOOLEAN MuxFailed;
     ULONG VoiceSlot;
     MDM_DIAGNOSTICS Diagnostics;
     KSPIN_LOCK ObjectLock;
-    NETADAPTER Adapters[MDM_MAX_SESSIONS];
-    NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];
-    volatile LONG Active, Ready, Response, SessionMask, LinkChanged;
-    volatile LONG TxProgress[MDM_MAX_SESSIONS];
-    volatile LONG RxArmed[MDM_MAX_SESSIONS], TxArmed[MDM_MAX_SESSIONS];
-} MDM_DEVICE;
+    MDM_EXEC Execs[SIM_COUNT];
+    volatile LONG Active, Ready;
+};
 
 /* Windows may request cooling while the modem is asleep. Publish only
  * the desired reduction here. The modem thread owns CCIF. */

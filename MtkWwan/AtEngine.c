@@ -387,7 +387,9 @@ static void AtProcessLine(AT_ENGINE *Engine) {
       AtFinish(Engine, Result, ErrorCode);
       return;
     }
-    if (AtHasPrefix(Line, Length, Command->Prefix, Command->PrefixLength)) {
+    if (AtHasPrefix(Line, Length, Command->Prefix, Command->PrefixLength) ||
+        (Command->PrefixLength == 5U && memcmp(Command->Prefix, "+CGSN", 5) == 0 &&
+         AtHasPrefix(Line, Length, "+GSN", 4))) {
       if (Engine->Io.Line != NULL) {
         Engine->Io.Line(Engine->Io.Context, Command->Tag, Line, Length);
       }

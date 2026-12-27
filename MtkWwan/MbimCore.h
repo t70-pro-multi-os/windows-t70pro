@@ -37,6 +37,7 @@
 #define MBIM_CORE_MAX_DNS 2U
 #define MBIM_CORE_AIDS 2U /* an IPv4v6 request can end in one bearer each */
 #define MBIM_CORE_ATTACH_CONTEXTS 3U /* home, partner, non-partner network */
+#define MBIM_CORE_PROVISIONED_CONTEXTS 8U
 #define MBIM_CORE_SERVICES 3U
 #define MBIM_CORE_TASKS 32U
 #define MBIM_CORE_FRAGMENT_TIMEOUT_MS 1250U
@@ -151,6 +152,8 @@ typedef enum {
   MbimAtBothOn,
   MbimAtSelectData,
   MbimAtDenyData,
+  MbimAtPowerOnCheck,
+  MbimAtRadioMask,
   MbimAtCount
 } MBIM_AT_ID;
 
@@ -230,6 +233,15 @@ typedef struct {
   uint32_t Source; /* MBIM_CONTEXT_SOURCE_*, as the host gave it */
   MBIM_CORE_ACCESS Access;
 } MBIM_CORE_ATTACH;
+
+/* A SIM-scoped provisioned APN context (MBIM_CID_PROVISIONED_CONTEXTS). */
+typedef struct {
+  bool InUse;
+  bool Auto; /* seeded from carrier/attach defaults; replaceable by +EIAREG */
+  uint32_t ContextId;
+  char ProviderId[8];
+  MBIM_CORE_ACCESS Access;
+} MBIM_CORE_PROVISIONED;
 
 typedef struct {
   uint32_t TransactionId;
@@ -397,7 +409,7 @@ typedef struct {
 struct _MBIM_ROUTES;
 typedef struct {
   struct _MBIM_ROUTES *Routes;
-  uint32_t Slot, LineGeneration, LastSmsIndex;
+  uint32_t Slot, ExecutorIndex, LineGeneration, LastSmsIndex;
   uint64_t FlashUntil;
   MBIM_CORE_SMS_RECORD Flash;
   MBIM_APP_SMS Inbox;
@@ -497,6 +509,11 @@ typedef struct {
   bool LteChanged;            /* not yet indicated */
   bool IndicatedLte;
 
+  /* Provisioned contexts (SIM-scoped). */
+  MBIM_CORE_PROVISIONED Provisioned[MBIM_CORE_PROVISIONED_CONTEXTS];
+  char ProvisionedImsi[17];
+  bool ProvisionedModified; /* host explicitly modified/deleted via Set */
+
   /* Data. */
   MBIM_CORE_SESSION Sessions[MBIM_CORE_MAX_SESSIONS];
 
@@ -524,22 +541,28 @@ typedef struct {
   MBIM_CORE_SNAPSHOT Stats;
 } MBIM_CORE;
 
-/* Physical slots keep all subscriber, SMS, IMS and call state. Windows
- * owns a single movable data function. Both slots use the control lock. */
+/* Physical slots keep all subscriber, SMS, IMS and call state. Supports
+ * both 1-executor DSSA and 2-executor DSDS (Concurrency=1) under ControlLock. */
 typedef struct _MBIM_ROUTES {
   MBIM_CORE *Lines[SIM_COUNT];
-  uint32_t Available, DataSlot, LastSlotState[SIM_COUNT], SwitchError;
+  uint32_t Executors, ExecSlot[SIM_COUNT];
+  uint32_t Available, DataSlot, LastSlotState[SIM_COUNT][SIM_COUNT], SwitchError;
   uint32_t NextSlot, SwitchGeneration, SwitchStep;
   uint32_t OriginalGeneration, ControlSlot;
   uint64_t SwitchDue;
   bool DualRadio;
 
-  bool HostRequest, Uncertain;
+  bool HostRequest, Uncertain, SwitchDetachNeeded, SwapExecutors, DataHandover;
+  uint32_t RequestExec;
   MBIM_CORE_COMMAND Mapping;
   uint64_t ModemId;
 } MBIM_ROUTES;
 
 void MbimLinesInitialize(MBIM_ROUTES *Routes, MBIM_CORE *First, MBIM_CORE *Second, uint64_t ModemId);
+void MbimLinesSetExecutors(MBIM_ROUTES *Routes, uint32_t Executors);
+MBIM_CORE *MbimLinesExecutor(MBIM_ROUTES *Routes, uint32_t Exec);
+uint32_t MbimLinesSlotExecutor(const MBIM_ROUTES *Routes, uint32_t Slot);
+void MbimLinesFallbackRaw(MBIM_ROUTES *Routes);
 void MbimLinesStatus(const MBIM_ROUTES *Routes, SIM_STATUS *Status);
 void MbimLinesUpdate(MBIM_ROUTES *Routes, uint64_t Now);
 void MbimLineUrc(MBIM_CORE *Core, const uint8_t *Bytes, size_t Length, uint64_t Now);

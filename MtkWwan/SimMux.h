@@ -8,6 +8,40 @@
 
 #define SIM_MUX_N1 512U
 #define SIM_MUX_FRAME_BYTES (SIM_MUX_N1 + 7U)
+#define SIM_MUX_RAW_TAIL_BYTES 32U
+
+enum {
+    SimMuxFailNone = 0,
+    SimMuxFailCallbacks = 1,
+    SimMuxFailWriteSplit = 2,
+    SimMuxFailUnexpectedReady = 3,
+    SimMuxFailErrorAfterCommit = 4,
+    SimMuxFailFlagBeforeCommit = 5,
+    SimMuxFailControlWrite = 6,
+    SimMuxFailControlCld = 7,
+    SimMuxFailDm = 8,
+    SimMuxFailDisc = 9,
+    SimMuxFailEnterTimeout = 10,
+    SimMuxFailOpenTimeout = 11
+};
+
+/* Transport-only CMUX negotiation snapshot (boot handshake bytes only; never
+ * populated after MuxDual or MuxRaw starts). */
+typedef struct {
+    uint32_t Phase;
+    uint32_t Opened;
+    uint32_t Attempts;
+    uint32_t ReadySeen;
+    uint32_t FailReason;
+    uint32_t RxFrames;
+    uint32_t TxFrames;
+    uint32_t UaSeen;
+    uint32_t LastRxAddr;
+    uint32_t LastRxCtrl;
+    uint32_t LastRxLen;
+    uint32_t RawBytes;
+    uint8_t RawTail[SIM_MUX_RAW_TAIL_BYTES];
+} SIM_MUX_DIAG;
 
 /* One per UART2, serialized by ControlLock. Set all callbacks (or NULL for
  * Urc) before Start. Only the receiver callbacks may reenter the mux.
@@ -25,6 +59,7 @@ typedef struct {
     unsigned Phase, Opened, Attempts, Paused;
     bool ReadySeen, Posted, FlowOff, InFrame, Overflow, SkipLf;
     size_t Used, Need;
+    SIM_MUX_DIAG Diag;
     uint8_t Rx[SIM_MUX_FRAME_BYTES];
     uint8_t Tx[SIM_MUX_FRAME_BYTES];
 } SIM_MUX;
@@ -38,5 +73,6 @@ bool SimMuxWrite(SIM_MUX *m, unsigned slot, const uint8_t *data, size_t length);
 uint64_t SimMuxDeadline(const SIM_MUX *m); /* UINT64_MAX when idle */
 unsigned SimMuxSlots(const SIM_MUX *m); /* 0 unavailable, 1 raw SIM1, 2 multiplexed */
 bool SimMuxFailed(const SIM_MUX *m); /* stop the session, do not try raw AT */
+void SimMuxGetDiag(const SIM_MUX *m, SIM_MUX_DIAG *out);
 
 #endif

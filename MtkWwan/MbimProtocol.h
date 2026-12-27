@@ -345,12 +345,17 @@
 #define MBIM_PASSWORD_MAX_CHARS 255U
 
 /*
+ * MBIM_SET_PROVISIONED_CONTEXT (60 + data): 0 ContextId, 4 ContextType[16],
+ * 20 AccessString OL, 28 UserName OL, 36 Password OL, 44 Compression,
+ * 48 AuthProtocol, 52 ProviderId OL.
  * MBIM_CONTEXT (52 + data): 0 ContextId, 4 ContextType[16],
  * 20 AccessString OL, 28 UserName OL, 36 Password OL, 44 Compression,
  * 48 AuthProtocol. MBIM_PROVISIONED_CONTEXTS_INFO: 0 ElementCount,
  * 4 ContextRefList OL[ElementCount].
  */
+#define MBIM_SET_PROVISIONED_CONTEXT_FIXED_SIZE 60U
 #define MBIM_CONTEXT_FIXED_SIZE 52U
+#define MBIM_CONTEXT_ID_APPEND 0xFFFFFFFFU
 
 /*
  * "MB LTE Attach Operations" in the WDK.
@@ -375,6 +380,7 @@
 #define MBIM_LTE_ATTACH_STATE_ATTACHED 1U
 #define MBIM_CONTEXT_SOURCE_MODEM 3U
 #define MBIM_COMPRESSION_NONE 0U
+#define MBIM_COMPRESSION_ENABLE 1U
 
 /*
  * MBIM_IP_CONFIGURATION_INFO (60 + data): 0 SessionId,

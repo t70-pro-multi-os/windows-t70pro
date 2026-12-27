@@ -74,7 +74,7 @@ static void Card(unsigned S, unsigned CardId) {
   Reply(S, "AT+CIMI", mock);
   Reply(S, "AT+ICCID?", OK);
   Reply(S, "AT+CNUM", OK);
-  if (S == Routes.DataSlot) Reply(S, "AT+EIAAPN=\"\",0", OK);
+  Reply(S, "AT+EIAAPN=\"\",0", OK);
   Reply(S, "AT+CMGF=0", OK);
   Reply(S, "AT+CNMI=1,1,0,0,1", OK);
   Reply(S, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
@@ -91,18 +91,19 @@ static void BootLine(unsigned S, bool Present) {
   Reply(S, "ATE0Q0V1", OK);
   Reply(S, "AT+CMEE=1", OK);
   Reply(S, "AT+CGSN", OK);
-  if (!S) Reply(S, "AT+CGMR", "TEST\r\n" OK);
+  Reply(S, "AT+CGMR", "TEST\r\n" OK);
   Reply(S, "AT+CMER=1,0,0,2,0", OK);
   Reply(S, "AT+ESIMS=1", OK);
   if (!S) {
     Reply(S, "AT+ESADM=3", OK);
     Reply(S, "AT+EBOOT=0", OK);
+    Reply(S, "AT+EPOC", OK);
     Reply(S, "AT+EFUN=0", OK);
   }
   Reply(S, "AT+EREG=3", OK);
   Reply(S, "AT+EGREG=3", OK);
   Reply(S, "AT+CGEREP=1,0", OK);
-  if (S == Routes.DataSlot) Reply(S, "AT+EIAREG=1", OK);
+  Reply(S, "AT+EIAREG=1", OK);
   Reply(S, "AT+ECSQ=1", OK);
   if (S == Routes.DataSlot) {
     Reply(S, "AT+EDALLOW=1", OK);
@@ -440,8 +441,44 @@ static void CheckMultiSimCids(void) {
   Mapping(ExtensionAnswer(7, MBIM_STATUS_INVALID_PARAMETERS, 16), 0);
   SetMapping(2, 12);
   Mapping(ExtensionAnswer(7, MBIM_STATUS_INVALID_PARAMETERS, 16), 0);
-  SetMapping(1, 12); /* no SIM2 */
-  Mapping(ExtensionAnswer(7, MBIM_STATUS_BUSY, 16), 0);
+  /* Windows host may select an empty slot (e.g. to inspect/unlock it). */
+  SetMapping(1, 12);
+  MbimLinesUpdate(&Routes, Now);
+  Reply(0, "AT+EDALLOW=0", OK);
+  Reply(1, "AT+EDALLOW=2,2", OK);
+  {
+    size_t Length;
+    bool More;
+    assert(MbimCoreFetchResponse(&Second, Message, sizeof(Message), &Length, &More) == MbimCoreOk);
+    assert(Get32(Message) == MBIM_COMMAND_DONE && Get32(Message + 36) == 7 && !Get32(Message + 40));
+    Mapping(Message + INFO, 1);
+    while (MbimCoreFetchResponse(&Second, Message, sizeof(Message), &Length, &More) == MbimCoreOk) {}
+  }
+  Reply(1, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  Strength(1);
+  assert(Status().DataSlot == 1);
+  /* Switch back to slot 0 from empty slot 1. */
+  {
+    uint8_t Data[16];
+    Put32(Data, 1); Put32(Data + 4, 12); Put32(Data + 8, 4); Put32(Data + 12, 0);
+    uint8_t Msg[48 + sizeof(Data)];
+    Put32(Msg, MBIM_COMMAND_MSG); Put32(Msg + 4, sizeof(Msg)); Put32(Msg + 8, ++Tid);
+    Put32(Msg + 12, 1); Put32(Msg + 16, 0);
+    memcpy(Msg + 20, Extensions, 16);
+    Put32(Msg + 36, 7); Put32(Msg + 40, MBIM_COMMAND_TYPE_SET); Put32(Msg + 44, sizeof(Data));
+    memcpy(Msg + 48, Data, sizeof(Data));
+    assert(MbimCoreSubmitFragment(&Second, Msg, sizeof(Msg), ++Now) == MbimCoreOk);
+  }
+  MbimLinesUpdate(&Routes, Now);
+  Reply(0, "AT+EDALLOW=2,1", OK);
+  Reply(0, "AT+EDALLOW=1", OK);
+  Reply(0, "AT+ECNCFG=1,1,,0", OK);
+  Mapping(ExtensionAnswer(7, MBIM_STATUS_SUCCESS, 16), 0);
+  Discard();
+  Reply(0, "AT+EIAAPN=\"\",0", OK);
+  Network(0);
+  Strength(0);
+  assert(Status().DataSlot == 0);
   SlotInfo(0, 5);
   SlotInfo(1, 3);
   QueryExtension(8); /* missing slot index */
@@ -458,15 +495,45 @@ static void CheckMultiSimCids(void) {
 static void CheckBusyData(void) {
   BootPair(true, true);
   Bearer();
+  Discard();
   assert(Status().Flags & SIM_CONNECTED);
-  assert(!MbimLinesSelect(&Routes, Target(1), ++Now));
+  /* Switching while connected tears down active data sessions cleanly. */
   SetMapping(1, 12);
-  Mapping(ExtensionAnswer(7, MBIM_STATUS_BUSY, 16), 0);
-  assert(!Status().DataSlot && !(Status().Flags & SIM_SWITCHING));
-  Deactivate(0);
+  assert(Status().Flags & SIM_SWITCHING);
+  MbimLinesUpdate(&Routes, Now);
   Reply(0, "AT+EAPNACT=0,5,1", "+CGEV: ME PDN DEACT 5\r\n" OK);
-  assert(Answer(MBIM_STATUS_SUCCESS));
   assert(!(Status().Flags & SIM_CONNECTED));
+  Reply(0, "AT+EDALLOW=0", OK);
+  Reply(1, "AT+EDALLOW=2,2", OK);
+  Reply(1, "AT+EDALLOW=1", OK);
+  Reply(1, "AT+ECNCFG=1,1,,0", OK);
+  assert(Status().DataSlot == 1 && !(Status().Flags & SIM_SWITCHING));
+  {
+    size_t Length;
+    bool More, SawDone = false, SawDeact = false;
+    unsigned Seen = 0;
+    while (MbimCoreFetchResponse(&Second, Message, sizeof(Message), &Length, &More) == MbimCoreOk) {
+      if (Get32(Message) == MBIM_COMMAND_DONE) {
+        assert(!SawDone && Get32(Message + 36) == 7 && !Get32(Message + 40));
+        Mapping(Message + INFO, 1);
+        SawDone = true;
+      } else if (Get32(Message) == MBIM_INDICATE_STATUS_MSG) {
+        uint32_t Cid = Get32(Message + 36);
+        if (!memcmp(Message + 20, Basic, 16)) {
+          if (Cid == MBIM_CID_CONNECT) SawDeact = true;
+          if (Cid == MBIM_CID_RADIO_STATE) Seen |= 1U;
+          if (Cid == MBIM_CID_SUBSCRIBER_READY_STATUS) Seen |= 2U;
+          if (Cid == MBIM_CID_REGISTER_STATE) Seen |= 4U;
+          if (Cid == MBIM_CID_PACKET_SERVICE) Seen |= 8U;
+          if (Cid == MBIM_CID_SIGNAL_STATE) Seen |= 16U;
+        }
+      }
+    }
+    assert(SawDone && SawDeact && (Seen & 31U) == 31U);
+  }
+  Reply(1, "AT+EIAAPN=\"\",0", OK);
+  Network(1);
+  Strength(1);
   Quiescent();
 }
 
@@ -630,6 +697,257 @@ static void CheckPartialUrcOnSwap(void) {
   Quiescent();
 }
 
+static void SubmitTo(MBIM_CORE *C, const uint8_t *Service, uint32_t Cid,
+                     uint32_t Type, const void *Info, uint32_t Len) {
+  uint8_t Msg[256];
+  assert(48U + Len <= sizeof(Msg));
+  Put32(Msg, MBIM_COMMAND_MSG);
+  Put32(Msg + 4, 48U + Len);
+  Put32(Msg + 8, ++Tid);
+  Put32(Msg + 12, 1);
+  Put32(Msg + 16, 0);
+  memcpy(Msg + 20, Service, 16);
+  Put32(Msg + 36, Cid);
+  Put32(Msg + 40, Type);
+  Put32(Msg + 44, Len);
+  if (Len) memcpy(Msg + 48, Info, Len);
+  assert(MbimCoreSubmitFragment(C, Msg, 48U + Len, ++Now) == MbimCoreOk);
+}
+
+static const uint8_t *FetchFrom(MBIM_CORE *C, uint32_t ExpectedCid, uint32_t ExpectedStatus) {
+  size_t Length;
+  bool More;
+  while (MbimCoreFetchResponse(C, Message, sizeof(Message), &Length, &More) == MbimCoreOk) {
+    if (Get32(Message) == MBIM_COMMAND_DONE) {
+      assert(Get32(Message + 36) == ExpectedCid && Get32(Message + 40) == ExpectedStatus);
+      return Message + INFO;
+    }
+  }
+  abort();
+}
+
+static void DiscardFrom(MBIM_CORE *C) {
+  size_t Length;
+  bool More;
+  while (MbimCoreFetchResponse(C, Message, sizeof(Message), &Length, &More) == MbimCoreOk) {}
+}
+
+/* Windows 2-Executor DSDS (Option B): both SIM slots exposed as simultaneous
+ * executors (NumberOfExecutors=2, NumberOfSlots=2, Concurrency=1), with
+ * independent AT+EFUN=<mask> radio control, automatic data handover on
+ * Activate, and 2-executor slot mapping swap. */
+static void CheckTwoExecutorDsds(void) {
+  BootPair(true, true);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  /* Open Executor 1's MBIM link as the second Windows MBB device does. */
+  {
+    uint8_t Open[16];
+    Put32(Open, MBIM_OPEN_MSG);
+    Put32(Open + 4, sizeof(Open));
+    Put32(Open + 8, ++Tid);
+    Put32(Open + 12, Config.MaxControlTransfer);
+    assert(MbimCoreSubmitFragment(&Second, Open, sizeof(Open), ++Now) == MbimCoreOk);
+    DiscardFrom(&Second);
+  }
+  assert(Core.Opened && Second.Opened);
+
+  /* Both executors advertise 2 executors, 2 slots, concurrency=1, same ModemId. */
+  for (unsigned E = 0; E < SIM_COUNT; ++E) {
+    MBIM_CORE *Line = MbimLinesExecutor(&Routes, E);
+    SubmitTo(Line, Extensions, 5, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+    const uint8_t *P = FetchFrom(Line, 5, MBIM_STATUS_SUCCESS);
+    assert(Get32(Message + 44) == 20U);
+    assert(Get32(P) == 2U && Get32(P + 4) == 2U && Get32(P + 8) == 1U);
+    assert(Get32(P + 12) == 0xabcdef01U && Get32(P + 16) == 0x12340000U);
+
+    SubmitTo(Line, Extensions, 6, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+    P = FetchFrom(Line, 6, MBIM_STATUS_SUCCESS);
+    assert(Get32(Message + 44) >= 68U && Get32(P + 64) == E);
+
+    SubmitTo(Line, Extensions, 7, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+    P = FetchFrom(Line, 7, MBIM_STATUS_SUCCESS);
+    assert(Get32(Message + 44) == 28U && Get32(P) == 2U);
+    assert(Get32(P + 4) == 20U && Get32(P + 8) == 4U);
+    assert(Get32(P + 12) == 24U && Get32(P + 16) == 4U);
+    assert(Get32(P + 20) == 0U && Get32(P + 24) == 1U);
+  }
+
+  /* Reject duplicate/out-of-range 2-executor slot mappings. */
+  {
+    uint8_t Bad[28];
+    Put32(Bad, 2); Put32(Bad + 4, 20); Put32(Bad + 8, 4); Put32(Bad + 12, 24); Put32(Bad + 16, 4);
+    Put32(Bad + 20, 0); Put32(Bad + 24, 0);
+    SubmitTo(&Core, Extensions, 7, MBIM_COMMAND_TYPE_SET, Bad, sizeof(Bad));
+    FetchFrom(&Core, 7, MBIM_STATUS_INVALID_PARAMETERS);
+  }
+
+  /* Independent radio toggle on Executor 1 uses AT+EFUN=1 then AT+EFUN=3. */
+  {
+    uint8_t Off[4];
+    Put32(Off, MBIM_RADIO_OFF);
+    SubmitTo(&Second, Basic, MBIM_CID_RADIO_STATE, MBIM_COMMAND_TYPE_SET, Off, sizeof(Off));
+    Reply(1, "AT+EFUN=1", OK);
+    const uint8_t *P = FetchFrom(&Second, MBIM_CID_RADIO_STATE, MBIM_STATUS_SUCCESS);
+    assert(Get32(P) == MBIM_RADIO_ON && Get32(P + 4) == MBIM_RADIO_OFF);
+    assert(Core.SwRadioOn && !Second.SwRadioOn);
+    Network(1);
+    DiscardFrom(&Second);
+
+    uint8_t On[4];
+    Put32(On, MBIM_RADIO_ON);
+    SubmitTo(&Second, Basic, MBIM_CID_RADIO_STATE, MBIM_COMMAND_TYPE_SET, On, sizeof(On));
+    Reply(1, "AT+EFUN=3", OK);
+    P = FetchFrom(&Second, MBIM_CID_RADIO_STATE, MBIM_STATUS_SUCCESS);
+    assert(Get32(P) == MBIM_RADIO_ON && Get32(P + 4) == MBIM_RADIO_ON);
+    assert(Core.SwRadioOn && Second.SwRadioOn);
+    Reply(1, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+    Network(1);
+    DiscardFrom(&Second);
+  }
+
+  /* Activate data on Executor 0, then activate data on Executor 1:
+   * Concurrency=1 automatically tears down Executor 0's session, hands
+   * AT+EDALLOW over to Slot 1, and activates Executor 1's session. */
+  Bearer();
+  assert(Routes.DataSlot == 0U && Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATED);
+  {
+    uint8_t Req[76] = {0};
+    static const char Apn[] = "internet";
+    Put32(Req + 0, 0);
+    Put32(Req + 4, MBIM_ACTIVATION_COMMAND_ACTIVATE);
+    Put32(Req + 8, 60); Put32(Req + 12, 16);
+    Put32(Req + 16, 0); Put32(Req + 20, 0);
+    Put32(Req + 24, 0); Put32(Req + 28, 0);
+    Put32(Req + 32, MBIM_COMPRESSION_NONE);
+    Put32(Req + 36, MBIM_AUTH_PROTOCOL_NONE);
+    Put32(Req + 40, MBIM_CONTEXT_IP_TYPE_DEFAULT);
+    memcpy(Req + 44, Internet, 16);
+    for (unsigned K = 0; K < 8U; ++K) {
+      Req[60U + 2U * K] = (uint8_t)Apn[K];
+      Req[60U + 2U * K + 1U] = 0;
+    }
+    SubmitTo(&Second, Basic, MBIM_CID_CONNECT, MBIM_COMMAND_TYPE_SET, Req, sizeof(Req));
+    MbimLinesUpdate(&Routes, ++Now);
+    Reply(0, "AT+EAPNACT=0,5,1", "+CGEV: ME PDN DEACT 5\r\n" OK);
+    Reply(0, "AT+EDALLOW=0", OK);
+    Reply(1, "AT+EDALLOW=2,2", OK);
+    Reply(1, "AT+EDALLOW=1", OK);
+    Reply(1, "AT+ECNCFG=1,1,,0", OK);
+    assert(Routes.DataSlot == 1U && !Routes.SwitchStep);
+    /* Handover automatically kicked RtConnect on Slot 1. */
+    Reply(1, "AT+EAPNLOCK=1", OK);
+    Reply(1, "AT+EAPNSET", OK);
+    Reply(1, "AT+EAPNSET=\"internet\",1,\"\",\"\"", OK);
+    Reply(1, PARAMETERS("internet", "2", "default", "IPV4V6", "0"), OK);
+    Reply(1, "AT+EAPNLOCK=0", OK);
+    Reply(1, "AT+EAPNACT=1,\"internet\",\"default\",0",
+          "+EIF: 204,ifup,1,10.2.3.4,1450\r\n+CGEV: ME PDN ACT 6\r\n" OK);
+    Reply(1, "AT+EIF=204, \"ifst\", \"up\", 1", OK);
+    Reply(1, "AT+EPDN=6,\"ifst\",20", "+EPDN: 6, \"new\", 7, 204, 1450, 1, \"10.2.3.4\"\r\n" OK);
+    Reply(1, "AT+CGCONTRDP=6",
+          "+CGCONTRDP: 6,5,\"internet\",\"10.2.3.4.255.0.0.0\",\"\",\"10.0.0.53\",\"10.0.0.54\"\r\n" OK);
+    const uint8_t *P = FetchFrom(&Second, MBIM_CID_CONNECT, MBIM_STATUS_SUCCESS);
+    assert(Get32(P) == 0U && Get32(P + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(Second.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATED);
+    DiscardFrom(&Core);
+    DiscardFrom(&Second);
+  }
+
+  /* Swap executor mapping [0,1] -> [1,0] via Executor 0. */
+  {
+    uint8_t Swap[28];
+    Put32(Swap, 2); Put32(Swap + 4, 20); Put32(Swap + 8, 4); Put32(Swap + 12, 24); Put32(Swap + 16, 4);
+    Put32(Swap + 20, 1); Put32(Swap + 24, 0);
+    SubmitTo(&Core, Extensions, 7, MBIM_COMMAND_TYPE_SET, Swap, sizeof(Swap));
+    MbimLinesUpdate(&Routes, ++Now);
+    Reply(1, "AT+EAPNACT=0,6,1", "+CGEV: ME PDN DEACT 6\r\n" OK);
+    assert(Routes.ExecSlot[0] == 1U && Routes.ExecSlot[1] == 0U);
+    assert(MbimLinesExecutor(&Routes, 0) == &Second && MbimLinesExecutor(&Routes, 1) == &Core);
+    assert(MbimLinesSlotExecutor(&Routes, 0) == 1U && MbimLinesSlotExecutor(&Routes, 1) == 0U);
+    assert(Second.ExecutorIndex == 0U && Core.ExecutorIndex == 1U);
+    const uint8_t *P = FetchFrom(&Second, 7, MBIM_STATUS_SUCCESS);
+    assert(Get32(Message + 44) == 28U && Get32(P) == 2U);
+    assert(Get32(P + 20) == 1U && Get32(P + 24) == 0U);
+    DiscardFrom(&Core);
+    DiscardFrom(&Second);
+  }
+  Quiescent();
+}
+
+static void CheckDualProvisioned(void) {
+  BootPair(true, true);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  {
+    uint8_t Open[16];
+    Put32(Open, MBIM_OPEN_MSG);
+    Put32(Open + 4, sizeof(Open));
+    Put32(Open + 8, ++Tid);
+    Put32(Open + 12, Config.MaxControlTransfer);
+    assert(MbimCoreSubmitFragment(&Second, Open, sizeof(Open), ++Now) == MbimCoreOk);
+    DiscardFrom(&Second);
+  }
+  /* Insert SKT on Slot 0 and KT on Slot 1: each executor keeps its own SIM APN. */
+  Event(0, "+ESIMS: 1\r\n");
+  Reply(0, "AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Reply(0, "AT+CIMI", "450050000000001\r\n" OK);
+  Reply(0, "AT+ICCID?", OK);
+  Reply(0, "AT+CNUM", OK);
+  Reply(0, "AT+EIAAPN=\"\",0", OK);
+  Reply(0, "AT+CMGF=0", OK);
+  Reply(0, "AT+CNMI=1,1,0,0,1", OK);
+  Reply(0, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
+  Reply(0, "AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
+  Reply(0, "AT+CSCA?", OK);
+  Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  Network(0);
+  Event(1, "+ESIMS: 1\r\n");
+  Reply(1, "AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Reply(1, "AT+CIMI", "450080000000002\r\n" OK);
+  Reply(1, "AT+ICCID?", OK);
+  Reply(1, "AT+CNUM", OK);
+  Reply(1, "AT+EIAAPN=\"\",0", OK);
+  Reply(1, "AT+CMGF=0", OK);
+  Reply(1, "AT+CNMI=1,1,0,0,1", OK);
+  Reply(1, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
+  Reply(1, "AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
+  Reply(1, "AT+CSCA?", OK);
+  Reply(1, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  Network(1);
+  DiscardFrom(&Core);
+  DiscardFrom(&Second);
+
+  SubmitTo(&Core, Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+  const uint8_t *P = FetchFrom(&Core, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_STATUS_SUCCESS);
+  assert(Get32(P) == 1);
+  ProvisionedAt(P, 0, 1, Internet, "lte.sktelecom.com", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  SubmitTo(&Second, Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+  P = FetchFrom(&Second, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_STATUS_SUCCESS);
+  assert(Get32(P) == 1);
+  ProvisionedAt(P, 0, 1, Internet, "lte.ktfwing.com", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  /* Updating Slot 1's APN does not affect Slot 0. */
+  {
+    uint8_t Req[128] = {0};
+    size_t End = PutText(Req, 20, MBIM_SET_PROVISIONED_CONTEXT_FIXED_SIZE, "kt.mvno.apn");
+    Put32(Req, 1);
+    memcpy(Req + 4, Internet, 16);
+    SubmitTo(&Second, Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_SET, Req, (uint32_t)End);
+    FetchFrom(&Second, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_STATUS_SUCCESS);
+  }
+  SubmitTo(&Second, Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+  P = FetchFrom(&Second, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_STATUS_SUCCESS);
+  assert(Get32(P) == 1);
+  ProvisionedAt(P, 0, 1, Internet, "kt.mvno.apn", "", "", MBIM_AUTH_PROTOCOL_NONE);
+
+  SubmitTo(&Core, Basic, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_COMMAND_TYPE_QUERY, NULL, 0);
+  P = FetchFrom(&Core, MBIM_CID_PROVISIONED_CONTEXTS, MBIM_STATUS_SUCCESS);
+  assert(Get32(P) == 1);
+  ProvisionedAt(P, 0, 1, Internet, "lte.sktelecom.com", "", "", MBIM_AUTH_PROTOCOL_NONE);
+  Quiescent();
+}
+
 int main(void) {
   CheckDualCalls();
   CheckDualSms();
@@ -644,6 +962,25 @@ int main(void) {
   CheckRememberedDataSlot();
   CheckOnlySecond();
   CheckPartialUrcOnSwap();
+  CheckTwoExecutorDsds();
+  CheckDualProvisioned();
+  /* Test waiting for an in-flight background job instead of failing BUSY,
+   * plus AT+EFUN=3 transient error retry on boot. */
+  BootPair(true, true);
+  Event(0, "+EGREG: 1\r\n"); /* triggers background network query on slot 0 */
+  SetMapping(1, 12);
+  assert(Status().Flags & SIM_SWITCHING);
+  MbimLinesUpdate(&Routes, Now);
+  Network(0);
+  Reply(0, "AT+EDALLOW=0", OK);
+  Reply(1, "AT+EDALLOW=2,2", OK);
+  Reply(1, "AT+EDALLOW=1", OK);
+  Reply(1, "AT+ECNCFG=1,1,,0", OK);
+  assert(Status().DataSlot == 1 && !(Status().Flags & SIM_SWITCHING));
+  Reply(1, "AT+EIAAPN=\"\",0", OK);
+  Network(1);
+  Strength(1);
+  Quiescent();
   puts("DSDS: slots, radio, calls, messages, generations, data mapping, rollback and CIDs 5-8 passed");
   return 0;
 }

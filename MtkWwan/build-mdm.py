@@ -80,19 +80,29 @@ def main():
                 KM_INCLUDE / f"netcx/kmdf/adapter/{NETCX}", KM_INCLUDE / f"mbbcx/{MBBCX}",
                 SDK / f"Include/{VERSION}/shared/netcx/shared/1.0"]
     libs = [KMDF_LIB / "wdfdriverentry.lib", KMDF_LIB / "wdfldr.lib",
-            KM / f"netcx/kmdf/adapter/{NETCX}/netadaptercxstub.lib", KM / f"mbbcx/{MBBCX}/mbbcxstub.lib",
             KM / "ntoskrnl.lib", KM / "hal.lib", KM / "libcntpr.lib", KM / "volatileaccessk.lib",
             KM / "bufferoverflowfastfailk.lib", KM / "cng.lib"]
+    net_libs = [KMDF_LIB / "wdfdriverentry.lib", KMDF_LIB / "wdfldr.lib",
+                KM / f"netcx/kmdf/adapter/{NETCX}/netadaptercxstub.lib", KM / f"mbbcx/{MBBCX}/mbbcxstub.lib",
+                KM / "ntoskrnl.lib", KM / "hal.lib", KM / "libcntpr.lib", KM / "volatileaccessk.lib",
+                KM / "bufferoverflowfastfailk.lib"]
     inf = PORT / "MtkMdm.inf"
+    net_inf = PORT / "MtkMdmNet.inf"
     if r"Install,ACPI\HANA67B8" not in inf.read_text() or r"%13%\MtkMdm.sys" not in inf.read_text():
         parser.error("unexpected driver binding in MtkMdm.inf")
+    if (r"Install,MTKMDM\EXEC0" not in net_inf.read_text() or
+            r"Install,MTKMDM\EXEC1" not in net_inf.read_text() or
+            r"%13%\MtkMdmNet.sys" not in net_inf.read_text()):
+        parser.error("unexpected driver binding in MtkMdmNet.inf")
     sources = [PORT / f"{name}.c" for name in SOURCES]
-    inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
+    net_source = PORT / "MdmNet.c"
+    inputs = [*sources, net_source, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
               WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70NetTx.h",
               *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmControlTest",
-                                                       "MdmDeviceTest")],
+                                                       "MdmDeviceTest", "MdmNetTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
-                ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, Path(__file__).resolve(), *libs]
+                ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, net_inf, Path(__file__).resolve(),
+              *sorted(set([*libs, *net_libs]))]
     if args.test_cooling:
         inputs.append(PORT / "Tests/MdmCoolingTest.c")
     hashes = {str(path.relative_to(ROOT)): sha(path) for path in inputs}
@@ -117,6 +127,8 @@ def main():
             obj = work / f"{source.stem}.obj"
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
+        net_obj = work / "MdmNet.obj"
+        run(*flags, "/Tc" + str(net_source), "/Fo" + str(net_obj))
 
         tests = {}
 
@@ -142,6 +154,7 @@ def main():
                 "MdException", "MdRpc", "MdRuntime", "MdSmem", "MdCcb", "LkCcciTags", "CcifHif", "CcciRing",
                 "CcciCcifCore", "FsTransport", "FsServer")
         emulate("driver object, modem thread and stop order", "Tests/MdmDeviceTest", "MdException", "MdmVoice")
+        emulate("MBBCx/NetAdapterCx client executor and packet rings", "Tests/MdmNetTest")
 
         package = work / "package"
         package.mkdir()
@@ -153,27 +166,54 @@ def main():
             "/map:" + str(linkmap), *objects, *libs)
         info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
         required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "WdfVersionBind",
-                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey")
+                    "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory",
+                    "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey")
         missing = [symbol for symbol in required if symbol not in info]
         if missing:
-            raise ValueError("Missing PE fields or imports " + ", ".join(missing))
+            raise ValueError("Missing PE fields or imports in MtkMdm.sys: " + ", ".join(missing))
         symbols = linkmap.read_text()
-        for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
-                     "MbimCorePhoneStatus", "MbimCorePhoneRequest", "MdmVoiceService", "MdmVoiceReceive",
-                     "SimMuxStart", "SimMuxFeed", "SimMuxWrite", "MbimLinesSelect", "MbimLineSms",
-                     "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt",
-                     "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply", "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
+        for name in ("MbimCoreAtReceive", "MbimCorePhoneStatus", "MbimCorePhoneRequest",
+                     "MdmVoiceService", "MdmVoiceReceive", "SimMuxStart", "SimMuxFeed", "SimMuxWrite",
+                     "MbimLinesSelect", "MbimLineSms", "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate",
+                     "MtkDpmaifV1ServiceInterrupt", "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply",
+                     "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
             if name not in symbols:
-                raise ValueError(f"Missing runtime path in PE link map: {name}")
+                raise ValueError(f"Missing runtime path in MtkMdm PE link map: {name}")
+
+        net_package = package / "MtkMdmNet"
+        net_package.mkdir()
+        net_image = net_package / "MtkMdmNet.sys"
+        net_linkmap = work / "MtkMdmNet.map"
+        run("lld-link", "/nologo", "/driver:wdm", "/release", "/machine:arm64",
+            "/entry:FxDriverEntry", "/nodefaultlib", "/subsystem:native,10.00", "/opt:ref",
+            "/dynamicbase", "/nxcompat", "/tsaware:no", "/Brepro", "/out:" + str(net_image),
+            "/map:" + str(net_linkmap), net_obj, *net_libs)
+        net_info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", net_image], text=True)
+        net_required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "WdfVersionBind",
+                        "WdfVersionBindClass")
+        net_missing = [symbol for symbol in net_required if symbol not in net_info]
+        if net_missing:
+            raise ValueError("Missing PE fields or imports in MtkMdmNet.sys: " + ", ".join(net_missing))
+        net_symbols = net_linkmap.read_text()
+        for name in ("MbbDriverGlobals", "NetDriverGlobals"):
+            if name not in net_symbols:
+                raise ValueError(f"Missing runtime path in MtkMdmNet PE link map: {name}")
+
         if hashes != {str(path.relative_to(ROOT)): sha(path) for path in inputs}:
             raise ValueError("Build inputs changed during compilation")
         shutil.copyfile(inf, package / inf.name)
+        shutil.copyfile(net_inf, net_package / net_inf.name)
+        net_version = {"hardware_ids": [r"MTKMDM\EXEC0", r"MTKMDM\EXEC1"], "signed": False,
+                       "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
+                       "output": {path.name: sha(path) for path in net_package.iterdir()}}
+        (net_package / "verification.json").write_text(json.dumps(net_version, indent=2) + "\n")
         version = {"hardware_id": r"ACPI\HANA67B8", "signed": False,
                    "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
-                   "emulated_tests_passed": tests, "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
+                   "emulated_tests_passed": tests, "inputs": hashes,
+                   "output": {path.name: sha(path) for path in package.iterdir() if path.is_file()}}
         (package / "verification.json").write_text(json.dumps(version, indent=2) + "\n")
         shutil.copytree(package, out)
-    print(f"MtkMdm ARM64 MBBCx driver linked: {out}")
+    print(f"MtkMdm + MtkMdmNet ARM64 drivers linked: {out}")
 
 
 if __name__ == "__main__":

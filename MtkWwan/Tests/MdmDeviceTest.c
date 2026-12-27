@@ -20,11 +20,18 @@
 #define KEY ((HANDLE)6)
 #define PDO ((PDEVICE_OBJECT)7)
 #define PROVIDER ((PDEVICE_OBJECT)8)
+#define CHILD_PDO(Exec) ((WDFDEVICE)(ULONG_PTR)(11 + (Exec)))
+#define CHILD_PDO_INIT ((PWDFDEVICE_INIT)14)
 #define LINE(Slot) ((WDFINTERRUPT)(ULONG_PTR)(16 + (Slot)))
 
 static MDM_DEVICE Model;
-#define TEST_PACKET_QUEUE ((NETPACKETQUEUE)(ULONG_PTR)10)
-static PVOID TestQueueContext;
+static MDM_EXEC_INTERFACE ChildPdoInterface[SIM_COUNT];
+static unsigned ChildPdosCreated, ChildPdosAdded;
+static BOOLEAN FileConfigAssigned;
+static unsigned ClientResponses[SIM_COUNT], ClientHoldSyncs[SIM_COUNT], ClientLinks[SIM_COUNT], ClientNotifyCount[SIM_COUNT];
+static BOOLEAN ClientLastLinkUp[SIM_COUNT];
+static ULONG ClientLastRxMask[SIM_COUNT];
+static BOOLEAN ClientLastTx[SIM_COUNT];
 static uint64_t Clock;
 static int Broken; /* the line of the first MUST that failed */
 static char Order[32];
@@ -47,7 +54,7 @@ static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
 static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
 static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
 
-static unsigned Holds, Releases, TxNotices;
+static unsigned Holds, Releases;
 static BOOLEAN S0IdleAssigned;
 static NTSTATUS RefStatus;
 static uint64_t DueAt = UINT64_MAX;
@@ -56,7 +63,8 @@ static POWER_ACTION Action;
 static NTSTATUS AssignS0Idle(PVOID G, WDFDEVICE Device, PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Settings)
 {
     (void)G;
-    MUST(Device == DEVICE && Settings && Settings->IdleCaps == IdleCannotWakeFromS0 &&
+    MUST(Device == DEVICE && Settings &&
+         Settings->IdleCaps == IdleCannotWakeFromS0 &&
          Settings->DxState == PowerDeviceD3 && Settings->IdleTimeout == 2000 &&
          Settings->UserControlOfIdleSettings == IdleDoNotAllowUserControl);
     S0IdleAssigned = TRUE;
@@ -66,14 +74,16 @@ static NTSTATUS AssignS0Idle(PVOID G, WDFDEVICE Device, PWDF_DEVICE_POWER_POLICY
 static NTSTATUS RefIdle(PVOID G, WDFDEVICE Device, BOOLEAN WaitForD0, PVOID Tag, LONG Line, PCCH File)
 {
     (void)G; (void)Tag; (void)Line; (void)File;
-    MUST(Locked && !WaitForD0 && Device == DEVICE && Model.Active && Holds == Releases);
+    MUST(Locked && !WaitForD0 && Device == DEVICE && Model.Active);
+    MUST(Holds == Releases);
     if (NT_SUCCESS(RefStatus)) ++Holds;
     return RefStatus;
 }
 static VOID UnrefIdle(PVOID G, WDFDEVICE Device, PVOID Tag, LONG Line, PCCH File)
 {
     (void)G; (void)Tag; (void)Line; (void)File;
-    MUST(Locked && Device == DEVICE && Holds == Releases + 1);
+    MUST(Locked && Device == DEVICE);
+    MUST(Holds == Releases + 1);
     ++Releases;
 }
 static POWER_ACTION PowerAction(PVOID G, WDFDEVICE Device)
@@ -81,12 +91,6 @@ static POWER_ACTION PowerAction(PVOID G, WDFDEVICE Device)
     (void)G;
     MUST(Device == DEVICE);
     return Action;
-}
-static VOID TxNotice(PVOID G, NETPACKETQUEUE Queue)
-{
-    (void)G;
-    MUST(Queue == TEST_PACKET_QUEUE && !Model.ObjectLock);
-    ++TxNotices;
 }
 
 static void Step(char What)
@@ -178,8 +182,12 @@ static VOID Lower(PKSPIN_LOCK Lock, KIRQL Old) { MUST(*Lock && Old == PASSIVE_LE
 static VOID ClearLock(PKSPIN_LOCK Lock) { *Lock = 0; }
 static VOID ClearEvent(PRKEVENT Event, EVENT_TYPE Type, BOOLEAN Set)
 {
-    MUST(!Set && (Event != &Model.Control.Wake || Type == SynchronizationEvent));
+    if (Event == &Model.Control.Wake)
+        MUST(!Set && Type == SynchronizationEvent);
+    else
+        MUST(Set && Type == NotificationEvent);
 }
+static VOID ResetEventStub(PRKEVENT Event) { (void)Event; }
 static VOID SystemTime(PLARGE_INTEGER Time) { Time->QuadPart = (LONGLONG)Clock; }
 static VOID Invalidate(PDEVICE_OBJECT Pdo, DEVICE_RELATION_TYPE Type) { MUST(Pdo == PDO && Type == PowerRelations); }
 static LONG_PTR FASTCALL Reference(PVOID Object) { MUST(Object == PROVIDER); return (LONG_PTR)++References; }
@@ -346,6 +354,7 @@ IMPORT(IoOpenDeviceRegistryKey, OpenKey);
 IMPORT(KeAcquireSpinLockRaiseToDpc, Raise);
 IMPORT(KeGetCurrentIrql, Irql);
 IMPORT(KeInitializeEvent, ClearEvent);
+IMPORT(KeClearEvent, ResetEventStub);
 IMPORT(KeInitializeSpinLock, ClearLock);
 IMPORT(KeQuerySystemTimePrecise, SystemTime);
 IMPORT(KeReleaseSpinLock, Lower);
@@ -387,19 +396,66 @@ static VOID SetPnp(PVOID G, PWDFDEVICE_INIT Init, PWDF_PNPPOWER_EVENT_CALLBACKS 
     (void)G; (void)Init;
     Pnp = *Callbacks;
 }
+static VOID SetFileConfig(PVOID G, PWDFDEVICE_INIT Init, PWDF_FILEOBJECT_CONFIG Config,
+                          PWDF_OBJECT_ATTRIBUTES Attr)
+{
+    (void)G; (void)Init; (void)Attr;
+    MUST(Config && Config->EvtDeviceFileCreate && Config->AutoForwardCleanupClose == WdfFalse);
+    FileConfigAssigned = TRUE;
+}
 static NTSTATUS DeviceCreate(PVOID G, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES Attributes, WDFDEVICE *Device)
 {
-    (void)G; (void)Init;
-    MUST(Attributes->ContextTypeInfo->ContextSize == sizeof(Model));
+    (void)G;
+    if (Init && *Init == CHILD_PDO_INIT) {
+        MUST(!Attributes && ChildPdosCreated < SIM_COUNT);
+        *Init = NULL;
+        *Device = CHILD_PDO(ChildPdosCreated++);
+        return STATUS_SUCCESS;
+    }
+    MUST(Attributes && Attributes->ContextTypeInfo->ContextSize == sizeof(Model));
     *Device = DEVICE;
     return STATUS_SUCCESS;
 }
-static PVOID FASTCALL ContextOf(PVOID G, WDFOBJECT Handle)
+static PVOID FASTCALL ContextOf(PVOID G, WDFOBJECT Handle, PCWDF_OBJECT_CONTEXT_TYPE_INFO TypeInfo)
 {
     (void)G;
-    if (Handle == (WDFOBJECT)TEST_PACKET_QUEUE)
-        return TestQueueContext;
-    return Handle == DEVICE ? (PVOID)&Model : (PVOID)&Irq[(ULONG_PTR)Handle - 16].Context;
+    if (Handle == DEVICE)
+        return TypeInfo->ContextSize == sizeof(Model) ? (PVOID)&Model : NULL;
+    return (PVOID)&Irq[(ULONG_PTR)Handle - 16].Context;
+}
+static PWDFDEVICE_INIT PdoAlloc(PVOID G, WDFDEVICE Parent)
+{
+    (void)G;
+    MUST(Parent == DEVICE);
+    return CHILD_PDO_INIT;
+}
+static VOID PdoLocale(PVOID G, PWDFDEVICE_INIT Init, LCID Locale)
+{
+    (void)G;
+    MUST(Init == CHILD_PDO_INIT && Locale == 0x0409);
+}
+static VOID NoOpVoid(void) {}
+static VOID CompleteReq(PVOID G, WDFREQUEST Req, NTSTATUS Status) { (void)G; (void)Req; MUST(NT_SUCCESS(Status)); }
+static NTSTATUS AddQueryIf(PVOID G, WDFDEVICE Device, PWDF_QUERY_INTERFACE_CONFIG Config)
+{
+    (void)G;
+    for (unsigned I = 0; I < SIM_COUNT; ++I) {
+        if (Device == CHILD_PDO(I)) {
+            MUST(Config && Config->Interface && Config->Interface->Size == sizeof(MDM_EXEC_INTERFACE) &&
+                 Config->Interface->Version == MDM_EXEC_INTERFACE_VERSION);
+            RtlCopyMemory(&ChildPdoInterface[I], Config->Interface, sizeof(MDM_EXEC_INTERFACE));
+            MUST(ChildPdoInterface[I].ExecIndex == I);
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AddStaticChild(PVOID G, WDFDEVICE Parent, WDFDEVICE Child)
+{
+    (void)G;
+    MUST(Parent == DEVICE && ChildPdosAdded < SIM_COUNT && Child == CHILD_PDO(ChildPdosAdded));
+    ++ChildPdosAdded;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS QueryRadio(PVOID G, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value)
 {
@@ -529,16 +585,13 @@ PWDF_DRIVER_GLOBALS WdfDriverGlobals;
 BOOLEAN WdfClientVersionHigherThanFramework;
 ULONG WdfStructureCount;
 WDF_STRUCT_INFO WdfStructures;
-NETFUNC NetFunctions[NetFunctionTableNumEntries];
-PNET_DRIVER_GLOBALS NetDriverGlobals;
-MBBFUNC MbbFunctions[MbbFunctionTableNumEntries];
-PMBB_DRIVER_GLOBALS MbbDriverGlobals;
 
 static void Bind(void)
 {
 #define ENTRY(Name, Function) {Wdf##Name##TableIndex, (WDFFUNC)(PVOID)(Function)}
     const struct { ULONG Index; WDFFUNC Function; } Table[] = {
         ENTRY(DriverCreate, DriverCreate), ENTRY(DeviceInitSetPnpPowerEventCallbacks, SetPnp),
+        ENTRY(DeviceInitSetFileObjectConfig, SetFileConfig),
         ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, AssignPreprocessor), ENTRY(DeviceCreate, DeviceCreate),
         ENTRY(DeviceCreateDeviceInterface, RegisterPhone), ENTRY(DeviceWdmDispatchPreprocessedIrp, Forward),
         ENTRY(ObjectGetTypedContextWorker, ContextOf), ENTRY(DeviceOpenRegistryKey, Succeed),
@@ -546,7 +599,14 @@ static void Bind(void)
         ENTRY(WaitLockAcquire, LockAcquire), ENTRY(WaitLockRelease, LockRelease), ENTRY(WorkItemCreate, ItemCreate),
         ENTRY(WorkItemEnqueue, ItemQueue), ENTRY(WorkItemFlush, ItemFlush), ENTRY(WorkItemGetParentObject, ParentOf),
         ENTRY(TimerCreate, TimerCreate), ENTRY(TimerStart, TimerStart), ENTRY(TimerStop, TimerStop),
-        ENTRY(TimerGetParentObject, ParentOf), ENTRY(DeviceAddQueryInterface, Succeed),
+        ENTRY(TimerGetParentObject, ParentOf), ENTRY(DeviceAddQueryInterface, AddQueryIf),
+        ENTRY(PdoInitAllocate, PdoAlloc), ENTRY(PdoInitAssignDeviceID, Succeed),
+        ENTRY(PdoInitAddHardwareID, Succeed), ENTRY(PdoInitAssignInstanceID, Succeed),
+        ENTRY(PdoInitAddDeviceText, Succeed), ENTRY(PdoInitSetDefaultLocale, PdoLocale),
+        ENTRY(DeviceInitFree, NoOpVoid), ENTRY(DeviceSetPnpCapabilities, NoOpVoid),
+        ENTRY(DeviceSetPowerCapabilities, NoOpVoid), ENTRY(FdoAddStaticChild, AddStaticChild),
+        ENTRY(ObjectReferenceActual, NoOpVoid), ENTRY(ObjectDereferenceActual, NoOpVoid),
+        ENTRY(RequestComplete, CompleteReq),
         ENTRY(CmResourceListGetCount, CountOf), ENTRY(CmResourceListGetDescriptor, ResourceOf),
         ENTRY(InterruptCreate, LineCreate), ENTRY(InterruptSynchronize, LineFence),
         ENTRY(InterruptQueueDpcForIsr, LineDpc), ENTRY(InterruptGetDevice, LineDevice),
@@ -561,14 +621,6 @@ static void Bind(void)
         Kmdf[I] = (WDFFUNC)(PVOID)Unexpected;
     for (unsigned I = 0; I < RTL_NUMBER_OF(Table); ++I)
         Kmdf[Table[I].Index] = Table[I].Function;
-    for (unsigned I = 0; I < RTL_NUMBER_OF(NetFunctions); ++I)
-        NetFunctions[I] = (NETFUNC)(PVOID)Unexpected;
-    for (unsigned I = 0; I < RTL_NUMBER_OF(MbbFunctions); ++I)
-        MbbFunctions[I] = (MBBFUNC)(PVOID)Unexpected;
-    NetFunctions[NetTxQueueNotifyMoreCompletedPacketsAvailableTableIndex] = (NETFUNC)(PVOID)TxNotice;
-    NetFunctions[NetDeviceInitConfigTableIndex] = (NETFUNC)(PVOID)Succeed;
-    MbbFunctions[MbbDeviceInitConfigTableIndex] = MbbFunctions[MbbDeviceInitializeTableIndex] =
-        MbbFunctions[MbbDeviceSetMbimParametersTableIndex] = (MBBFUNC)(PVOID)Succeed;
 }
 
 #undef KeQueryInterruptTime
@@ -693,7 +745,9 @@ void MdmDataGetSnapshot(MDM_DATA *Data, MDM_DATA_SNAPSHOT *Snapshot)
 
 void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config, const MBIM_CORE_IO *Io)
 {
-    MUST((Core == &Model.Mbim || Core == &Model.Second) && Config->RadioOff && Io->Context == &Model);
+    MUST((Core == &Model.Mbim || Core == &Model.Second) && Config->RadioOff &&
+         Config->MaxSessions == MDM_EXEC_SESSIONS &&
+         (Io->Context == &Model.IoCtx[0] || Io->Context == &Model.IoCtx[1]));
 }
 void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State, uint64_t Now)
 {
@@ -739,13 +793,30 @@ void MbimLinesInitialize(MBIM_ROUTES *R, MBIM_CORE *A, MBIM_CORE *B, uint64_t Id
 {
     MUST(Id == 33 && A == &Model.Mbim && B == &Model.Second);
     R->Lines[0] = A; R->Lines[1] = B;
+    R->Executors = 1; R->ExecSlot[0] = 0; R->ExecSlot[1] = 1;
 }
+void MbimLinesSetExecutors(MBIM_ROUTES *R, uint32_t Executors)
+{
+    MUST(R == &Model.Routes && Executors == SIM_COUNT);
+    R->Executors = Executors;
+    R->ExecSlot[0] = 0; R->ExecSlot[1] = 1;
+}
+MBIM_CORE *MbimLinesExecutor(MBIM_ROUTES *R, uint32_t Exec)
+{
+    return R->Lines[Exec < SIM_COUNT ? R->ExecSlot[Exec] : 0];
+}
+uint32_t MbimLinesSlotExecutor(const MBIM_ROUTES *R, uint32_t Slot)
+{
+    return (Slot < SIM_COUNT && R->ExecSlot[1] == Slot) ? 1U : 0U;
+}
+void MbimLinesFallbackRaw(MBIM_ROUTES *R) { UNREFERENCED_PARAMETER(R); }
 void MbimLinesUpdate(MBIM_ROUTES *R, uint64_t Now) { MUST(Locked && R == &Model.Routes); }
 void SimMuxStart(SIM_MUX *M, uint64_t Now) { MUST(Locked && M->Context == &Model && M->Write && M->Urc); }
 void SimMuxTick(SIM_MUX *M, uint64_t Now) { MUST(Locked); }
 uint64_t SimMuxDeadline(const SIM_MUX *M) { return UINT64_MAX; }
 unsigned SimMuxSlots(const SIM_MUX *M) { return 1; }
 bool SimMuxFailed(const SIM_MUX *M) { return false; }
+void SimMuxGetDiag(const SIM_MUX *M, SIM_MUX_DIAG *Out) { RtlZeroMemory(Out, sizeof(*Out)); }
 UNUSED(bool, SimMuxWrite, (SIM_MUX *M, unsigned S, const uint8_t *B, size_t N), false)
 UNUSED(void, SimMuxFeed, (SIM_MUX *M, const uint8_t *B, size_t N, uint64_t Now), )
 UNUSED(void, MbimLineUrc, (MBIM_CORE *C,const uint8_t *B,size_t N,uint64_t Now), )
@@ -785,161 +856,18 @@ UNUSED(uint32_t, MtkMdSmemDescribe, (const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *
 
 /* ---- Scenarios ---------------------------------------------------------- */
 
-static BOOLEAN TxRoom;
 static unsigned Sent;
 BOOLEAN MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes)
 {
-    MUST(Data == &Model.Data && Session == 1 && Bytes == 20);
-    MUST(Packet[0] == 0x45 && Packet[9] == 17 && Packet[19] == 0xab);
-    if (!TxRoom)
-        return FALSE;
+    MUST(Data == &Model.Data && Session == 5 && Bytes == 4 && Packet[0] == 0x45);
     ++Sent;
     return TRUE;
 }
-
-/* Use the WDK ring accessors and the production TxAdvance callback. For a
- * packet marked Ignore, the fragment fields are not supplied by NetAdapterCx.
- * A stale value must never return fragments belonging to the next packet. */
-static int TxPackets(void)
-{
-    enum { Count = 4 };
-    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_PACKET)]; } P;
-    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_FRAGMENT)]; } F;
-    static MDM_QUEUE Queue;
-    MDM_ADAPTER Adapter = {&Model, 1};
-    NET_RING_COLLECTION Rings = {0};
-    NET_RING *Packets = Rings.Rings[NetRingTypePacket] = &P.Ring;
-    NET_RING *Fragments = Rings.Rings[NetRingTypeFragment] = &F.Ring;
-    Packets->ElementStride = sizeof(NET_PACKET);
-    Fragments->ElementStride = sizeof(NET_FRAGMENT);
-    Packets->NumberOfElements = Fragments->NumberOfElements = Count;
-    Packets->ElementIndexMask = Fragments->ElementIndexMask = Count - 1;
-    Packets->BeginIndex = Packets->NextIndex = 3;
-    Packets->EndIndex = 1;
-    Fragments->BeginIndex = Fragments->NextIndex = 3;
-    Fragments->EndIndex = 1;
-    NET_PACKET *Ignored = NetRingGetPacketAtIndex(Packets, 3);
-    Ignored->Ignore = 1;
-    Ignored->FragmentIndex = 0;
-    Ignored->FragmentCount = 1;
-    NET_PACKET *Ip = NetRingGetPacketAtIndex(Packets, 0);
-    Ip->FragmentIndex = 3;
-    Ip->FragmentCount = 2;
-    uint8_t First[12] = {0, 0, 0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17};
-    uint8_t Second[10] = {0};
-    Second[9] = 0xab;
-    NET_FRAGMENT_VIRTUAL_ADDRESS Va[Count] = {0};
-    Va[3].VirtualAddress = First;
-    Va[0].VirtualAddress = Second;
-    NET_FRAGMENT *Part = NetRingGetFragmentAtIndex(Fragments, 3);
-    Part->Offset = 2;
-    Part->Capacity = sizeof(First);
-    Part->ValidLength = 10;
-    Part = NetRingGetFragmentAtIndex(Fragments, 0);
-    Part->Capacity = Part->ValidLength = sizeof(Second);
-    Queue.Adapter = &Adapter;
-    Queue.Rings = &Rings;
-    Queue.VirtualAddress.Enabled = TRUE;
-    Queue.VirtualAddress.Reserved[0] = Va;
-    Queue.VirtualAddress.Reserved[1] = (PVOID)(ULONG_PTR)sizeof(Va[0]);
-    TestQueueContext = &Queue;
-    TxRoom = FALSE;
-    TxAdvance(TEST_PACKET_QUEUE);
-    CHECK(!Sent && Packets->BeginIndex == 0 && Packets->NextIndex == 0);
-    CHECK(Fragments->BeginIndex == 3 && Fragments->NextIndex == 3);
-    /* No timer/artificial completion for a quiet TX queue. The modem
-     * read index can advance just before the framework arms the queue. */
-    NotifyQueues(&Model, 0, TRUE);
-    TxNotify(TEST_PACKET_QUEUE, TRUE);
-    CHECK(TxNotices == 1 && !Model.TxArmed[1]);
-    TxNotify(TEST_PACKET_QUEUE, TRUE);
-    NotifyQueues(&Model, 0, FALSE);
-    CHECK(TxNotices == 1 && Model.TxArmed[1]);
-    TxNotify(TEST_PACKET_QUEUE, FALSE);
-    TxRoom = TRUE;
-    TxAdvance(TEST_PACKET_QUEUE);
-    CHECK(Sent == 1 && Packets->NextIndex == 1 && Packets->BeginIndex == 1);
-    CHECK(Fragments->BeginIndex == 1 && Fragments->NextIndex == 1);
-    Ignored = NetRingGetPacketAtIndex(Packets, 1);
-    Ignored->Ignore = 1;
-    Ignored->FragmentIndex = 2;
-    Ignored->FragmentCount = 1;
-    Packets->EndIndex = 2;
-    TxAdvance(TEST_PACKET_QUEUE);
-    CHECK(Sent == 1 && Packets->NextIndex == 2 && Packets->BeginIndex == 2);
-    CHECK(Fragments->BeginIndex == 1 && Fragments->NextIndex == 1);
-    /* Bounds checks apply to both Wi-Fi MPDUs and cellular datagrams. */
-    CHECK(!T70CopyTxPacket(Ignored, Fragments, NULL, NULL, 0));
-    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, 19));
-    Part->Capacity = 9;
-    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, sizeof(Queue.TxFrame)));
-    Part->Capacity = 10;
-    Part->Offset = 11;
-    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, sizeof(Queue.TxFrame)));
-    TestQueueContext = NULL;
-    return Broken;
-}
-
-static const UCHAR *RxData;
-static ULONG RxBytes;
 ULONG MdmDataReceive(MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity)
 {
-    MUST(Data == &Model.Data && Session == 1);
-    if (!RxData || RxBytes > Capacity)
-        return 0;
-    RtlCopyMemory(Packet, RxData, RxBytes);
-    RxData = NULL;
-    return RxBytes;
-}
-
-/* The framework parses headers itself for raw IPv4 and IPv6. The layout
- * passed by the real RX callback must leave layer 3 and layer 4 unspecified. */
-static int RxPackets(void)
-{
-    enum { Count = 2 };
-    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_PACKET)]; } P;
-    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_FRAGMENT)]; } F;
-    static MDM_QUEUE Queue;
-    static const UCHAR Ipv4[28] = {0x45, 0, 0, 28, [8] = 64, [9] = 17, [25] = 8};
-    static const UCHAR Ipv6[40] = {0x60, [6] = 59, [7] = 64};
-    const struct {const UCHAR *Data; ULONG Bytes;} Ip[] = {{Ipv4, sizeof(Ipv4)}, {Ipv6, sizeof(Ipv6)}};
-    MDM_ADAPTER Adapter = {&Model, 1};
-    NET_RING_COLLECTION Rings = {0};
-    NET_RING *Packets = Rings.Rings[NetRingTypePacket] = &P.Ring;
-    NET_RING *Fragments = Rings.Rings[NetRingTypeFragment] = &F.Ring;
-    Packets->ElementStride = sizeof(NET_PACKET);
-    Fragments->ElementStride = sizeof(NET_FRAGMENT);
-    Packets->NumberOfElements = Fragments->NumberOfElements = Count;
-    Packets->ElementIndexMask = Fragments->ElementIndexMask = Count - 1;
-    UCHAR Buffer[64] = {0};
-    NET_FRAGMENT_VIRTUAL_ADDRESS Va[Count] = {0};
-    Queue.Adapter = &Adapter;
-    Queue.Rings = &Rings;
-    Queue.VirtualAddress.Enabled = TRUE;
-    Queue.VirtualAddress.Reserved[0] = Va;
-    Queue.VirtualAddress.Reserved[1] = (PVOID)(ULONG_PTR)sizeof(Va[0]);
-    TestQueueContext = &Queue;
-    for (ULONG Index = 0; Index < RTL_NUMBER_OF(Ip); ++Index) {
-        Packets->BeginIndex = Fragments->BeginIndex = Index;
-        Packets->EndIndex = Fragments->EndIndex = NetRingIncrementIndex(Packets, Index);
-        Va[Index].VirtualAddress = Buffer;
-        NET_FRAGMENT *Fragment = NetRingGetFragmentAtIndex(Fragments, Index);
-        Fragment->Capacity = sizeof(Buffer);
-        Fragment->Offset = 3;
-        NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Index);
-        RtlFillMemory(Packet, sizeof(*Packet), 0xff);
-        RxData = Ip[Index].Data;
-        RxBytes = Ip[Index].Bytes;
-        RxAdvance(TEST_PACKET_QUEUE);
-        CHECK(!RxData && Packets->BeginIndex == Packets->EndIndex && Fragments->BeginIndex == Fragments->EndIndex);
-        CHECK(!Packet->Ignore && Packet->FragmentIndex == Index && Packet->FragmentCount == 1);
-        CHECK(!Fragment->Offset && Fragment->ValidLength == RxBytes && !memcmp(Buffer, Ip[Index].Data, RxBytes));
-        CHECK(Packet->Layout.Layer2Type == NetPacketLayer2TypeNull && !Packet->Layout.Layer2HeaderLength);
-        CHECK(Packet->Layout.Layer3Type == NetPacketLayer3TypeUnspecified && !Packet->Layout.Layer3HeaderLength);
-        CHECK(Packet->Layout.Layer4Type == NetPacketLayer4TypeUnspecified && !Packet->Layout.Layer4HeaderLength);
-    }
-    TestQueueContext = NULL;
-    return Broken;
+    MUST(Data == &Model.Data && Session == 5 && Capacity >= 4);
+    Packet[0] = 0x60;
+    return 4;
 }
 
 static NTSTATUS Enter(void) { return Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEVICE, WdfPowerDeviceD3); }
@@ -961,7 +889,8 @@ static int Load(void)
         Resources[9 + I].u.Interrupt.Vector = Vector[I];
     }
     CHECK(NT_SUCCESS(DriverEntry(NULL, NULL)) && NT_SUCCESS(Add(NULL, NULL)));
-    CHECK(S0IdleAssigned && Work && DiagWork && Tick);
+    CHECK(S0IdleAssigned && FileConfigAssigned && ChildPdosCreated == SIM_COUNT &&
+          ChildPdosAdded == SIM_COUNT && Work && DiagWork && Tick);
     CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(DEVICE, NULL, NULL)));
     CHECK(Mapped == 9 && Lines == 4 && References == 1);
     return Broken;
@@ -1068,9 +997,9 @@ static int PhoneRequests(void)
     Lines.Target = (SIM_TARGET){1, 8};
     CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_RETRY);
     Lines.Target = (SIM_TARGET){1, 9};
-    Model.SessionMask = 1;
-    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_INVALID_DEVICE_STATE);
-    Model.SessionMask = 0;
+    Model.Execs[0].SessionMask = 1;
+    CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS);
+    Model.Execs[0].SessionMask = 0;
     CHECK(DispatchPhone(DEVICE, &Irp) == STATUS_SUCCESS);
     Stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_MDM_SIM_CALL;
     Stack->Parameters.DeviceIoControl.InputBufferLength = sizeof(SIM_CALL);
@@ -1231,10 +1160,10 @@ static int ConnectedIdle(void)
     UpdateRadioReference(&Model);
     CHECK(Model.RadioHeld);
     Model.Mbim.SwRadioOn = false;
-    Model.SessionMask = 1;
+    Model.Execs[0].SessionMask = 1;
     UpdateRadioReference(&Model);
     CHECK(Model.RadioHeld);
-    Model.SessionMask = 0;
+    Model.Execs[0].SessionMask = 0;
     UpdateRadioReference(&Model);
     CHECK(!Model.RadioHeld && Holds == Releases);
     RefStatus = STATUS_INVALID_DEVICE_STATE;
@@ -1388,14 +1317,72 @@ static int NoThread(void)
     return Broken;
 }
 
+static VOID StubResp(PVOID Ctx) { ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientResponses[E]; }
+static VOID StubLink(PVOID Ctx, ULONG Local, BOOLEAN Up) { (void)Local; ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientLinks[E]; ClientLastLinkUp[E] = Up; }
+static VOID StubNotify(PVOID Ctx, ULONG RxMask, BOOLEAN Tx) { ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientNotifyCount[E]; ClientLastRxMask[E] = RxMask; ClientLastTx[E] = Tx; }
+static VOID StubHold(PVOID Ctx) { ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientHoldSyncs[E]; }
+
+static int ChildExecutors(void)
+{
+    const MDM_EXEC_CLIENT Client = {StubResp, StubLink, StubNotify, StubHold};
+    for (unsigned E = 0; E < SIM_COUNT; ++E) {
+        MDM_EXEC_INTERFACE *If = &ChildPdoInterface[E];
+        ULONG Mask = 99;
+        CHECK(If->Header.Context == &Model && If->ExecIndex == E);
+        CHECK(NT_SUCCESS(If->Attach(If->Header.Context, E, &Client, (PVOID)(ULONG_PTR)E, &Mask)));
+        CHECK(Mask == 0 && Model.Execs[E].Attached && !Model.Execs[E].Active);
+        CHECK(If->Attach(If->Header.Context, E, &Client, (PVOID)(ULONG_PTR)E, &Mask) ==
+              STATUS_OBJECT_NAME_COLLISION);
+    }
+    Model.Active = 1;
+    Model.Mbim.DesiredRadioOn = true;
+    Model.Second.DesiredRadioOn = true;
+    /* Responses queued before SetActive(TRUE) are delivered upon activation. */
+    ResponseReady(&Model.IoCtx[0]);
+    ResponseReady(&Model.IoCtx[1]);
+    Publish(&Model);
+    CHECK(ClientResponses[0] == 0 && ClientResponses[1] == 0);
+    for (unsigned E = 0; E < SIM_COUNT; ++E) {
+        MDM_EXEC_INTERFACE *If = &ChildPdoInterface[E];
+        If->SetActive(If->Header.Context, E, TRUE);
+        CHECK(Model.Execs[E].Active && ClientResponses[E] == 1 && ClientHoldSyncs[E] == 1 &&
+              If->IsRadioWanted(If->Header.Context, E));
+    }
+    /* Queue notification splits global session mask across EXEC0 and EXEC1. */
+    NotifyQueues(&Model, (1U << 0) | (1U << 5), TRUE);
+    CHECK(ClientNotifyCount[0] == 1 && ClientLastRxMask[0] == 1U && ClientLastTx[0]);
+    CHECK(ClientNotifyCount[1] == 1 && ClientLastRxMask[1] == 2U && ClientLastTx[1]);
+    /* Data packet routing maps Exec 1, LocalSession 1 -> DataSession 5. */
+    uint8_t Pkt[4] = {0x45, 0, 0, 4}, RxBuf[4] = {0};
+    CHECK(ChildPdoInterface[1].SendPacket(&Model, 1, 1, Pkt, sizeof(Pkt)) && Sent == 1);
+    CHECK(ChildPdoInterface[1].ReceivePacket(&Model, 1, 1, RxBuf, sizeof(RxBuf)) == 4 && RxBuf[0] == 0x60);
+    ChildPdoInterface[1].RequestLinkSync(&Model, 1, 1);
+    CHECK(ClientLinks[1] == 1 && !ClientLastLinkUp[1]);
+    for (unsigned E = 0; E < SIM_COUNT; ++E) {
+        MDM_EXEC_INTERFACE *If = &ChildPdoInterface[E];
+        If->SetActive(If->Header.Context, E, FALSE);
+        If->Detach(If->Header.Context, E, (PVOID)(ULONG_PTR)E);
+        CHECK(!Model.Execs[E].Attached && !Model.Execs[E].Active);
+    }
+    TimerOn = FALSE;
+    Model.ServiceDueMs = 0;
+    Locked = TRUE;
+    Model.Active = 0;
+    Model.Mbim.DesiredRadioOn = false;
+    Model.Second.DesiredRadioOn = false;
+    UpdateRadioReference(&Model);
+    Locked = FALSE;
+    (void)Saw("");
+    return Broken;
+}
+
 int TestMain(void)
 {
     OnWait = OnReady = OnException = Nothing;
     Bind();
     RUN(Load());
+    RUN(ChildExecutors());
     RUN(PhoneRequests());
-    RUN(TxPackets());
-    RUN(RxPackets());
     RUN(Normal());
     RUN(DeferredDiagnostics());
     RUN(ConnectedIdle());
