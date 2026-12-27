@@ -106,8 +106,6 @@ internal sealed class SystemCallBridge : IDisposable
                 PostUnavailable(unchecked((int)0x80004001)); // E_NOTIMPL
                 return;
             }
-            bool hasOutgoingOptions = ApiInformation.IsMethodPresent(coordinatorClass,
-                                                                      "RequestNewOutgoingCallWithOptions");
             VoipCallCoordinator? coordinator = null;
             await foreach (var report in updates.Reader.ReadAllAsync().ConfigureAwait(false)) {
                 if (Volatile.Read(ref stopped)) break;
@@ -123,7 +121,7 @@ internal sealed class SystemCallBridge : IDisposable
                         if (Volatile.Read(ref stopped) ||
                             !ReferenceEquals(report.Identity, Volatile.Read(ref desired)?.Identity))
                             continue;
-                        var call = CreateCall(coordinator, report, hasOutgoingOptions);
+                        var call = CreateCall(coordinator, report);
                         session = new CallSession(report.Identity, call, PostControl);
                         session.Attach();
                     }
@@ -148,8 +146,7 @@ internal sealed class SystemCallBridge : IDisposable
         }
     }
 
-    private static VoipPhoneCall CreateCall(VoipCallCoordinator coordinator, Report report,
-                                            bool hasOutgoingOptions)
+    private static VoipPhoneCall CreateCall(VoipCallCoordinator coordinator, Report report)
     {
         const string service = "전화와 메시지";
         string line = $"SIM {report.Target.Slot + 1}";
@@ -157,14 +154,6 @@ internal sealed class SystemCallBridge : IDisposable
         if (report.Identity.Incoming)
             return coordinator.RequestNewAppInitiatedCall(report.Identity.Context, line, string.Empty,
                                                           service, VoipPhoneCallMedia.Audio);
-        if (hasOutgoingOptions) {
-            return coordinator.RequestNewOutgoingCallWithOptions(new OutgoingVoipPhoneCallOptions {
-                Context = report.Identity.Context,
-                ContactName = line,
-                ServiceName = service,
-                Media = VoipPhoneCallMedia.Audio
-            });
-        }
         return coordinator.RequestNewOutgoingCall(report.Identity.Context, line, service, VoipPhoneCallMedia.Audio);
     }
 

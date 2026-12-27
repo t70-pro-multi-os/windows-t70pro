@@ -23,6 +23,6 @@ $packageInputs = @{
 
 `voipCall`과 `backgroundVoIP`는 앱의 발신과 수신을 Windows에 알리는 데 사용한다. `runFullTrust` 및 `allowElevation`은 WPF 실행 파일과 기존 관리자 권한 요청에 필요하다. 수신 응답과 마이크 사용은 사용자가 직접 결정한다.
 
-Windows 11 24H2 이상은 `RequestNewOutgoingCallWithOptions`를 사용한다. 이전 Windows는 기존 발신 API를 시도한다. 해당 API의 문서에 표시되는 통화 기록 권한은 이 패키지에서 요청하지 않는다. API 사용이 거부되면 앱에서 오류를 알리고 모뎀 통화는 계속 제어할 수 있다. [통화 API와 권한](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.calls.voipcallcoordinator) · [패키지 권한](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations)
+발신은 관리형 SDK에서 제공하는 `RequestNewOutgoingCall`을 사용한다. API 문서에 표시되는 통화 기록 권한은 이 패키지에서 요청하지 않는다. API 사용이 거부되면 앱에서 오류를 알리고 모뎀 통화는 계속 제어할 수 있다. [통화 API와 권한](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.calls.voipcallcoordinator) · [패키지 권한](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations)
 
 [실기 확인 항목](../RECOVERY.md#windows-phone-service)을 참고한다. 패키지 설치와 PhoneSvc 콜백은 대상 Windows에서 확인이 필요하다.
