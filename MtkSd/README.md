@@ -330,6 +330,28 @@ one before did not help:
    Without a broker that can cut the rails only CMD0 resets the card. A card
    with another CID is refused. SDPORT goes on using the address it knows.
 
+A write or erase can still be programming when SDPORT gives up. The
+controller and card have separate states. An idle DMA engine says nothing
+about the flash operation. As of 0.2.15.15 the slot remembers a submitted
+write or erase across MSDC1 resets. A low or unreadable DAT0 while that
+operation is outstanding, or a CMD13 reporting PRG, protects the card
+from a rail cut, clock stop, deselection, CMD0 and CMD15. This also covers
+the CMD0 and CMD7 prefixes of retries. CMD12 and CMD13 remain available.
+The failed request still returns its error within the port deadline.
+
+A fresh CMD13 with TRAN and READY_FOR_DATA clears reported PRG, including
+when a new power transition is the first call after a timeout. An empty slot
+requires an absent card detect, no CMD13 reply and a released DAT0 before
+forgetting a prior PRG. A refused revival records `0x535800FD` in the
+`MtkSlot` note value and the timeout in its status field. See section 4.3
+of the [SD Physical Layer Simplified Specification v7.10](https://www.sdcard.org/cms/wp-content/themes/sdcard-org/dl.php?f=Part1_Physical_Layer_Simplified_Specification_Ver7.10.pdf#page=64).
+
+Run `Windows/build.py --sd --test --output-dir <new-output>` for the simulated
+30-second write, missing status after erase, re-identification attempts,
+power transitions, detection bounce and removal. The test covers host
+behaviour and data readback in the model. It cannot diagnose the NAND or
+filesystem of a particular card.
+
 A host reset, a card power-off and cleanup give STOP its 20 ms and then reset
 MSDC1; only an MSDC1 that does not come out of that reset fails them with
 `STATUS_IO_TIMEOUT` (MtkSlot notes it with MSDC_DMA_CFG).

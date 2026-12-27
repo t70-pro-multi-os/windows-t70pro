@@ -1260,10 +1260,89 @@ CardRevival(void)
     CHECK(PortPowerOn() && Port.Support == 0xfU && Port.MaxKhz == 208000U);
     SimDisk(48000000U, SdModeHigh);
 
-    /* A card that programs for ever is reset too. */
+    /* SDPORT's write timeout does not mean the card finished programming.
+     * After it answers PRG, neither CMD0 nor a rail cut may end the write. */
+    const ULONG PriorCuts = Cuts;
+    Revivals = Slot->IoRecord.Revivals;
+    CanCut = TRUE;
     Fault.ProgramUs = 30000000U;
     CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_IO_TIMEOUT && !Port.Expired);
+    CHECK(Sim.State == SimPrg && Now < Sim.BusyUntil && Cuts == PriorCuts &&
+          Slot->IoRecord.Revivals == Revivals && Slot->CardDoubt);
+    CHECK(Slot->ProgramReported && Slot->ProgramPending);
+    CHECK(Bus(SdSetClock, 0) == STATUS_DEVICE_BUSY && SimHz() != 0);
+    CHECK(Bus(SdSetVoltage, SdBusVoltageOff) == STATUS_DEVICE_BUSY && Slot->Power.Settled);
+    CHECK(Bus(SdSetPower, FALSE) == STATUS_DEVICE_BUSY && Slot->Power.Settled);
+    CHECK(Bus(SdResetHost, SdResetTypeAll) == STATUS_DEVICE_BUSY && Slot->RcaValid);
+    Command(0, SdResponseTypeNone);
+    CHECK(PortPhase() == STATUS_IO_TIMEOUT && !Port.Expired);
+    CHECK(Sim.State == SimPrg && Slot->RcaValid && Cuts == PriorCuts);
+    /* A CMD8 retry normally prefixes CMD0. Do not get around the guard by
+     * way of that retry or a CMD7 deselect. */
+    Command(8, SdResponseTypeR1);
+    Request.Command.Argument = 0x1aaU;
+    CHECK(PortPhase() == STATUS_IO_TIMEOUT && !Port.Expired);
+    CHECK(Sim.State == SimPrg && Slot->RcaValid && Cuts == PriorCuts);
+    Command(7, SdResponseTypeNone);
+    CHECK(PortPhase() == STATUS_IO_TIMEOUT && !Port.Expired);
+    CHECK(Sim.State == SimPrg && Slot->RcaValid && Cuts == PriorCuts);
     Fault.ProgramUs = 0;
+    CanCut = FALSE;
+    Now = max(Now, Sim.BusyUntil);
+    SimAdvance();
+    CHECK(PortBus(SdResetHost, SdResetTypeCmd));
+    CHECK(!Slot->ProgramReported && !Slot->ProgramPending);
+    CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS);
+    SimDisk(48000000U, SdModeHigh);
+
+    /* Lost CMD13 after an erase. Do not infer completion from the absence
+     * of a response. CMD0 alone can lose data on a board without rail cuts. */
+    CHECK(PortSend(32, SdCommandClassStandard, SIM_LBA, SdResponseTypeR1, 0, NULL));
+    CHECK(PortSend(33, SdCommandClassStandard, SIM_LBA + 7U, SdResponseTypeR1, 0, NULL));
+    Fault.ProgramUs = 8000000U;
+    Command(38, SdResponseTypeR1B);
+    CHECK(PortPhase() == STATUS_IO_TIMEOUT && !Port.Expired && Slot->ProgramPending);
+    Fault.Lose = 1;
+    Fault.Times = SD_COMMAND_RETRIES;
+    CHECK(!PortBus(SdResetHost, SdResetTypeCmd));
+    CHECK(Sim.State == SimPrg && Slot->RcaValid && Now < Sim.BusyUntil &&
+          Slot->IoRecord.Revivals == Revivals && Cuts == PriorCuts);
+    CHECK(Bus(SdSetVoltage, SdBusVoltageOff) == STATUS_DEVICE_BUSY);
+    Fault.Lose = Fault.Times = Fault.ProgramUs = 0;
+    Now = max(Now, Sim.BusyUntil);
+    SimAdvance();
+    CHECK(PortBus(SdResetHost, SdResetTypeCmd));
+    CHECK(!Slot->ProgramReported && !Slot->ProgramPending);
+    SimDisk(48000000U, SdModeHigh);
+
+    /* A fresh CMD13 can also come from the transition, without another
+     * failed request. DAT0 high alone does not override reported PRG. */
+    Sim.State = SimPrg;
+    Sim.BusyUntil = Now + 5000000ULL;
+    CHECK(PortSend(13, SdCommandClassStandard, Port.Rca, SdResponseTypeR1, 0, NULL));
+    CHECK(Slot->ProgramReported && Bus(SdSetPower, FALSE) == STATUS_DEVICE_BUSY);
+    Now = Sim.BusyUntil;
+    SimAdvance();
+    CHECK(PortBus(SdSetPower, FALSE) && !Slot->ProgramReported && !Slot->ProgramPending);
+    CHECK(PortPowerOn());
+    SimDisk(48000000U, SdModeHigh);
+
+    /* A card-detect bounce while writing is not proof of removal. A
+     * genuinely empty socket releases DAT0 and no longer replies. */
+    Sim.State = SimPrg;
+    Sim.BusyUntil = Now + 5000000ULL;
+    CHECK(PortSend(13, SdCommandClassStandard, Port.Rca, SdResponseTypeR1, 0, NULL));
+    Card = FALSE;
+    CHECK(!Api.GetCardDetectState(Slot) && Slot->ProgramReported);
+    CHECK(Bus(SdSetPower, FALSE) == STATUS_DEVICE_BUSY && Slot->Power.Settled);
+    Sim.Gone = TRUE;
+    SimPowerLost();
+    CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_IO_TIMEOUT && Slot->CardRemoved);
+    CHECK(!Slot->ProgramReported && !Slot->ProgramPending);
+    Card = TRUE;
+    SimReturn();
+    CHECK(Api.GetCardDetectState(Slot) && !Slot->CardRemoved);
+    CHECK(SimIo(FALSE, 0, 8, 1) != STATUS_SUCCESS && !Port.Expired);
     SimDisk(48000000U, SdModeHigh);
 }
 

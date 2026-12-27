@@ -16,4 +16,6 @@ for i in range(max(0, count - slots), count):
     line, present, fl, status, value, ms = struct.unpack_from('<HBBIII', b, 16 + (i % slots) * 16)
     f = ','.join(n for k, n in enumerate(flags) if fl & (1 << k))
     code = src[line - 1].strip() if 0 < line <= len(src) else ''
+    if value == 0x535800FD:
+        code = 'Card may still be programming. Power cycle and card reset withheld.'
     print(f'#{i:3d} {ms:>9} ms line {line:5d} present {present} status {status:#010x} value {value:#010x} [{f}] {code[:90]}')

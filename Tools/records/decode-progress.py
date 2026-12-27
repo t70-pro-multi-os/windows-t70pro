@@ -76,6 +76,8 @@ def slot(b, last):
         elif value & 0xFFFFFF00 == 0x53438000:
             sdcd = 'no answer' if status == 0xFFFFFFFF else status
             code = f'Card detect glitch ignored after {value & 0xFF} SDCD reads (last {sdcd})'
+        elif value == 0x535800FD:
+            code = 'Card may still be programming. Power cycle and card reset withheld.'
         elif value == 0x53490001:
             code = f'Interrupt claimed with MSDC_INTEN unreadable ({status} so far)'
         out.append(f'    #{i:3d} {ms:>9} ms line {line:5d} present {present} status {status:#010x}'

@@ -256,6 +256,7 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
 #define SD_NOTE_REVIVED 0x53580000U
 #define SD_REVIVE_REMOVED 0xffU
 #define SD_REVIVE_POWER 0xfeU
+#define SD_REVIVE_PROGRAMMING 0xfdU /* timed out with the card still writing, no cut or CMD0 */
 #define SD_BUSY_BUS_OPERATION 0x1U
 #define SD_BUSY_ACTIVE_REQUEST 0x2U
 #define SD_BUSY_COMMAND_ENGINE 0x4U
@@ -403,6 +404,8 @@ typedef struct {
     BOOLEAN PayloadReady;       /* a write's data is in place for the engine (StartWrite) */
     BOOLEAN RcaValid;           /* SDPORT selected the card with CMD7 */
     BOOLEAN CardDoubt;          /* a request on it failed: ask it before the next one */
+    BOOLEAN ProgramPending;     /* write or erase may outlive the request and MSDC1 reset */
+    BOOLEAN ProgramReported;    /* CMD13 has explicitly reported PRG since the last ready state */
     USHORT Rca;                 /* its address, and the one SDPORT knows (CardArgument) */
     USHORT PortRca;
     ULONG Cid[4];               /* its CMD2 answer and the ACMD41 it was ready for */
@@ -779,6 +782,41 @@ static uint32_t
 ReadRegister(void *Context, uint32_t Offset)
 {
     return SdPortReadRegisterUlong(((MTK_SD_SLOT *)Context)->Registers, Offset);
+}
+
+/* SD Physical Layer v7.10, section 4.3: CMD0/CMD15 can destroy data while a card
+ * programs. Resetting the controller, retiring DMA and expiring the port
+ * timer do not finish the card's work. Keep this state across all three.
+ * Check DAT0 only for operations that could have started programming: a
+ * normal low data pin during identification is not evidence of a write. */
+static BOOLEAN
+ProgramBusy(MTK_SD_SLOT *Slot)
+{
+    ULONG Pins;
+
+    if (Slot->ProgramReported) {
+        return TRUE;
+    }
+    if (!Slot->ProgramPending) {
+        return FALSE;
+    }
+    if (!Slot->HostClockOpen) {
+        return TRUE;
+    }
+    Pins = ReadRegister(Slot, MSDC_PS);
+    return Pins == MAXULONG || (Pins & MSDC_DAT0) == 0;
+}
+
+static void
+NoteProgramStatus(MTK_SD_SLOT *Slot, ULONG Response)
+{
+    if (SD_R1_STATE(Response) == SD_STATE_PRG) {
+        Slot->ProgramReported = TRUE;
+        Slot->ProgramPending = TRUE;
+    } else if (SD_R1_STATE(Response) == SD_STATE_TRAN && (Response & SD_R1_READY_FOR_DATA) != 0) {
+        Slot->ProgramReported = FALSE;
+        Slot->ProgramPending = FALSE;
+    }
 }
 
 static void
@@ -1397,6 +1435,9 @@ ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
             if (Pins == MAXULONG) {
                 Slot->DataStatus = STATUS_IO_DEVICE_ERROR;
             } else if ((Pins & MSDC_DAT0) != 0) {
+                if (Slot->DataDirection == SdTransferDirectionWrite) {
+                    Slot->ProgramPending = FALSE;
+                }
                 Slot->DataStatus = STATUS_SUCCESS;
             } else {
                 Slot->Deadline = Slot->RequestEnd; // only programming is left
@@ -1473,6 +1514,7 @@ StartWrite(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command)
         CopyToDeviceBuffer(Slot->Bounce, Command->DataBuffer, Slot->DataBytes);
     }
     Slot->PayloadReady = TRUE;
+    Slot->ProgramPending = TRUE;
     Slot->Deadline = Until(Slot, SlotTime(), SD_REQUEST_TIMEOUT_100NS); // msdc_start_data
     if (Slot->Fifo) {
         Slot->FifoStarted = TRUE; // ServiceFifo feeds TXDATA from Bounce.
@@ -1751,6 +1793,8 @@ ForgetCard(MTK_SD_SLOT *Slot)
     Slot->Suspended = FALSE;
     Slot->RcaValid = FALSE;
     Slot->CardDoubt = FALSE;
+    Slot->ProgramPending = FALSE;
+    Slot->ProgramReported = FALSE;
     Slot->CardMode = SdModeNormal;
     Slot->CardModeSupport = 0;
     Slot->Tuned = FALSE;
@@ -1801,6 +1845,17 @@ FinishRequestCommand(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command, NTSTATUS 
     switch (Command->Index) {
     case 2:
         RtlCopyMemory(Slot->Cid, Slot->Response, sizeof(Slot->Cid));
+        break;
+    case 13:
+        if (Status == STATUS_SUCCESS && Command->ResponseType == SdResponseTypeR1) {
+            NoteProgramStatus(Slot, Slot->Response[0]);
+        }
+        break;
+    case 12:
+    case SD_ERASE:
+        if (Status == STATUS_SUCCESS && Command->ResponseType == SdResponseTypeR1B) {
+            Slot->ProgramPending = FALSE;
+        }
         break;
     case 15:
         Slot->RcaValid = FALSE;
@@ -1931,7 +1986,10 @@ ResendCommand(MTK_SD_SLOT *Slot, NTSTATUS Status, ULONGLONG Now)
         Slot->Prefix = SD_NO_PREFIX; // it is through: now the command itself
     } else {
         Command = &Slot->ActiveRequest->Command;
-        if (!TransportError(Status) || Slot->CrashdumpMode ||
+        /* In particular a CMD8 retry would issue a bare CMD0 and a CMD7
+         * retry would disconnect the busy card before IssueCommand runs.
+         * Retry only after this card can accept normal commands again. */
+        if (!TransportError(Status) || Slot->CrashdumpMode || ProgramBusy(Slot) ||
             Slot->CommandTries >= SD_COMMAND_RETRIES || Now >= Slot->RequestEnd) {
             return FALSE;
         }
@@ -1958,6 +2016,9 @@ ResendCommand(MTK_SD_SLOT *Slot, NTSTATUS Status, ULONGLONG Now)
 static NTSTATUS
 IssuePrefix(MTK_SD_SLOT *Slot)
 {
+    if ((Slot->Prefix == 0 || Slot->Prefix == 7) && ProgramBusy(Slot)) {
+        return STATUS_IO_TIMEOUT;
+    }
     const MTK_SD_COMMAND_RESULT Result = IssueRecoveryCommand(Slot, Slot->Prefix);
 
     if (Result == MtkSdCommandPending) {
@@ -2222,6 +2283,7 @@ ServiceRecovery(MTK_SD_SLOT *Slot, ULONGLONG Now)
                 break;
             }
             Slot->StatusFailures = 0;
+            NoteProgramStatus(Slot, Response);
             switch (SD_R1_STATE(Response)) {
             case SD_STATE_TRAN:
                 if ((Response & SD_R1_READY_FOR_DATA) == 0) {
@@ -2294,6 +2356,9 @@ ServiceRecovery(MTK_SD_SLOT *Slot, ULONGLONG Now)
             }
             Slot->RecoveryTries++;
             Slot->IoRecord.Resends++;
+            if (Slot->BlockCommand.Write && Slot->PayloadReady) {
+                Slot->ProgramPending = TRUE;
+            }
             Slot->Recovery = SdRecoveryIdle;
             Slot->ResendInternal = Slot->ActiveRequest == NULL ||
                                    Slot->ActiveRequest->Type == SdRequestTypeStartTransfer;
@@ -2622,6 +2687,12 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
     if (Slot->Reset.Step != 0) {
         return STATUS_RETRY;
     }
+    /* CMD12 can end a still-open transfer and CMD13 reports progress.
+     * Never deselect a busy card or let a fresh CMD0 erase the evidence. */
+    if ((Input->Class == SdCommandClassApp || Request->Type != SdRequestTypeCommandNoTransfer ||
+         (Input->Index != 12 && Input->Index != 13)) && ProgramBusy(Slot)) {
+        return STATUS_RETRY;
+    }
     if (IsGoIdle(Input)) {
         ForgetCard(Slot);
     }
@@ -2740,6 +2811,9 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
             return STATUS_RETRY;
         }
         return Result == MtkSdCommandInvalid ? STATUS_INVALID_PARAMETER : STATUS_DEVICE_BUSY;
+    }
+    if (Input->Index == SD_ERASE && Input->Class != SdCommandClassApp) {
+        Slot->ProgramPending = TRUE;
     }
     if (Length != 0 && IsRepeatable(Input)) {
         Slot->BlockCommand = Command;
@@ -3235,6 +3309,25 @@ RunCommand(MTK_SD_SLOT *Slot, UCHAR Index, ULONG Argument, MTK_SD_COMMAND_RESPON
     return FALSE;
 }
 
+/* A D3 or full-reset retry can be the first call since a timeout. Once
+ * DAT0 rises ask the selected card for a fresh status before changing its
+ * power or losing its address. This runs under Control, never in the DPC. */
+static BOOLEAN
+ProgramBlocksTransition(MTK_SD_SLOT *Slot)
+{
+    if (Slot->ProgramReported && Slot->HostReady && Slot->HostClockOpen &&
+        Slot->RcaValid && Slot->CardClockHz != 0 && Slot->Reset.Step == 0 &&
+        Slot->Command.Phase == MtkSdCommandIdle && !Slot->Command.NeedsReset) {
+        const ULONG Pins = ReadRegister(Slot, MSDC_PS);
+
+        if (Pins != MAXULONG && (Pins & MSDC_DAT0) != 0 &&
+            RunCommand(Slot, 13, (ULONG)Slot->Rca << 16, MtkSdResponseShort)) {
+            NoteProgramStatus(Slot, Slot->Command.ResponseWords[0]);
+        }
+    }
+    return ProgramBusy(Slot);
+}
+
 /* mmc_blk_fix_state: CMD13 until the card is in TRAN, CMD12 while it still
  * holds a transfer open. FALSE: it does not answer, has lost its setup or
  * never ends programming. */
@@ -3246,9 +3339,19 @@ CardInTran(MTK_SD_SLOT *Slot)
 
     do {
         if (!RunCommand(Slot, 13, (ULONG)Slot->Rca << 16, MtkSdResponseShort)) {
+            /* A confirmed empty socket cannot keep a past card's PRG
+             * latched on its replacement. SDCD alone can bounce. Require
+             * failed CMD13 as well as a released DAT0. */
+            if (!Slot->CardPresent && Slot->CardOut && Slot->ProgramReported) {
+                const ULONG Pins = ReadRegister(Slot, MSDC_PS);
+                if (Pins != MAXULONG && (Pins & MSDC_DAT0) != 0) {
+                    Slot->ProgramReported = Slot->ProgramPending = FALSE;
+                }
+            }
             return FALSE;
         }
         Response = Slot->Command.ResponseWords[0];
+        NoteProgramStatus(Slot, Response);
         switch (SD_R1_STATE(Response)) {
         case SD_STATE_TRAN:
             if ((Response & SD_R1_READY_FOR_DATA) != 0) {
@@ -3330,6 +3433,9 @@ CutPower(MTK_SD_SLOT *Slot)
 {
     NTSTATUS Status;
 
+    if (ProgramBusy(Slot)) {
+        return STATUS_DEVICE_BUSY;
+    }
     if (!SetCardClock(Slot, 0)) {
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -3381,6 +3487,9 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
             Status = SwitchRails(Slot, TRUE);
         }
         if (Status == STATUS_SUCCESS && Slot->CardOut) {
+            if (ProgramBusy(Slot)) {
+                return STATUS_DEVICE_BUSY;
+            }
             /* A card that was taken out signals at 3.3 V again. The one that
              * stayed still answers at its address. */
             if (!SetCardClock(Slot, MTK_SD_INITIAL_HZ) ||
@@ -3394,6 +3503,9 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
             Status = STATUS_IO_DEVICE_ERROR;
         }
         return Status;
+    }
+    if (ProgramBlocksTransition(Slot)) {
+        return STATUS_DEVICE_BUSY;
     }
     if (Slot->HostClockOpen && !SetCardClock(Slot, 0)) {
         return STATUS_IO_DEVICE_ERROR;
@@ -3480,6 +3592,12 @@ ReviveCard(MTK_SD_SLOT *Slot)
     const NTSTATUS Cycled = CyclePower(Slot);
     ULONG Failed = SD_REVIVE_POWER;
 
+    /* Even a refused rail cut normally leads to CMD0. A write that
+     * became busy before the cut must survive both actions. */
+    if (ProgramBusy(Slot)) {
+        SdNote(Slot, STATUS_IO_TIMEOUT, SD_NOTE_REVIVED | SD_REVIVE_PROGRAMMING);
+        return FALSE;
+    }
     ForgetCard(Slot);
     if (Slot->Power.Settled && SetCardClock(Slot, MTK_SD_INITIAL_HZ)) {
         Failed = IdentifyCard(Slot, Width);
@@ -3507,12 +3625,19 @@ RestoreCard(MTK_SD_SLOT *Slot)
 
     if (!Works && Slot->CardClockHz != 0) { // off after CutPower: nobody to ask
         Works = !Slot->StepDown && CardInTran(Slot);
-        if (!Works && Slot->CardMode > SdModeHigh && SetCardClock(Slot, SD_HIGH_SPEED_HZ) && CardInTran(Slot)) {
+        if (!Works && !Slot->ProgramReported && Slot->CardMode > SdModeHigh &&
+            SetCardClock(Slot, SD_HIGH_SPEED_HZ) && CardInTran(Slot)) {
             if (Slot->StepDown) {
                 Slot->ModeLimit = Slot->CardMode - 1U;
             }
             Works = TuneCard(Slot);
         }
+    }
+    if (!Works && ProgramBusy(Slot)) {
+        Slot->CardDoubt = TRUE;
+        Slot->StepDown = FALSE;
+        SdNote(Slot, STATUS_IO_TIMEOUT, SD_NOTE_REVIVED | SD_REVIVE_PROGRAMMING);
+        return FALSE;
     }
     if (!Works && !Slot->CardPresent) {
         if (!Slot->CardRemoved) {
@@ -3602,6 +3727,10 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
 
         /* After an error stock runs msdc_reset_hw and no more (mtk-mmc.c:1643,
          * 2146): clock, width and tuned delays stay. */
+        if (Full && ProgramBlocksTransition(Slot)) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
         if (Full || !Idle || !Slot->HostReady || !MtkSdResetHw(&Slot->Host)) {
             if (!ResetController(Slot) || (!Idle && !Quiesce(Slot))) {
                 Slot->HostReady = FALSE;
@@ -3628,6 +3757,10 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
         break;
     }
     case SdSetClock:
+        if (Operation->Parameters.FrequencyKhz == 0 && ProgramBlocksTransition(Slot)) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
         if (Operation->Parameters.FrequencyKhz > SD_PORT_MAX_KHZ ||
             (Operation->Parameters.FrequencyKhz != 0 && Operation->Parameters.FrequencyKhz < 2)) {
             Status = STATUS_INVALID_PARAMETER;
