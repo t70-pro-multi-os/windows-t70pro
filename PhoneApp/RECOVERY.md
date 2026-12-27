@@ -4,7 +4,7 @@ Use the existing Windows repository in its parent firmware checkout on the Linux
 
 ## WPF SDK
 
-Use the shared Linux ARM64 SDK in `~/work/dotnet`. Restore [Microsoft .NET SDK 10.0.405](https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-arm64.tar.gz) from the official archive if absent. Match the SHA-512 from the [release metadata](https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json) before extracting. The verified SDK payload digest was `edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb`. Remove the temporary archive after extracting it. The build uses NuGet.org to restore the matching Windows Desktop and win-arm64 runtime packs. `EnableWindowsTargeting` is enabled for the cross-build. SDK state and NuGet packages stay with the shared SDK. Project intermediates and the published application go under the chosen output directory.
+Use the shared Linux ARM64 SDK in `~/work/dotnet`. Restore [Microsoft .NET SDK 10.0.405](https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-arm64.tar.gz) from the official archive if absent. Match the SHA-512 from the [release metadata](https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json) before extracting. The verified SDK payload digest was `edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb`. Remove the temporary archive after extracting it. The build uses NuGet.org to restore the matching Windows Desktop and win-arm64 runtime packs and the Windows 10.0.26100 SDK targeting package for WinRT. `EnableWindowsTargeting` is enabled for the cross-build. SDK state and NuGet packages stay with the shared SDK. Project intermediates and the published application go under the chosen output directory.
 
 ## Inputs
 
@@ -40,7 +40,9 @@ foreach ($file in 'PhoneService.dll', 'PhoneProviders.dll', 'PhoneOm.dll',
 }
 ```
 
-Service and file presence alone cannot establish that Windows enumerates a cellular line. A future integration needs to verify that PhoneSvc sees each physical SIM as a cellular line and that call and audio control work on each slot.
+Both editions register the `Windows.ApplicationModel.Calls.VoipCallCoordinator` runtime class in `VoipRT.dll`. [The optional MSIX](Package/README.md) provides the application identity for this API. The bridge reports the current modem call to PhoneSvc through its [documented app call API](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.calls.voipcallcoordinator). On Windows 11 24H2 and later it uses the outgoing-call options API, which documents the `voipCall` capability. A registered runtime class establishes availability in the image. Package activation and call control still require runtime verification.
+
+Verify a new incoming and outgoing call on each SIM after launching the packaged app. Confirm that Windows reports the correct slot, routes each answer, reject and end action to that same call, and clears the system call session on modem disconnect. Also cover an old system action arriving after a SIM or call change, failure to activate the Windows API, and switching audio routes in the WPF call screen. An open WPF process is needed to observe the modem.
 
 ## Build and test
 

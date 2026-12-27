@@ -21,7 +21,9 @@
 
 Windows 11 ARM64 26300.9457의 `PhoneSvc`는 `PhoneService.dll`을 사용한다. 이 설치 이미지의 Home과 Pro에는 내장 모뎀을 셀룰러 회선으로 제공하는 Microsoft RIL 구성 요소가 없다. TAPI 공급자는 별도 서비스인 `TapiSrv`에 등록된다. [구성 요소 확인](RECOVERY.md#windows-phone-service)
 
-이 빌드에서 앱은 두 SIM의 통화 제어에 드라이버의 [SIM별 인터페이스](../MtkWwan/SimIo.h)를 쓴다. 해당 인터페이스를 지원하지 않는 구버전임이 확인될 때 기존 단일 회선 경로를 쓴다. 문자에는 [Windows MBIM 문자 서비스와 SIM별 문자 인터페이스](Sms.md)를 사용한다.
+[MSIX로 설치한 앱](Package/README.md)은 내장 모뎀의 현재 통화를 `VoipCallCoordinator`를 통해 PhoneSvc의 **앱 통화 세션**으로 알린다. Windows가 보내는 받기·거절·종료 요청은 같은 SIM과 모뎀 상태를 다시 확인한 뒤 전달한다. Windows에는 SIM 번호표만 전달하고 상대 전화번호는 WPF 화면에 표시한다. 수신 화면과 음성 출력 선택은 WPF에서 한다.
+
+실제 발신·수신에는 드라이버의 [SIM별 인터페이스](../MtkWwan/SimIo.h)를 쓴다. 이 연동에서 Windows의 회선 유형은 앱 통화이며 각 SIM을 기본 셀룰러 회선으로 등록하지 않는다. 앱을 직접 실행하거나 Windows 통화 서비스를 열 수 없을 때도 모뎀 통화 제어를 사용한다. 문자에는 [Windows MBIM 문자 서비스와 SIM별 문자 인터페이스](Sms.md)를 사용한다.
 
 ## 검증과 제한
 

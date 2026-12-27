@@ -30,8 +30,134 @@ internal static class BridgeTest
         Check(count == BridgeCount(5) + BridgeCount(6) + BridgeCount(7) + BridgeCount(8));
     }
 
+    private static DeviceState Copy(DeviceState source, uint? session = null, int? active = null,
+                                    int? dataSlot = null, int? flags = null, uint? error = null,
+                                    bool? legacy = null) =>
+        new(source.At(0), source.At(1))
+        {
+            Session = session ?? source.Session,
+            Active = active ?? source.Active,
+            DataSlot = dataSlot ?? source.DataSlot,
+            Flags = flags ?? source.Flags,
+            Error = error ?? source.Error,
+            Legacy = legacy ?? source.Legacy,
+            Busy = source.Busy,
+            CommandDone = source.CommandDone,
+            DataCommand = source.DataCommand,
+            CommandSlot = source.CommandSlot,
+            CommandError = source.CommandError,
+            SwitchError = source.SwitchError,
+            AudioPhase = source.AudioPhase,
+            AudioRoute = source.AudioRoute,
+            AudioError = source.AudioError
+        };
+
+    private static void SystemCallTargetRegression()
+    {
+        DeviceState ready = new(
+            new SimState { State = 3, CallState = 2, Generation = 17, Sequence = 41 },
+            new SimState { State = 3, CallState = 1, Pending = 0, Generation = 23, Sequence = 72 })
+        {
+            Session = 9,
+            Active = 1,
+            DataSlot = 0,
+            Flags = 1
+        };
+
+        SystemCallTarget? read = SystemCallTarget.Read(ready);
+        SystemCallTarget incoming = read ?? throw new InvalidOperationException("Expected the active incoming call.");
+        Check(read.HasValue);
+        Check(incoming == new SystemCallTarget(9, 1, false, 23, 72,
+                                               SystemCallPhase.Ringing, 0));
+        Check(incoming.Accepts(SystemCallAction.Answer));
+        Check(incoming.Accepts(SystemCallAction.Reject));
+        Check(!incoming.Accepts(SystemCallAction.End));
+        Check(incoming.SameLine(incoming));
+
+        Check(!incoming.SameLine(incoming with { Session = incoming.Session + 1 }));
+        Check(!incoming.SameLine(incoming with { Slot = 0 }));
+        Check(!incoming.SameLine(incoming with { Legacy = true }));
+        Check(!incoming.SameLine(incoming with { Generation = incoming.Generation + 1 }));
+        SystemCallTarget newSequence = incoming with { Sequence = incoming.Sequence + 1 };
+        Check(incoming.SameLine(newSequence));
+        Check(incoming != newSequence);
+        SystemCallTarget newPhase = incoming with { Phase = SystemCallPhase.Connected };
+        Check(incoming.SameLine(newPhase));
+        Check(incoming != newPhase);
+        SystemCallTarget newPending = incoming with { Pending = 2 };
+        Check(incoming.SameLine(newPending));
+        Check(incoming != newPending);
+        SimState known = new() { Number = "+123" };
+        SimState other = new() { Number = "+456" };
+        Check(newPhase.Continues(incoming, known, known));
+        Check(!incoming.Continues(newPhase, known, known));
+        Check(!newSequence.Continues(incoming, known, other));
+        Check(!incoming.Continues(newSequence, known, known));
+
+        Check(SystemCallTarget.Read(new DeviceState { Active = 0 }) is null);
+        Check(SystemCallTarget.Read(Copy(ready, session: 0)) is null);
+        Check(SystemCallTarget.Read(Copy(ready, error: 5)) is null);
+        Check(SystemCallTarget.Read(Copy(ready, flags: 3)) is null);
+        Check(SystemCallTarget.Read(Copy(ready, active: 2)) is null);
+        Check(SystemCallTarget.Read(Copy(ready, active: -1)) is null);
+        Check(SystemCallTarget.Read(new DeviceState(
+            new SimState { State = 2, CallState = 1, Generation = 3, Sequence = 4 },
+            new SimState())
+        {
+            Session = 2, Active = 0, DataSlot = 0
+        }) is null);
+        Check(SystemCallTarget.Read(new DeviceState(
+            new SimState { State = 3, CallState = 1, Generation = 3, Sequence = 4 },
+            new SimState())
+        {
+            Session = 2, Active = 0, DataSlot = 1
+        }) is null);
+
+        DeviceState legacy = new(new SimState { CallState = 1, Generation = 1, Sequence = 2 },
+                                 new SimState { State = 3, CallState = 1 })
+        {
+            Session = 7, Active = 0, Legacy = true, DataSlot = 1
+        };
+        Check(SystemCallTarget.Read(legacy) is { Legacy: true, Slot: 0 });
+        Check(SystemCallTarget.Read(Copy(legacy, active: 1)) is null);
+
+        SystemCallTarget pending = incoming with { Pending = 2 };
+        Check(!pending.Accepts(SystemCallAction.Answer));
+        Check(!pending.Accepts(SystemCallAction.Reject));
+        Check(!pending.Accepts(SystemCallAction.End));
+
+        SystemCallTarget dialing = incoming with { Phase = SystemCallPhase.Dialing };
+        Check(!dialing.Accepts(SystemCallAction.Answer));
+        Check(!dialing.Accepts(SystemCallAction.Reject));
+        Check(dialing.Accepts(SystemCallAction.End));
+
+        SystemCallTarget connected = incoming with { Phase = SystemCallPhase.Connected };
+        Check(!connected.Accepts(SystemCallAction.Answer));
+        Check(!connected.Accepts(SystemCallAction.Reject));
+        Check(connected.Accepts(SystemCallAction.End));
+
+        SystemCallTarget ending = incoming with { Phase = SystemCallPhase.Ending };
+        Check(!ending.Accepts(SystemCallAction.Answer));
+        Check(!ending.Accepts(SystemCallAction.Reject));
+        Check(!ending.Accepts(SystemCallAction.End));
+        Check(!incoming.Accepts((SystemCallAction)99));
+
+        DeviceState simTwo = new(
+            new SimState { State = 3, CallState = 1, Generation = 3, Sequence = 4 },
+            new SimState { State = 3, CallState = 3, Generation = 5, Sequence = 6 })
+        {
+            Session = 2, Active = 1, DataSlot = 0
+        };
+        Check(SystemCallTarget.Read(simTwo) is null);
+        Check(SystemCallTarget.Read(Copy(simTwo, flags: 1)) is
+              { Slot: 1, Phase: SystemCallPhase.Connected });
+        Check(SystemCallTarget.Read(Copy(simTwo, dataSlot: 1)) is
+              { Slot: 1, Phase: SystemCallPhase.Connected });
+    }
+
     private static void Main()
     {
+        SystemCallTargetRegression();
         BridgeScenario(0);
         Check(UpdateMessage == 0x8010 && TextMessage == 0x8011);
         Check(Read().Error != 0 && Refresh() < 0);

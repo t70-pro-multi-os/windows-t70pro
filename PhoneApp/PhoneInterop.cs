@@ -36,6 +36,10 @@ internal sealed class DeviceState
     // A caller changing its array cannot change the line used by a command.
     public SimState[] Lines => [first, second];
     internal SimState At(int slot) => slot == 0 ? first : second;
+
+    internal bool LineReady(int slot) => Error == 0 && slot is 0 or 1 &&
+        (Legacy ? slot == 0 : At(slot).State == 3 && (slot == DataSlot || (Flags & 1) != 0));
+
     internal uint Session { get; init; }
     public int Active { get; init; } = 2;
     public int DataSlot { get; init; }

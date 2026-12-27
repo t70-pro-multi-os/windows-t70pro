@@ -111,7 +111,8 @@ def verify_bundle(exe, dll):
             raise ValueError("Missing or unsupported .NET bundle directory")
         entries = bundle[header:]
         for name in (b"Cellular.dll", b"Cellular.runtimeconfig.json", b"System.Private.CoreLib.dll",
-                     b"PresentationFramework.dll", b"System.Windows.Forms.dll"):
+                     b"PresentationFramework.dll", b"System.Windows.Forms.dll", b"Microsoft.Windows.SDK.NET.dll",
+                     b"WinRT.Runtime.dll"):
             if bytes([len(name)]) + name not in entries:
                 raise ValueError(f"Missing self-contained desktop component {name!r}")
         native = dll.read_bytes()

@@ -27,7 +27,7 @@ MtkMdm 0.1.5.36 connects two slot-specific clients to one [multiplexed UART](SIM
 
 ## Cellular calls and messages
 
-[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for one voice call at a time. The MBIM function reports `MBIM_VOICE_CLASS_NO_VOICE`. The target Windows image lacks the RIL components for exposing a cellular line to PhoneSvc. TAPI providers register with TapiSrv. See [the Windows component check](../PhoneApp/RECOVERY.md#windows-phone-service).
+[Cellular](../PhoneApp/README.md) uses the existing MBIM SMS service and a separate versioned device interface for one voice call at a time. The MBIM function reports `MBIM_VOICE_CLASS_NO_VOICE`. The target Windows image lacks the RIL components for exposing a cellular line to PhoneSvc. Cellular can publish the modem's current call to PhoneSvc as an app call session. It sends answer, reject and end requests through the same SIM-specific driver interface. See [the Windows component check](../PhoneApp/RECOVERY.md#windows-phone-service).
 
 A [nonempty reference string](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/netadaptercx-limitations) keeps NDIS from claiming opens of the phone interface. The preprocessor forwards other IOCTLs, checks the requesting token and the fixed buffered layouts, and serializes with the ordinary MBIM control lock. The interface never takes arbitrary serial commands.
 

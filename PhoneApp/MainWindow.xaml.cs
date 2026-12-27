@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer ring = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly Forms.NotifyIcon tray = new();
     private HwndSource? source;
+    private SystemCallBridge? systemCalls;
     private DeviceState state = new() { Error = 21 };
     private bool running, quitting, shownTip, held, composing, alpha;
     private int phoneSlot, smsSlot;
@@ -113,6 +114,8 @@ public partial class MainWindow : Window
         try {
             running = PhoneInterop.Start(new WindowInteropHelper(this).Handle);
             if (!running) Notice("전화 모듈을 시작하지 못했습니다.");
+            else systemCalls = SystemCallBridge.Create(Dispatcher, OnSystemCallRequest,
+                error => Notice($"Windows 통화 연동을 사용할 수 없습니다  (0x{error:X8})"));
         } catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) {
             running = false;
             Notice("전화 모듈을 열 수 없습니다. ARM64 설치 파일을 확인하세요.");
@@ -125,6 +128,8 @@ public partial class MainWindow : Window
         quitting = true;
         ring.Stop(); hold.Stop(); clock.Stop(); toast.Stop();
         source?.RemoveHook(MessagesHook);
+        systemCalls?.Dispose();
+        systemCalls = null;
         if (running) PhoneInterop.Stop();
         tray.Visible = false;
         tray.ContextMenuStrip?.Dispose();
@@ -200,8 +205,7 @@ public partial class MainWindow : Window
     private string DisplayName(string n) => string.IsNullOrWhiteSpace(n) ? "발신자 정보 없음" :
         favorites.GetValueOrDefault(Normalize(n), n);
     private static string Sim(int slot) => $"SIM {slot + 1}";
-    private bool Ready(int slot) => running && state.Error == 0 && slot is 0 or 1 &&
-        (state.Legacy ? slot == 0 : state.At(slot).State == 3 && (slot == state.DataSlot || (state.Flags & 1) != 0));
+    private bool Ready(int slot) => running && state.LineReady(slot);
     private string Status(int slot)
     {
         if (!running) return "연결 안 됨";
@@ -304,6 +308,7 @@ public partial class MainWindow : Window
             PaintCall();
             AudioButtons();
         }
+        systemCalls?.Observe(old, next);
         Title = tray.Text = state.AudioPhase switch {
             2 => "마이크 켜짐 · 전화와 메시지", 3 => "마이크 음소거 · 전화와 메시지", _ => "전화와 메시지"
         };
@@ -360,6 +365,13 @@ public partial class MainWindow : Window
             case 2: Add("\uE720", "음소거", 3); Add("\uE778", "음성 끄기", 5); break;
             case 3: Add("\uE720", "음소거 해제", 4); Add("\uE778", "음성 끄기", 5); break;
         }
+    }
+
+    private void OnSystemCallRequest(SystemCallTarget target, SystemCallAction action)
+    {
+        if (quitting || !running || state.Busy ||
+            SystemCallTarget.Read(state) != target || !target.Accepts(action)) return;
+        RequestCall(state, target.Slot, action == SystemCallAction.Answer ? Answer : Hang);
     }
 
     private void PickUp(object sender, RoutedEventArgs e) => RequestCall(state, state.Active, Answer);

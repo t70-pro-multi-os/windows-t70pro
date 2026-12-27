@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix='cellular-bridge-', dir=out) as work:
     run(dotnet / 'dotnet', compiler, '/nologo', '/noconfig', '/nostdlib+', '/unsafe-',
         '/warnaserror+', '/nullable:enable', '/target:exe', '/out:BridgeTest.dll',
         *['/reference:' + str(lib) for lib in sorted(refs.glob('*.dll'))],
-        app / 'PhoneInterop.cs', tests / 'BridgeTest.cs')
+        app / 'PhoneInterop.cs', app / 'SystemCallTarget.cs', tests / 'BridgeTest.cs')
     (tmp / 'BridgeTest.runtimeconfig.json').write_text(json.dumps({'runtimeOptions': {
         'tfm': 'net10.0', 'framework': {'name': 'Microsoft.NETCore.App', 'version': runtime.name}}}))
     print(run(dotnet / 'dotnet', tmp / 'BridgeTest.dll').strip())
