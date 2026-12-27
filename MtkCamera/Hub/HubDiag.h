@@ -10,7 +10,7 @@
  *
  * Written only at PASSIVE_LEVEL. Every write is flushed except reason 12.
  * Start-stage markers (reason 7): the first time a stage is reached since
- * DeviceAdd, and at each stage of a camera start until the first stream
+ * DeviceAdd, and at each stage of a slot's start until its first stream
  * ran, the record is written and flushed before the stage's hardware
  * access begins, so a hang leaves the stage it hung in. Reading for the
  * record never touches the hardware.
@@ -107,7 +107,8 @@ typedef enum {
   MtkCameraHubEventExposure = 9,  /* Status NTSTATUS, Value lines */
   MtkCameraHubEventBuffers = 10,  /* Status NTSTATUS, Value bytes each */
   MtkCameraHubEventFocus = 11,    /* Detail actuator address, Value focus code */
-  MtkCameraHubEventPresence = 12  /* Detail requested ACPI presence, Status NTSTATUS */
+  MtkCameraHubEventPresence = 12, /* Detail requested ACPI presence, Status NTSTATUS */
+  MtkCameraHubEventCamsv = 13     /* Error bits, Detail 1 startup retry, 2 live recovery */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

@@ -63,9 +63,8 @@ typedef struct {
     ULONG Lines, Gain;           /* exposure in effect for this frame, as far as the hub knows */
 } MTK_CAMERA_FRAME;
 
-/* Called at IRQL <= DISPATCH_LEVEL when a new frame is ready, and for every
- * open client when the hub has entered D0; the callee must not call back
- * into the hub from it. */
+/* Called at IRQL <= DISPATCH_LEVEL on a new frame, a pending output
+ * fault or hub D0 entry. Wake the worker without calling back into the hub. */
 typedef VOID MTK_CAMERA_FRAME_READY(PVOID Context);
 
 typedef struct _MTK_CAMERA_CLIENT *PMTK_CAMERA_CLIENT;
@@ -81,7 +80,8 @@ typedef struct {
      * STATUS_DEVICE_NOT_READY until the hub is in D0; Ready then follows. */
     NTSTATUS (NTAPI *Start)(PMTK_CAMERA_CLIENT Client);
     /* Newest finished frame; older unread frames go back to the hardware.
-     * STATUS_NO_MORE_ENTRIES when nothing new is ready. IRQL <= DISPATCH. */
+     * STATUS_NO_MORE_ENTRIES when nothing new is ready. IRQL <= DISPATCH.
+     * Recovery of a stalled output runs only on a PASSIVE_LEVEL caller. */
     NTSTATUS (NTAPI *AcquireFrame)(PMTK_CAMERA_CLIENT Client, MTK_CAMERA_FRAME *Frame);
     /* IRQL <= DISPATCH. */
     VOID (NTAPI *ReleaseFrame)(PMTK_CAMERA_CLIENT Client, ULONG Index);

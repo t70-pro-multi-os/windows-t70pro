@@ -121,8 +121,9 @@
 #define SV_INT_ENABLE 0x31871u
 #define SV_INT_SOF (1u << 6)
 #define SV_INT_DONE (1u << 12)   /* SW pass1 done, the one stock waits for (waitBufReady, 0x10f930) */
-#define SV_INT_ERROR ((1u << 4) | (1u << 5) | (1u << 16))
+#define SV_INT_ERROR ((1u << 4) | (1u << 5) | MTK_CAM_SV_IMGO_ERROR)
 #define SV_INT_OVERRUN (1u << 17)
+#define SV_INT_FAULTS (SV_INT_ERROR | SV_INT_OVERRUN)
 /* larb13 */
 #define LARB_CMD_THRT_CON 0x024u
 #define LARB_SW_FLAG 0x040u
@@ -594,7 +595,7 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     static const FIELD Top[] = {        /* TG 0x109450, TOP 0x10a3a0, FBC 0x1102a0 */
         {SV_TG_SEN_MODE, 0x00062003u, 0x00012000u}, {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 2u, 0},
         {SV_MODULE_EN, 0x31FF0048u, SV_EN_DB | SV_EN_PAK | SV_EN_TG}, {0x05C, 1u, 0}, {0x058, 0x80u, 0},
-        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, SV_INT_ENABLE}, {SV_PAK, 0x7Fu, 0x49u}, {0x2D0, 0x1F0000u, 0x0E0000u},
+        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, 0}, {SV_PAK, 0x7Fu, 0x49u}, {0x2D0, 0x1F0000u, 0x0E0000u},
         {SV_FH_EN, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x418, 0, 0x61000000u},
         {SV_FBC_CTL1, ~0u, 0}, {SV_FBC_CTL1, 0, 0x800u}
     };
@@ -613,6 +614,7 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     if (!Ready(C) || !C->Powered || C->Streaming || T->Route.Port == 0xFF || !BufferFits(T, Address)) return MtkCamInvalid;
     S = CamsvReset(C); if (S != MtkCamOk) return S;
     Stage(C, MtkCamStageCamsv);
+    C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
     C->Streaming = 1; /* Stop must undo the TG from here */
     S = APPLY(C, MtkCamCamsv, 0, Top);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->Width << 16);
@@ -622,6 +624,12 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | 0x08070000u);
     if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Dma);
     if (S == MtkCamOk) S = MtkCamSocArm(C, Address, Frame);
+    /* No IRQ may observe an unarmed output or an old latched status. */
+    if (S == MtkCamOk) {
+        uint32_t Latched;
+        S = Rd(C, MtkCamCamsv, SV_INT_STATUS, &Latched);
+        if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_INT_EN, SV_INT_ENABLE);
+    }
     if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Run);
     if (S != MtkCamOk) return Fail(C, S, 0);
     Stage(C, MtkCamStageFrame);
@@ -677,19 +685,41 @@ uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *C)
 {
     uint32_t V = 0, Out = MTK_CAM_IRQ_CLAIMED;
     if (!Ready(C) || !C->Streaming) return 0;
-    if (C->Io.Read(C->Io.Context, MtkCamCamsv, SV_INT_STATUS, &V) || V == 0xFFFFFFFFu) {
-        /* The status is unknown, so nothing was acknowledged: stop the
-         * source. The error reaches the stream through the DPC. */
-        (void)C->Io.Write(C->Io.Context, MtkCamCamsv, SV_INT_EN, 0);
-        return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR;
-    }
+    if (Rd(C, MtkCamCamsv, SV_INT_STATUS, &V) != MtkCamOk) goto Mask;
     C->CamsvStatus = V;
     if (!V) return 0;
+    /* SV_IMGO_ERR (bit 16) can relatch as soon as INT_STATUS is read.
+     * Like ISP_Irq_CAMSV in the platform driver, bound repeat delivery
+     * at the source. Keep SOF, DONE and independent errors enabled. A
+     * new, clean SOF is the first safe point to restore these bits. */
+    {
+        uint32_t Faults = V & SV_INT_FAULTS;
+        uint32_t Gate = Faults & ~C->MaskedErrors;
+        uint32_t Restore = !Faults && (V & SV_INT_SOF) ? C->MaskedErrors : 0;
+        C->CaptureErrors |= Faults;
+        if (Gate || Restore) {
+            uint32_t En, Seen;
+            if (Rd(C, MtkCamCamsv, SV_INT_EN, &En) != MtkCamOk) goto Mask;
+            /* Stop owns a zero mask. Never bring a stopped source back. */
+            if (!(En & SV_INT_SOF)) Restore = 0;
+            Gate &= En;
+            if ((Gate || Restore) && C->Streaming) {
+                if (Wr(C, MtkCamCamsv, SV_INT_EN, (En & ~Gate) | Restore) != MtkCamOk ||
+                    Rd(C, MtkCamCamsv, SV_INT_EN, &Seen) != MtkCamOk || (Seen & Gate))
+                    goto Mask;
+                C->MaskedErrors = (C->MaskedErrors | Gate) & ~(Restore & Seen);
+            }
+        }
+    }
     if (V & SV_INT_SOF) Out |= MTK_CAM_IRQ_SOF;
     if (V & SV_INT_DONE) Out |= MTK_CAM_IRQ_DONE;
     if (V & SV_INT_ERROR) Out |= MTK_CAM_IRQ_ERROR;
     if (V & SV_INT_OVERRUN) Out |= MTK_CAM_IRQ_OVERRUN;
     return Out;
+Mask:
+    /* A failed read or write cannot acknowledge a level source safely. */
+    (void)Wr(C, MtkCamCamsv, SV_INT_EN, 0);
+    return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR;
 }
 
 MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
@@ -722,16 +752,20 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
             uint32_t V = 0;
             KEEP(Rd(C, MtkCamCamsv, SV_INT_STATUS, &V));
         }
+        /* Drain the outgoing capture before resetting the block. This
+         * also covers a partially programmed start and a late first DONE. */
+        C->Streaming = 0;
+        if (C->Io.Fence) C->Io.Fence(C->Io.Context);
+        /* A clean SOF could have been restoring enables at the first
+         * mask write. No ISR can touch these registers after the fence. */
+        KEEP(Wr(C, MtkCamCamsv, SV_INT_EN, 0));
+        C->MaskedErrors = 0;
         KEEP(CamsvReset(C));
         Stage(C, MtkCamStageStop);
         KEEP(Rmw(C, MtkCamCamsv, SV_TG_SEN_MODE, 1u, 0));
         KEEP(Wr(C, MtkCamCamsv, SV_MODULE_EN, 0));
         KEEP(Rmw(C, MtkCamCamsv, SV_FH_EN, 1u, 0));   /* DMAO_NORMALSV_B::_disable, 0x10dcb0 */
         KEEP(Wr(C, MtkCamCamsv, SV_FBC_CTL1, 0));
-        C->Streaming = 0;
-        /* No interrupt routine may still be reading the CAMSV once the
-         * caller gates its clocks or powers the domain off. */
-        if (C->Io.Fence) C->Io.Fence(C->Io.Context);
     }
     KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << MTK_CAM_CAM_MUX, 0));
     KEEP(Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 1u, 0));

@@ -474,6 +474,9 @@ static void TestCapture(void)
         unsigned Imgo = Find(0, MtkCamCamsv, 0x10, *Cr(MtkCamCamsv, 0x10), Fbc), Fh = Find(0, MtkCamCamsv, 0x800, 1, Fbc);
         unsigned FhBase = FindAny(0, MtkCamCamsv, 0x804, Before);
         CHECK(Fbc < Imgo && Imgo < Fh && Fh < Base && Base < FhBase && FhBase < Inc);
+        CHECK(Find(0, MtkCamCamsv, 0x18, 0, Before) < Base);
+        CHECK(Inc < Find(0, MtkCamCamsv, 0x18, 0x31871u, Before));
+        CHECK(*Cr(MtkCamCamsv, 0x1C) == 0);
         CHECK(Rst < Fbc && Fbc < Base && Base < Inc && Inc < FindAny(0, MtkCamCamsv, 0x30, Before));
         CHECK(FindAny(0, MtkCamCamsv, 0x30, Before) < Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc));
         CHECK(Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc) == M.LogCount - 1);
@@ -503,7 +506,21 @@ static void TestCapture(void)
     CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_OVERRUN | MTK_CAM_IRQ_DONE));
     *Cr(MtkCamCamsv, 0x1C) = 1u;
     CHECK(MtkCamSocInterrupt(&S) == MTK_CAM_IRQ_CLAIMED && *Cr(MtkCamCamsv, 0x1C) == 0 && S.CamsvStatus == 1u);
-    CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x18) == 0x31871u);
+    CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x18) == 0x1871u);
+    CHECK(S.MaskedErrors == 0x30000u && S.CaptureErrors == 0x30000u);
+    *Cr(MtkCamCamsv, 0x1C) = (1u << 6) | (1u << 16);
+    CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_ERROR));
+    CHECK(*Cr(MtkCamCamsv, 0x18) == 0x1871u);
+    *Cr(MtkCamCamsv, 0x1C) = (1u << 6);
+    CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF));
+    CHECK(!S.MaskedErrors && *Cr(MtkCamCamsv, 0x18) == 0x31871u);
+    /* An overlapping stop must win over a clean SOF. */
+    *Cr(MtkCamCamsv, 0x1C) = MTK_CAM_SV_IMGO_ERROR;
+    CHECK(MtkCamSocInterrupt(&S) & MTK_CAM_IRQ_ERROR);
+    *Cr(MtkCamCamsv, 0x18) = 0;
+    *Cr(MtkCamCamsv, 0x1C) = 1u << 6;
+    CHECK(MtkCamSocInterrupt(&S) & MTK_CAM_IRQ_SOF);
+    CHECK(*Cr(MtkCamCamsv, 0x18) == 0);
     /* A status that cannot be read masks the source. */
     *Cr(MtkCamCamsv, 0x1C) = 0xFFFFFFFFu;
     CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR) && *Cr(MtkCamCamsv, 0x18) == 0);

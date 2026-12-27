@@ -89,6 +89,11 @@ def check_decoder(work):
     report = wdk.run(sys.executable, "-I", DECODER, record)
     if "MtkCameraHub record" not in report or "events (21 logged, last 16)" not in report:
         raise SystemExit("decode-camera-diag.py: report")
+    interrupted = bytearray.fromhex(record)
+    struct.pack_into('<I4B2I', interrupted, 0x130 + 4*16, 1004, 13, 0, 9, 1, 0xC00000B5, 1 << 16)
+    recovery = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
+    if 'FirstFrame' not in recovery or 'retry 0x00010000 IMGO_ERR' not in recovery:
+        raise SystemExit('decode-camera-diag.py: CAMSV output retry')
     legacy = bytearray.fromhex(record)[:0x230]
     struct.pack_into("<II", legacy, 4, 1, len(legacy))
     previous = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", legacy.hex()))

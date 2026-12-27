@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.1 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.6 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after a supported sensor and its frame buffers are ready.
@@ -50,6 +50,30 @@ the stock preloader selects 286 MHz (npupll_ck), so the settle and trail
 counts are converted to the same times. The termination trim of the CSI PHY
 from the efuse is not applied; the PHY uses the default the vendor library
 takes for a part without a trim.
+
+### CAMSV2 interrupt and frame recovery
+
+On the T70 Pro tested in December 2026 the front sensor was OV08D10 and
+the rear sensor OV13855. The watchdog dump for build 0.1.3.5 interrupted
+the read of CAMSV2 INT_STATUS at 0x1c. The returned value was 0x10000
+(SV_IMGO_ERR). This establishes the output fault at the interrupt, but
+does not identify what caused the first failed DMA.
+
+The hub arms both the image and its 64-byte frame header before enabling
+interrupts. On a level-triggered fault, it gates only the affected bits
+and checks the enable register. SOF and DONE remain available. A clean
+SOF restores the gated sources. Stop and a failed start fence the ISR
+and drain the device's own frame DPC before the next stream can start.
+An unconfirmed buffer is never returned to a caller.
+
+A clean frame cancels recovery. After 400 ms without a frame following
+an IMGO output fault the hub may restart once at startup or once during
+an active stream. Only the passive worker waits. A second stall ends the
+stream with a timeout, and a new start has a fresh recovery budget. Event
+13 identifies the error bits, with detail 0 at stop, 1 for startup retry
+and 2 for live recovery. First-start markers are tracked for each slot.
+These paths have host coverage. Check live preview and switching after
+installing the signed update and restarting Windows.
 
 ## Rear autofocus
 

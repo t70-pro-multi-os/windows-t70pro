@@ -115,6 +115,7 @@ typedef struct {
 /* Interrupt result bits. CLAIMED: the CAMSV raised the line and the read
  * acknowledged it (or the source was masked); the ISR returns TRUE even when
  * no event bit is set. */
+#define MTK_CAM_SV_IMGO_ERROR (1u << 16)
 #define MTK_CAM_IRQ_SOF 0x1u
 #define MTK_CAM_IRQ_DONE 0x2u
 #define MTK_CAM_IRQ_ERROR 0x4u
@@ -124,7 +125,9 @@ typedef struct {
 typedef struct {
     uint32_t Signature;
     MTK_CAM_SOC_IO Io;
-    int Powered, Streaming, MclkOn[5];
+    int Powered;
+    volatile int Streaming;  /* sampled by the ISR, synchronized on stop */
+    int MclkOn[5];
     int PowerStarted;         /* CAM PWR_CON or CAM_SEL touched: PowerOff unwinds */
     uint32_t CsiTrim[3];      /* per port; 0: the part has no trim, the PHY keeps its default */
     MTK_CAM_STREAM Stream;
@@ -133,6 +136,8 @@ typedef struct {
     uint32_t FailedValue;     /* last value read in the failed step, or the
                                * offset of the register that failed */
     uint32_t CamsvStatus;     /* last INT_STATUS read by the interrupt path */
+    uint32_t MaskedErrors;    /* owned by the synchronized ISR during capture */
+    volatile uint32_t CaptureErrors; /* raw error bits from ISR, retained until next capture */
 } MTK_CAM_SOC;
 
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *Soc, const MTK_CAM_SOC_IO *Io);
@@ -168,7 +173,8 @@ MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *Soc, uint32_t *Count, uint8_t *Frame)
 MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *Soc);
 /* Reads and decodes the CAMSV interrupt status (read clears it). Returns 0
  * only when the CAMSV is not capturing (its clocks may be off, so it is not
- * touched) or the status is empty. A status that cannot be read masks the
+ * touched) or the status is empty. An error source remains gated until
+ * a clean start-of-frame. A status that cannot be read masks the
  * CAMSV interrupt and returns CLAIMED | ERROR. */
 uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *Soc);
 /* Stops CAMSV, the muxes, CSI-2 and the PHY. Safe after a partial start.

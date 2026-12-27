@@ -23,6 +23,8 @@
  * frame is the client's until it is released. Only the newest finished frame
  * stays Ready. */
 
+/* Two 200 ms intervals as in the stock waitBufReady path. */
+#define MTK_HUB_FRAME_WAIT_US 400000u
 #define MTK_HUB_BUFFERS_MAX 6u
 #define MTK_HUB_BUFFERS_MIN 4u
 #define MTK_HUB_NO_BUFFER 0xFFu
@@ -155,6 +157,13 @@ typedef struct _MTK_HUB {
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
+/* Mode and Acquire report image bytes to AVStream. Only the DMA allocation
+ * includes the CAMSV frame header, even when the image ends at a page. */
+static inline uint64_t MtkCamHubDmaBytes(uint32_t ImageBytes)
+{
+    return (uint64_t)ImageBytes + MTK_CAM_FRAME_HEADER_BYTES;
+}
+
 /* Frame buffers, BufferBytes each, physically contiguous below 4 GiB. */
 MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint32_t *Physical);

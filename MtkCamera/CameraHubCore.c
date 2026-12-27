@@ -4,9 +4,6 @@
 #include <stddef.h>
 
 #define NONE MTK_HUB_NO_BUFFER
-/* The stock HAL waits twice 200 ms for a frame (waitBufReady,
- * libimageio_plat_drv.so 0x10fbc8-0x10fbe0). */
-#define FIRST_FRAME_US 400000u
 
 static MTK_HUB_STATUS Fail(MTK_HUB *H, MTK_HUB_STATUS Status)
 {
@@ -199,6 +196,7 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
     if (!D->Width || !D->Height || (D->Width * 10u) % 8u) return MtkHubInvalid;
     *Width = D->Width; *Height = D->Height;
     *Stride = (D->Width * 10u / 8u + 15u) & ~15u;
+    if ((uint64_t)*Stride * D->Height > UINT32_MAX) return MtkHubInvalid;
     *Bytes = *Stride * D->Height;
     return MtkHubOk;
 }
@@ -248,7 +246,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     if (H->Active >= 0) return MtkHubBusy;
     R = MtkCamHubMode(H, Slot, &T.Width, &T.Height, &T.Stride, &Bytes);
     if (R != MtkHubOk) return R;
-    if (H->BufferCount < MTK_HUB_BUFFERS_MIN || H->BufferBytes < Bytes) return MtkHubInvalid;
+    if (H->BufferCount < MTK_HUB_BUFFERS_MIN || H->BufferBytes < MtkCamHubDmaBytes(Bytes)) return MtkHubInvalid;
     H->Io.Lock(H->Io.Context);
     for (I = 0; I < H->BufferCount; I++) Free += H->Buffer[I].State != MtkHubBufferClient;
     H->Io.Unlock(H->Io.Context);
@@ -284,7 +282,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     R = MtkHubSensorFailed;
     if (MtkSensorStream(S, 1) != MtkSensorOk) goto Out;
     Mark(H, MtkHubStageFirstFrame);
-    if (H->Io.WaitFrame(H->Io.Context, FIRST_FRAME_US)) {
+    if (H->Io.WaitFrame(H->Io.Context, MTK_HUB_FRAME_WAIT_US)) {
         MTK_CAM_STATUS N = MtkCamSocNoFrame(&H->Soc);
         R = N == MtkCamNoSignal ? MtkHubNoSignal : N == MtkCamNoFrame ? MtkHubNoFrame : MtkHubSocFailed;
         H->RouteFound[Slot] = R == MtkHubNoFrame;
@@ -397,7 +395,10 @@ int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, in
     /* The error belongs to any frame that has started. */
     if (Flags & (MTK_CAM_IRQ_ERROR | MTK_CAM_IRQ_OVERRUN)) {
         if (H->ActiveBuffer != NONE) H->Buffer[H->ActiveBuffer].Bad = 1;
-        if (H->ArmedBuffer != NONE && Frame != H->ArmedFrame) H->Buffer[H->ArmedBuffer].Bad = 1;
+        /* With a TG that counts at EOF, the armed buffer may already
+         * be receiving pixels even while the counter is unchanged. */
+        if (H->ArmedBuffer != NONE && (Frame != H->ArmedFrame || H->ActiveBuffer == NONE))
+            H->Buffer[H->ArmedBuffer].Bad = 1;
     }
     /* A done interrupt, then as many finished buffers, the oldest first, as
      * the hardware counts fewer than are queued (waitBufReady, 0x10f930).

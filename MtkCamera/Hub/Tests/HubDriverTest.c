@@ -16,7 +16,7 @@ static unsigned Checks, Failures;
 
 /* ---- Objects -------------------------------------------------------------- */
 
-enum { KDevice = 1, KTarget, KInterrupt, KLock, KTimer, KWork };
+enum { KDevice = 1, KTarget, KInterrupt, KLock, KTimer, KWork, KFrameDpc };
 enum { TNone, TI2c, TGpio, TFunction, TSpm };
 typedef struct TOBJ {
     int Kind, Deleted;
@@ -24,6 +24,7 @@ typedef struct TOBJ {
     WDFOBJECT Parent;
     int TargetKind, Index, Open;
     EVT_WDF_IO_TARGET_QUERY_REMOVE *QueryRemove;
+    EVT_WDF_DPC *OnFrame;
     EVT_WDF_TIMER *Timer;
     EVT_WDF_WORKITEM *Work;
     int Armed, Queued, Held, DpcQueued;
@@ -51,7 +52,7 @@ PVOID TestWdfContext(WDFOBJECT Object)
 /* ---- Harness state ---------------------------------------------------------- */
 
 static KIRQL Irql;
-static TOBJ *Dev, *Irq, *Timer, *Work;
+static TOBJ *Dev, *Irq, *Timer, *Work, *FrameDpc;
 static HUB_DEVICE *Ctx;
 static EVT_WDF_DRIVER_DEVICE_ADD *DeviceAdd;
 static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
@@ -66,7 +67,7 @@ static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
 static uint8_t Regs[HUB_I2C][0x10000];
-static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait;
+static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput;
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
@@ -112,7 +113,6 @@ NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, LARGE_INTEGER *Inte
     return STATUS_SUCCESS;
 }
 static unsigned DpcFlushes;
-VOID KeFlushQueuedDpcs(VOID) { CHECK(Irql == PASSIVE_LEVEL); ++DpcFlushes; }
 ULONGLONG KeQueryInterruptTime(VOID) { return (ULONGLONG)M.DelayTotal * 10; }
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *F)
 {
@@ -379,7 +379,7 @@ WDFOBJECT WdfWorkItemGetParentObject(WDFWORKITEM W) { return ((TOBJ *)W)->Parent
 static void FireTimer(void) { ExpireTimer(); RunTimerDpc(); }
 NTSTATUS WdfInterruptCreate(WDFDEVICE D, WDF_INTERRUPT_CONFIG *C, WDF_OBJECT_ATTRIBUTES *A, WDFINTERRUPT *Out)
 {
-    CHECK(D == Dev && !A && C->EvtInterruptIsr && C->EvtInterruptDpc && C->InterruptRaw && C->InterruptTranslated);
+    CHECK(D == Dev && !A && C->EvtInterruptIsr && !C->EvtInterruptDpc && C->InterruptRaw && C->InterruptTranslated);
     CHECK(C->InterruptRaw->Type == CmResourceTypeInterrupt);
     Irq = New(KInterrupt, Dev);
     Irq->Interrupt = *C;
@@ -387,7 +387,31 @@ NTSTATUS WdfInterruptCreate(WDFDEVICE D, WDF_INTERRUPT_CONFIG *C, WDF_OBJECT_ATT
     return STATUS_SUCCESS;
 }
 WDFDEVICE WdfInterruptGetDevice(WDFINTERRUPT I) { CHECK(I == Irq); return Dev; }
-BOOLEAN WdfInterruptQueueDpcForIsr(WDFINTERRUPT I) { CHECK(I == Irq && Irql > DISPATCH_LEVEL); Irq->DpcQueued = 1; return TRUE; }
+NTSTATUS WdfDpcCreate(WDF_DPC_CONFIG *C, WDF_OBJECT_ATTRIBUTES *A, WDFDPC *Out)
+{
+    CHECK(A && A->ParentObject == Dev && C->EvtDpcFunc && !C->AutomaticSerialization);
+    FrameDpc = New(KFrameDpc, Dev);
+    FrameDpc->OnFrame = C->EvtDpcFunc;
+    *Out = FrameDpc;
+    return STATUS_SUCCESS;
+}
+WDFOBJECT WdfDpcGetParentObject(WDFDPC D) { CHECK(D == FrameDpc); return FrameDpc->Parent; }
+BOOLEAN WdfDpcEnqueue(WDFDPC D)
+{
+    BOOLEAN WasQueued = (BOOLEAN)FrameDpc->DpcQueued;
+    CHECK(D == FrameDpc && Irql > DISPATCH_LEVEL);
+    FrameDpc->DpcQueued = 1;
+    return !WasQueued;
+}
+BOOLEAN WdfDpcCancel(WDFDPC D, BOOLEAN Wait)
+{
+    BOOLEAN WasQueued = (BOOLEAN)FrameDpc->DpcQueued;
+    CHECK(D == FrameDpc && Wait && Irql == PASSIVE_LEVEL);
+    CHECK(!Ctx->Hub.Soc.Streaming && !Ctx->Hub.Streaming);
+    FrameDpc->DpcQueued = 0;
+    ++DpcFlushes;
+    return WasQueued;
+}
 /* What the CAMSV looked like when Stop fenced the interrupt. */
 static unsigned Fences;
 static int FenceStreaming = -1;
@@ -744,18 +768,18 @@ static BOOLEAN RunIsr(uint32_t Bits)
 static void RunDpc(void)
 {
     KIRQL S = Irql;
-    CHECK(Irq->DpcQueued);
-    Irq->DpcQueued = 0; ++Dpcs;
+    CHECK(FrameDpc->DpcQueued);
+    FrameDpc->DpcQueued = 0; ++Dpcs;
     Irql = DISPATCH_LEVEL; ++InDpc;
-    Irq->Interrupt.EvtInterruptDpc(Irq, Dev);
+    FrameDpc->OnFrame(FrameDpc);
     --InDpc; Irql = S;
 }
 /* An interrupt inside a DPC queues it once more. */
 static void RunDpcs(void)
 {
     unsigned N;
-    for (N = 0; N < 4 && Irq->DpcQueued; N++) RunDpc();
-    CHECK(!Irq->DpcQueued);
+    for (N = 0; N < 4 && FrameDpc->DpcQueued; N++) RunDpc();
+    CHECK(!FrameDpc->DpcQueued);
 }
 static void Raise(uint32_t Bits) { RunIsr(Bits); RunDpcs(); }
 static int SimulateFrame(void)
@@ -786,7 +810,18 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
     KEVENT *E = Object;
     (void)Reason; (void)Mode;
     CHECK(Irql == PASSIVE_LEVEL && !Alertable && Timeout && Timeout->QuadPart < 0);
-    if (!E->Signaled && FramesOnWait) SimulateFrame();
+    if (!E->Signaled && DroppedOutput) {
+        /* IMGO reports an error and never produces DONE for this start. */
+        --DroppedOutput;
+        Raise(1u << 16);
+        CHECK(!(*Cr(MtkCamCamsv, 0x18) & (1u << 16)));
+    } else if (!E->Signaled && FramesOnWait) SimulateFrame();
+    if (!E->Signaled && InterruptAtTimeout) {
+        /* A DONE can arrive after the wait times out but before Stop
+         * masks the device. Leave its DPC pending until after cleanup. */
+        CHECK(RunIsr(1u << 12));
+        CHECK(FrameDpc->DpcQueued && Ctx->PendingEvents);
+    }
     if (E->Signaled) {
         if (E->Type == SynchronizationEvent) E->Signaled = 0;
         return STATUS_SUCCESS;
@@ -836,13 +871,14 @@ static void Fresh(void)
 {
     int PdoDummy = 0;
     if (Dev) free(Dev->Context);
-    PoolCount = 0; Dev = Irq = Timer = Work = NULL; Ctx = NULL;
+    PoolCount = 0; Dev = Irq = Timer = Work = FrameDpc = NULL; Ctx = NULL;
     Reset();
     M.SensorPort = 1;
     memset(Line, 0, sizeof(Line)); memset(Muxed, 0, sizeof(Muxed)); memset(Regs, 0, sizeof(Regs));
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     PresenceClient = NULL;
+    InterruptAtTimeout = DroppedOutput = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
@@ -897,7 +933,7 @@ static void TestHappyPath(void)
     CHECK(Mapped == 0x3F && SpmLeased && SpmRefs == 1 && !SpmEntered && SpmEnters > 0);
     CHECK(AllLow() && GpioWrites >= HUB_BASE_GPIO);
     CHECK(GpioOpens == HUB_BASE_GPIO && I2cOpens == HUB_LENS_I2C && ClockPins == (1u << HUB_BASE_FUNCTION) - 1u);
-    CHECK(Ctx->BufferCount == HUB_BUFFERS && Ctx->BufferBytes == ((Bytes + 4095u) & ~4095u) && BufferLive == HUB_BUFFERS);
+    CHECK(Ctx->BufferCount == HUB_BUFFERS && Ctx->BufferBytes == ((Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u) && BufferLive == HUB_BUFFERS);
     CHECK(Record()->Reason == MtkCameraHubDiagPrepare && (Record()->Flags & MTK_CAMERA_HUB_DIAG_LEASE));
     CHECK((Record()->StageMask & 0x3FF) == 0x3FF);
     CHECK(Record()->Slots[0].SensorId == OV13B10_SENSOR_ID && (Record()->Slots[0].Probe & 0xFF) == 1);
@@ -981,8 +1017,8 @@ static void TestHappyPath(void)
      * read acknowledged it, so it is claimed without a DPC. An empty status
      * is not ours. */
     I = Dpcs;
-    CHECK(RunIsr(1u << 0) && !Irq->DpcQueued && *Cr(MtkCamCamsv, 0x1C) == 0);
-    CHECK(!RunIsr(0) && !Irq->DpcQueued && Dpcs == I);
+    CHECK(RunIsr(1u << 0) && !FrameDpc->DpcQueued && *Cr(MtkCamCamsv, 0x1C) == 0);
+    CHECK(!RunIsr(0) && !FrameDpc->DpcQueued && Dpcs == I);
 
     /* Synthetic RAW10 pairs have the strongest contrast at position 512. */
     CHECK(LensWrites == 0 && Ctx->Lens == HUB_DW9714);
@@ -1012,7 +1048,7 @@ static void TestHappyPath(void)
 
     /* An unreadable status masks the CAMSV source and reports the error. */
     I = Ctx->Hub.Errors;
-    CHECK(RunIsr(0xFFFFFFFFu) && *Cr(MtkCamCamsv, 0x18) == 0 && Irq->DpcQueued);
+    CHECK(RunIsr(0xFFFFFFFFu) && *Cr(MtkCamCamsv, 0x18) == 0 && FrameDpc->DpcQueued);
     RunDpcs();
     CHECK(Ctx->Hub.Errors == I + 1);
 
@@ -1024,7 +1060,7 @@ static void TestHappyPath(void)
     CHECK(DpcFlushes == I + 1 && Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && !SpmEntered);
     CHECK(Fences == FencesBefore + 1 && FenceStreaming == 0 && FenceIntEn == 0);
     /* Not capturing: the unclocked CAMSV is not read and the line is not ours. */
-    CHECK(!RunIsr(1u << 6) && !Irq->DpcQueued && !M.Hang);
+    CHECK(!RunIsr(1u << 6) && !FrameDpc->DpcQueued && !M.Hang);
     *Cr(MtkCamCamsv, 0x1C) = 0;
     CHECK(LensPosition == 128 && LensWrites == 9);
     CHECK(Record()->Reason == MtkCameraHubDiagStop);
@@ -1287,6 +1323,81 @@ static void TestPrepareFailures(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestOutputRetry(void)
+{
+    PMTK_CAMERA_CLIENT Rear = NULL;
+    MTK_CAMERA_FRAME F;
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    DroppedOutput = 1;
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+    CHECK(Ctx->Starts == 2 && Ctx->StartFailures == 1 && !M.Hang);
+    CHECK(Ctx->StreamedSlots == 1 && !Ctx->StartingSlotBit);
+    unsigned Fault = (Record()->EventCount + MTK_CAMERA_HUB_DIAG_EVENTS - 2) % MTK_CAMERA_HUB_DIAG_EVENTS;
+    CHECK(Record()->Events[Fault].Kind == MtkCameraHubEventCamsv &&
+          Record()->Events[Fault].Detail == 1 && Record()->Events[Fault].Value == (1u << 16));
+    if (Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS) {
+        CHECK(F.Sequence == 1 && F.Bytes == 2640u * 1560u);
+        Itf.ReleaseFrame(Rear, F.Index);
+    } else CHECK(0);
+    CHECK(Itf.Stop(Rear) == STATUS_SUCCESS);
+    DroppedOutput = 3;
+    CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT);
+    CHECK(DroppedOutput == 1 && Ctx->Starts == 4 && Ctx->StartFailures == 3);
+    CHECK(!Ctx->Hub.Soc.PowerStarted && !Ctx->PendingEvents && !M.Hang && AllLow());
+    DroppedOutput = 0;
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS && SimulateFrame());
+    CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS);
+    uint64_t Last = F.Sequence;
+    Itf.ReleaseFrame(Rear, F.Index);
+    ULONG Before = Ctx->Starts;
+    /* If the next frame completes, there is no power cycle. */
+    CamsvSof(); Raise(0);
+    Raise(1u << 16);
+    CHECK(Ctx->OutputFault);
+    CamsvDone(); Raise(0);
+    CHECK(SimulateFrame() && !Ctx->OutputFault);
+    CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS && F.Sequence > Last && Ctx->Starts == Before);
+    Last = F.Sequence;
+    Itf.ReleaseFrame(Rear, F.Index);
+    CHECK(Itf.SetExposure(Rear, 700, 2048) == STATUS_SUCCESS);
+    CamsvSof(); Raise(0);
+    ULONG Wake = ReadyCalls;
+    Raise(1u << 16);
+    CHECK(ReadyCalls == Wake + 1);
+    /* No DONE arrives for the broken frame. A DISPATCH_LEVEL caller
+     * cannot run the recovery or wait for fresh pixels. */
+    Irql = DISPATCH_LEVEL;
+    CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_NO_MORE_ENTRIES && Ctx->Starts == Before);
+    Irql = PASSIVE_LEVEL;
+    DroppedOutput = 1;
+    NTSTATUS Recovered = Itf.AcquireFrame(Rear, &F);
+    CHECK(Recovered == STATUS_SUCCESS && Ctx->Starts == Before + 1 && !DroppedOutput);
+    if (Recovered == STATUS_SUCCESS) {
+        CHECK(F.Sequence > Last && F.Bytes == 2640u * 1560u);
+        CHECK(Ctx->Hub.Sensor[0].Lines == 700 && Ctx->Hub.Sensor[0].Gain == 128);
+        Itf.ReleaseFrame(Rear, F.Index);
+    }
+    DroppedOutput = 0;
+    CHECK(SimulateFrame() && !M.Hang);
+    /* A second complete stall in the same stream is a bounded failure.
+     * The next explicit start gets a clean engine and live interrupt. */
+    CamsvSof(); Raise(0); Raise(1u << 16);
+    DroppedOutput = 1;
+    CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_IO_TIMEOUT);
+    CHECK(Ctx->Starts == Before + 1 && AllLow() && !M.Hang && !Ctx->OutputFault);
+    CHECK(!FrameDpc->DpcQueued && !Ctx->PendingEvents && !CamDomainOn());
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS && !Ctx->Restarted && Ctx->SequenceBase == 0);
+    CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS && F.Sequence == 1);
+    Itf.ReleaseFrame(Rear, F.Index);
+    Itf.Close(Rear);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestNoFrames(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
@@ -1298,7 +1409,10 @@ static void TestNoFrames(void)
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    InterruptAtTimeout = 1;
     S = Itf.Start(Rear);
+    InterruptAtTimeout = 0;
+    CHECK(!FrameDpc->DpcQueued && !Ctx->PendingEvents && !Ctx->PendingTime && !Ctx->FrameEvent.Signaled);
     CHECK(S == STATUS_IO_TIMEOUT && RegisterWrites == 1 && Register(0x1A006ADC) != 0);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && AllLow() && !CamDomainOn() && !M.Hang);
     CHECK(Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageFirstFrame);
@@ -1324,7 +1438,7 @@ static void Done(uint8_t Value)
     CamsvDone(); RunIsr(0);
 }
 static void DoneB(void) { Done(0xB2); }
-static void QueuedDpc(void) { if (Irq->DpcQueued) RunDpc(); }
+static void QueuedDpc(void) { if (FrameDpc->DpcQueued) RunDpc(); }
 /* The client gets the next frame, once, from the buffer its DMA wrote. */
 static void Take(uint8_t Value)
 {
@@ -1562,6 +1676,7 @@ int main(void)
     TestLensCompatibility();
     TestPrepareFailures();
     TestNoFrames();
+    TestOutputRetry();
     TestInterleavings();
     TestFlashPulses();
     if (Dev) free(Dev->Context);

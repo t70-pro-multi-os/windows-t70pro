@@ -144,7 +144,6 @@ VOID KeClearEvent(KEVENT *Event);
 NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alertable, LARGE_INTEGER *Timeout);
 NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, LARGE_INTEGER *Interval);
 VOID KeStallExecutionProcessor(ULONG Microseconds);
-VOID KeFlushQueuedDpcs(VOID);
 ULONGLONG KeQueryInterruptTime(VOID);
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency);
 ULONG READ_REGISTER_ULONG(volatile ULONG *Register);

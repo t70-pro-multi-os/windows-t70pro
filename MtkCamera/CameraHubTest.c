@@ -14,7 +14,7 @@ static unsigned Checks;
 #include "CameraSocModel.h"
 
 #define BUFFERS 6u
-#define BUFFER_BYTES (2640u * 1568u)
+#define BUFFER_BYTES 4141056u
 #define PHYS0 0x80000000u
 #define PHYS_STEP 0x00800000u
 
@@ -195,6 +195,9 @@ static void Dma(void)
     B = BufferOf(M.Latched);
     E.DmaExtent = (uint64_t)(Ys - 1u) * Pitch + Xs;
     CHECK(B >= 0 && Xs <= Pitch && E.DmaExtent <= Hub.BufferBytes);
+    CHECK(M.LatchedHeader == M.Latched + Pitch * Ys);
+    CHECK((uint64_t)Pitch * Ys + MTK_CAM_FRAME_HEADER_BYTES <= Hub.BufferBytes);
+    memset(Mem[B] + Pitch * Ys, 0x5a, MTK_CAM_FRAME_HEADER_BYTES);
     for (R = 0; R < Ys; R++)
         for (C = 0; C < Xs; C++) Mem[B][(uint64_t)R * Pitch + C] = Pattern(E.Frame, R, C);
 }
@@ -348,6 +351,73 @@ static void TestProbe(void)
     Fit(0, NULL, 0);
     CHECK(MtkCamHubProbe(&Hub) == MtkHubNoSensor);
     CHECK(AllOff());
+}
+
+/* Sensor IDs, addresses, 5 buffers and unmatched aux ID from the tablet.
+ * Exercise the real pair through capture, including a switch with a frame
+ * still held by the outgoing client. */
+static void TestTabletSwitch(void)
+{
+    MTK_HUB_IO Io = HubIo();
+    uint32_t Pa[5], Index, Bytes, Held;
+    Board();
+    Fit(0, MtkSensorCandidate(0, 1), 0x10);
+    Fit(1, MtkSensorCandidate(1, 1), 0x36);
+    Fit(2, MtkSensorCandidate(2, 0), 0x40);
+    E.Regs[2][0xF0] = 0xBA; E.Regs[2][0xF1] = 0x40;
+    CHECK(MtkCamHubInitialize(&Hub, &Io, 3) == MtkHubOk);
+    CHECK(MtkCamHubQuiesce(&Hub) == MtkHubOk);
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
+    CHECK(Hub.Present[0] && Hub.Sensor[0].Desc->Id == OV13855_SENSOR_ID);
+    CHECK(Hub.Present[1] && Hub.Sensor[1].Desc->Id == OV08D10_SENSOR_ID);
+    CHECK(!Hub.Present[2] && Hub.Sensor[2].ProbedIds[0] == 0xBA40);
+    for (unsigned I = 0; I < 5; I++) Pa[I] = PHYS0 + I * PHYS_STEP;
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, 4141056, Mem, Pa) == MtkHubOk);
+    for (unsigned I = 0; I < 4; I++) {
+        M.CountAtEnd = I & 1; M.QueueAtStart = I >> 1;
+        CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk);
+        CHECK(Hub.Route[1].Lanes == 2 && Hub.Route[1].Port == 0 && E.LiveAtStreamOn);
+        CHECK(MtkCamHubAcquire(&Hub, 1, &Held, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
+        CHECK(Bytes == 2048u * 1224u);
+        CheckFrame(Held, 1);
+        CHECK(MtkCamHubStart(&Hub, 0) == MtkHubBusy);
+        CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && MtkCamHubHeld(&Hub) == 1);
+        CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
+        CHECK(Hub.Route[0].Lanes == 4 && Hub.Route[0].Port == 1 && E.LiveAtStreamOn);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
+        CHECK(Index != Held && Bytes == 2640u * 1568u);
+        CheckFrame(Index, 1);
+        CHECK(MtkCamHubRelease(&Hub, 1, Held) == MtkHubOk);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+        CHECK(EmitFrame() == 1 && Take(0) == 2);
+        /* The watchdog dump stopped in the ISR with SV_IMGO_ERR alone.
+         * A level source can immediately relatch the fault after each
+         * status read. It must not keep the CPU in the ISR. */
+        {
+            const uint32_t Error = 1u << 16;
+            unsigned Entries = 0;
+            Sof(); CHECK(Service() == 0);
+            for (unsigned N = 0; N < 4096; N++) {
+                Raise(Error);
+                if (!(*Cr(MtkCamCamsv, 0x18) & Error)) continue;
+                Entries++;
+                CHECK(Service() == 0);
+            }
+            CHECK(Entries == 1);
+            CHECK((*Cr(MtkCamCamsv, 0x18) & 0x1040u) == 0x1040u);
+            Done(); CHECK(Service() == 0 && Nothing());
+            CHECK(EmitFrame() == 1 && Take(0) == 4);
+            CHECK(*Cr(MtkCamCamsv, 0x18) & Error);
+        }
+        CHECK(MtkCamHubStop(&Hub) == MtkHubOk && !M.Hang && AllOff());
+    }
+    /* The front-only allocation is page-aligned. IMGO writes the frame
+     * header after the pixels. Reject it before power-up if it cannot fit. */
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, 2048u * 1224u, Mem, Pa) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, 1) == MtkHubInvalid && AllOff());
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, 2048u * 1224u + MTK_CAM_FRAME_HEADER_BYTES, Mem, Pa) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk && Take(1) == 1);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
 }
 
 static void TestStream(int CountAtEnd, int QueueAtStart)
@@ -655,9 +725,9 @@ static void TestAuxiliary(void)
     CHECK(!Hub.Present[0] && !Hub.Present[1] && AllOff());
     CHECK(MtkCamHubMode(&Hub, Slot, &W, &H, &Stride, &Bytes) == MtkHubOk && Stride == 800 && Bytes == Raw);
     for (unsigned I = 0; I < BUFFERS; ++I) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
-    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Raw - 1u, Va, Pa) == MtkHubOk);
+    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Raw + MTK_CAM_FRAME_HEADER_BYTES - 1u, Va, Pa) == MtkHubOk);
     CHECK(MtkCamHubStart(&Hub, Slot) == MtkHubInvalid && AllOff());
-    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Raw, Va, Pa) == MtkHubOk);
+    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Raw + MTK_CAM_FRAME_HEADER_BYTES, Va, Pa) == MtkHubOk);
     /* The init table fails: everything is off again. */
     E.FailTransferAt = E.Transfers + 20;
     CHECK(MtkCamHubStart(&Hub, Slot) == MtkHubSensorFailed && Hub.FailedStage == MtkHubStageSensorOpen && AllOff());
@@ -677,6 +747,7 @@ int main(void)
     for (unsigned I = 0; I < BUFFERS; I++) CHECK((Mem[I] = malloc(BUFFER_BYTES)) != NULL);
     TestInitialize();
     TestProbe();
+    TestTabletSwitch();
     for (int I = 0; I < 4; I++) TestStream(I & 1, I >> 1);
     TestHeld();
     TestEvents();
