@@ -1253,7 +1253,11 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
     return Good;
 }
 
-static void RunModem(MDM_DEVICE *D)
+static NTSTATUS StopEngines(MDM_DEVICE *D);
+
+/* Called only by the modem thread before READY. The MBIM host continues
+ * to get responses and deadlines on ServiceWork while MD1 starts. */
+static NTSTATUS StartOnce(MDM_DEVICE *D)
 {
     /* A start can end before MdmDataStart clears what the last one left. */
     RtlZeroMemory(&D->Data.StartDiag, sizeof(D->Data.StartDiag));
@@ -1261,8 +1265,8 @@ static void RunModem(MDM_DEVICE *D)
     D->MuxFailed = FALSE;
     InterlockedExchange(&D->Data.Failed, 0);
     NTSTATUS Status = MdmControlStart(&D->Control);
-    if (!D->Active)
-        return;
+    if (!D->Active || D->Control.Stopping)
+        return STATUS_CANCELLED;
     WdfWaitLockAcquire(D->ControlLock, NULL);
     if (NT_SUCCESS(Status)) {
         SimMuxStart(&D->Mux, NowMs());
@@ -1280,15 +1284,46 @@ static void RunModem(MDM_DEVICE *D)
         MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
         MdmRecordException(D);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkMdm: modem startup %#lx\n", Status);
-        /* A missing HS1/HS2 is a modem boot timeout. After recording the
-         * exception, let PnP run the same D0 teardown and re-enumeration
-         * as a runtime fault. KMDF bounds repeated restart attempts.
-         * Never retry device configuration, power or file import errors. */
+    }
+    return Status;
+}
+
+static void RunModem(MDM_DEVICE *D)
+{
+    for (unsigned Attempt = 0; ; ++Attempt) {
+        const NTSTATUS Status = StartOnce(D);
+        if (!D->Active || D->Control.Stopping)
+            return;
+        if (NT_SUCCESS(Status))
+            break;
         const uint32_t Result = D->Control.Diag.BootResult;
-        const BOOLEAN Timeout = Result == MtkMdBootHs1Timeout || Result == MtkMdBootHs2Timeout;
-        if (D->Active && !D->Control.Stopping)
-            WdfDeviceSetFailed(D->Device, Timeout ? WdfDeviceFailedAttemptRestart : WdfDeviceFailedNoRestart);
-        return;
+        if (Result != MtkMdBootHs1Timeout && Result != MtkMdBootHs2Timeout) {
+            WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+            return;
+        }
+
+        /* Restarting the PnP parent tears down both executors and unloads
+         * MBBCx while an ETW callback may still be pending. On HS1/HS2
+         * timeout we have not published READY or served data. Reuse D0's
+         * hardware shutdown on this same thread, leaving the parent, both
+         * children and the framework bindings alive. StopDevice cancels and
+         * joins us before touching the engines, and owns the cancellation bit.
+         * One fresh boot per D0 entry. On another timeout the failed MBIM
+         * state remains visible and no retry loop runs. */
+        const NTSTATUS Stop = StopEngines(D);
+        if (Stop != STATUS_SUCCESS || D->Data.Armed || D->Control.NeedsPowerOff ||
+            D->Control.CcifPowered || D->Control.Boot.State != MtkMdBootGated ||
+            Attempt || !D->Active || D->Control.Stopping)
+            return;
+
+        WdfWaitLockAcquire(D->ControlLock, NULL);
+        if (D->Active && !D->Control.Stopping) {
+            LinesState(D, MbimModemBooting, NowMs());
+            UpdateRadioReference(D);
+        }
+        WdfWaitLockRelease(D->ControlLock);
+        if (!D->Active || D->Control.Stopping)
+            return;
     }
 
     /* Linux services its CCCI ports as soon as HS2 arrives. Keep slow
@@ -1438,9 +1473,16 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     LinesState(D, MbimModemOff, NowMs());
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
-    /* The modem thread has ended, so nothing can power the modem again. The order
-     * is that of fsm_routine_stop: DPMAIF pre-stop, modem power-off and ccif_stop,
-     * DPMAIF clocks and reset. The CCIF and DPMAIF lines are serviced until then. */
+    return (NTSTATUS)T70_TRACE_RESULT(StopEngines(D));
+}
+
+/* Either the modem thread itself before READY or D0 exit after joining
+ * that thread owns the hardware. Keep the interrupt lines serviced up
+ * to the same fences in both paths. */
+static NTSTATUS StopEngines(MDM_DEVICE *D)
+{
+    /* fsm_routine_stop: DPMAIF pre-stop, modem power-off and ccif_stop,
+     * DPMAIF clocks and reset. */
     BOOLEAN Armed = D->Data.Armed;
     NTSTATUS Data = MdmDataStop(&D->Data);
     NTSTATUS OriginalData = Data, Reset = STATUS_PENDING, ResetRelease = STATUS_PENDING;
@@ -1471,7 +1513,7 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
                (ULONG)OriginalData, (ULONG)Reset, (ULONG)Power, (ULONG)D->Control.StopStep,
                (ULONG)ResetRelease, (ULONG)PowerRelease, (unsigned)D->Data.Armed);
     MdmRecordDpmaif(D, TRUE, NowMs(), OriginalData, Reset, Power, ResetRelease, PowerRelease);
-    return (NTSTATUS)T70_TRACE_RESULT(NT_SUCCESS(Data) ? Power : Data);
+    return NT_SUCCESS(Data) ? Power : Data;
 }
 
 static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)

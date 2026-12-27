@@ -142,13 +142,19 @@ A fault of the DPMAIF data path has its own values and leaves those of the modem
 alone: `MtkMdmExDataTimeDetail`, `MtkMdmExDataStep` (`MdmDataFault*` in
 `MdmData.h`) and `MtkMdmExDataDetail`, the value that belongs to the step.
 
-A later start does not touch the `MtkMdmEx*` values. After a runtime fault
-Windows restarts the device; in stock, `muxreport` resets the modem through
-`libtrm.so`. A missing HS1 or HS2 during startup also requests a
-[KMDF restart](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)
-after exception handling. The framework limits consecutive failures. The 30 s
-handshake deadline and stop checks for DMA and modem power still apply. An
-explicit stop cancels recovery. Other startup failures require a device restart.
+A later start preserves the `MtkMdmEx*` values. Starting with 0.1.5.41 an
+HS1 or HS2 timeout before READY runs exception handling and the ordinary
+DMA, CCIF and modem power teardown on the modem thread. Only a clean stop
+allows one new boot in the same D0 entry. A second timeout keeps the failure
+visible to MBIM. The 30 s handshake deadline still applies. A concurrent D0
+exit cancels recovery and joins this thread before touching the hardware.
+
+This avoids a [PnP removal and reload](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)
+of both executor drivers on handshake timeout. On 0.1.5.39 the last HS2
+timeout preceded a 0xCE stop in an unloaded MbbCx callback. The normal
+runtime fault path is unchanged. Install a matching MtkMdm and MtkMdmNet
+pair from the same set. The first owns the hardware, the second binds to
+each of the two child executors.
 
 A stop at `Stage` 7, `Substep` 18 means that LK's tables lack a CCISM ring or
 place it outside the mapped memory. `MtkMdmSmemReason` names the region

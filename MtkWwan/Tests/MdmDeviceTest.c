@@ -47,7 +47,8 @@ static PVOID ThreadContext;
 static BOOLEAN OnThread, Ended, Locked, TimerOn, Queued, Dpc;
 static BOOLEAN DiagQueued, HoldDiagnostics, InDiagnosticsWork;
 static unsigned Lines, Mapped, References, Waits, Starts, Services, DataPasses, Ticks, Wakes, FaultAt, Values;
-static unsigned RegistryWrites;
+static unsigned RegistryWrites, PnpFailures, LocalStops;
+static BOOLEAN CancelAtLocalStop;
 static MBIM_CORE_MODEM_STATE Modem;
 static MTK_MD_BOOT_RESULT StartBootResult;
 static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
@@ -575,6 +576,7 @@ static VOID SetFailed(PVOID G, WDFDEVICE Device, WDF_DEVICE_FAILED_ACTION Action
 {
     (void)G;
     MUST(Device == DEVICE && OnThread && !Locked && Model.Active);
+    ++PnpFailures;
     Step(Action == WdfDeviceFailedAttemptRestart ? 'F' : 'N');
 }
 static VOID Delete(PVOID G, WDFOBJECT Object) { (void)G; MUST(Lines && Object == LINE(4 - Lines)); --Lines; }
@@ -695,7 +697,15 @@ void MdmControlCancel(MDM_CONTROL *C) { Step('c'); C->Stopping = 1; }
 const MDM_DIAG *MdmControlDiag(MDM_CONTROL *C) { return &C->Diag; }
 NTSTATUS MdmControlStop(MDM_CONTROL *C)
 {
-    MUST(C->Stopping && !Queued && !TimerOn && (!Thread || Ended));
+    if (OnThread) {
+        MUST(!Locked && !Model.Ready && Model.Active && !C->Stopping);
+        MUST(C->Fault == MtkMdEeHs1Timeout || C->Fault == MtkMdEeHs2Timeout);
+        ++LocalStops;
+        if (CancelAtLocalStop) StopBegins();
+        if (NT_SUCCESS(PowerResult)) C->Boot.State = MtkMdBootGated;
+    } else {
+        MUST(C->Stopping && !Queued && !TimerOn && (!Thread || Ended));
+    }
     Step('p');
     C->NeedsPowerOff = !NT_SUCCESS(PowerResult);
     return PowerResult;
@@ -722,7 +732,12 @@ NTSTATUS MdmDataPrepare(MDM_DATA *Data, PDEVICE_OBJECT Pdo)
 int MdmDataStart(MDM_DATA *Data) { MUST(OnThread && !Data->Armed); Data->Armed = TRUE; return 0; }
 NTSTATUS MdmDataStop(MDM_DATA *Data)
 {
-    MUST(!Queued && (!Thread || Ended));
+    if (OnThread) {
+        MUST(!Locked && Model.Active && !Model.Ready);
+        MUST(Model.Control.Fault == MtkMdEeHs1Timeout || Model.Control.Fault == MtkMdEeHs2Timeout);
+    } else {
+        MUST(!Queued && (!Thread || Ended));
+    }
     Step('d');
     if (NT_SUCCESS(DataResult))
         Data->Armed = FALSE;
@@ -1206,6 +1221,12 @@ static int EarlyStop(void)
     return Broken;
 }
 
+static void HandshakeReturns(void)
+{
+    StartBootResult = MtkMdBootOk;
+    StartResult = STATUS_SUCCESS;
+}
+
 static int FailedStart(void)
 {
     StartResult = STATUS_DEVICE_HARDWARE_ERROR;
@@ -1214,17 +1235,52 @@ static int FailedStart(void)
     CHECK(Saw("XgN") && Modem == MbimModemFailed && !Model.Ready);
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageBootWaitHs2 && Recorded(L"MtkMdmExReason") == MtkMdEeException);
     CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
-    /* A missing handshake is recoverable through PnP. Complete the power
-     * and DMA teardown before starting the next simulated device. */
+    /* Boot timeout recovery must keep MBBCx and both executors bound.
+     * Stop the engines exactly once per failed attempt, without a new PDO. */
+    const unsigned FailedBefore = PnpFailures;
     for (unsigned I = 0; I < 2; ++I) {
         StartBootResult = I ? MtkMdBootHs2Timeout : MtkMdBootHs1Timeout;
+        unsigned Before = Starts, Stops = LocalStops;
         CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
         RunThread();
-        CHECK(Saw("XgF") && Modem == MbimModemFailed && !Model.Ready);
+        CHECK(Starts == Before + 2 && LocalStops == Stops + 2 && PnpFailures == FailedBefore);
+        CHECK(Modem == MbimModemFailed && !Model.Ready && !Model.Data.Armed);
         CHECK(Recorded(L"MtkMdmBootResult") == (ULONG)StartBootResult);
         CHECK(Recorded(L"MtkMdmStage") == (I ? MdmDiagStageBootWaitHs2 : MdmDiagStageBootWaitHs1));
-        CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && !Model.Data.Armed);
+        (void)Saw("");
+        CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpg") && !Model.Data.Armed);
     }
+    /* The second handshake succeeds without removing the device. */
+    unsigned Before = Starts;
+    StartBootResult = MtkMdBootHs2Timeout;
+    OnException = HandshakeReturns;
+    OnWait = StopBegins;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    CHECK(Starts == Before + 2 && Model.Ready && PnpFailures == FailedBefore);
+    CHECK(Recorded(L"MtkMdmExReason") == MtkMdEeHs2Timeout);
+    CHECK(NT_SUCCESS(Exit()) && !Model.Data.Armed);
+    OnWait = OnException = Nothing;
+    StartResult = STATUS_DEVICE_HARDWARE_ERROR;
+    StartBootResult = MtkMdBootHs2Timeout;
+    /* A stop while the local power-off is in progress forbids a retry. */
+    Before = Starts;
+    CancelAtLocalStop = TRUE;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    CancelAtLocalStop = FALSE;
+    CHECK(Starts == Before + 1 && !Model.Active && Model.Control.Stopping);
+    CHECK(PnpFailures == FailedBefore && NT_SUCCESS(Exit()));
+    /* Failed hardware cleanup leaves the original failure visible. */
+    Before = Starts;
+    PowerResult = STATUS_IO_TIMEOUT;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    CHECK(Starts == Before + 1 && !Model.Ready && Model.Control.NeedsPowerOff);
+    CHECK(PnpFailures == FailedBefore);
+    PowerResult = STATUS_SUCCESS;
+    CHECK(NT_SUCCESS(Exit()) && !Model.Control.NeedsPowerOff);
+    (void)Saw("");
     /* A stop ends the exception flow; the device has not failed then. */
     CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
     OnException = StopBegins;
