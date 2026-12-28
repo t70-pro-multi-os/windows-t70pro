@@ -36,6 +36,8 @@
 #define JOB_ATTACH 0x10U
 #define JOB_IMS_QUERY 0x20U
 #define JOB_CALL_QUERY 0x40U
+/* Each unanswered SIM probe already takes five seconds. */
+#define SUBSCRIBER_TIMEOUT_RETRIES 2U
 #define PHONE_QUEUE_MS 5000U
 #define PHONE_DIAL_POLL_MS 2000U
 #define PHONE_RING_POLL_MS 6000U
@@ -3719,6 +3721,8 @@ static void FinishSubscriber(MBIM_CORE *C) {
 
 static void RunSubscriber(MBIM_CORE *C) {
   MBIM_CORE_OP *Op = &C->Op;
+  const bool RetryTimeout = Op->Result == AtResultTimeout &&
+                            C->SimBusyTries < SUBSCRIBER_TIMEOUT_RETRIES;
   switch (Op->Step) {
   case 0:
     C->Cpin = CpinUnknown;
@@ -3726,7 +3730,7 @@ static void RunSubscriber(MBIM_CORE *C) {
     return;
   case 1:
     if (!OpOk(C)) {
-      C->Cpin = CpinFromError(Op->Result, Op->Error);
+      C->Cpin = RetryTimeout ? CpinBusy : CpinFromError(Op->Result, Op->Error);
     } else if (C->Cpin == CpinUnknown) {
       C->Cpin = CpinError;
     }
@@ -3744,7 +3748,7 @@ static void RunSubscriber(MBIM_CORE *C) {
   case 2:
     if (C->Imsi[0] == '\0') {
       /* CPIN can be ready while the SIM still cannot return its IMSI. */
-      C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
+      C->Cpin = OpOk(C) || RetryTimeout ? CpinBusy : CpinFromError(Op->Result, Op->Error);
       OpGoto(C, 4);
       return;
     }

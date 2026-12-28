@@ -601,6 +601,44 @@ static void CheckSubscriberRecovery(void) {
   Idle();
 }
 
+static void CheckSubscriberTimeoutRecovery(void) {
+  const uint8_t *Info;
+  Start();
+  Discard();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "");
+  Tick(5000);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+
+  Tick(AT_ENGINE_DRAIN_MS);
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "");
+  Tick(5000);
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+
+  Tick(AT_ENGINE_DRAIN_MS);
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Registration();
+  Idle();
+  Discard();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
+    Expect("AT+CPIN?", "");
+    Tick(5000);
+    Tick(AT_ENGINE_DRAIN_MS);
+  }
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_FAILURE);
+  Idle();
+}
+
 /* The access point list of one session, as APN sync writes it. */
 static void AccessPoints(void) {
   Expect("AT+EAPNLOCK=1", OK);
@@ -2138,6 +2176,7 @@ int main(void) {
   CheckStart();
   CheckBusySim();
   CheckSubscriberRecovery();
+  CheckSubscriberTimeoutRecovery();
   CheckHostImsBlock();
   CheckConnect();
   CheckAccessPoint();
