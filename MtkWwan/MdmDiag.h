@@ -116,6 +116,10 @@ typedef struct {
     uint32_t BootNotifyPending; /* unnotified CCIF queues at the end of startup */
     uint32_t BootNotifyDeferred;
     uint32_t BootNotifyKicks;
+    uint32_t DataAllocationStage;
+    uint32_t DataAllocationIndex;
+    uint32_t DataAllocationBytes;
+    uint32_t BootLastReplyMs;
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

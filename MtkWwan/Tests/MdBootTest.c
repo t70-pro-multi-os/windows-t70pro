@@ -21,6 +21,8 @@ typedef struct {
   int Hs1At, Hs2After, ExceptionAt, WdtAt, StopAt, Hs2EarlyAt, OldHs1;
   int RuntimeSent, RuntimeValid, Hs1Delivered, Hs2Delivered, RuntimeFail;
   int Violations;
+  unsigned ReplyPeriod, ReplyUntil;
+  uint64_t ReplyTime;
   unsigned Stages[16], StageCount;
   uint8_t Hs1[16 + QUERY_BYTES];
 } SCRIPT;
@@ -35,6 +37,7 @@ static int PowerStart(void *C) {
 }
 static void Drop(void *C) { ((SCRIPT *)C)->Drops++; }
 static uint64_t NowMs(void *C) { return 1000 + (uint64_t)((SCRIPT *)C)->Poll * 20; }
+static uint64_t ReplyTime(void *C) { return ((SCRIPT *)C)->ReplyTime; }
 static void Wait(void *C, uint32_t Ms) { SCRIPT *S = C; CHECK(Ms == 20); S->Poll++; }
 static void Stage(void *C, MTK_MD_BOOT_STATE State, uint32_t Detail) {
   SCRIPT *S = C; (void)Detail;
@@ -60,6 +63,8 @@ static int NextEvent(void *C, MTK_MD_EVENT *E) {
     E->Id = MtkMdEventHs1; E->Data = S->Hs1; E->Bytes = S->OldHs1 ? 16U : 16U + QUERY_BYTES;
     return 1;
   }
+  if (S->RuntimeSent && S->ReplyPeriod && S->Poll <= S->ReplyUntil && S->Poll % S->ReplyPeriod == 0)
+    S->ReplyTime = NowMs(C);
   if (S->RuntimeSent && S->Hs2After >= 0 && P == S->RuntimeSent + S->Hs2After && !S->Hs2Delivered) {
     S->Hs2Delivered = 1;
     E->Id = MtkMdEventHs2;
@@ -68,7 +73,7 @@ static int NextEvent(void *C, MTK_MD_EVENT *E) {
   return 0;
 }
 static const MTK_MD_BOOT_OPS ScriptOps = {0, HifStart, ClearViolation, PowerStart, NextEvent, Drop, SendRuntime,
-                                         NowMs, Wait, Stage};
+                                         NowMs, Wait, Stage, ReplyTime};
 
 static void Reset(SCRIPT *S) {
   memset(S, 0, sizeof(*S));
@@ -138,6 +143,25 @@ static void Scripted(void) {
   Reset(&S); S.Hs1At = 1; S.RuntimeFail = -4;
   CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.RuntimeStatus == -4 &&
         Boot.Hs1Got && Boot.WaitMs == 30000);
+  /* A busy boot may answer HS2 after 30 seconds. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.Hs2After = 2250; S.ReplyPeriod = 100; S.ReplyUntil = 2252;
+  CHECK(Run(&Boot, &S) == MtkMdBootOk && Boot.WaitMs == 45040 && Boot.LastReplyMs == 44000);
+  /* When replies stop, the grace period ends. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.ReplyPeriod = 50; S.ReplyUntil = 1550;
+  CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == 36000 && Boot.LastReplyMs == 31000);
+  /* Continuous activity also has an upper bound. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == MTK_MD_BOOT_MAX_TIMEOUT_MS);
+  /* Activity does not mask a failed runtime send or a stop. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.RuntimeFail = -4; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == MTK_MD_BOOT_TIMEOUT_MS);
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.StopAt = 1750; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  CHECK(Run(&Boot, &S) == MtkMdBootStopped && Boot.WaitMs == 35000);
   /* HIF and power failures. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.HifFail = -5;
@@ -251,7 +275,7 @@ static void MNothing(void *C) { (void)C; }
 static void EndToEnd(void) {
   static MODEM M;
   MTK_MD_BOOT Boot;
-  MTK_MD_BOOT_OPS Ops = {&M, MHif, MNothing, MPower, MNext, MNothing, MRuntime, MNow, MWait, NULL};
+  MTK_MD_BOOT_OPS Ops = {&M, MHif, MNothing, MPower, MNext, MNothing, MRuntime, MNow, MWait, NULL, NULL};
   memset(&M, 0, sizeof(M));
   M.ApIo = (MTK_CCCI_CCIF_IO){&M.Ap, RegRead, RegWrite};
   M.MdIo = (MTK_CCCI_CCIF_IO){&M.Md, RegRead, RegWrite};

@@ -155,7 +155,15 @@ alone: `MtkMdmExDataTimeDetail`, `MtkMdmExDataStep` (`MdmDataFault*` in
 `MdmData.h`) and `MtkMdmExDataDetail`, the value that belongs to the step.
 
 A later start preserves the `MtkMdmEx*` values. Starting with 0.1.5.41 an
-HS1 or HS2 timeout before READY runs exception handling and the ordinary
+The receive BAT tables point to payload chunks of at most 60 KiB. The tables
+stay contiguous and each descriptor has its own payload address. A failed
+allocation releases buffers already allocated for that start. The device
+records the allocation stage, index and byte count on failure.
+
+The normal boot timeout is 30 seconds. After HS1, an accepted file or RPC
+reply within the last five seconds permits more time for HS2, up to 90
+seconds from release. BootLastReplyMs records the elapsed time of the
+last accepted reply. HS1 or HS2 timeout before READY runs exception handling and the ordinary
 DMA, CCIF and modem power teardown on the modem thread. Only a clean stop
 allows one new boot in the same D0 entry. A second timeout keeps the failure
 visible to MBIM. During HS2, a file or RPC reply with a busy CCIF notification

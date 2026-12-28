@@ -23,7 +23,14 @@ static MTK_MD_BOOT_RESULT WaitReady(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Op
   for (;;) {
     MTK_MD_EVENT Event;
     const int Got = Ops->NextEvent(Ops->Context, &Event);
-    Boot->WaitMs = (uint32_t)(Ops->NowMs(Ops->Context) - Start);
+    const uint64_t Now = Ops->NowMs(Ops->Context);
+    const uint64_t Elapsed = Now - Start;
+    Boot->WaitMs = (uint32_t)Elapsed;
+    if (Boot->Hs1Got && Ops->LastBootReply) {
+      const uint64_t Reply = Ops->LastBootReply(Ops->Context);
+      if (Reply > Start && Reply <= Now)
+        Boot->LastReplyMs = (uint32_t)(Reply - Start);
+    }
     if (Got) {
       switch (Event.Id) {
       case MtkMdEventHs1:
@@ -51,7 +58,10 @@ static MTK_MD_BOOT_RESULT WaitReady(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Op
         break;
       }
     }
-    if (Boot->WaitMs >= MTK_MD_BOOT_TIMEOUT_MS)
+    if (Elapsed >= MTK_MD_BOOT_TIMEOUT_MS &&
+        (!Boot->Hs1Got || Boot->RuntimeStatus || !Boot->LastReplyMs ||
+         Elapsed - Boot->LastReplyMs >= MTK_MD_BOOT_SERVICE_GRACE_MS ||
+         Elapsed >= MTK_MD_BOOT_MAX_TIMEOUT_MS))
       return Boot->Hs1Got ? MtkMdBootHs2Timeout : MtkMdBootHs1Timeout;
     if (!Got) Ops->Wait(Ops->Context, MTK_MD_BOOT_POLL_MS);
   }
@@ -64,7 +74,7 @@ MTK_MD_BOOT_RESULT MtkMdBootStart(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Ops)
     return MtkMdBootInvalid;
   if (Boot->State == MtkMdBootReady) return MtkMdBootOk;
   if (Boot->State != MtkMdBootGated) return MtkMdBootWrongState;
-  Boot->WaitMs = Boot->Hs1Ms = Boot->Hs1Bytes = 0;
+  Boot->WaitMs = Boot->Hs1Ms = Boot->Hs1Bytes = Boot->LastReplyMs = 0;
   Boot->HifStatus = Boot->PowerStatus = Boot->RuntimeStatus = 0;
   Boot->Hs1Got = Boot->IgnoredHs2 = 0;
   Enter(Boot, Ops, MtkMdBootStarting, Boot->BootCount);

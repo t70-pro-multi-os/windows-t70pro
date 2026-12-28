@@ -9,6 +9,9 @@
 #define MDM_IP_MTU 1500U
 #define MDM_MAX_SESSIONS 8U
 #define MDM_RX_SLOTS MTK_DPMAIF_V1_BAT_ENTRIES
+#define MDM_RX_BUFFERS_PER_CHUNK 32U
+#define MDM_RX_CHUNKS (MDM_RX_SLOTS / MDM_RX_BUFFERS_PER_CHUNK)
+C_ASSERT(MDM_RX_SLOTS % MDM_RX_BUFFERS_PER_CHUNK == 0);
 #define MDM_RX_PACKETS (MDM_RX_SLOTS - 1U) /* one full request BAT; no queue can overflow */
 
 typedef struct {
@@ -93,10 +96,22 @@ typedef struct {
     MTK_DPMAIF_HW_OP Operation;
 } MDM_DATA_DIAG;
 
+/* PrepareHardware allocation stages reported under Device Parameters. */
+enum {
+    MdmDataAllocatePool = 1,
+    MdmDataAllocateAdapter,
+    MdmDataAllocatePit,
+    MdmDataAllocateBat,
+    MdmDataAllocateRx,
+    MdmDataAllocateDrb
+};
+
 typedef struct {
     MDM_DATA_DIAG StartDiag, StopDiag;
+    uint32_t AllocationStage, AllocationIndex, AllocationBytes;
     MTK_DPMAIF_WDM_DMA Dma;
-    MTK_DPMAIF_COMMON_BUFFER Pit, Bat[2], Rx[2], Drb[MTK_DPMAIF_HW_TX_QUEUES];
+    MTK_DPMAIF_COMMON_BUFFER Pit, Bat[2], Drb[MTK_DPMAIF_HW_TX_QUEUES];
+    MTK_DPMAIF_COMMON_BUFFER Rx[2][MDM_RX_CHUNKS];
     MDM_CONTROL *Control; /* set by the owner, like Registers */
     MTK_DPMAIF_HW_IO Io;
     volatile ULONG *Registers[4];

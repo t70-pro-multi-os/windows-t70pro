@@ -5,7 +5,8 @@
 #include "../MdmData.h"
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
-#define ALLOCATIONS 9U /* PIT, two BAT and buffer pairs, four UL tables */
+#define ALLOCATIONS (1U + 2U + 2U * MDM_RX_CHUNKS + MTK_DPMAIF_HW_TX_QUEUES)
+#define MAX_ALLOCATION (64U * 1024U)
 #define CCMNI_0 5U /* the interfaces of session 0 and session 3 */
 #define CCMNI_3 1U
 
@@ -29,7 +30,8 @@ static uint32_t Posted[2], Fetch[2], PitPosted, PitWrite, ModemRead[3];
 static DECLSPEC_ALIGN(4096) uint8_t Shared[0x10000 + 0x500000]; /* LK reserves 5 MiB */
 static DECLSPEC_ALIGN(4096) uint8_t Memory[4 * 1024 * 1024];
 static struct { uint8_t *Va; uint64_t Bus; ULONG Bytes; } Buffers[ALLOCATIONS];
-static unsigned BufferCount;
+static unsigned BufferCount, FailAllocation;
+static BOOLEAN PoolAllocated;
 static uint32_t MemoryUsed;
 static uint64_t Clock;
 
@@ -93,7 +95,16 @@ static void FakeLeave(FAST_MUTEX *Mutex) { Overruns += --Serving || Locked || Mu
 static void *FakePool(ULONG64 Flags, SIZE_T Bytes, ULONG Tag)
 {
     (void)Tag;
-    return Flags == POOL_FLAG_NON_PAGED && Bytes == sizeof(Pool) ? &Pool : NULL;
+    if (Flags != POOL_FLAG_NON_PAGED || Bytes != sizeof(Pool) || PoolAllocated)
+        return NULL;
+    PoolAllocated = TRUE;
+    return &Pool;
+}
+static void FakeFreePool(void *Pointer, ULONG Tag)
+{
+    (void)Tag;
+    Overruns += Pointer != &Pool || !PoolAllocated;
+    PoolAllocated = FALSE;
 }
 static void DeviceCopy(volatile void *To, const volatile void *From, SIZE_T Bytes)
 {
@@ -122,7 +133,7 @@ static void DeviceCopy(volatile void *To, const volatile void *From, SIZE_T Byte
 #define ExReleaseFastMutex FakeLeave
 #define KeQueryInterruptTime() Clock
 #define ExAllocatePool2 FakePool
-#define ExFreePoolWithTag(Memory, Tag) ((void)(Memory), (void)(Tag))
+#define ExFreePoolWithTag FakeFreePool
 #define RtlCopyDeviceMemory DeviceCopy
 #define RtlZeroDeviceMemory(Memory, Bytes) memset((void *)(Memory), 0, (Bytes))
 #include "../DpmaifDescriptor.c"
@@ -131,7 +142,9 @@ static void DeviceCopy(volatile void *To, const volatile void *From, SIZE_T Byte
 
 NTSTATUS MtkDpmaifWdmDmaInitialize(MTK_DPMAIF_WDM_DMA *Dma, PDEVICE_OBJECT Pdo, ULONG Bytes)
 {
-    (void)Pdo; (void)Bytes;
+    (void)Pdo;
+    if (Dma->Ready || Bytes > MAX_ALLOCATION)
+        return STATUS_INSUFFICIENT_RESOURCES;
     Dma->Ready = TRUE;
     return STATUS_SUCCESS;
 }
@@ -139,21 +152,26 @@ NTSTATUS MtkDpmaifWdmDmaRelease(MTK_DPMAIF_WDM_DMA *Dma) { Dma->Ready = FALSE; r
 NTSTATUS MtkDpmaifWdmAllocateCommonBuffer(MTK_DPMAIF_WDM_DMA *Dma, ULONG Bytes, ULONG Alignment,
                                           BOOLEAN Cached, MTK_DPMAIF_COMMON_BUFFER *Buffer)
 {
-    if (Alignment != PAGE_SIZE || Cached || BufferCount == ALLOCATIONS || Bytes > sizeof(Memory) - MemoryUsed)
+    const ULONG Rounded = (Bytes + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U);
+    if (Alignment != PAGE_SIZE || Cached || BufferCount == ALLOCATIONS ||
+        Bytes > MAX_ALLOCATION || Rounded > sizeof(Memory) - MemoryUsed ||
+        BufferCount + 1U == FailAllocation)
         return STATUS_INSUFFICIENT_RESOURCES;
     Buffers[BufferCount].Va = Buffer->VirtualAddress = Memory + MemoryUsed;
     Buffers[BufferCount].Bus = 0x100000000ULL + BufferCount * 0x1000000ULL;
     Buffer->LogicalAddress.QuadPart = (LONGLONG)Buffers[BufferCount].Bus;
     Buffers[BufferCount++].Bytes = Buffer->Length = Bytes;
     Buffer->Owner = Dma;
-    MemoryUsed += (Bytes + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U);
+    MemoryUsed += Rounded;
     return STATUS_SUCCESS;
 }
 NTSTATUS MtkDpmaifWdmFreeCommonBuffer(MTK_DPMAIF_WDM_DMA *Dma, MTK_DPMAIF_COMMON_BUFFER *Buffer)
 {
-    (void)Dma;
-    Buffer->VirtualAddress = NULL;
-    --BufferCount;
+    if (Buffer->Owner != Dma || !Buffer->VirtualAddress || !BufferCount)
+        return STATUS_INVALID_PARAMETER;
+    memset(Buffer, 0, sizeof(*Buffer));
+    if (!--BufferCount)
+        MemoryUsed = 0;
     return STATUS_SUCCESS;
 }
 const MTK_MD_SMEM_REGION *MtkMdSmemFind(const MTK_MD_SMEM_LAYOUT *Layout, uint32_t Id)
@@ -165,7 +183,8 @@ const MTK_MD_SMEM_REGION *MtkMdSmemFind(const MTK_MD_SMEM_LAYOUT *Layout, uint32
 static uint8_t *BusToVa(uint64_t Bus, ULONG Bytes)
 {
     for (unsigned I = 0; I < BufferCount; ++I)
-        if (Bus >= Buffers[I].Bus && Bus - Buffers[I].Bus <= Buffers[I].Bytes - Bytes)
+        if (Bytes <= Buffers[I].Bytes && Bus >= Buffers[I].Bus &&
+            Bus - Buffers[I].Bus <= Buffers[I].Bytes - Bytes)
             return Buffers[I].Va + (Bus - Buffers[I].Bus);
     return NULL;
 }
@@ -268,6 +287,20 @@ static int Stop(uint32_t Fault, uint32_t Detail)
     Writes = 0;
     CHECK(!MdmDataService(&Data, &Tx) && !Tx && !MdmDataInterrupt(&Data));
     CHECK(MdmDataSend(&Data, 0, In, MakeIp(In, 4, 40, 17, 0, 0)) && !Writes);
+    return 0;
+}
+
+static int TestPrepareFailure(void)
+{
+    /* Fail after several receive chunks have already been allocated. */
+    FailAllocation = 1U + 2U + MTK_DPMAIF_HW_TX_QUEUES + 5U;
+    CHECK(MdmDataPrepare(&Data, NULL) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(Data.AllocationStage == MdmDataAllocateRx && Data.AllocationIndex == 4U);
+    CHECK(Data.AllocationBytes == 32U * MTK_DPMAIF_V1_PKT_BUFFER_BYTES);
+    CHECK(!BufferCount && !MemoryUsed && !PoolAllocated && !Data.Dma.Ready && !Data.Queues);
+    MdmDataRelease(&Data); /* KMDF calls ReleaseHardware after PrepareHardware fails. */
+    CHECK(!Overruns && !BufferCount && !PoolAllocated);
+    FailAllocation = 0;
     return 0;
 }
 
@@ -603,7 +636,8 @@ static int TestLease(void)
 int TestMain(void)
 {
     static int (*const Tests[])(void) = {
-        TestPrepare, TestUplink, TestQueueMapping, TestDownlink, TestProgress, TestInterrupt, TestExecutor, TestLease,
+        TestPrepareFailure, TestPrepare, TestUplink, TestQueueMapping, TestDownlink,
+        TestProgress, TestInterrupt, TestExecutor, TestLease,
     };
     for (unsigned I = 0; I < RTL_NUMBER_OF(Tests); ++I) {
         const int Line = Tests[I]();

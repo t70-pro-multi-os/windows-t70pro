@@ -81,6 +81,8 @@ static const struct {
     DIAG_VALUE(RpcRequestFlags), DIAG_VALUE(RpcLastRequest), DIAG_VALUE(RpcRefusedRequest),
     DIAG_VALUE(DrdiStatus), DIAG_VALUE(DrdiLoadStatus),
     DIAG_VALUE(BootNotifyPending), DIAG_VALUE(BootNotifyDeferred), DIAG_VALUE(BootNotifyKicks),
+    DIAG_VALUE(DataAllocationStage), DIAG_VALUE(DataAllocationIndex), DIAG_VALUE(DataAllocationBytes),
+    DIAG_VALUE(BootLastReplyMs),
 };
 #undef DIAG_VALUE
 
@@ -1158,8 +1160,12 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
     if (NT_SUCCESS(Status)) {
         D->Control.Diag.Stage = MdmDiagStagePrepareData;
         Status = MdmDataPrepare(&D->Data, WdfDeviceWdmGetPhysicalDevice(Device));
-        if (!NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status)) {
             D->Control.Diag.Status = (uint32_t)Status;
+            D->Control.Diag.DataAllocationStage = D->Data.AllocationStage;
+            D->Control.Diag.DataAllocationIndex = D->Data.AllocationIndex;
+            D->Control.Diag.DataAllocationBytes = D->Data.AllocationBytes;
+        }
     }
     if (!NT_SUCCESS(Status)) {
         MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &D->Control.Diag);

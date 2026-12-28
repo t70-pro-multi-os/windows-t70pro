@@ -58,6 +58,7 @@ typedef struct {
     BOOLEAN TxPowerRequested, VoiceNotify;
     MDM_VOICE Voice;
     uint32_t RpcReplyBytes; /* Rpc.Reply waits for room in the ring */
+    uint64_t LastBootReplyTime;
     uint32_t StopStep;      /* the MTK_MD_POWER_STEP that failed at the stop */
     MDM_FS_TRANSPORT Fs;
     MDM_FS_STORE Files;

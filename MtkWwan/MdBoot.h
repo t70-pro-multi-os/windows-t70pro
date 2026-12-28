@@ -2,8 +2,9 @@
 /* Modem start routine after ccci_fsm.c fsm_routine_start: HIF start
  * (BOOT_WAITING_FOR_HS1 broadcast), EMI violation clear, md_cd_start, then the
  * event wait that sends the runtime data on handshake 1 and finishes on
- * handshake 2. BOOT_TIMEOUT (30 s) covers both handshakes. An early-exception
- * command ends the wait; the caller runs the exception flow. The secure
+ * handshake 2. The normal 30 s budget covers both handshakes. Recent
+ * boot-service replies can extend HS2 up to a bounded deadline. An early
+ * exception ends the wait and the caller runs the exception flow. The secure
  * firmware of the tablet has no CCIF_CLK_REQUEST/RELEASE (it returns -15), so
  * they are left out.
  * Runs at PASSIVE_LEVEL on the driver's modem thread; events come from the CCIF
@@ -14,6 +15,8 @@
 
 #define MTK_MD_BOOT_POLL_MS 20U
 #define MTK_MD_BOOT_TIMEOUT_MS 30000U
+#define MTK_MD_BOOT_SERVICE_GRACE_MS 5000U
+#define MTK_MD_BOOT_MAX_TIMEOUT_MS 90000U
 
 /* Stage values are stored in the diagnostic record. */
 typedef enum {
@@ -77,6 +80,8 @@ typedef struct {
   void (*Wait)(void *Context, uint32_t Milliseconds);
   /* Flushed stage marker for the diagnostic record. */
   void (*Stage)(void *Context, MTK_MD_BOOT_STATE State, uint32_t Detail);
+  /* Optional. Monotonic time of the last FS or RPC reply queued during HS2. */
+  uint64_t (*LastBootReply)(void *Context);
 } MTK_MD_BOOT_OPS;
 
 typedef struct {
@@ -86,6 +91,7 @@ typedef struct {
   uint32_t WaitMs;          /* release to handshake 2 or failure */
   uint32_t Hs1Ms;           /* release to handshake 1 */
   uint32_t Hs1Bytes;
+  uint32_t LastReplyMs;     /* release to the last boot-service reply */
   int32_t HifStatus, PowerStatus, RuntimeStatus;
   uint8_t Hs1Got;
   uint8_t IgnoredHs2;       /* HS2 seen before HS1 */

@@ -31,30 +31,54 @@ static const ULONG RxStride[] = {MTK_DPMAIF_V1_PKT_BUFFER_BYTES, MTK_DPMAIF_V1_F
  * ARM64. Bulk fills and copies go through RtlZeroDeviceMemory and
  * RtlCopyDeviceMemory (volatileaccessk.lib), never memset/memcpy, whose
  * unaligned tails and DC ZVA fault there. Descriptors use byte accessors. */
-static NTSTATUS Allocate(MDM_DATA *D, ULONG Bytes, MTK_DPMAIF_COMMON_BUFFER *Buffer)
+static NTSTATUS Allocate(MDM_DATA *D, uint32_t Stage, uint32_t Index, ULONG Bytes,
+                         MTK_DPMAIF_COMMON_BUFFER *Buffer)
 {
+    D->AllocationStage = Stage;
+    D->AllocationIndex = Index;
+    D->AllocationBytes = Bytes;
     return MtkDpmaifWdmAllocateCommonBuffer(&D->Dma, Bytes, PAGE_SIZE, FALSE, Buffer);
 }
 
 NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
 {
+    if (D->Armed || D->Pool || D->Dma.Ready)
+        return STATUS_DEVICE_BUSY;
     KeInitializeSpinLock(&D->Lock);
     ExInitializeFastMutex(&D->Service);
     D->Io = (MTK_DPMAIF_HW_IO){D, DpmaifRead32, DpmaifWrite32, PollStep};
+    D->AllocationStage = MdmDataAllocatePool;
+    D->AllocationIndex = 0;
+    D->AllocationBytes = sizeof(*D->Pool);
     D->Pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*D->Pool), MDM_DATA_TAG);
     if (!D->Pool)
         return STATUS_INSUFFICIENT_RESOURCES;
     D->Queues = D->Pool->Queues;
-    NTSTATUS Status = MtkDpmaifWdmDmaInitialize(&D->Dma, Pdo, RX_ENTRIES * RxStride[RX_FRAG]);
+    const ULONG MaxChunkBytes = MDM_RX_BUFFERS_PER_CHUNK * RxStride[RX_FRAG];
+    D->AllocationStage = MdmDataAllocateAdapter;
+    D->AllocationBytes = MaxChunkBytes;
+    NTSTATUS Status = MtkDpmaifWdmDmaInitialize(&D->Dma, Pdo, MaxChunkBytes);
     if (NT_SUCCESS(Status))
-        Status = Allocate(D, PIT_ENTRIES * MTK_DPMAIF_V1_PIT_ENTRY_BYTES, &D->Pit);
-    for (unsigned I = 0; NT_SUCCESS(Status) && I < 2; ++I) {
-        Status = Allocate(D, RX_ENTRIES * MTK_DPMAIF_V1_BAT_ENTRY_BYTES, &D->Bat[I]);
-        if (NT_SUCCESS(Status))
-            Status = Allocate(D, RX_ENTRIES * RxStride[I], &D->Rx[I]);
+        Status = Allocate(D, MdmDataAllocatePit, 0, PIT_ENTRIES * MTK_DPMAIF_V1_PIT_ENTRY_BYTES, &D->Pit);
+    for (unsigned Kind = 0; NT_SUCCESS(Status) && Kind < 2; ++Kind)
+        Status = Allocate(D, MdmDataAllocateBat, Kind, RX_ENTRIES * MTK_DPMAIF_V1_BAT_ENTRY_BYTES,
+                          &D->Bat[Kind]);
+    for (unsigned Queue = 0; NT_SUCCESS(Status) && Queue < MTK_DPMAIF_HW_TX_QUEUES; ++Queue)
+        Status = Allocate(D, MdmDataAllocateDrb, Queue, TX_ENTRIES * MTK_DPMAIF_V1_DRB_ENTRY_BYTES,
+                          &D->Drb[Queue]);
+    /* BAT entries carry individual bus addresses. The payloads can live in
+     * separate chunks while the hardware tables themselves stay contiguous. */
+    for (unsigned Kind = 0; NT_SUCCESS(Status) && Kind < 2; ++Kind) {
+        for (unsigned Chunk = 0; NT_SUCCESS(Status) && Chunk < MDM_RX_CHUNKS; ++Chunk) {
+            Status = Allocate(D, MdmDataAllocateRx, Kind * MDM_RX_CHUNKS + Chunk,
+                              MDM_RX_BUFFERS_PER_CHUNK * RxStride[Kind], &D->Rx[Kind][Chunk]);
+        }
     }
-    for (unsigned I = 0; NT_SUCCESS(Status) && I < MTK_DPMAIF_HW_TX_QUEUES; ++I)
-        Status = Allocate(D, TX_ENTRIES * MTK_DPMAIF_V1_DRB_ENTRY_BYTES, &D->Drb[I]);
+    if (!NT_SUCCESS(Status)) {
+        MdmDataRelease(D);
+    } else {
+        D->AllocationStage = D->AllocationIndex = D->AllocationBytes = 0;
+    }
     return Status;
 }
 
@@ -102,9 +126,9 @@ static BOOLEAN PrepareUplink(MDM_DATA *D, uint32_t *Bytes)
 /* Slot Index always points at its own buffer, so the table is written once. */
 static MTK_DPMAIF_STATUS PostBat(MDM_DATA *D, unsigned Kind, uint32_t Index)
 {
-    MTK_DPMAIF_BAT Entry = {
-        .BufferAddress = (uint64_t)D->Rx[Kind].LogicalAddress.QuadPart + Index * RxStride[Kind],
-    };
+    const MTK_DPMAIF_COMMON_BUFFER *Chunk = &D->Rx[Kind][Index / MDM_RX_BUFFERS_PER_CHUNK];
+    const uint32_t Offset = (Index % MDM_RX_BUFFERS_PER_CHUNK) * RxStride[Kind];
+    MTK_DPMAIF_BAT Entry = {.BufferAddress = (uint64_t)Chunk->LogicalAddress.QuadPart + Offset};
     uint8_t *Table = D->Bat[Kind].VirtualAddress;
     return MtkDpmaifEncodeBat(&Entry, Table + Index * MTK_DPMAIF_V1_BAT_ENTRY_BYTES,
                               MTK_DPMAIF_V1_BAT_ENTRY_BYTES);
@@ -225,8 +249,9 @@ void MdmDataRelease(MDM_DATA *D)
     // A failed stop leaves the common buffers pinned while the engine can see them.
     if (!D->Armed) {
         for (unsigned I = 0; I < 2; ++I) {
-            if (D->Rx[I].VirtualAddress)
-                (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Rx[I]);
+            for (unsigned Chunk = 0; Chunk < MDM_RX_CHUNKS; ++Chunk)
+                if (D->Rx[I][Chunk].VirtualAddress)
+                    (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Rx[I][Chunk]);
             if (D->Bat[I].VirtualAddress)
                 (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Bat[I]);
         }
@@ -335,9 +360,10 @@ static BOOLEAN TakePayload(MDM_DATA *D, const MTK_DPMAIF_DATA_PIT *Pit)
     }
     MDM_DATAGRAM *Packet = D->Packet == NO_PACKET ? NULL : &D->Pool->Packets[D->Packet];
     if (Packet && Pit->DataLength <= RxStride[Kind] && Pit->DataLength <= MDM_IP_MTU - Packet->Length) {
+        const MTK_DPMAIF_COMMON_BUFFER *Chunk = &D->Rx[Kind][Id / MDM_RX_BUFFERS_PER_CHUNK];
+        const uint32_t Offset = (Id % MDM_RX_BUFFERS_PER_CHUNK) * RxStride[Kind];
         RtlCopyDeviceMemory(Packet->Bytes + Packet->Length,
-                            (const volatile uint8_t *)D->Rx[Kind].VirtualAddress + Id * RxStride[Kind],
-                            Pit->DataLength);
+                            (const volatile uint8_t *)Chunk->VirtualAddress + Offset, Pit->DataLength);
         Packet->Length = (uint16_t)(Packet->Length + Pit->DataLength);
     } else {
         D->DropPacket = TRUE;

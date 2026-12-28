@@ -260,10 +260,20 @@ static bool QueueCcif(MDM_CONTROL *C, uint32_t Queue, uint8_t *Packet, uint32_t 
     return Status == MtkCcifHifOk || Status == MtkCcifHifPosted;
 }
 
+static void RecordBootReply(MDM_CONTROL *C)
+{
+    if (C->Boot.State == MtkMdBootWaitHs2 && !C->Hif.UseException)
+        C->LastBootReplyTime = KeQueryInterruptTime() / 10000U;
+}
+
 static bool FsSend(void *Context, uint8_t *Packet, uint32_t Bytes)
 {
     MDM_CONTROL *C = Context;
-    return QueueCcif(C, C->Hif.UseException ? MDM_FS_EXCEPTION_QUEUE : MDM_FS_QUEUE, Packet, Bytes);
+    const bool Queued = QueueCcif(C, C->Hif.UseException ? MDM_FS_EXCEPTION_QUEUE : MDM_FS_QUEUE,
+                                 Packet, Bytes);
+    if (Queued)
+        RecordBootReply(C);
+    return Queued;
 }
 
 static void FsDispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args, uint32_t Count,
@@ -672,16 +682,20 @@ static bool PortBlocked(MDM_CONTROL *C, uint32_t Queue)
         return C->Boot.State != MtkMdBootReady;
     if (Queue != MDM_RPC_QUEUE || !C->RpcReplyBytes)
         return false;
-    if (C->Fault == MtkMdEeNone &&
-        MtkCcifHifSend(&C->Hif, &C->Ap, MDM_RPC_QUEUE, C->Rpc.Reply, C->RpcReplyBytes,
-                       C->Boot.State == MtkMdBootWaitHs2) == MtkCcifHifFull)
-        return true;
+    if (C->Fault == MtkMdEeNone) {
+        const MTK_CCIF_HIF_STATUS Status = MtkCcifHifSend(&C->Hif, &C->Ap, MDM_RPC_QUEUE,
+            C->Rpc.Reply, C->RpcReplyBytes, C->Boot.State == MtkMdBootWaitHs2);
+        if (Status == MtkCcifHifFull)
+            return true;
+        if (Status == MtkCcifHifOk || Status == MtkCcifHifPosted)
+            RecordBootReply(C);
+    }
     C->RpcReplyBytes = 0;
     return false;
 }
 
-/* A doorbell can cover several packets, so every ring is read until it is
- * empty. Returns 1 at a handshake message. */
+/* One doorbell can cover several packets. During boot, return after a
+ * sweep with any received packets so the boot loop can check its deadline. */
 static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
 {
     for (BOOLEAN More = TRUE; More && !InterlockedCompareExchange(&C->Stopping, 0, 0);) {
@@ -712,6 +726,10 @@ static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
                     return 1;
             }
         }
+        /* Give the boot loop a chance to check its deadline even while
+         * the modem has more service requests queued. */
+        if (More && (C->Boot.State == MtkMdBootWaitHs1 || C->Boot.State == MtkMdBootWaitHs2))
+            return 1; /* Event->Id is MtkMdEventNone */
     }
     return 0;
 }
@@ -916,6 +934,11 @@ static NTSTATUS ImportNvram(MDM_CONTROL *C)
     return MdmDiskMissing(C->Diag.NvImportStatus) ? STATUS_PENDING : STATUS_DEVICE_DATA_ERROR;
 }
 
+static uint64_t LastBootReply(void *Context)
+{
+    return ((const MDM_CONTROL *)Context)->LastBootReplyTime;
+}
+
 NTSTATUS MdmControlStart(MDM_CONTROL *C)
 {
     /* On the modem thread: a PnP callback must not wait for prm.sys or a disk. */
@@ -927,6 +950,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     RtlZeroMemory(C->FaultStatus, sizeof(C->FaultStatus));
     RtlZeroMemory(C->FaultMpu, sizeof(C->FaultMpu));
     C->FaultSequence = C->RpcReplyBytes = 0;
+    C->LastBootReplyTime = 0;
     C->ForceAsserted = C->TxPowerRequested = FALSE;
     C->Fs.Requests = C->Fs.Rejected = 0;
     C->Files.Server.Operations = 0;
@@ -947,7 +971,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     if (!NT_SUCCESS(Status))
         return Status;
     const MTK_MD_BOOT_OPS Ops = {C, StartHif, ClearViolation, StartPower, NextEvent, DropEvents,
-                                 SendRuntime, NowMs, WaitMs, BootStage};
+                                 SendRuntime, NowMs, WaitMs, BootStage, LastBootReply};
     MTK_MD_BOOT_RESULT Result = MtkMdBootStart(&C->Boot, &Ops);
     Status = Result == MtkMdBootOk ? STATUS_SUCCESS :
              Result == MtkMdBootStopped ? STATUS_CANCELLED : STATUS_DEVICE_HARDWARE_ERROR;
@@ -964,6 +988,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     C->Diag.Hs1Bytes = C->Boot.Hs1Bytes;
     C->Diag.Hs1TimeDetail = C->Boot.Hs1Ms;
     C->Diag.WaitTimeDetail = C->Boot.WaitMs;
+    C->Diag.BootLastReplyMs = C->Boot.LastReplyMs;
     C->Diag.BootNotifyPending = C->Hif.BootNotifyPending;
     C->Diag.BootNotifyDeferred = C->Hif.BootNotifyDeferred;
     C->Diag.BootNotifyKicks = C->Hif.BootNotifyKicks;
