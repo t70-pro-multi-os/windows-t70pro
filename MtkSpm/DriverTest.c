@@ -174,7 +174,8 @@ static MTK_SPM_HOST *Store;
 static unsigned Created,Deleted,Attached,Detached,WorkAllocated,WorkFreed,WorkQueued,WorkRunning;
 static unsigned DeviceRefs,PdoRefs,LockCount,LockRemoved,LockDrained,Completed,PowerCalls;
 static unsigned FailCreate,FailWork,FailAttach,IdKind,RegistrationCount,RegisterFailAt;
-static unsigned EnableCount,EnableFailAt,Enabled[5],Registered[5],Freed;
+static unsigned EnableCount,EnableFailAt,Enabled[6],Registered[6],Freed;
+static ULONG AwakeCommand,AwakeWrites,AwakeClears,AwakeStuck;
 static unsigned MapCalls,UnmapCalls,MapFail,MapMask,HardwareReads,HardwareWrites;
 static NTSTATUS LowerSawStatus;static ULONG LowerSawMap;
 static unsigned LowerCalls,LowerPending,LowerOutstanding,InlineWork,ConnModel,BtifGateStuck;
@@ -240,7 +241,8 @@ static ULONGLONG MockInterruptTime(PULONGLONG Stamp) {
 static NTSTATUS MockDelay(KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Timeout) {
     CHECK(Mode==KernelMode && !Alert && Timeout && Timeout->QuadPart==-10000 && Store);
     if(Store->PnpActive)InterlockedExchange(&Store->PnpActive,0);
-    else CHECK(ConnModel && (ColdAckStuck || SwitchStuck) && Store->Spm.Mutex.OwnerThread==MockThreadNow());
+    else CHECK(((ConnModel && (ColdAckStuck || SwitchStuck)) || (AwakeCommand && AwakeStuck)) &&
+               Store->Spm.Mutex.OwnerThread==MockThreadNow());
     MockTime+=10000;
     return STATUS_SUCCESS;
 }
@@ -394,6 +396,19 @@ static void MockWrite(volatile ULONG *Address,ULONG Value) {
     uintptr_t A=(uintptr_t)Address;
     for(ULONG I=0;I<MTK_SPM_REGIONS;I++)if(A>=(uintptr_t)Regs[I] && A<(uintptr_t)Regs[I]+4096) {
         ULONG Offset=(ULONG)(A-(uintptr_t)Regs[I]);CHECK(MapMask&(1u<<I));++HardwareWrites;
+        if (I==1 && Offset==SCP_AWAKE_REQUEST) {
+            CHECK(!AwakeCommand && (Value==0xa1 || Value==0xa2) && Store->Spm.Mutex.OwnerThread==MockThreadNow());
+            AwakeCommand=Value;
+            ++AwakeWrites;
+            Regs[I][Offset/4]=(AwakeStuck == (Value & 0x0f)) ? Value : SCP_AWAKE_SIGNATURE;
+            return;
+        }
+        if (I==1 && Offset==SCP_AWAKE_CLEAR) {
+            CHECK(AwakeCommand==Value);
+            AwakeCommand=0;
+            ++AwakeClears;
+            return;
+        }
         if(I==MTK_SPM_DVFSRC_REGION) {
             ULONG *D=Regs[I];
             ULONG Selector=SpmVcoreSelector(Value);
@@ -452,33 +467,36 @@ static void MockDelete(PDEVICE_OBJECT Target) {
     CHECK(Target==&Device && Created && !Deleted && Store && !Store->Signature);
     CHECK(!DeviceRefs && !PdoRefs && WorkAllocated==WorkFreed);
     CHECK(!Attached || (Detached && LockDrained && !LockCount));
-    CHECK(!Store->InterfacePins && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && Freed==RegistrationCount);
+    CHECK(!Store->InterfacePins && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5] && Freed==RegistrationCount);
     ++Deleted;Driver.DeviceObject=0;
 }
-static WCHAR ConnName[]=L"MT6789-ConnPower",MfgName[]=L"MT6789-MfgPower",CamName[]=L"MT6789-CamPower",VcodecName[]=L"MT6789-VcodecPower",MdName[]=L"MT6789-MdPower";
 static ULONG LinkIndex(PUNICODE_STRING Link) {
-    return Link==&Store->ConnLink?0:Link==&Store->MfgLink?1:Link==&Store->CamLink?2:Link==&Store->VcodecLink?3:Link==&Store->MdLink?4:5;
+    PUNICODE_STRING Links[]={&Store->ConnLink,&Store->MfgLink,&Store->CamLink,
+                            &Store->VcodecLink,&Store->MdLink,&Store->ScpAwakeLink};
+    for (ULONG I=0; I<RTL_NUMBER_OF(Links); ++I) if (Link==Links[I]) return I;
+    return RTL_NUMBER_OF(Links);
 }
 static NTSTATUS MockRegister(PDEVICE_OBJECT Target,const GUID *Class,PUNICODE_STRING Reference,PUNICODE_STRING Link) {
-    BOOLEAN Conn=Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_CONN_POWER,sizeof(*Class));
-    BOOLEAN Mfg=Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_MFG_POWER,sizeof(*Class));
-    BOOLEAN Cam=Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_CAM_POWER,sizeof(*Class));
-    BOOLEAN Vcodec=Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_VCODEC_POWER,sizeof(*Class));
-    BOOLEAN Md=Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_MD_POWER,sizeof(*Class));
-    CHECK(Target==&Pdo && !Reference && (Conn || Mfg || Cam || Vcodec || Md) && Store);
-    ULONG I=Conn?0:Mfg?1:Cam?2:Vcodec?3:4;
-    CHECK(Link==(I==0?&Store->ConnLink:I==1?&Store->MfgLink:I==2?&Store->CamLink:I==3?&Store->VcodecLink:&Store->MdLink) && !Link->Buffer);
-    /* Registration order: CONN, MFG, CAM, VCODEC, MD1. */
-    CHECK(!Registered[I] && (!I || Registered[I-1]));
+    static const GUID *const Classes[]={&GUID_DEVINTERFACE_MTK_CONN_POWER,&GUID_DEVINTERFACE_MTK_MFG_POWER,
+        &GUID_DEVINTERFACE_MTK_CAM_POWER,&GUID_DEVINTERFACE_MTK_VCODEC_POWER,&GUID_DEVINTERFACE_MTK_MD_POWER,
+        &GUID_DEVINTERFACE_MTK_SCP_AWAKE};
+    static WCHAR Names[][24]={L"MT6789-ConnPower",L"MT6789-MfgPower",L"MT6789-CamPower",
+        L"MT6789-VcodecPower",L"MT6789-MdPower",L"MT6789-ScpAwake"};
+    const ULONG I=LinkIndex(Link);
+    CHECK(Store && Target==&Pdo && !Reference && Class && I<RTL_NUMBER_OF(Classes));
+    if (I>=RTL_NUMBER_OF(Classes)) return STATUS_INVALID_PARAMETER;
+    CHECK(RtlEqualMemory(Classes[I],Class,sizeof(*Class)) && !Registered[I] && (!I || Registered[I-1]) && !Link->Buffer);
     if(RegistrationCount+1==RegisterFailAt)return STATUS_INSUFFICIENT_RESOURCES;
     ++RegistrationCount;Registered[I]=1;
-    WCHAR *Name=I==0?ConnName:I==1?MfgName:I==2?CamName:I==3?VcodecName:MdName;
-    USHORT Size=(USHORT)(I==0?sizeof(ConnName):I==1?sizeof(MfgName):I==2?sizeof(CamName):I==3?sizeof(VcodecName):sizeof(MdName));
-    Link->Buffer=Name;Link->Length=(USHORT)(Size-sizeof(WCHAR));Link->MaximumLength=Size;
+    USHORT Length=0;
+    while (Names[I][Length]) ++Length;
+    Link->Buffer=Names[I];
+    Link->Length=Length*sizeof(WCHAR);
+    Link->MaximumLength=sizeof(Names[I]);
     return STATUS_SUCCESS;
 }
 static NTSTATUS MockSetInterface(PUNICODE_STRING Link,BOOLEAN Enable) {
-    CHECK(Store && LinkIndex(Link)<5 && Link->Buffer);
+    CHECK(Store && LinkIndex(Link)<6 && Link->Buffer);
     ULONG I=LinkIndex(Link);
     CHECK(Registered[I] && (Enable!=(BOOLEAN)Enabled[I]));
     if(Enable) {
@@ -488,7 +506,7 @@ static NTSTATUS MockSetInterface(PUNICODE_STRING Link,BOOLEAN Enable) {
     Enabled[I]=0;return STATUS_SUCCESS;
 }
 static void MockFreeUnicode(PUNICODE_STRING Link) {
-    CHECK(Store && LinkIndex(Link)<5 && Link->Buffer);
+    CHECK(Store && LinkIndex(Link)<6 && Link->Buffer);
     CHECK(!Enabled[LinkIndex(Link)]);
     ++Freed;RtlZeroMemory(Link,sizeof(*Link));
 }
@@ -624,6 +642,7 @@ static void ResetAll(void) {
     DeviceRefs=PdoRefs=LockCount=LockRemoved=LockDrained=Completed=PowerCalls=0;
     FailCreate=FailWork=FailAttach=IdKind=RegistrationCount=RegisterFailAt=0;
     EnableCount=EnableFailAt=Freed=0;
+    AwakeCommand=AwakeWrites=AwakeClears=AwakeStuck=0;
     RtlZeroMemory(Enabled,sizeof(Enabled));RtlZeroMemory(Registered,sizeof(Registered));
     MapCalls=UnmapCalls=MapFail=MapMask=HardwareReads=HardwareWrites=0;
     LowerCalls=LowerPending=LowerOutstanding=InlineWork=ConnModel=BtifGateStuck=0;
@@ -719,9 +738,9 @@ static NTSTATUS Pass(UCHAR Major) {
     return MtkSpmHostDispatch(&Device,&PassIrp);
 }
 static void AddAndStart(void) {
-    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && RegistrationCount==5);
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && RegistrationCount==6);
     CHECK((Device.Flags&(DO_BUFFERED_IO|DO_POWER_PAGABLE|DO_DEVICE_INITIALIZING))==(DO_BUFFERED_IO|DO_POWER_PAGABLE));
-    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4] && Enabled[5]);
     CHECK(DiagIndex==4 && DiagData[0]==5 && DiagData[2]==STATUS_SUCCESS && DiagData[3]==STATUS_PENDING);
     CHECK(!HardwareReads && !HardwareWrites);
 }
@@ -729,12 +748,12 @@ static void AddAndStart(void) {
 static void HostLifecycle(void) {
     for(ULONG Pending=0;Pending<2;Pending++) {
         ResetAll();IdKind=Pending?2:0;
-        CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && PdoRefs==1 && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+        CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && PdoRefs==1 && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
         CHECK(Pnp(IRP_MN_START_DEVICE,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && !MapCalls);
         CHECK(Pnp(IRP_MN_START_DEVICE,(BOOLEAN)Pending,STATUS_TIMEOUT)==STATUS_UNSUCCESSFUL && !MapCalls);
         for(ULONG Cycle=0;Cycle<3;Cycle++) {
             CHECK(Pnp(IRP_MN_START_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL);
-            CHECK(Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4] && !HardwareReads && !HardwareWrites);
+            CHECK(Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4] && Enabled[5] && !HardwareReads && !HardwareWrites);
             CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY);
             CHECK(Power(PowerDeviceD3,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Suspended);
             CHECK(Power(PowerDeviceD0,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && Store->Spm.Suspended);
@@ -747,7 +766,7 @@ static void HostLifecycle(void) {
             CHECK(Pnp(IRP_MN_CANCEL_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Stopping);
             CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,TRUE,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && Store->Spm.Stopping);
             CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Store->Spm.Stopping);
-            CHECK(Pnp(IRP_MN_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+            CHECK(Pnp(IRP_MN_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
         }
         DiagFail=TRUE;
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL);
@@ -757,7 +776,7 @@ static void HostLifecycle(void) {
         InlineWork=Pending;
         CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Detached && LockDrained && !LockCount);
         if(!InlineWork){CHECK(WorkQueued && !Deleted);RunWork();}
-        CHECK(Deleted && !DeviceRefs && !PdoRefs && Freed==5);
+        CHECK(Deleted && !DeviceRefs && !PdoRefs && Freed==6);
     }
 }
 /* Requests a function driver does not handle go down untouched and are not
@@ -787,7 +806,7 @@ static void PnpPassThrough(void) {
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
 }
 static void AddFailures(void) {
-    for(ULONG Kind=0;Kind<12;Kind++) {
+    for(ULONG Kind=0;Kind<13;Kind++) {
         ResetAll();NTSTATUS Expected=STATUS_INSUFFICIENT_RESOURCES;
         switch(Kind) {
         case 0:IdKind=1;Expected=STATUS_NO_SUCH_DEVICE;break;
@@ -802,22 +821,23 @@ static void AddFailures(void) {
         case 9:RegisterFailAt=3;break;
         case 10:RegisterFailAt=4;break;
         case 11:RegisterFailAt=5;break;
+        case 12:RegisterFailAt=6;break;
         }
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==Expected && !Attached);
         CHECK(Created==Deleted && WorkAllocated==WorkFreed && !DeviceRefs && !PdoRefs && !WorkQueued);
         CHECK(Freed==RegistrationCount);
     }
     /* A later (MFG or CAM) link enable failure rolls the earlier links back. */
-    for(ULONG FailAt=2;FailAt<=5;FailAt++) {
+    for(ULONG FailAt=2;FailAt<=6;FailAt++) {
         ResetAll();EnableFailAt=FailAt;
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_INSUFFICIENT_RESOURCES);
         CHECK(DiagIndex==4 && DiagData[0]==4 && DiagData[1]==FailAt &&
               DiagData[2]==(ULONG)STATUS_INSUFFICIENT_RESOURCES && DiagData[3]==(ULONG)STATUS_SUCCESS);
-        CHECK(!Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !MapMask && !Store->Spm.Started);
+        CHECK(!Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5] && !MapMask && !Store->Spm.Started);
         EnableFailAt=0;
-        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);
-        InlineWork=1;CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4] && Enabled[5]);
+        InlineWork=1;CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
         CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
     }
 }
@@ -853,7 +873,7 @@ static void ResourceCases(void) {
         ResetAll();MapFail=Fail;
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_INSUFFICIENT_RESOURCES);
-        CHECK(!MapMask && !Store->Spm.Started && UnmapCalls==Fail-1 && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+        CHECK(!MapMask && !Store->Spm.Started && UnmapCalls==Fail-1 && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
         InlineWork=1;CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
     }
     for(ULONG Kind=0;Kind<16;Kind++) {
@@ -878,7 +898,7 @@ static void ResourceCases(void) {
         }
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_CONFIGURATION_ERROR);
-        CHECK(!MapMask && !Store->Spm.Started && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !HardwareReads && !HardwareWrites);
+        CHECK(!MapMask && !Store->Spm.Started && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5] && !HardwareReads && !HardwareWrites);
         InlineWork=1;CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
     }
     /* Version/Revision and extra descriptors are layout, not content. */
@@ -1156,7 +1176,7 @@ static void ConnLifecycle(void) {
     CHECK(Interface->Write(Context,Token,MtkConnSpm,0x304,0x16)==STATUS_ACCESS_DENIED);
     /* Surprise removal revokes the live lease and prohibits all MMIO. */
     ULONG Reads2=HardwareReads,Writes2=HardwareWrites;
-    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
     CHECK(DeviceRefs==1 && !Store->Spm.ConnToken && MapMask==SPM_MAP_ALL);
     CHECK(Interface->Read(Context,Client.Token,MtkConnSpm,0x304,&Value)==STATUS_DEVICE_REMOVED);
     CHECK(Interface->Write(Context,Client.Token,MtkConnSpm,0x304,0x12)==STATUS_DEVICE_REMOVED);
@@ -1166,7 +1186,7 @@ static void ConnLifecycle(void) {
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
     RunWork();CHECK(!Deleted && MapMask==SPM_MAP_ALL);
     Interface->Header.InterfaceDereference(Context);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
 }
 
 static void MfgLease(void) {
@@ -1525,13 +1545,13 @@ static void CamLease(void) {
     Context=Cam.Header.Context;
     CHECK(Cam.Acquire(Context,&Token)==STATUS_SUCCESS && DeviceRefs==2);
     CHECK(Pnp(IRP_MN_QUERY_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY);
-    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
     CHECK(!Store->Spm.CamToken && DeviceRefs==1 && MapMask==SPM_MAP_ALL);
     CHECK(Cam.Acquire(Context,&Additional)==STATUS_DEVICE_REMOVED);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
     RunWork();CHECK(!Deleted && MapMask==SPM_MAP_ALL);
     Cam.Header.InterfaceDereference(Context);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
 }
 
 static void VcodecLease(void) {
@@ -1587,7 +1607,7 @@ static void VcodecLease(void) {
     CHECK(V.Enter(Context,Token)==STATUS_DEVICE_REMOVED);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
     V.Header.InterfaceDereference(Context);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
 }
 
 static void VcodecClockInterface(void) {
@@ -2113,7 +2133,7 @@ static void MdLease(void) {
     /* Surprise removal revokes the held token and prohibits all MMIO. */
     CHECK(Interface->Acquire(Context,&Client.Token)==STATUS_SUCCESS && Client.Token>Token && DeviceRefs==2);
     Reads=HardwareReads;Writes=HardwareWrites;
-    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !Enabled[5]);
     CHECK(DeviceRefs==1 && !Store->Spm.MdToken && MapMask==SPM_MAP_ALL);
     CHECK(MdRead(&Client,MtkMdPowerSpm,0x300,&Value)==STATUS_DEVICE_REMOVED);
     CHECK(MdWrite(&Client,MtkMdPowerSpm,0x300,0)==STATUS_DEVICE_REMOVED);
@@ -2124,7 +2144,7 @@ static void MdLease(void) {
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
     RunWork();CHECK(!Deleted && MapMask==SPM_MAP_ALL);
     Interface->Header.InterfaceDereference(Context);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
 }
 
 static void MfgHop(void) {
@@ -2184,7 +2204,7 @@ static void MfgHop(void) {
     Mfg.V1.Header.InterfaceDereference(Context);
     Old.Header.InterfaceDereference(Old.Header.Context);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
 }
 
 static void SystemPowerTransitions(void) {
@@ -2216,10 +2236,65 @@ static void SystemPowerTransitions(void) {
     CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOk && ServiceCalls==1);
     Interface.Header.InterfaceDereference(Interface.Header.Context);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
-    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==6);
+}
+
+static NTSTATUS AwakeDispatch(UCHAR Major,PFILE_OBJECT File,ULONG Code,ULONG Input)
+{
+    RtlZeroMemory(&PassIrp,sizeof(PassIrp));RtlZeroMemory(PassStacks,sizeof(PassStacks));
+    PassIrp.Tail.Overlay.CurrentStackLocation=&PassStacks[1];
+    PassIrp.CurrentLocation=2;PassIrp.StackCount=2;
+    PassIrp.RequestorMode=UserMode;
+    PassStacks[1].MajorFunction=Major;
+    PassStacks[1].FileObject=File;
+    PassStacks[1].Parameters.DeviceIoControl.IoControlCode=Code;
+    PassStacks[1].Parameters.DeviceIoControl.InputBufferLength=Input;
+    return MtkSpmHostDispatch(&Device,&PassIrp);
+}
+
+static void ScpAwakeLifecycle(void)
+{
+    FILE_OBJECT First={0},Second={0};
+    const ULONG Acquire=IOCTL_MTK_SCP_AWAKE_ACQUIRE, Release=IOCTL_MTK_SCP_AWAKE_RELEASE;
+    ResetAll();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_DEVICE_NOT_READY && !AwakeWrites);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,1)==STATUS_INVALID_PARAMETER && !AwakeWrites);
+    AwakeStuck=SCP_AWAKE_LOCK;
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_IO_TIMEOUT);
+    CHECK(!Store->Spm.ScpAwakeOwner && AwakeWrites==1 && AwakeClears==1 && !AwakeCommand);
+
+    AwakeStuck=0;
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_SUCCESS);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_SUCCESS && AwakeWrites==2);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&Second,Acquire,0)==STATUS_DEVICE_BUSY);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&Second,Release,0)==STATUS_ACCESS_DENIED);
+    CHECK(MtkSpmSuspend(&Store->Spm)==STATUS_DEVICE_BUSY && AwakeWrites==2);
+    CHECK(Pnp(IRP_MN_QUERY_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY);
+    AwakeStuck=SCP_AWAKE_UNLOCK;
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Release,0)==STATUS_IO_TIMEOUT &&
+          !Store->Spm.ScpAwakeOwner && Store->Spm.ScpAwakeReleasePending);
+    AwakeStuck=0;
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&Second,Acquire,0)==STATUS_SUCCESS);
+    CHECK(AwakeWrites==5 && AwakeClears==5 && !Store->Spm.ScpAwakeReleasePending);
+    CHECK(AwakeDispatch(IRP_MJ_CLEANUP,&Second,0,0)==STATUS_SUCCESS);
+    CHECK(AwakeWrites==6 && AwakeClears==6 && !Store->Spm.ScpAwakeOwner);
+    Second.Flags=FO_CLEANUP_COMPLETE;
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&Second,Acquire,0)==STATUS_FILE_CLOSED && AwakeWrites==6);
+    CHECK(MtkSpmSuspend(&Store->Spm)==STATUS_SUCCESS);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_DEVICE_NOT_READY && AwakeWrites==6);
+    CHECK(MtkSpmResume(&Store->Spm)==STATUS_SUCCESS);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_SUCCESS && AwakeWrites==7);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && AwakeWrites==7 &&
+          !Store->Spm.ScpAwakeOwner);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    RunWork();
+    CHECK(Deleted && !MapMask && AwakeWrites==7 && AwakeClears==7);
 }
 
 int TestMain(void) {
+    ScpAwakeLifecycle();if(Failure)return (int)Failure;
     PmicInterfaceLifecycle();if(Failure)return (int)Failure;
     SystemPowerTransitions();if(Failure)return (int)Failure;
     RetainedPrmKeepsProvider();if(Failure)return (int)Failure;

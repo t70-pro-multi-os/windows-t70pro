@@ -23,6 +23,8 @@
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 #include <wdf.h>
+#include <cfgmgr32.h>
+#include "../MtkSpm/ScpAwakeIo.h"
 #include <sensorscx.h>
 #include <sensorsutils.h>
 #include "ScpHub.h"
@@ -37,6 +39,9 @@
 #define SNS_ACK_ATTEMPTS 11U  /* sensor_comm.c:95-108: ten retries */
 #define SNS_BUSY_MS 10U       /* ipi_comm.c:56-59: ten 1 ms sleeps */
 #define SNS_READY_MS 5000U    /* ready.c:85 */
+#define SNS_READY_RETRIES 2U
+#define SNS_READY_RECHECK_MS 1000U
+#define SNS_AWAKE_IO_MS 2000U /* exceeds the provider's 1 s acknowledgement budget */
 #define SNS_LIST_MS 100U      /* sensor_list.c:73 */
 #define SNS_LIST_ATTEMPTS 4U  /* sensor_list.c:123-128: three retries */
 #define SNS_SYNC_MS 10000U    /* timesync.c:217 */
@@ -143,6 +148,8 @@ struct _SNS_DEVICE {
     uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
     BOOLEAN StartupPending; /* mapped, waiting for READY to bring the hub up */
+    unsigned ReadyRetries;
+    WDFIOTARGET AwakeTarget;
     BOOLEAN Running;        /* READY handling restarts the hub */
     BOOLEAN ReadySeen;
     BOOLEAN ListSeen;
@@ -430,21 +437,95 @@ static VOID SnsMboxClear(SNS_DEVICE *D, ULONG Pins)
     SnsWrite(D, SnsMbox, MTK_HUB_MBOX_CLR, Pins);
 }
 
+/* SPM0 owns the awake request registers. Its interface gives this UMDF
+ * driver a bounded vote and drops the vote if a host process closes its file. */
+static VOID SnsCloseAwakeTarget(SNS_DEVICE *D)
+{
+    if (!D->AwakeTarget) return;
+    WdfIoTargetClose(D->AwakeTarget);
+    WdfObjectDelete(D->AwakeTarget);
+    D->AwakeTarget = NULL;
+}
+
+static NTSTATUS SnsOpenAwakeTarget(SNS_DEVICE *D)
+{
+    if (D->AwakeTarget) return STATUS_SUCCESS;
+
+    WCHAR Names[512] = {0};
+    GUID Interface = GUID_DEVINTERFACE_MTK_SCP_AWAKE;
+    if (CM_Get_Device_Interface_ListW(&Interface, NULL, Names, ARRAYSIZE(Names),
+                                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+        return STATUS_DEVICE_NOT_READY;
+    unsigned Length = 0;
+    while (Length + 1 < ARRAYSIZE(Names) && Names[Length]) ++Length;
+    if (!Length) return STATUS_DEVICE_NOT_READY;
+    if (Length + 1 >= ARRAYSIZE(Names) || Names[Length + 1])
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    WDFIOTARGET Target;
+    NTSTATUS Status = WdfIoTargetCreate(D->Device, WDF_NO_OBJECT_ATTRIBUTES, &Target);
+    if (!NT_SUCCESS(Status)) return Status;
+    UNICODE_STRING Name = {(USHORT)(Length * sizeof(WCHAR)), (USHORT)((Length + 1) * sizeof(WCHAR)), Names};
+    WDF_IO_TARGET_OPEN_PARAMS Open;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open, &Name, FILE_WRITE_DATA);
+    Open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    Status = WdfIoTargetOpen(Target, &Open);
+    if (!NT_SUCCESS(Status)) {
+        WdfObjectDelete(Target);
+        return Status;
+    }
+    D->AwakeTarget = Target;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SnsAwakeIoctl(SNS_DEVICE *D, ULONG Code)
+{
+    WDF_REQUEST_SEND_OPTIONS Options;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_MS(SNS_AWAKE_IO_MS));
+    NTSTATUS Status = WdfIoTargetSendIoctlSynchronously(D->AwakeTarget, NULL, Code,
+        NULL, NULL, &Options, NULL);
+    if (!NT_SUCCESS(Status)) SnsCloseAwakeTarget(D);
+    return Status;
+}
+
 static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes)
 {
+    NTSTATUS Status = SnsOpenAwakeTarget(D);
+    if (NT_SUCCESS(Status)) Status = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_ACQUIRE);
+    D->Diag.AwakeAcquireStatus = Status;
+    if (!NT_SUCCESS(Status)) {
+        SnsCount(D, &D->Diag.AwakeErrors);
+        /* A provider may disappear between interface discovery and open. */
+        if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_NO_SUCH_DEVICE ||
+            Status == STATUS_DEVICE_REMOVED || Status == STATUS_DELETE_PENDING)
+            return STATUS_DEVICE_NOT_READY;
+        return Status;
+    }
+    ++D->Diag.AwakeTransactions;
+
     const ULONG Bit = 1U << Pin;
     for (unsigned Waited = 0; SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET) & Bit; ++Waited) {
-        if (Waited >= SNS_BUSY_MS) return STATUS_DEVICE_BUSY;
+        if (Waited >= SNS_BUSY_MS) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
         Sleep(1);
     }
-    for (size_t Index = 0; Index < Bytes / 4U; ++Index) {
-        const uint8_t *P = Frame + Index * 4U;
-        SnsWrite(D, SnsMbox, Pin * 8U + (ULONG)Index * 4U,
-                 (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24));
+    if (NT_SUCCESS(Status)) {
+        for (size_t Index = 0; Index < Bytes / 4U; ++Index) {
+            const uint8_t *P = Frame + Index * 4U;
+            SnsWrite(D, SnsMbox, Pin * 8U + (ULONG)Index * 4U,
+                     (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24));
+        }
+        MemoryBarrier();
+        SnsWrite(D, SnsMbox, MTK_HUB_MBOX_SET, Bit);
     }
-    MemoryBarrier();
-    SnsWrite(D, SnsMbox, MTK_HUB_MBOX_SET, Bit);
-    return STATUS_SUCCESS;
+    D->Diag.AwakeReleaseStatus = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_RELEASE);
+    if (!NT_SUCCESS(D->Diag.AwakeReleaseStatus)) SnsCount(D, &D->Diag.AwakeErrors);
+    /* A release failure cannot unsend the frame. Let its caller wait for
+     * the acknowledgement instead of resending a control immediately. */
+    return Status;
 }
 
 /* Send one control frame and wait for its acknowledgement; caller holds the
@@ -460,7 +541,11 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
         ULONGLONG Start;
         if (!Bytes) return STATUS_INVALID_PARAMETER;
         Status = SnsMboxSend(D, MTK_HUB_PIN_CONTROL, Frame, Bytes);
-        if (!NT_SUCCESS(Status)) { MtkHubCancelPending(&D->Link); continue; }
+        if (!NT_SUCCESS(Status)) {
+            MtkHubCancelPending(&D->Link);
+            if (Status != STATUS_DEVICE_BUSY) return Status;
+            continue;
+        }
         Start = GetTickCount64();
         for (Status = STATUS_IO_TIMEOUT;;) {
             const BOOLEAN Seen = (SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR) & (1U << MTK_HUB_PIN_ACK)) != 0;
@@ -1195,8 +1280,8 @@ static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
     while (SnsPoll(D) && GetTickCount64() - Start < SNS_READY_MS) { }
     D->ReadySeen = FALSE;
     NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady);
-    if (SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_SUCCESS;
-    else if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
+    if (NT_SUCCESS(Status) && !SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS))
+        Status = STATUS_DEVICE_NOT_READY;
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
     SnsStage(D, MtkSnsStageReady, Status);
     return Status;
@@ -1836,7 +1921,9 @@ static BOOLEAN SnsOrientationDiscoveryPending(const SNS_DEVICE *D)
 
 static VOID SnsStartTimeSync(SNS_DEVICE *D)
 {
-    const ULONG Ms = SnsOrientationDiscoveryPending(D) ? SNS_ORIENTATION_RECHECK_MS : SNS_SYNC_MS;
+    if (D->StartupPending && !D->ReadyRetries) return;
+    const ULONG Ms = D->StartupPending ? SNS_READY_RECHECK_MS :
+        SnsOrientationDiscoveryPending(D) ? SNS_ORIENTATION_RECHECK_MS : SNS_SYNC_MS;
     WdfTimerStart(D->SyncTimer, WDF_REL_TIMEOUT_IN_MS(Ms));
 }
 
@@ -1891,6 +1978,7 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
         if (Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY || Status == STATUS_IO_TIMEOUT)
             Status = STATUS_SUCCESS;
     }
+    if (!NT_SUCCESS(Status)) SnsCloseAwakeTarget(D);
     WdfWaitLockRelease(D->Lock);
     if (!NT_SUCCESS(Status)) SnsUnmap(D);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
@@ -1901,7 +1989,13 @@ VOID SnsSyncTimer(WDFTIMER Timer)
 {
     SNS_DEVICE *D = SnsDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
     WdfWaitLockAcquire(D->Lock, NULL);
-    if (D->InD0 && D->HubUp) {
+    if (D->InD0 && D->StartupPending && D->ReadyRetries) {
+        /* SPM0 can be published after SensorsCx enters D0. Retry the
+         * operation after PnP has returned, without resetting the SCP. */
+        --D->ReadyRetries;
+        if (D->ReadySeen || NT_SUCCESS(SnsRequestReady(D))) (VOID)SnsContinueStartup(D);
+        if (!D->HubUp) SnsStartTimeSync(D);
+    } else if (D->InD0 && D->HubUp) {
         if (SnsCanConfigure(D)) {
             if (SnsOrientationDiscoveryPending(D)) {
                 /* dev_ori can register after the first list, including
@@ -2024,6 +2118,7 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     D->HubUp = FALSE;
     D->StartupPending = FALSE;
     D->Running = FALSE;
+    SnsCloseAwakeTarget(D);
     SnsStage(D, MtkSnsStageReleased, STATUS_SUCCESS);
     WdfWaitLockRelease(D->Lock);
     for (unsigned Index = 0; Index < References; ++Index)
@@ -2039,6 +2134,7 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.D0Entries++;
+    D->ReadyRetries = SNS_READY_RETRIES;
     D->InD0 = TRUE;
     D->WakeArmed = FALSE;
     D->Diag.ArmedWakeMask = 0;
@@ -2089,6 +2185,7 @@ NTSTATUS SnsD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     if (D->ServiceReady) {
         (VOID)SnsPoll(D);
         SnsQueueService(D);
+        if (D->StartupPending) SnsStartTimeSync(D);
     }
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
@@ -2113,6 +2210,7 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
             D->Diag.ArmedWakeMask = 0;
         }
     }
+    SnsCloseAwakeTarget(D);
     SnsStage(D, MtkSnsStageDx, Status);
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);

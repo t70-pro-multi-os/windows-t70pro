@@ -24,6 +24,88 @@ static NTSTATUS SpmReady(const MTK_SPM_PROVIDER *S) {
     if(!S->Started || S->Stopping || S->Suspended)return STATUS_DEVICE_NOT_READY;
     return STATUS_SUCCESS;
 }
+/* MT6789 SCP A direct IPI (stock scp_awake.c). This provider already owns
+ * INFRACFG_AO. The cleared operation bit and intact signature acknowledge
+ * the request. Always clear the command on the AP side, even on failure. */
+#define SCP_AWAKE_REQUEST 0xB14u
+#define SCP_AWAKE_CLEAR 0xB18u
+#define SCP_AWAKE_SIGNATURE 0xA0u
+#define SCP_AWAKE_LOCK 0x01u
+#define SCP_AWAKE_UNLOCK 0x02u
+#define SCP_AWAKE_TIMEOUT_100NS 10000000ULL
+
+static NTSTATUS SpmScpRequest(MTK_SPM_PROVIDER *S, ULONG Operation)
+{
+    volatile ULONG *Request = (volatile ULONG *)((UCHAR *)S->Mappings[1] + SCP_AWAKE_REQUEST);
+    volatile ULONG *Clear = (volatile ULONG *)((UCHAR *)S->Mappings[1] + SCP_AWAKE_CLEAR);
+    const ULONG Command = SCP_AWAKE_SIGNATURE | Operation;
+    ULONGLONG Counter;
+    const ULONGLONG Start = KeQueryInterruptTimePrecise(&Counter);
+    LARGE_INTEGER Delay;
+    Delay.QuadPart = -10000; /* 1 ms at PASSIVE_LEVEL */
+    NTSTATUS Status;
+    WRITE_REGISTER_ULONG(Request, Command);
+    for (;;) {
+        ULONG State = READ_REGISTER_ULONG(Request);
+        if (State == MAXULONG || (State & SCP_AWAKE_SIGNATURE) != SCP_AWAKE_SIGNATURE) {
+            Status = STATUS_DEVICE_HARDWARE_ERROR;
+            break;
+        }
+        if (!(State & Operation)) {
+            Status = STATUS_SUCCESS;
+            break;
+        }
+        if (KeQueryInterruptTimePrecise(&Counter) - Start >= SCP_AWAKE_TIMEOUT_100NS) {
+            Status = STATUS_IO_TIMEOUT;
+            break;
+        }
+        Status = KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        if (Status != STATUS_SUCCESS) break;
+    }
+    WRITE_REGISTER_ULONG(Clear, Command);
+    return Status;
+}
+
+static NTSTATUS SpmScpReleasePending(MTK_SPM_PROVIDER *S)
+{
+    if (!S->ScpAwakeReleasePending) return STATUS_SUCCESS;
+    NTSTATUS Status = SpmScpRequest(S, SCP_AWAKE_UNLOCK);
+    if (Status == STATUS_SUCCESS) S->ScpAwakeReleasePending = FALSE;
+    return Status;
+}
+
+NTSTATUS MtkSpmScpAwake(MTK_SPM_PROVIDER *S, PFILE_OBJECT File, MTK_SCP_AWAKE_OPERATION Operation)
+{
+    if (!File) return STATUS_INVALID_PARAMETER;
+    NTSTATUS Status = SpmLock(S);
+    if (Status != STATUS_SUCCESS) return Status;
+
+    if (Operation == MtkScpAwakeAcquire) {
+        Status = SpmReady(S);
+        if (Status != STATUS_SUCCESS) return SpmUnlock(S, Status);
+        if (File->Flags & FO_CLEANUP_COMPLETE) return SpmUnlock(S, STATUS_FILE_CLOSED);
+        if (S->ScpAwakeOwner)
+            return SpmUnlock(S, S->ScpAwakeOwner == File ? STATUS_SUCCESS : STATUS_DEVICE_BUSY);
+        Status = SpmScpReleasePending(S);
+        if (Status == STATUS_SUCCESS) Status = SpmScpRequest(S, SCP_AWAKE_LOCK);
+        if (Status == STATUS_SUCCESS) S->ScpAwakeOwner = File;
+        return SpmUnlock(S, Status);
+    }
+
+    if (Operation != MtkScpAwakeRelease && Operation != MtkScpAwakeCleanup)
+        return SpmUnlock(S, STATUS_INVALID_PARAMETER);
+    if (S->ScpAwakeOwner && S->ScpAwakeOwner != File)
+        return SpmUnlock(S, Operation == MtkScpAwakeCleanup ? STATUS_SUCCESS : STATUS_ACCESS_DENIED);
+    if (S->ScpAwakeOwner) {
+        S->ScpAwakeOwner = NULL;
+        S->ScpAwakeReleasePending = TRUE;
+    }
+    if (!S->Started || S->Closing || S->Removed || S->Suspended)
+        return SpmUnlock(S, STATUS_SUCCESS);
+    /* Unlike an acquire, a release must be able to drain during PnP stop. */
+    return SpmUnlock(S, SpmScpReleasePending(S));
+}
+
 /* From MtkConnPower.c. The all-ones bus error is tested before masking. */
 enum {
     ConnControl,ConnStatus,ConnStatusSecond,ConnProtect,ConnProtectAck,
@@ -1432,7 +1514,7 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RE
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 static int SpmIdle(const MTK_SPM_PROVIDER *S) {
-    return !S->ConnReferences && !S->ConnToken && !S->ConnDirectLease && !S->MfgReferences && !S->MfgToken &&
+    return !S->ScpAwakeOwner && !S->ConnReferences && !S->ConnToken && !S->ConnDirectLease && !S->MfgReferences && !S->MfgToken &&
         !S->MdReferences && !S->MdToken && !S->CamReferences && !S->CamToken && !S->CamEntered &&
         !S->VcodecReferences && !S->VcodecToken && !S->VcodecEntered && !S->VcodecParent && !S->VcodecQuarantined &&
         !S->VcodecGceSaved && !S->VcodecGceActive &&
@@ -1457,6 +1539,7 @@ NTSTATUS MtkSpmCancelStopping(MTK_SPM_PROVIDER *S,ULONG Minor) {
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 static void SpmUnmap(MTK_SPM_PROVIDER *S) {
+    if (S->Started && !S->Removed && !S->Suspended) (void)SpmScpReleasePending(S);
     for(ULONG I=MTK_SPM_REGIONS;I-->0;)if(S->Mappings[I]){MmUnmapIoSpace(S->Mappings[I],4096);S->Mappings[I]=0;}
     S->Started=0;
 }
@@ -1472,6 +1555,7 @@ NTSTATUS MtkSpmWithdraw(MTK_SPM_PROVIDER *S) {
     InterlockedExchange(&S->Removed,1);
     ULONG Revoked=(S->ConnToken?1u:0u)+(S->MfgToken?1u:0u)+(S->CamToken?1u:0u)+(S->VcodecToken?1u:0u)+(S->MdToken?1u:0u);
     MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->ScpAwakeOwner=NULL;S->ScpAwakeReleasePending=FALSE;
     S->ConnToken=0;S->ConnDirectLease=FALSE;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
     /* Revoke without touching hardware after withdrawal; the mappings stay
        until references drain, but no client may perform a late GCE restore. */
@@ -1496,9 +1580,10 @@ NTSTATUS MtkSpmSuspend(MTK_SPM_PROVIDER *S) {
     /* Clients may retain their software interfaces and the unentered MFG and
        CAM leases, but no active CONN or MD1 lease or entered hardware operation may
        cross the owner's power boundary. */
-    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
+    if(S->ScpAwakeOwner || S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
        S->VcodecGceActive || S->VcodecGceSaved)
         return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if (!S->Suspended) (void)SpmScpReleasePending(S);
     S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
 }
 NTSTATUS MtkSpmResume(MTK_SPM_PROVIDER *S) {
@@ -1512,8 +1597,9 @@ NTSTATUS MtkSpmFencePower(MTK_SPM_PROVIDER *S) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
     if(!S->Started || S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)
         return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
-    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
+    if(S->ScpAwakeOwner || S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
        S->VcodecGceActive || S->VcodecGceSaved)
         return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if (!S->Suspended) (void)SpmScpReleasePending(S);
     S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
 }

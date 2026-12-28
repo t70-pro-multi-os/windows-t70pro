@@ -347,6 +347,20 @@ class SetTests(unittest.TestCase):
         spm.write_bytes(spm.read_bytes().replace(b"0.1.2.12", b"0.1.2.13"))
         self.assertEqual(index(self.root)[1], 4)
 
+    def test_sensor_awake_requires_matching_spm(self):
+        self.add_driver("MtkSensors")
+        sensor = self.root / "Drivers/MtkSensors/MtkSensors.inf"
+        sensor.write_bytes(sensor.read_bytes() + b"DriverVer=12/28/2026,0.2.4.14\r\n")
+        with self.assertRaisesRegex(ValueError, "SCP awake transport requires MtkSpm"):
+            index(self.root)
+        self.add_driver("MtkSpm")
+        spm = self.root / "Drivers/MtkSpm/MtkSpm.inf"
+        spm.write_bytes(spm.read_bytes() + b"DriverVer=12/28/2026,0.1.2.20\r\n")
+        with self.assertRaisesRegex(ValueError, "SCP awake transport requires MtkSpm"):
+            index(self.root)
+        spm.write_bytes(spm.read_bytes().replace(b"0.1.2.20", b"0.1.2.21"))
+        self.assertEqual(index(self.root)[1], 5)
+
     def test_each_pmic_client_requires_spm(self):
         for name, version in (("MtkButtons", "0.1.5.15"), ("MtkThermal", "0.1.6.5"),
                               ("MtkPmicWake", "0.1.0.7"), ("MtkConn", "0.1.16.26"),

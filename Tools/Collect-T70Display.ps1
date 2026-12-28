@@ -312,7 +312,7 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -lt 0xA0) { throw 'MtkSensorsDiag is truncated.' }
     if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x44534E53) { throw 'MtkSensorsDiag magic is invalid.' }
     $version = [BitConverter]::ToUInt16($Bytes,4)
-    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} default {throw 'MtkSensorsDiag version is unsupported.'} }
+    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} default {throw 'MtkSensorsDiag version is unsupported.'} }
     $declared = [BitConverter]::ToUInt16($Bytes,6)
     if ($declared -ne $layout -or $Bytes.Length -lt $layout) { throw 'MtkSensorsDiag size is invalid or truncated.' }
     $u32 = { param([int]$Offset) [BitConverter]::ToUInt32($Bytes,$Offset) }
@@ -339,6 +339,10 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
         Interrupts=(& $u32 0x34); AckTimeouts=(& $u32 0x3C); Refused=(& $u32 0x40)
         DataNotifies=(& $u32 0x48); RingCorrupt=(& $u32 0x54); Reports=(& $u32 0x5C)
         ReadyWaitMs=(& $u32 0x68); D0Entries=(& $u32 0x6C); D0Exits=(& $u32 0x70)
+        AwakeTransactions=$(if ($version -ge 3) { & $u32 0xB0 })
+        AwakeAcquireStatus=$(if ($version -ge 3) { & $u32 0xB4 })
+        AwakeReleaseStatus=$(if ($version -ge 3) { & $u32 0xB8 })
+        AwakeErrors=$(if ($version -ge 3) { & $u32 0xBC })
     }
 }
 
@@ -390,6 +394,10 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
                 $diag.FailedStage,$diag.FailedStageCode,$diag.FailedStatus,$diag.SimpleOrientationCreated,
                 $diag.SimpleOrientationStarted,$diag.SimpleOrientationEnabled,$diag.ListCount,$diag.Reports,
                 $diag.DataNotifies,$diag.AckTimeouts,$diag.Refused,$diag.RingCorrupt,$diag.D0Entries,$diag.D0Exits,$diag.AccelListed,$diag.OrientationListed))
+            if ($diag.Version -ge 3) {
+                $Lines.Add(('SCP awake {0} transactions={1} acquire=0x{2:X8} release=0x{3:X8} errors={4}' -f
+                    $Label,$diag.AwakeTransactions,$diag.AwakeAcquireStatus,$diag.AwakeReleaseStatus,$diag.AwakeErrors))
+            }
         }
     } catch { $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label)) }
 }

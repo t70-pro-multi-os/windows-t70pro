@@ -42,6 +42,14 @@ and 27 before interpreting the start and enable masks.
 
 ## Operation
 
+MtkSensors 0.2.4.14 and later acquire an SCP A awake vote through
+MtkSpm 0.1.2.21 before sending each mailbox frame, and release it after
+the send. This follows the stock `scp_ipidev` callbacks in
+`scp_ipi_table.h`. The current firmware already gives SPM0 ownership of
+the INFRACFG_AO page. SPM0 performs the two fixed requests and releases
+a vote if the UMDF host closes the target. Sensor diagnostics version 3
+reports the acquire and release statuses and transaction/error counts.
+
 - Prepare: one READY and up to five seconds for the answer (`ready.c`),
   ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor
   list (up to four 100 ms replies, `sensor_list.c`), stored calibration
@@ -52,9 +60,10 @@ and 27 before interpreting the start and enable masks.
   to three additional lists at 500 ms intervals. Register a late sensor as
   soon as it appears. An SCP restart also starts this check again. Then the
   timer resumes the normal time sync interval.
-- A silent SCP leaves the device started without sensors. The driver does
-  not reset the shared SCP as stock `ready.c` does after five seconds; a
-  later READY interrupt continues the same steps.
+- While startup is pending, D0 schedules up to two additional READY
+  requests one second after the initial attempt and each failed retry.
+  A late READY interrupt also continues startup. This handles late
+  publication of the SPM interface and preserves the shared SCP.
 - A D0 return from hibernation or fast startup meets a new SCP started by
   the firmware: READY, shared memory, calibration and enables are sent
   again.

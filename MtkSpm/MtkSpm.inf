@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/25/2026,0.1.2.20
+DriverVer=12/28/2026,0.1.2.21
 CatalogFile=MtkSpm.cat
 PnpLockdown=1
 [Manufacturer]
@@ -21,6 +21,11 @@ MtkSpm.sys=1
 CopyFiles=DriverCopy
 [DriverCopy]
 MtkSpm.sys
+[Install.NT.HW]
+AddReg=DeviceSecurity
+[DeviceSecurity]
+; Permit UMDF driver hosts to write the scoped awake IOCTLs on the SPM device.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GW;;;UD)"
 [Install.NT.Services]
 AddService=MtkSpm,2,Service
 [Service]

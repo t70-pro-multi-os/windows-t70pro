@@ -1097,7 +1097,7 @@ elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/Backli
                                w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx',w/'MtkSpm/ResourceList.h']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
-elif spm: source_files += direct_headers + [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',
+elif spm: source_files += direct_headers + [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','ScpAwakeIo.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',
     'PmicLease.h','RtcEventsPrm.h','PrmSession.h')]+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',

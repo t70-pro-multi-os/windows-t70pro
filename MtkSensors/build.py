@@ -145,7 +145,7 @@ with workdir() as d:
          '/out:' + str(dll), *objects, runtime,
          wdk / 'Lib/wdf/umdf/ARM64/2.33/WdfDriverStubUm.lib',
          wdk / 'Lib/10.0.26100.0/um/ARM64/sensors/1.1/sensorscxstub.lib',
-         sdk_lib / 'SensorsUtils.lib', sdk_lib / 'kernel32.Lib', sdk_lib / 'mincore.lib', sdk_lib / 'AdvAPI32.Lib', sdk_lib / 'ntdll.lib',
+         sdk_lib / 'SensorsUtils.lib', sdk_lib / 'kernel32.Lib', sdk_lib / 'mincore.lib', sdk_lib / 'AdvAPI32.Lib', sdk_lib / 'ntdll.lib', sdk_lib / 'cfgmgr32.lib',
          sdk_lib / 'BufferOverflowU.lib', T / 'microsoft.windows.sdk.cpp.arm64/c/ucrt/arm64/ucrt.lib'])
     map_text = map_file.read_text(errors='strict')
     # wdffuncenum.h: UMDF_MINIMUM_VERSION_REQUIRED, else UMDF_VERSION_MINOR, else (ULONG)-1.
@@ -169,7 +169,7 @@ with workdir() as d:
     (B / 'MtkSensors.inf').write_bytes((P / 'MtkSensors.inf').read_bytes())
     sources = [P / n for n in ('Driver.c', 'Diagnostics.h', 'ScpHub.c', 'ScpHub.h', 'SensorReport.c', 'SensorReport.h',
                                'Runtime.c', 'DriverTest.c', 'ScpHubTest.c', 'SensorReportTest.c', 'MtkSensors.inf',
-                               'build.py')] + [W / 'test-request.py']
+                               'build.py')] + [W / 'MtkSpm/ScpAwakeIo.h', W / 'test-request.py']
     report = {'status': 'passed',
               'state': 'ARM64 UMDF2 SensorsCx DLL and production callback harness built; unsigned and not installed',
               'umdf_minimum_version_required': minimum,

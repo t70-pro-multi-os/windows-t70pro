@@ -21,11 +21,14 @@ typedef struct {void *Context;void (*Reference)(void *);void (*Dereference)(void
    power-domain lease. The provider does no MMIO outside a client lease: initialization,
    START, Suspend, Resume and the interface factories read and write no
    register. */
+typedef enum { MtkScpAwakeAcquire, MtkScpAwakeRelease, MtkScpAwakeCleanup } MTK_SCP_AWAKE_OPERATION;
 typedef struct {
     ULONG Signature,Started,Stopping,Quarantined,ReferenceFault,Suspended;
     volatile LONG Closing,Removed;
     KMUTEX Mutex;
     KMUTEX PmicMutex; /* serializes all PMIC client calls in this provider */
+    PFILE_OBJECT ScpAwakeOwner;
+    BOOLEAN ScpAwakeReleasePending;
     PKTHREAD AccessThread; /* thread inside the entered MFG, CAM or codec lease */
     LONG ConnReferences;
     ULONGLONG ConnGeneration,ConnToken,ConnEmiBase,ConnMdDirectBase;
@@ -59,6 +62,7 @@ NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *,MTK_MFG_POWER_INTERFACE *,ULONG Si
 NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *,MTK_CAM_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *,USHORT Version,MTK_VCODEC_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetMdPower(MTK_SPM_PROVIDER *,MTK_MD_POWER_INTERFACE *);
+NTSTATUS MtkSpmScpAwake(MTK_SPM_PROVIDER *,PFILE_OBJECT,MTK_SCP_AWAKE_OPERATION);
 NTSTATUS MtkSpmSetStopping(MTK_SPM_PROVIDER *,ULONG Minor);
 NTSTATUS MtkSpmCancelStopping(MTK_SPM_PROVIDER *,ULONG Minor);
 NTSTATUS MtkSpmStop(MTK_SPM_PROVIDER *);

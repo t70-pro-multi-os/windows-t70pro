@@ -128,7 +128,7 @@ def build_index(root):
             rows = re.findall(r"(?im)^\s*%[^%\n]+%\s*=\s*Install\s*,\s*([^,;\s]+)\s*(?:;.*)?$", text)
             ver = re.search(r"(?im)^\s*DriverVer\s*=\s*([^,\n]+),\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
             modem_bindings[name] = (sorted(row.upper() for row in rows), ver.groups() if ver else ())
-        if name in PMIC_CLIENT_VERSIONS or name in {"mtkspm.inf", "mtkmdm.inf"}:
+        if name in PMIC_CLIENT_VERSIONS or name in {"mtkspm.inf", "mtkmdm.inf", "mtksensors.inf"}:
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
             pmic_versions[name] = tuple(map(int, version[1].split("."))) if version else ()
         if re.search(r"(?im)^[^;\n]*ACPI\\HANA678E\b", text):
@@ -185,6 +185,9 @@ def build_index(root):
            for name, minimum in PMIC_CLIENT_VERSIONS.items()):
         if pmic_versions.get("mtkspm.inf", ()) < PMIC_PROVIDER_VERSION:
             raise ValueError("PMIC clients require MtkSpm 0.1.2.13 or later")
+    if (pmic_versions.get("mtksensors.inf", ()) >= (0, 2, 4, 14)
+            and pmic_versions.get("mtkspm.inf", ()) < (0, 1, 2, 21)):
+        raise ValueError("MtkSensors SCP awake transport requires MtkSpm 0.1.2.21 or later")
     # GPU0 takes one driver: maliwddm, or the display-only MtkDisplay.
     if len(gpu_drivers) > 1 or not {"maliwddm.inf", "mtkdisplay.inf"}.issuperset(gpu_drivers):
         raise ValueError("Conflicting display providers: " + ", ".join(gpu_drivers))

@@ -14,7 +14,7 @@
  * endian, fixed offsets; a new layout gets a new version.
  */
 #define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
-#define MTK_SENSORS_DIAG_VERSION 2U
+#define MTK_SENSORS_DIAG_VERSION 3U
 
 typedef enum {
     MtkSnsStageNone = 0,
@@ -73,9 +73,13 @@ typedef struct {
     uint32_t ArmedWakeMask;      /* 0xA4 */
     int32_t WakeArmStatus;       /* 0xA8 */
     uint32_t WakeSignals;        /* 0xAC WDF wake callbacks */
+    uint32_t AwakeTransactions;  /* 0xB0 acquired SCP awake votes */
+    int32_t AwakeAcquireStatus;  /* 0xB4 transport from SPM0 */
+    int32_t AwakeReleaseStatus;  /* 0xB8 */
+    uint32_t AwakeErrors;        /* 0xBC failed acquire or release */
 } MTK_SENSORS_DIAG;
 
-#define MTK_SENSORS_DIAG_BYTES 0xB0U
+#define MTK_SENSORS_DIAG_BYTES 0xC0U
 
 typedef char MtkSensorsDiagSize[sizeof(MTK_SENSORS_DIAG) == MTK_SENSORS_DIAG_BYTES ? 1 : -1];
 typedef char MtkSensorsDiagStage[offsetof(MTK_SENSORS_DIAG, Stage) == 0x0C ? 1 : -1];

@@ -2,6 +2,7 @@
 #include "Host.h"
 #include "PmicInterface.h"
 #include "PrmSession.h"
+#include "ScpAwakeIo.h"
 #define T70_TRACE_DRIVER "MtkSpm"
 #include "../Tools/T70DriverTrace.h"
 #define SH_SIGNATURE 0x48533530u
@@ -13,7 +14,7 @@ typedef struct {
     PIO_WORKITEM Reap;
     volatile LONG InterfacePins,Removing,RemoveDone,ReapState,PnpActive;
     volatile LONG Published;
-    UNICODE_STRING ConnLink,MfgLink,CamLink,VcodecLink,MdLink;
+    UNICODE_STRING ConnLink,MfgLink,CamLink,VcodecLink,MdLink,ScpAwakeLink;
     ULONG SpmInitialized,Quarantined;
     DEVICE_POWER_STATE DevicePowerState;
     PIRP SystemPowerIrp;
@@ -52,6 +53,7 @@ static void ShFreeLinks(MTK_SPM_HOST *H) {
     if(H->MdLink.Buffer)RtlFreeUnicodeString(&H->MdLink);
     if(H->VcodecLink.Buffer)RtlFreeUnicodeString(&H->VcodecLink);
     if(H->CamLink.Buffer)RtlFreeUnicodeString(&H->CamLink);
+    if(H->ScpAwakeLink.Buffer)RtlFreeUnicodeString(&H->ScpAwakeLink);
 }
 static void ShReap(PDEVICE_OBJECT Device,void *Context) {
     MTK_SPM_HOST *H=Context;(void)Device;
@@ -130,38 +132,14 @@ static void ShRecordPowerFailure(MTK_SPM_HOST *H,DEVICE_POWER_STATE State,ULONG 
 }
 #undef SH_DIAG_NAME
 static NTSTATUS ShPublish(MTK_SPM_HOST *H,ULONG *Detail) {
-    *Detail=1;
-    NTSTATUS S=IoSetDeviceInterfaceState(&H->ConnLink,TRUE);
-    if(!NT_SUCCESS(S))return S;
-    *Detail=2;
-    S=IoSetDeviceInterfaceState(&H->MfgLink,TRUE);
-    if(!NT_SUCCESS(S)) {
-        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-        return S;
-    }
-    *Detail=3;
-    S=IoSetDeviceInterfaceState(&H->CamLink,TRUE);
-    if(!NT_SUCCESS(S)) {
-        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-        return S;
-    }
-    *Detail=4;
-    S=IoSetDeviceInterfaceState(&H->VcodecLink,TRUE);
-    if(!NT_SUCCESS(S)) {
-        (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-        return S;
-    }
-    *Detail=5;
-    S=IoSetDeviceInterfaceState(&H->MdLink,TRUE);
-    if(!NT_SUCCESS(S)) {
-        (void)IoSetDeviceInterfaceState(&H->VcodecLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
-        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-        return S;
+    PUNICODE_STRING Links[]={&H->ConnLink,&H->MfgLink,&H->CamLink,&H->VcodecLink,&H->MdLink,&H->ScpAwakeLink};
+    for (ULONG Index=0; Index<RTL_NUMBER_OF(Links); ++Index) {
+        *Detail=Index+1;
+        NTSTATUS Status=IoSetDeviceInterfaceState(Links[Index],TRUE);
+        if (!NT_SUCCESS(Status)) {
+            while (Index) (void)IoSetDeviceInterfaceState(Links[--Index],FALSE);
+            return Status;
+        }
     }
     *Detail=0;
     InterlockedExchange(&H->Published,1);
@@ -169,6 +147,7 @@ static NTSTATUS ShPublish(MTK_SPM_HOST *H,ULONG *Detail) {
 }
 static void ShUnpublish(MTK_SPM_HOST *H) {
     if(InterlockedExchange(&H->Published,0)) {
+        (void)IoSetDeviceInterfaceState(&H->ScpAwakeLink,FALSE);
         (void)IoSetDeviceInterfaceState(&H->MdLink,FALSE);
         (void)IoSetDeviceInterfaceState(&H->VcodecLink,FALSE);
         (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
@@ -538,6 +517,27 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
         IoReleaseRemoveLock(&H->RemoveLock,Irp);
         Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
+    if (Stack->MajorFunction==IRP_MJ_DEVICE_CONTROL) {
+        const ULONG Code=Stack->Parameters.DeviceIoControl.IoControlCode;
+        if (Code==IOCTL_MTK_SCP_AWAKE_ACQUIRE || Code==IOCTL_MTK_SCP_AWAKE_RELEASE) {
+            if (KeGetCurrentIrql()!=PASSIVE_LEVEL || !Stack->FileObject ||
+                Stack->Parameters.DeviceIoControl.InputBufferLength ||
+                Stack->Parameters.DeviceIoControl.OutputBufferLength) {
+                S=STATUS_INVALID_PARAMETER;
+            } else if (!InterlockedCompareExchange(&H->Published,0,0)) {
+                S=STATUS_DEVICE_NOT_READY;
+            } else {
+                S=MtkSpmScpAwake(&H->Spm,Stack->FileObject,
+                    Code==IOCTL_MTK_SCP_AWAKE_ACQUIRE ? MtkScpAwakeAcquire : MtkScpAwakeRelease);
+            }
+            Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
+            IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+        }
+    }
+    if ((Stack->MajorFunction==IRP_MJ_CLEANUP || Stack->MajorFunction==IRP_MJ_CLOSE) &&
+        Stack->FileObject && KeGetCurrentIrql()==PASSIVE_LEVEL) {
+        (void)MtkSpmScpAwake(&H->Spm,Stack->FileObject,MtkScpAwakeCleanup);
+    }
     if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER) {
         if(Stack->Parameters.Power.Type==DevicePowerState) {
             S=ShPower(H,Irp);Irp->IoStatus.Status=S;
@@ -581,6 +581,7 @@ NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_CAM_POWER,0,&H->CamLink);
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_VCODEC_POWER,0,&H->VcodecLink);
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_MD_POWER,0,&H->MdLink);
+    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_SCP_AWAKE,0,&H->ScpAwakeLink);
     if(NT_SUCCESS(S))S=STATUS_SUCCESS;
     if(S!=STATUS_SUCCESS)goto Fail;
     S=ShExact(IoAttachDeviceToDeviceStackSafe(Device,Pdo,&H->Lower));if(S!=STATUS_SUCCESS)goto Fail;

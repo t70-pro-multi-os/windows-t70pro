@@ -13,6 +13,7 @@
 #include <wdf.h>
 #include <sensorscx.h>
 #include <sensorsutils.h>
+#include <cfgmgr32.h>
 
 ULONGLONG TestTick(void);
 VOID TestSleep(DWORD Ms);
@@ -35,7 +36,10 @@ NTSTATUS TestCopy(PSENSOR_COLLECTION_LIST Target, const PSENSOR_COLLECTION_LIST 
 /* The emulated harness is deliberately import-free. */
 static VOID TestDebugString(LPCSTR Text) { (void)Text; }
 #define OutputDebugStringA TestDebugString
+static CONFIGRET WINAPI TestAwakeInterfaces(LPGUID Guid, DEVINSTID_W Instance, PZZWSTR Buffer, ULONG Count, ULONG Flags);
+#define CM_Get_Device_Interface_ListW TestAwakeInterfaces
 #include "Driver.c"
+#undef CM_Get_Device_Interface_ListW
 #undef OutputDebugStringA
 
 static WDFFUNC Table[WdfFunctionTableNumEntries];
@@ -83,6 +87,10 @@ void __cdecl __security_init_cookie(void) {}
 #define SYNC_TIMER ((WDFTIMER)(ULONG_PTR)0x8000)
 #define SERVICE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8100)
 #define STORE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8200)
+#define AWAKE_TARGET ((WDFIOTARGET)(ULONG_PTR)0x8300)
+static BOOLEAN AwakeAvailable, AwakeCreated, AwakeOpened, AwakeHeld;
+static NTSTATUS AwakeAcquireFailure, AwakeReleaseFailure;
+static unsigned AwakeAcquires, AwakeReleases;
 static LONGLONG SyncDue;
 static BOOLEAN WorkEnqueued, StorePending;
 static NTSTATUS MockTimerCreate(PWDF_DRIVER_GLOBALS G1, PWDF_TIMER_CONFIG Config,
@@ -431,6 +439,69 @@ static ULONG *Region(PVOID Address, ULONG *Limit)
     return NULL;
 }
 
+static const WCHAR AwakeName[] = L"\\\\?\\mock-scp-awake\0";
+
+static CONFIGRET WINAPI TestAwakeInterfaces(LPGUID Guid, DEVINSTID_W Instance, PZZWSTR Buffer,
+                                            ULONG Count, ULONG Flags)
+{
+    CHECK(!Instance && Flags == CM_GET_DEVICE_INTERFACE_LIST_PRESENT &&
+        !memcmp(Guid, &GUID_DEVINTERFACE_MTK_SCP_AWAKE, sizeof(*Guid)));
+    CHECK(Count >= ARRAYSIZE(AwakeName) && Depth == 1);
+    if (AwakeAvailable) memcpy(Buffer, AwakeName, sizeof(AwakeName));
+    else Buffer[0] = Buffer[1] = 0;
+    return CR_SUCCESS;
+}
+
+static NTSTATUS MockAwakeTargetCreate(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Device, PWDF_OBJECT_ATTRIBUTES A,
+                                      WDFIOTARGET *Target)
+{
+    (void)Globals;
+    CHECK(Device == DEV && !A && !AwakeCreated && Depth == 1);
+    AwakeCreated = TRUE;
+    *Target = AWAKE_TARGET;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MockAwakeTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, PWDF_IO_TARGET_OPEN_PARAMS P)
+{
+    (void)Globals;
+    CHECK(Target == AWAKE_TARGET && AwakeCreated && !AwakeOpened &&
+          P->Type == WdfIoTargetOpenByName && P->DesiredAccess == FILE_WRITE_DATA);
+    CHECK(P->ShareAccess == (FILE_SHARE_READ | FILE_SHARE_WRITE) &&
+          P->TargetDeviceName.Length == sizeof(AwakeName) - 2 * sizeof(WCHAR));
+    AwakeOpened = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static VOID MockAwakeTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target)
+{
+    (void)Globals;
+    CHECK(Target == AWAKE_TARGET && AwakeCreated && AwakeOpened && Depth == 1);
+    AwakeOpened = FALSE;
+    AwakeHeld = FALSE;  /* the SPM file cleanup revokes an outstanding vote */
+}
+
+static NTSTATUS MockAwakeIoctl(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, WDFREQUEST Request, ULONG Code,
+                              PWDF_MEMORY_DESCRIPTOR Input, PWDF_MEMORY_DESCRIPTOR Output,
+                              PWDF_REQUEST_SEND_OPTIONS Options, PULONG_PTR Returned)
+{
+    (void)Globals;
+    CHECK(Target == AWAKE_TARGET && AwakeOpened && !Request && !Input && !Output && !Returned && Depth == 1);
+    CHECK(Options && Options->Timeout == WDF_REL_TIMEOUT_IN_MS(SNS_AWAKE_IO_MS));
+    if (Code == IOCTL_MTK_SCP_AWAKE_ACQUIRE) {
+        CHECK(!AwakeHeld);
+        if (!NT_SUCCESS(AwakeAcquireFailure)) return AwakeAcquireFailure;
+        AwakeHeld = TRUE;
+        ++AwakeAcquires;
+        return STATUS_SUCCESS;
+    }
+    CHECK(Code == IOCTL_MTK_SCP_AWAKE_RELEASE && AwakeHeld);
+    ++AwakeReleases;
+    if (!NT_SUCCESS(AwakeReleaseFailure)) return AwakeReleaseFailure;
+    AwakeHeld = FALSE;
+    return STATUS_SUCCESS;
+}
+
 static SIZE_T MockRead(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, WDF_DEVICE_HWACCESS_TARGET_TYPE Type,
                        WDF_DEVICE_HWACCESS_TARGET_SIZE Size, PVOID Target, PVOID Buffer, ULONG Count)
 {
@@ -457,7 +528,7 @@ static VOID MockWrite(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, WDF_DEVICE_HWACCESS_T
         return;
     }
     if (Target == &CfgMem[MTK_HUB_CFG_SPM_CLEAR / 4]) { CHECK(Value == 1); SpmClears++; Scp.Latch = FALSE; return; }
-    if (Target == &MboxMem[MTK_HUB_MBOX_SET / 4]) { CHECK(Depth == 1); Doorbell((ULONG)Value); return; }
+    if (Target == &MboxMem[MTK_HUB_MBOX_SET / 4]) { CHECK(Depth == 1 && AwakeHeld); Doorbell((ULONG)Value); return; }
     if (Target == &MboxMem[MTK_HUB_MBOX_CLR / 4]) { CHECK(!Scp.Latch); Scp.Pending &= ~(ULONG)Value; Load(); return; }
     *(ULONG *)Target = (ULONG)Value;
 }
@@ -478,8 +549,10 @@ static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, LONGLONG D
     (void)Gl;
     const BOOLEAN Discovering = DeviceContext.OrientationRefreshes &&
         (!DeviceContext.Sensors[MtkWinAccelerometer].Created || !DeviceContext.Sensors[MtkWinSimpleOrientation].Created);
-    const LONGLONG ExpectedDue = Discovering ? WDF_REL_TIMEOUT_IN_MS(500) : WDF_REL_TIMEOUT_IN_SEC(10);
-    CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == ExpectedDue && DeviceContext.InD0 && DeviceContext.HubUp);
+    const LONGLONG ExpectedDue = DeviceContext.StartupPending ? WDF_REL_TIMEOUT_IN_MS(SNS_READY_RECHECK_MS) :
+        Discovering ? WDF_REL_TIMEOUT_IN_MS(500) : WDF_REL_TIMEOUT_IN_SEC(10);
+    CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == ExpectedDue && DeviceContext.InD0 &&
+          (DeviceContext.HubUp || (DeviceContext.StartupPending && DeviceContext.ReadyRetries)));
     BOOLEAN Pending = SyncDue != 0;
     SyncDue = Due;
     return Pending;
@@ -675,6 +748,11 @@ static NTSTATUS CxCreate(PSENSORSCX_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_OBJECT_
 }
 static VOID MockDeleteSensor(PWDF_DRIVER_GLOBALS Globals, WDFOBJECT Object)
 {
+    if (Object == AWAKE_TARGET) {
+        CHECK(AwakeCreated && !AwakeOpened && !AwakeHeld);
+        AwakeCreated = FALSE;
+        return;
+    }
     unsigned Index = (unsigned)(((ULONG_PTR)Object - SENSOR_BASE) / 0x10U);
     (void)Globals;
     CHECK(Index < MtkWinSensorCount && Index + 1 == SensorCount && !Objects[Index]);
@@ -752,6 +830,10 @@ static void Memory(ULONG I, LONGLONG Start, ULONG Length)
 static void Fresh(void)
 {
     memset(&Scp, 0, sizeof(Scp));
+    AwakeAvailable = TRUE;
+    AwakeCreated = AwakeOpened = AwakeHeld = FALSE;
+    AwakeAcquires = AwakeReleases = 0;
+    AwakeAcquireFailure = AwakeReleaseFailure = STATUS_SUCCESS;
     Scp.RefuseCommand = Scp.RefuseType = -1;
     Scp.ScpNs = 5000000000LL;
     memset(CfgMem, 0, sizeof(CfgMem)); memset(MboxMem, 0, sizeof(MboxMem));
@@ -1220,6 +1302,38 @@ static void RobustnessTest(void)
     CHECK(Unmaps == 4 && Opens == Closes && !DeviceContext.StoreState && Diag()->Stage == MtkSnsStageReleased && !DeviceContext.HubUp && Depth == 0 && BadAccess == 0);
 }
 
+static void AwakeTransportTest(void)
+{
+    Fresh();
+    AwakeAvailable = FALSE;
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !Scp.Readies && !AwakeAcquires);
+    CHECK(DeviceContext.Diag.AwakeAcquireStatus == STATUS_DEVICE_NOT_READY && DeviceContext.Diag.AwakeErrors == 1);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && SyncDue);
+    AwakeAvailable = TRUE;
+    SyncDue = 0;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.Readies == 1 && DeviceContext.HubUp && Object(MtkWinSimpleOrientation));
+    CHECK(AwakeAcquires == AwakeReleases && AwakeAcquires == DeviceContext.Diag.AwakeTransactions && !AwakeHeld);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeCreated && !AwakeHeld);
+    Fresh();
+    AwakeAcquireFailure = STATUS_IO_TIMEOUT;
+    CHECK(Prepare() == STATUS_SUCCESS && !Scp.Readies && !AwakeAcquires && !AwakeCreated);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && DeviceContext.ReadyRetries == SNS_READY_RETRIES);
+    for (unsigned Attempt = 0; Attempt < SNS_READY_RETRIES; ++Attempt) {
+        SyncDue = 0;
+        SnsSyncTimer(SYNC_TIMER);
+    }
+    CHECK(!SyncDue && !DeviceContext.ReadyRetries && !AwakeCreated);
+    CHECK(DeviceContext.Diag.AwakeErrors == SNS_READY_RETRIES + 1U);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    AwakeReleaseFailure = STATUS_IO_TIMEOUT;
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && Scp.Readies == 1);
+    CHECK(Scp.Shares == 2 && AwakeAcquires == AwakeReleases && !AwakeHeld && !AwakeCreated);
+    CHECK(Diag()->AwakeReleaseStatus == STATUS_IO_TIMEOUT && Diag()->AwakeErrors == AwakeReleases);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
 static void FailureTest(void)
 {
     ULONGLONG Start;
@@ -1228,7 +1342,7 @@ static void FailureTest(void)
     Start = Tick;
     CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !Scp.Readies && !Scp.Controls);
     CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && !Unmaps);
-    CHECK(Tick - Start >= 5000 && Tick - Start < 5100);
+    CHECK(Tick - Start >= SNS_BUSY_MS && Tick - Start < 100 && AwakeAcquires == 1 && AwakeReleases == 1 && !AwakeHeld);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
     /* A buffered READY from before Prepare cannot start a new transport session. */
     Fresh();
@@ -1483,7 +1597,7 @@ static void Hibernate(BOOLEAN Silent)
     Scp.NoReady = Silent;
     CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Readies == Readies + 1);
     SystemAction = PowerActionNone;
-    CHECK(DeviceContext.HubUp == !Silent && DeviceContext.StartupPending == Silent && (SyncDue != 0) == !Silent);
+    CHECK(DeviceContext.HubUp == !Silent && DeviceContext.StartupPending == Silent && SyncDue);
     if (Silent) { CHECK(!Scp.LogCount && Diag()->FailedStage == MtkSnsStageReady); }
 }
 
@@ -1520,18 +1634,18 @@ static void HibernateTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
-/* No READY within five seconds: one request, then only the interrupt. */
+/* An asynchronous READY must still complete startup while the retry is armed. */
 static void DelayedStartupTest(void)
 {
     Fresh();
     Scp.NoReady = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && !SensorCount && Scp.Readies == 1);
-    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && !SyncDue);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && SyncDue == WDF_REL_TIMEOUT_IN_MS(SNS_READY_RECHECK_MS));
     CHECK(DeviceContext.StartupPending && DeviceContext.ServiceReady && !DeviceContext.HubUp);
     /* A hub that refuses its shared memory waits for the next READY. */
     Scp.RefuseCommand = MtkHubShareMemory; Scp.RefuseStatus = -5;
     ReadyAgain();
-    CHECK(DeviceContext.StartupPending && !DeviceContext.HubUp && !SensorCount && !SyncDue);
+    CHECK(DeviceContext.StartupPending && !DeviceContext.HubUp && !SensorCount && SyncDue);
     CHECK(Diag()->Stage == MtkSnsStageShare && Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR &&
           Diag()->FailedStage == MtkSnsStageReady && Diag()->LastFirmwareStatus == -5);
     Scp.RefuseCommand = -1;
@@ -1771,6 +1885,10 @@ int TestMain(void)
     Table[WdfDeviceGetSystemPowerActionTableIndex] = (WDFFUNC)MockPowerAction;
     Table[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)MockContext;
     Table[WdfObjectDeleteTableIndex] = (WDFFUNC)MockDeleteSensor;
+    Table[WdfIoTargetCreateTableIndex] = (WDFFUNC)MockAwakeTargetCreate;
+    Table[WdfIoTargetOpenTableIndex] = (WDFFUNC)MockAwakeTargetOpen;
+    Table[WdfIoTargetCloseTableIndex] = (WDFFUNC)MockAwakeTargetClose;
+    Table[WdfIoTargetSendIoctlSynchronouslyTableIndex] = (WDFFUNC)MockAwakeIoctl;
     Table[WdfWaitLockCreateTableIndex] = (WDFFUNC)MockLockCreate;
     Table[WdfTimerCreateTableIndex] = (WDFFUNC)MockTimerCreate;
     Table[WdfTimerStartTableIndex] = (WDFFUNC)MockTimerStart;
@@ -1805,6 +1923,7 @@ int TestMain(void)
     SimpleOrientationTest();
     PowerTest();
     RobustnessTest();
+    AwakeTransportTest();
     FailureTest();
     AckFloodTest();
     D0UnmaskFailureTest();
