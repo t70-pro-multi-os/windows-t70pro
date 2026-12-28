@@ -173,7 +173,35 @@ demo providers. Local reports contain no media samples, license messages
 or DRM identifiers. Running the PowerShell file without `-PlaySamples` limits
 the test to platform and browser capabilities.
 
-A pass requires an active encrypted stream at the selected track width, an
+Pass a JSON configuration path to `Test-T70Media.cmd` to play an
+authorized encrypted DASH video through Edge's CDM. PowerShell callers
+can use `Test-T70Media.ps1 -PlaybackConfig <path>`. The configuration contains the
+manifest and license URLs, the requested key system and the video MIME type.
+
+```json
+{
+  "manifestUri": "https://media.example.com/video.mpd",
+  "licenseUri": "https://license.example.com/playready",
+  "keySystem": "PlayReady",
+  "videoContentType": "video/mp4; codecs=\"avc1.640028\"",
+  "encryptionScheme": "cenc",
+  "requireHardware": true
+}
+```
+
+Use `PlayReady` or `Widevine`. The optional encryption scheme is `cenc`
+or `cbcs`. If DASH segments use another HTTPS origin, list it in the
+optional `mediaOrigins` array. The player sends license requests directly
+to the configured endpoint using the requested CDM. It reports an encrypted
+stream with usable keys and presented video frames. The report omits URLs,
+license messages and key identifiers.
+
+`requireHardware` requests PlayReady SL3000 or Widevine HW_SECURE_ALL.
+If the selected browser and device cannot offer that mode, the preflight
+ends before requesting a license. With that field omitted, the content
+provider's license policy determines the acceptable protection level.
+
+A sample pass requires an active encrypted stream at the selected track width, an
 updated session for the expected DRM system, attached MediaKeys, at least
 six seconds of playback and at least 30 presented frames. Edge may report a
 different display width due to pixel aspect ratio. A usable license by itself
