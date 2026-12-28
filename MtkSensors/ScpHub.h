@@ -130,7 +130,8 @@ typedef enum {
 } MTK_HUB_STATUS;
 
 typedef struct {
-    uint8_t Sequence;      /* next sequence, shared by control and notify */
+    uint8_t Sequence;      /* last control sequence */
+    uint8_t NotifySequence; /* last numbered notification sequence */
     uint8_t Pending;
     uint8_t PendingSequence;
     uint8_t PendingType;

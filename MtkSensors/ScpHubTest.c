@@ -25,13 +25,13 @@ static void Control(void)
     uint8_t Frame[MTK_HUB_CONTROL_MAX], Payload[16];
     CHECK(MtkHubEnablePayload(Payload, 20000000ULL, 0) == 16);
     size_t Bytes = MtkHubBuildControl(&Link, MtkHubAccelerometer, MtkHubEnable, Payload, 16, Frame);
-    CHECK(Bytes == 24 && Frame[0] == 0 && Frame[1] == 1 && Frame[2] == 1 && Frame[3] == 16);
+    CHECK(Bytes == 24 && Frame[0] == 1 && Frame[1] == 1 && Frame[2] == 1 && Frame[3] == 16);
     CHECK(Frame[4] == MtkHubCrc8(Frame, 4) && !Frame[5] && !Frame[6] && !Frame[7]);
     CHECK(Get32(Frame + 8) == 20000000U && Get32(Frame + 12) == 0 && Get32(Frame + 16) == 0);
-    CHECK(Link.Sequence == 1 && Link.Pending && Link.PendingSequence == 0);
+    CHECK(Link.Sequence == 1 && Link.Pending && Link.PendingSequence == 1);
     /* Disable: header only. Every attempt gets a new sequence. */
     Bytes = MtkHubBuildControl(&Link, MtkHubAccelerometer, MtkHubDisable, NULL, 0, Frame);
-    CHECK(Bytes == 8 && Frame[0] == 1 && Frame[3] == 0 && Link.PendingSequence == 1);
+    CHECK(Bytes == 8 && Frame[0] == 2 && Frame[3] == 0 && Link.PendingSequence == 2);
     /* Odd payloads round up to whole words; oversize and bad type refused. */
     uint8_t Odd[5] = { 1, 2, 3, 4, 5 };
     CHECK(MtkHubBuildControl(&Link, MtkHubProximity, MtkHubConfig, Odd, 5, Frame) == 16);
@@ -45,8 +45,9 @@ static void Control(void)
           Get32(Payload) == 5000000U && Get32(Payload + 4) == 0 &&
           Get32(Payload + 8) == (uint32_t)5000000000ULL && Get32(Payload + 12) == 1);
     /* Sequence wraps through 255. */
-    Link.Sequence = 255;
-    CHECK(MtkHubBuildControl(&Link, 1, MtkHubFlush, NULL, 0, Frame) && Frame[0] == 255 && Link.Sequence == 0);
+    Link.Sequence = 254;
+    CHECK(MtkHubBuildControl(&Link, 1, MtkHubFlush, NULL, 0, Frame) && Frame[0] == 255 && Link.Sequence == 255);
+    CHECK(MtkHubBuildControl(&Link, 1, MtkHubFlush, NULL, 0, Frame) && Frame[0] == 0 && Link.Sequence == 0);
 }
 
 static void Ack(void)
@@ -58,19 +59,19 @@ static void Ack(void)
     CHECK(MtkHubAcceptAck(&Link, Ack, &Status) == MtkHubIdle);
     Link.Sequence = 7;
     MtkHubBuildControl(&Link, MtkHubGyroscope, MtkHubEnable, NULL, 0, Frame);
-    uint8_t Good[8] = { 7, 4, 1, 0 };
+    uint8_t Good[8] = { 8, 4, 1, 0 };
     Good[4] = MtkHubCrc8(Good, 4);
     uint8_t Bad[8];
     memcpy(Bad, Good, 8); Bad[4] ^= 1;
     CHECK(MtkHubAcceptAck(&Link, Bad, &Status) == MtkHubCorrupt && Link.Pending);
-    memcpy(Bad, Good, 8); Bad[0] = 6; Bad[4] = MtkHubCrc8(Bad, 4);
+    memcpy(Bad, Good, 8); Bad[0] = 7; Bad[4] = MtkHubCrc8(Bad, 4);
     CHECK(MtkHubAcceptAck(&Link, Bad, &Status) == MtkHubStale && Link.Pending);
     memcpy(Bad, Good, 8); Bad[2] = 0; Bad[4] = MtkHubCrc8(Bad, 4);
     CHECK(MtkHubAcceptAck(&Link, Bad, &Status) == MtkHubMismatch && Link.Pending);
     CHECK(MtkHubAcceptAck(&Link, Good, &Status) == MtkHubOk && Status == 0 && !Link.Pending);
     CHECK(MtkHubAcceptAck(&Link, Good, &Status) == MtkHubIdle);
     MtkHubBuildControl(&Link, MtkHubGyroscope, MtkHubEnable, NULL, 0, Frame);
-    uint8_t Refused[8] = { 8, 4, 1, 0xEA }; /* -22 */
+    uint8_t Refused[8] = { 9, 4, 1, 0xEA }; /* -22 */
     Refused[4] = MtkHubCrc8(Refused, 4);
     CHECK(MtkHubAcceptAck(&Link, Refused, &Status) == MtkHubRefused && Status == -22 && !Link.Pending);
     MtkHubBuildControl(&Link, 1, MtkHubEnable, NULL, 0, Frame);
@@ -80,11 +81,14 @@ static void Ack(void)
 
 static void Notify(void)
 {
-    MTK_HUB_LINK Link = { 3, 0, 0, 0, 0 };
+    MTK_HUB_LINK Link = {.Sequence = 3};
     uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
     CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyReady, NULL, Frame) == 28);
-    CHECK(Frame[0] == 3 && Frame[1] == 0 && Frame[2] == 4 && Frame[3] == 0 && Frame[4] == MtkHubCrc8(Frame, 4));
-    CHECK(Link.Sequence == 4 && !Link.Pending);
+    CHECK(Frame[0] == 0 && Frame[1] == 0 && Frame[2] == 4 && Frame[3] == 0 && Frame[4] == MtkHubCrc8(Frame, 4));
+    CHECK(Link.Sequence == 3 && Link.NotifySequence == 0 && !Link.Pending);
+    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 1);
+    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyReady, NULL, Frame) == 28 && Frame[0] == 0);
+    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 2 && Link.Sequence == 3);
     CHECK(MtkHubBuildNotify(&Link, 0, 10, NULL, Frame) == 0);
     /* Incoming DATA notify: write position, SCP time and counter. */
     uint8_t In[28] = { 9, 0, MtkHubNotifyData, 77 }; /* length byte not checked */

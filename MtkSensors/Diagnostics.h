@@ -14,7 +14,7 @@
  * endian, fixed offsets; a new layout gets a new version.
  */
 #define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
-#define MTK_SENSORS_DIAG_VERSION 4U
+#define MTK_SENSORS_DIAG_VERSION 5U
 
 typedef enum {
     MtkSnsStageNone = 0,
@@ -79,9 +79,15 @@ typedef struct {
     uint32_t AwakeErrors;        /* 0xBC failed open, acquire or release */
     int32_t AwakeOpenStatus;     /* 0xC0 SPM interface lookup/open status */
     uint32_t AwakeAcquireRequests; /* 0xC4 acquire IOCTLs issued */
+    uint32_t ReadyTxCount;       /* 0xC8 READY interrupts sent to the SCP */
+    int32_t ReadyTxStatus;       /* 0xCC result of the last attempt to send READY */
+    uint32_t ReadyTxHeader;      /* 0xD0 first outgoing word read back before trigger */
+    uint32_t ReadyTxSet;         /* 0xD4 outgoing pending register just after trigger */
+    uint32_t ReadyWaitTxSet;     /* 0xD8 outgoing pending register after waiting */
+    uint32_t ReadyWaitRxSet;     /* 0xDC incoming pending register after waiting */
 } MTK_SENSORS_DIAG;
 
-#define MTK_SENSORS_DIAG_BYTES 0xC8U
+#define MTK_SENSORS_DIAG_BYTES 0xE0U
 
 typedef char MtkSensorsDiagSize[sizeof(MTK_SENSORS_DIAG) == MTK_SENSORS_DIAG_BYTES ? 1 : -1];
 typedef char MtkSensorsDiagStage[offsetof(MTK_SENSORS_DIAG, Stage) == 0x0C ? 1 : -1];

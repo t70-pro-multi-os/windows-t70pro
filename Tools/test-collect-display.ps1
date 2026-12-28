@@ -130,6 +130,23 @@ if ($sensorDiag.Version -ne 2 -or $sensorDiag.Stage -ne 'sensors created' -or
     $sensorDiag.AckTimeouts -ne 1 -or $sensorDiag.Refused -ne 2) {
     throw 'MtkSensorsDiag v2 decode failed.'
 }
+$diagV5 = [byte[]]::new(0xE0)
+[Array]::Copy($diagBytes,$diagV5,$diagBytes.Length)
+Put-SensorDiag16 $diagV5 0x04 5
+Put-SensorDiag16 $diagV5 0x06 0xE0
+Put-SensorDiag32 $diagV5 0xC8 2
+Put-SensorDiag32 $diagV5 0xCC 0
+Put-SensorDiag32 $diagV5 0xD0 0x00040000
+Put-SensorDiag32 $diagV5 0xD4 0x00000100
+Put-SensorDiag32 $diagV5 0xD8 0
+Put-SensorDiag32 $diagV5 0xDC 0x00004000
+$readyDiag = ConvertFrom-T70SensorDiag $diagV5
+if ($readyDiag.Version -ne 5 -or $readyDiag.ReadyTxCount -ne 2 -or
+    $readyDiag.ReadyTxStatus -ne 0 -or $readyDiag.ReadyTxHeader -ne 0x00040000 -or
+    $readyDiag.ReadyTxSet -ne 0x00000100 -or $readyDiag.ReadyWaitTxSet -ne 0 -or
+    $readyDiag.ReadyWaitRxSet -ne 0x00004000) {
+    throw 'MtkSensorsDiag v5 READY mailbox decode failed.'
+}
 $diagV1 = [byte[]]::new(0xA0)
 [Array]::Copy($diagBytes,$diagV1,0xA0)
 Put-SensorDiag16 $diagV1 0x04 1

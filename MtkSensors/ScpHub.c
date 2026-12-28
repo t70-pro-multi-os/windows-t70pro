@@ -69,14 +69,14 @@ size_t MtkHubBuildControl(MTK_HUB_LINK *Link, uint8_t Type, uint8_t Command,
         PayloadBytes > MTK_HUB_CONTROL_MAX - MTK_HUB_CONTROL_HEADER || Type >= MTK_HUB_TYPE_LIMIT)
         return 0;
     Zero(Frame, MTK_HUB_CONTROL_MAX);
-    Header(Frame, Link->Sequence, Type, Command, PayloadBytes);
+    const uint8_t Sequence = ++Link->Sequence;
+    Header(Frame, Sequence, Type, Command, PayloadBytes);
     for (unsigned Index = 0; Index < PayloadBytes; ++Index)
         Frame[MTK_HUB_CONTROL_HEADER + Index] = ((const uint8_t *)Payload)[Index];
     Link->Pending = 1;
-    Link->PendingSequence = Link->Sequence;
+    Link->PendingSequence = Sequence;
     Link->PendingType = Type;
     Link->PendingCommand = Command;
-    Link->Sequence++;
     return (MTK_HUB_CONTROL_HEADER + PayloadBytes + 3U) & ~(size_t)3U;
 }
 
@@ -85,10 +85,12 @@ size_t MtkHubBuildNotify(MTK_HUB_LINK *Link, uint8_t Type, uint8_t Command,
 {
     if (!Link || !Frame || Type >= MTK_HUB_TYPE_LIMIT || Command > MtkHubNotifyLast) return 0;
     Zero(Frame, MTK_HUB_NOTIFY_BYTES);
-    Header(Frame, Link->Sequence, Type, Command, Values ? 20U : 0U);
+    /* Stock ready.c always sends sequence zero, including after an SCP restart.
+     * sensor_list.c numbers its notifications independently of control frames. */
+    const uint8_t Sequence = Command == MtkHubNotifyReady ? 0 : ++Link->NotifySequence;
+    Header(Frame, Sequence, Type, Command, Values ? 20U : 0U);
     if (Values)
         for (unsigned Index = 0; Index < 5; ++Index) Put32(Frame + 8 + Index * 4, (uint32_t)Values[Index]);
-    Link->Sequence++;
     return MTK_HUB_NOTIFY_BYTES;
 }
 

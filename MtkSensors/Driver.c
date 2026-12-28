@@ -489,7 +489,7 @@ static NTSTATUS SnsAwakeIoctl(SNS_DEVICE *D, ULONG Code)
     return Status;
 }
 
-static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes)
+static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes, BOOLEAN Ready)
 {
     NTSTATUS Status = SnsOpenAwakeTarget(D);
     D->Diag.AwakeOpenStatus = Status;
@@ -523,7 +523,12 @@ static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
                      (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24));
         }
         MemoryBarrier();
+        if (Ready) D->Diag.ReadyTxHeader = SnsRead(D, SnsMbox, Pin * 8U);
         SnsWrite(D, SnsMbox, MTK_HUB_MBOX_SET, Bit);
+        if (Ready) {
+            ++D->Diag.ReadyTxCount;
+            D->Diag.ReadyTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
+        }
     }
     D->Diag.AwakeReleaseStatus = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_RELEASE);
     if (!NT_SUCCESS(D->Diag.AwakeReleaseStatus)) SnsCount(D, &D->Diag.AwakeErrors);
@@ -544,7 +549,7 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
         size_t Bytes = MtkHubBuildControl(&D->Link, Type, Command, Payload, PayloadBytes, Frame);
         ULONGLONG Start;
         if (!Bytes) return STATUS_INVALID_PARAMETER;
-        Status = SnsMboxSend(D, MTK_HUB_PIN_CONTROL, Frame, Bytes);
+        Status = SnsMboxSend(D, MTK_HUB_PIN_CONTROL, Frame, Bytes, FALSE);
         if (!NT_SUCCESS(Status)) {
             MtkHubCancelPending(&D->Link);
             if (Status != STATUS_DEVICE_BUSY) return Status;
@@ -584,7 +589,7 @@ static NTSTATUS SnsNotify(SNS_DEVICE *D, uint8_t Command)
 {
     uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
     if (!MtkHubBuildNotify(&D->Link, 0, Command, NULL, Frame)) return STATUS_INVALID_PARAMETER;
-    return SnsMboxSend(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame));
+    return SnsMboxSend(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame), Command == MtkHubNotifyReady);
 }
 
 // ---- Reports ---------------------------------------------------------------
@@ -1284,8 +1289,12 @@ static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
     while (SnsPoll(D) && GetTickCount64() - Start < SNS_READY_MS) { }
     D->ReadySeen = FALSE;
     NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady);
-    if (NT_SUCCESS(Status) && !SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS))
-        Status = STATUS_DEVICE_NOT_READY;
+    D->Diag.ReadyTxStatus = Status;
+    if (NT_SUCCESS(Status)) {
+        if (!SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_DEVICE_NOT_READY;
+        D->Diag.ReadyWaitTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
+        D->Diag.ReadyWaitRxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
+    }
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
     SnsStage(D, MtkSnsStageReady, Status);
     return Status;

@@ -376,7 +376,11 @@ static void Doorbell(ULONG Bits)
         UCHAR F[MTK_HUB_NOTIFY_BYTES];
         for (unsigned W = 0; W < 7; ++W) Put(F + W * 4, MboxMem[MTK_HUB_PIN_NOTIFY_OUT * 2 + W]);
         CHECK(F[4] == MtkHubCrc8(F, 4) && F[1] == 0);
-        if (F[2] == MtkHubNotifyReady) { Scp.Readies++; if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL); }
+        if (F[2] == MtkHubNotifyReady) {
+            CHECK(F[0] == 0);
+            Scp.Readies++;
+            if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL);
+        }
         else if (F[2] == MtkHubNotifyList) AnswerList();
         else CHECK(0);
     }

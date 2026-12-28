@@ -312,7 +312,7 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -lt 0xA0) { throw 'MtkSensorsDiag is truncated.' }
     if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x44534E53) { throw 'MtkSensorsDiag magic is invalid.' }
     $version = [BitConverter]::ToUInt16($Bytes,4)
-    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} 4 {0xC8} default {throw 'MtkSensorsDiag version is unsupported.'} }
+    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} 4 {0xC8} 5 {0xE0} default {throw 'MtkSensorsDiag version is unsupported.'} }
     $declared = [BitConverter]::ToUInt16($Bytes,6)
     if ($declared -ne $layout -or $Bytes.Length -lt $layout) { throw 'MtkSensorsDiag size is invalid or truncated.' }
     $u32 = { param([int]$Offset) [BitConverter]::ToUInt32($Bytes,$Offset) }
@@ -345,6 +345,12 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
         AwakeErrors=$(if ($version -ge 3) { & $u32 0xBC })
         AwakeOpenStatus=$(if ($version -ge 4) { & $u32 0xC0 })
         AwakeAcquireRequests=$(if ($version -ge 4) { & $u32 0xC4 })
+        ReadyTxCount=$(if ($version -ge 5) { & $u32 0xC8 })
+        ReadyTxStatus=$(if ($version -ge 5) { & $u32 0xCC })
+        ReadyTxHeader=$(if ($version -ge 5) { & $u32 0xD0 })
+        ReadyTxSet=$(if ($version -ge 5) { & $u32 0xD4 })
+        ReadyWaitTxSet=$(if ($version -ge 5) { & $u32 0xD8 })
+        ReadyWaitRxSet=$(if ($version -ge 5) { & $u32 0xDC })
     }
 }
 
@@ -403,6 +409,10 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
             if ($diag.Version -ge 4) {
                 $Lines.Add(('SCP target {0} open=0x{1:X8} acquireRequests={2}' -f
                     $Label,$diag.AwakeOpenStatus,$diag.AwakeAcquireRequests))
+            }
+            if ($diag.Version -ge 5) {
+                $Lines.Add(('SCP READY {0} sends={1} sendStatus=0x{2:X8} header=0x{3:X8} setAfterSend=0x{4:X8} setAfterWait=0x{5:X8} receiveAfterWait=0x{6:X8}' -f
+                    $Label,$diag.ReadyTxCount,$diag.ReadyTxStatus,$diag.ReadyTxHeader,$diag.ReadyTxSet,$diag.ReadyWaitTxSet,$diag.ReadyWaitRxSet))
             }
         }
     } catch { $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label)) }
