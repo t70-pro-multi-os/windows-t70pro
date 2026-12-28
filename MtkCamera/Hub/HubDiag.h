@@ -8,12 +8,13 @@
  * with no padding; the offsets below are checked at compile time and
  * mirrored by Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py.
  *
- * Written only at PASSIVE_LEVEL. Every write is flushed except reason 12.
+ * Written only at PASSIVE_LEVEL. Windows' lazy registry writer handles disk
+ * persistence. The current record remains readable during device failures
+ * and power transitions without blocking on a flush of the SYSTEM hive.
  * Start-stage markers (reason 7): the first time a stage is reached since
  * DeviceAdd, and at each stage of a slot's start until its first stream
- * ran, the record is written and flushed before the stage's hardware
- * access begins, so a hang leaves the stage it hung in. Reading for the
- * record never touches the hardware.
+ * ran, the record is written before the stage's hardware access begins.
+ * Reading for the record never touches the hardware.
  *
  * Header (0x000): magic "MCHG", version, size, sequence (writes since
  *   DeviceAdd), reason, flags, ms since boot, stage now (StageMask bit).

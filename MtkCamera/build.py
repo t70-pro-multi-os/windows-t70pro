@@ -122,8 +122,10 @@ def main():
         image = package / "MtkCameraHub.sys"
         link_map = wdk.link_driver(work, objects, image, kmdf=True)
         report = wdk.verify_image(image, link_map, kmdf=True, required_imports=(
-            "WdfVersionBind", "IoOpenDeviceRegistryKey", "ZwFlushKey", "MmAllocateContiguousMemorySpecifyCache",
+            "WdfVersionBind", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "MmAllocateContiguousMemorySpecifyCache",
             "MmMapIoSpaceEx", "IoGetDeviceInterfaces", "KeStallExecutionProcessor"))
+        if "ZwFlushKey" in report["imports"]:
+            raise SystemExit("MtkCameraHub.sys must leave disk persistence to the registry")
         shutil.copyfile(HUB_INF, package / HUB_INF.name)
         report.update({
             "hardware_id": HUB_IDS[0],

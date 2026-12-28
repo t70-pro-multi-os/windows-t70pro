@@ -73,10 +73,10 @@ static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, D
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
-static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)], Flushed[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
+static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
 static MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
 static unsigned Writes, Flushes, KeyOpen, RegisterWrites;
-static uint32_t FlushStage[256], FlushReason[256];
+static uint32_t WriteStage[256], WriteReason[256];
 static int WatchLease; static uint32_t StageAtLease;
 static unsigned ReadyCalls, Frames, Dpcs;
 static int ReadyIrqlOk = 1;
@@ -85,7 +85,7 @@ typedef struct { uint8_t *Va; uint32_t Pa, Bytes; } BUFFER;
 static BUFFER Buffers[8];
 static unsigned BufferLive, BufferSerial;
 
-static MTK_CAMERA_HUB_DIAG_RECORD *Record(void) { return (MTK_CAMERA_HUB_DIAG_RECORD *)Flushed; }
+static MTK_CAMERA_HUB_DIAG_RECORD *Record(void) { return (MTK_CAMERA_HUB_DIAG_RECORD *)Written; }
 
 /* ---- Kernel ------------------------------------------------------------------- */
 
@@ -145,24 +145,36 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *P, ULONG V)
     CHECK(R >= 0 && (Mapped >> R & 1));
     if (R >= 0) CamWrite(NULL, (unsigned)R, O, V);
 }
+static SIZE_T MappedBytes[MtkCamRegions];
+
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Bytes, ULONG Protect)
 {
     unsigned R;
+    SIZE_T Expected;
     CHECK(Irql == PASSIVE_LEVEL && Protect == (PAGE_READWRITE | PAGE_NOCACHE));
-    for (R = 0; R < MtkCamRegions; R++)
-        if ((uint64_t)Pa.QuadPart == MtkCamRegionBase[R]) {
-            CHECK(Bytes == MtkCamRegionLength[R] && !(Mapped >> R & 1));
-            Mapped |= 1u << R;
-            return M.Cam[R];
-        }
-    CHECK(0);
-    return NULL;
+    if ((uint64_t)Pa.QuadPart == 0x1A094000u) {
+        R = MtkCamCamsv;
+        Expected = 0x1000u;
+    } else {
+        for (R = 0; R < MtkCamRegions; ++R)
+            if ((uint64_t)Pa.QuadPart == MtkCamRegionBase[R]) break;
+        if (R == MtkCamRegions) { CHECK(0); return NULL; }
+        Expected = MtkCamRegionLength[R];
+    }
+    CHECK(Bytes == Expected && !(Mapped >> R & 1));
+    Mapped |= 1u << R;
+    MappedBytes[R] = Bytes;
+    return M.Cam[R];
 }
 VOID MmUnmapIoSpace(PVOID A, SIZE_T Bytes)
 {
-    unsigned R;
-    for (R = 0; R < MtkCamRegions; R++)
-        if (A == (PVOID)M.Cam[R]) { CHECK((Mapped >> R & 1) && Bytes == MtkCamRegionLength[R]); Mapped &= ~(1u << R); return; }
+    for (unsigned R = 0; R < MtkCamRegions; ++R)
+        if (A == (PVOID)M.Cam[R]) {
+            CHECK((Mapped >> R & 1) && Bytes == MappedBytes[R]);
+            Mapped &= ~(1u << R);
+            MappedBytes[R] = 0;
+            return;
+        }
     CHECK(0);
 }
 PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T Bytes, PHYSICAL_ADDRESS Low, PHYSICAL_ADDRESS High,
@@ -247,15 +259,14 @@ NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG Index, ULONG Type
     }
     CHECK(Named(Name, L"MtkCameraHubDiag") && Bytes == sizeof(Written));
     memcpy(Written, Data, sizeof(Written));
+    WriteStage[Writes % 256] = Record()->StageNow;
+    WriteReason[Writes % 256] = Record()->Reason;
     ++Writes;
     return STATUS_SUCCESS;
 }
 NTSTATUS ZwFlushKey(HANDLE Key)
 {
     CHECK(Key == &RegistryKey && KeyOpen);
-    memcpy(Flushed, Written, sizeof(Flushed));
-    FlushStage[Flushes % 256] = Record()->StageNow;
-    FlushReason[Flushes % 256] = Record()->Reason;
     ++Flushes;
     return STATUS_SUCCESS;
 }
@@ -905,7 +916,8 @@ static void Fresh(void)
     LensWrites = LensPosition = LensInit = FailLens = 0;
     SceneFocus = SceneHigh = SceneLow = 0;
     FailFirstWrite = -1;
-    Writes = Flushes = RegisterWrites = 0; memset(Flushed, 0, sizeof(Flushed)); memset(Written, 0, sizeof(Written));
+    Writes = Flushes = RegisterWrites = 0; memset(Written, 0, sizeof(Written));
+    memset(WriteStage, 0, sizeof(WriteStage)); memset(WriteReason, 0, sizeof(WriteReason));
     ItfAdded = DevInterface = 0; ReadyCalls = Frames = Dpcs = 0;
     Fences = 0; FenceStreaming = -1; FenceIntEn = 0xFFFFFFFFu;
     memset(&Slip, 0, sizeof(Slip)); InIsr = InDpc = InTimer = 0;
@@ -971,7 +983,7 @@ static void TestHappyPath(void)
     MTK_CAMERA_SENSOR_INFO Info;
     MTK_CAMERA_FRAME F;
     PMTK_CAMERA_CLIENT Rear = NULL, Front = NULL, Again = NULL;
-    uint32_t Bytes = 2640u * 1560u, I, FirstFlush;
+    uint32_t Bytes = 2640u * 1560u, I, FirstFlush, FirstWrite;
     NTSTATUS S;
 
     Fresh();
@@ -1008,9 +1020,10 @@ static void TestHappyPath(void)
     CHECK(!Ctx->Starts && AllLow() && !CamDomainOn());
 
     I = ReadyCalls;
+    FirstFlush = Flushes;
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Record()->Reason == MtkCameraHubDiagD0Entry && AllLow());
-    CHECK(ReadyCalls == I + 1);   /* the waiting client is told to start now */
+    CHECK(ReadyCalls == I + 1 && Flushes == FirstFlush);   /* ready without a hive flush */
 
     /* Torch and timed flash on the rear slot. */
     CHECK(Itf.SetFlash(Rear, TRUE, 0) == STATUS_SUCCESS && Line[MtkHubLineFlash] == 1 && !Timer->Armed);
@@ -1023,7 +1036,9 @@ static void TestHappyPath(void)
     RunWork();
     CHECK(Line[MtkHubLineFlash] == 0 && !Ctx->FlashTimed);
 
-    /* Start: every core stage is flushed before its hardware access. */
+    /* Successful stage records are visible before hardware access without
+     * forcing a synchronous SYSTEM-hive flush. */
+    FirstWrite = Writes;
     FirstFlush = Flushes;
     WatchLease = 1; StageAtLease = 0;
     S = Itf.Start(Rear);
@@ -1032,10 +1047,11 @@ static void TestHappyPath(void)
     {
         static const uint8_t Order[] = {MtkHubStageSocPower, MtkHubStageSensorOpen, MtkHubStageExposure,
             MtkHubStageRoute, MtkHubStageCapture, MtkHubStageStreamOn, MtkHubStageFirstFrame, MtkHubStageStreaming};
-        CHECK(Flushes == FirstFlush + sizeof(Order) + 1 && RegisterWrites == 0);
+        CHECK(Writes == FirstWrite + sizeof(Order) + 1 && Flushes == FirstFlush && RegisterWrites == 0);
         for (I = 0; I < sizeof(Order); I++)
-            CHECK(FlushReason[(FirstFlush + I) % 256] == MtkCameraHubDiagStage &&
-                  FlushStage[(FirstFlush + I) % 256] == (uint32_t)MtkCameraHubStageCoreBase + Order[I]);
+            CHECK(WriteReason[(FirstWrite + I) % 256] == MtkCameraHubDiagStage &&
+                  WriteStage[(FirstWrite + I) % 256] == (uint32_t)MtkCameraHubStageCoreBase + Order[I]);
+        CHECK(WriteReason[(FirstWrite + sizeof(Order)) % 256] == MtkCameraHubDiagStart);
     }
     CHECK(Record()->Reason == MtkCameraHubDiagStart && (Record()->StageMask >> MtkCameraHubStageFrame & 1));
     CHECK((Record()->StageMask >> (MtkCameraHubStageCoreBase + MtkHubStageStreaming)) & 1);
@@ -1091,6 +1107,7 @@ static void TestHappyPath(void)
     CHECK(Pnp.EvtDeviceQueryRemove(Dev) == STATUS_SUCCESS);
     Itf.Header.InterfaceReference(Itf.Header.Context);
     CHECK(Pnp.EvtDeviceQueryRemove(Dev) == STATUS_DEVICE_BUSY);
+    CHECK(Record()->Reason == MtkCameraHubDiagQueryRemove && Flushes == 0);
     Itf.Header.InterfaceDereference(Itf.Header.Context);
 
     /* An unreadable status masks the CAMSV source and reports the error. */
@@ -1101,10 +1118,12 @@ static void TestHappyPath(void)
 
     /* Stop powers everything down. The CAMSV interrupt is masked and the
      * ISR fenced before its clocks go. */
+    FirstFlush = Flushes;
     I = DpcFlushes;
     unsigned FencesBefore = Fences;
     CHECK(Itf.Stop(Rear) == STATUS_SUCCESS);
     CHECK(DpcFlushes == I + 1 && Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && !SpmEntered);
+    CHECK(Flushes == FirstFlush);
     CHECK(Fences == FencesBefore + 1 && FenceStreaming == 0 && FenceIntEn == 0);
     /* Not capturing: the unclocked CAMSV is not read and the line is not ours. */
     CHECK(!RunIsr(1u << 6) && !FrameDpc->DpcQueued && !M.Hang);
@@ -1120,6 +1139,7 @@ static void TestHappyPath(void)
     S = Itf.Start(Rear);
     CHECK(S == STATUS_DEVICE_NOT_CONNECTED && RegisterWrites == 1);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && Record()->FailStatus == (uint32_t)S);
+    CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && Flushes == 0);
     CHECK((Register(0x1000616C) >> 23 & 1) && (Register(0x1A092134) & 1));
     CHECK(Register(0x1A006A00) == 0xF && Register(0x1A006ADC) == 0);
     CHECK(Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && !SpmEntered && !M.Hang);
@@ -1321,6 +1341,7 @@ static void TestPrepareFailures(void)
     Resources(HUB_BASE_GPIO, 1, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Record()->FailStatus == (uint32_t)STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Flushes == 0);
     CHECK(!Leaks());
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
     CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_DEVICE_NOT_READY);
@@ -1342,6 +1363,7 @@ static void TestPrepareFailures(void)
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_NOT_READY);
     CHECK(Line[0] == 0 && Line[HUB_BASE_GPIO - 1] == 0 && !Leaks());
     CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Record()->FailStage == MtkCameraHubStageLease);
+    CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Flushes == 0);
     CHECK(Record()->LeaseStatus == (uint32_t)STATUS_DEVICE_NOT_READY);
 
     /* The provider refuses the interface. */
@@ -1713,9 +1735,36 @@ static void TestAuxiliary(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !AuxPresence && AcpiCalls == 3 && !Leaks());
 }
 
+static void TestLargeCamsvResources(void)
+{
+    for (unsigned Valid = 0; Valid < 2; ++Valid) {
+        Fresh();
+        Resources(HUB_BASE_GPIO, 0, 0);
+        for (unsigned I = 0; I < Res.Count; ++I) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR R = &Res.D[I];
+            if (R->Type == CmResourceTypeMemory && R->u.Memory.Start.QuadPart == 0x1A092000) {
+                R->u.Memory.Start.QuadPart = 0x1A094000;
+                R->u.Memory.Length = 0x1000;
+            }
+            if (Valid && R->Type == CmResourceTypeInterrupt) R->u.Interrupt.Vector = 393;
+        }
+        NTSTATUS Status = Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res);
+        if (Valid) {
+            CHECK(Status == STATUS_SUCCESS);
+            CHECK(Ctx->Camsv == MtkCamsv4 && Ctx->Hub.Soc.Io.Camsv == MtkCamsv4);
+            CHECK(Record()->InterruptVector == 393 && MappedBytes[MtkCamCamsv] == 0x1000);
+            CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS);
+        } else {
+            CHECK(Status == STATUS_DEVICE_CONFIGURATION_ERROR);
+        }
+        CHECK(!Leaks());
+    }
+}
+
 int main(void)
 {
     (void)Io;
+    TestLargeCamsvResources();
     TestCsiCalibration();
     TestHappyPath();
     TestAuxiliary();

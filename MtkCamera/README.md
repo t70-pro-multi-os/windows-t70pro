@@ -37,9 +37,11 @@ node in the device tree has no stock driver.
 ## Capture path
 
 A sensor owns its whole CSI port in D-PHY mode (`getCustomConfig` in
-`libcameracustom.so`). Port n feeds SENINF and SENINF mux 2n, and camera mux
-5 feeds CAMSV2, whose IMGO writes packed RAW10 to memory. The register values
-and their order come from the vendor libraries `libcam.halsensor.so`
+`libcameracustom.so`). Port n feeds SENINF and SENINF mux 2n. On updated
+firmware camera mux 7 feeds CAMSV4 on IRQ 393, using the stock larger IMGO
+FIFO for the four-lane rear stream. Firmware with IRQ 391 and the original
+register window continues to use camera mux 5 and CAMSV2. IMGO writes
+packed RAW10 to memory. The register values and their order come from the vendor libraries `libcam.halsensor.so`
 (receiver) and `libimageio_plat_drv.so` (CAMSV); `CameraSoc.c` names the
 function at each step. The receiver and CAMSV run before the sensor streams.
 CAMSV owns a queued buffer until its frame buffer control no longer counts
@@ -53,7 +55,7 @@ The method returns only the camera trim words from LK devinfo. Missing
 or invalid calibration keeps the vendor defaults. Hub diagnostic event
 14 reports the ACPI result and which CSI ports have a trim.
 
-### CAMSV2 interrupt and frame recovery
+### CAMSV interrupt and frame recovery
 
 On the T70 Pro tested in December 2026 the front sensor was OV08D10 and
 the rear sensor OV13855. The watchdog dump for build 0.1.3.5 interrupted
@@ -114,7 +116,7 @@ have here, so processing happens in the capture driver.
 
 `MtkCameraHub.sys` (`Hub/`, KMDF, device `CAMS`) owns all
 camera hardware. It maps camsys, larb13, SENINF, the cam sub-common, the
-CSI PHY and CAMSV2..4, holds the SPM0 CAM power lease
+CSI PHY and the selected CAMSV port, holds the SPM0 CAM power lease
 (`Windows/MtkSpm/CamPowerInterface.h`), opens the sensor I2C targets, the
 slot GPIO lines and the MCLK pin-mux connections, probes the fitted slots and
 keeps a ring of raw buffers. It publishes `GUID_DEVINTERFACE_MTK_CAMERA_HUB`
@@ -159,8 +161,9 @@ capture driver. With `--output-dir`, each driver's INF-listed files go to
 ## Diagnostics
 
 The hub writes REG_BINARY `MtkCameraHubDiag` under the CAMS device's
-Device Parameters key, flushed before each start stage is entered, so a
-hang leaves the stage it hung in:
+Device Parameters key at lifecycle and start-stage boundaries. Each stage
+record is written before its hardware access. The registry persists the
+records through its normal lazy writer:
 
     reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AF\0\Device Parameters" /v MtkCameraHubDiag > camera.txt
     Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py camera.txt
@@ -168,9 +171,10 @@ hang leaves the stage it hung in:
 The decoder accepts the original two-slot records from HANA67AB as well.
 
 A start that fails with the camera powered also leaves REG_BINARY
-`MtkCameraHubRegisters` in the same key: the registers of the capture path
-before everything was switched off, as pairs of physical address and value
-(`MtkCamSocSnapshot`).
+`MtkCameraHubRegisters` in the same key: the capture registers before power
+down as physical address/value pairs (`MtkCamSocSnapshot`). The original
+pairs stay in place; appended CAMSV entries report RAW packing, grab size,
+IMGO size, stride, FIFO controls, and frame-header enable/address.
 
 ## Physical checks
 
@@ -178,7 +182,7 @@ before everything was switched off, as pairs of physical address and value
 - the bit order of packed RAW10: low bits first, as MediaTek documents it for
   its ISP (`pixfmt-mtisp-sbggr10.rst`, linux-media, 19 December 2019), but not
   yet seen from CAMSV;
-- the CAMSV2 interrupt trigger mode, and when its frame counter and buffer
+- the CAMSV interrupt trigger mode, and when its frame counter and buffer
   count move (the host tests cover both ends of a frame);
 - colour and exposure against stock, and the CP2155 on one enable line.
 

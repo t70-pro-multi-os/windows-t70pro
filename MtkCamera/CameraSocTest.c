@@ -583,10 +583,72 @@ static void TestSnapshot(void)
     CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk);
 }
 
+static void TestT70ImgoLayouts(void)
+{
+    static const MTK_CAM_STREAM Streams[] = {
+        {{0, 2}, 1632, 1224, 2048, 720, 0x2B},
+        {{1, 4}, 2112, 1568, 2640, 900, 0x2B}
+    };
+    static const uint32_t LineBytesExpected[] = {2040, 2640};
+    MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES];
+
+    for (unsigned I = 0; I < sizeof(Streams) / sizeof(Streams[0]); ++I) {
+        MTK_CAM_SOC S;
+        uint8_t Frame;
+        const MTK_CAM_STREAM *T = &Streams[I];
+        Reset();
+        CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        CHECK(MtkCamSocStartReceiver(&S, T) == MtkCamOk);
+        CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk);
+        MtkCamSocSnapshot(&S, R);
+
+        CHECK(Snap(R, 0x1A092014u) == 1u && Snap(R, 0x1A09204Cu) == 0x49u);
+        CHECK(Snap(R, 0x1A092138u) == T->Width << 16 && Snap(R, 0x1A09213Cu) == T->Height << 16);
+        CHECK(Snap(R, 0x1A092430u) == LineBytesExpected[I] - 1u);
+        CHECK(Snap(R, 0x1A092434u) == T->Height - 1u);
+        CHECK(Snap(R, 0x1A092438u) == (0x08070000u | T->Stride));
+        CHECK(Snap(R, 0x1A09243Cu) == 0x80000080u);
+        CHECK(Snap(R, 0x1A092440u) == 0x00400030u);
+        CHECK(Snap(R, 0x1A092444u) == 0x00200010u);
+        CHECK(Snap(R, 0x1A092428u) == 0 && Snap(R, 0x1A092448u) == 0);
+        CHECK(Snap(R, 0x1A092800u) == 1u);
+        CHECK(Snap(R, 0x1A092804u) == 0x80000000u + T->Stride * T->Height);
+        CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk);
+    }
+}
+
+static void TestLargeCamsvBandwidth(void)
+{
+    const MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2B};
+    MTK_CAM_SOC_IO Large = Io;
+    MTK_CAM_SOC Soc;
+    MTK_CAM_REGISTER Reg[MTK_CAM_SNAPSHOT_ENTRIES];
+    uint8_t Frame;
+
+    Large.Camsv = MtkCamsv4;
+    Reset();
+    CHECK(MtkCamSocInitialize(&Soc, &Large) == MtkCamOk);
+    CHECK(MtkCamSocPowerOn(&Soc) == MtkCamOk);
+    CHECK(MtkCamSocStartReceiver(&Soc, &Rear) == MtkCamOk);
+    CHECK(MtkCamSocStartCapture(&Soc, 0x80000000u, &Frame) == MtkCamOk);
+    MtkCamSocSnapshot(&Soc, Reg);
+    CHECK((Snap(Reg, 0x1A004410u) & (1u << 7)) != 0);
+    CHECK(Snap(Reg, 0x1A094430u) == 2639u && Snap(Reg, 0x1A094434u) == 1567u);
+    CHECK(Snap(Reg, 0x1A094438u) == (0x08070000u | 2640u));
+    CHECK(Snap(Reg, 0x1A09443Cu) == 0x80000500u);
+    CHECK(Snap(Reg, 0x1A094440u) == 0x028001E0u);
+    CHECK(Snap(Reg, 0x1A094444u) == 0x014000A0u);
+    CHECK(Snap(Reg, 0x1A094804u) == 0x80000000u + 2640u * 1568u);
+    CHECK(MtkCamSocStop(&Soc) == MtkCamOk && !(*Cr(MtkCamSeninf, 0x410u) & (1u << 7)));
+    CHECK(MtkCamSocPowerOff(&Soc) == MtkCamOk);
+}
+
 int main(void)
 {
+    TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
-    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestSnapshot();
+    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestSnapshot(); TestT70ImgoLayouts();
     printf("camera SoC: %u checks passed\n", Checks);
     return 0;
 }

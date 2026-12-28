@@ -32,7 +32,7 @@ typedef enum {
     MtkCamSeninf = 2,     /* 0x1A004000, 24 KiB: SENINF top, SENINF1..6, muxes */
     MtkCamSubCommon = 3,  /* 0x1A00D000, 4 KiB: cam SMI sub-common 0 */
     MtkCamPhy = 4,        /* 0x11C80000, 48 KiB: CSI0..2 analog PHY */
-    MtkCamCamsv = 5,      /* 0x1A092000, 12 KiB: CAMSV2..4 */
+    MtkCamCamsv = 5,      /* selected CAMSV register window */
     MtkCamRegions = 6
 } MTK_CAM_REGION;
 
@@ -42,6 +42,15 @@ static const uint64_t MtkCamRegionBase[MtkCamRegions] = {
 static const uint32_t MtkCamRegionLength[MtkCamRegions] = {
     0x1000u, 0x1000u, 0x6000u, 0x1000u, 0xC000u, 0x3000u
 };
+
+typedef enum { MtkCamsv2 = 0, MtkCamsv4, MtkCamsvCount } MTK_CAMSV;
+
+typedef struct {
+    uint32_t Base, Length, Gsiv, Mux, LarbPort;
+    uint32_t ImgoCon[3];
+} MTK_CAMSV_CONFIG;
+
+extern const MTK_CAMSV_CONFIG MtkCamsvConfig[MtkCamsvCount];
 
 /* Read/Write return 0 on success. A read returning all ones is treated as a
  * bus error by the core where the value feeds a decision.
@@ -56,6 +65,7 @@ typedef struct {
     int (*LeaseWrite)(void *Context, unsigned Region, unsigned Offset, uint32_t Value);
     void (*DelayUs)(void *Context, unsigned Microseconds);
     void (*Fence)(void *Context);
+    MTK_CAMSV Camsv;
 } MTK_CAM_SOC_IO;
 
 typedef enum {
@@ -94,10 +104,6 @@ typedef struct {
     uint32_t LaneMbps;       /* per-lane data rate, decides HS trail */
     uint8_t DataType;        /* CSI-2 data type, 0x2B for RAW10 */
 } MTK_CAM_STREAM;
-
-/* CAMSV2 sits behind camera mux 5 (isp_6s/camera_isp.c:726-727 and
- * convertTgEnum2CamMux in libcam.halsensor.so). */
-#define MTK_CAM_CAM_MUX 5u
 
 /* CAMSV writes a frame header beside every image (DMAO_NORMALSV_B::_enable,
  * libimageio_plat_drv.so 0x10da90); the stock HAL gives it this many bytes
@@ -183,7 +189,7 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *Soc);
  * record of a failed start. Call with the CAM domain on, before
  * MtkCamSocStop. A register that cannot be read has the value 0xFFFFFFFF. */
 typedef struct { uint32_t Address, Value; } MTK_CAM_REGISTER;
-#define MTK_CAM_SNAPSHOT_ENTRIES 44u
+#define MTK_CAM_SNAPSHOT_ENTRIES 58u /* the original 44 pairs plus 14 appended CAMSV DMA fields */
 void MtkCamSocSnapshot(MTK_CAM_SOC *Soc, MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES]);
 
 #endif

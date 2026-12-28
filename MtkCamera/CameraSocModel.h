@@ -182,7 +182,7 @@ static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
     return 0;
 }
 
-static const MTK_CAM_SOC_IO Io = {NULL, CamRead, CamWrite, LeaseRead, LeaseWrite, Delay, NULL};
+static const MTK_CAM_SOC_IO Io = {NULL, CamRead, CamWrite, LeaseRead, LeaseWrite, Delay, NULL, MtkCamsv2};
 
 static void Reset(void)
 {

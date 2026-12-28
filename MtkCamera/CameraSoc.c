@@ -85,7 +85,7 @@
 #define DPHY_LANE_SELECT 0x2004u
 #define DPHY_CLOCK_LANE0 0x2010u
 #define DPHY_DATA_LANE0 0x2020u
-/* CAMSV2 */
+/* CAMSV2 and CAMSV4 share the legacy register layout. */
 #define SV_MODULE_EN 0x010u
 #define SV_FMT_SEL 0x014u
 #define SV_INT_EN 0x018u
@@ -130,6 +130,14 @@
 #define LARB_OSTDL 0x200u
 #define LARB_NONSEC_CON 0x380u
 #define LARB_CAMSV_PORT 6u
+
+/* Address, GSIV and SMI port are from the board DT. The stock
+ * libcam.halsensor.so maps CAMSV2/4 to mux 5/7. NormalSV _config
+ * uses a larger IMGO FIFO and thresholds on CAMSV4 (module 7). */
+const MTK_CAMSV_CONFIG MtkCamsvConfig[MtkCamsvCount] = {
+    {0x1A092000u, 0x3000u, 391u, 5u, 6u, {0x80000080u, 0x00400030u, 0x00200010u}},
+    {0x1A094000u, 0x1000u, 393u, 7u, 8u, {0x80000500u, 0x028001E0u, 0x014000A0u}}
+};
 
 #define POLL_STEP_US 10u
 #define SCPSYS_POLL_US 1000000u   /* MTK_POLL_TIMEOUT, mtk-scpsys.c:35 */
@@ -235,7 +243,8 @@ static MTK_CAM_STATUS TopGate(MTK_CAM_SOC *C, const TOP_MUX *M)
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *C, const MTK_CAM_SOC_IO *Io)
 {
     unsigned I;
-    if (!C || !Io || !Io->Read || !Io->Write || !Io->LeaseRead || !Io->LeaseWrite || !Io->DelayUs)
+    if (!C || !Io || !Io->Read || !Io->Write || !Io->LeaseRead || !Io->LeaseWrite || !Io->DelayUs ||
+        (unsigned)Io->Camsv >= MtkCamsvCount)
         return MtkCamInvalid;
     C->Io = *Io; C->Powered = C->Streaming = C->PowerStarted = 0;
     for (I = 0; I < 5; I++) C->MclkOn[I] = 0;
@@ -503,9 +512,9 @@ MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
     static const FIELD MuxInit[] = {
         {MUX_CTRL_1, 0x30Fu, 8u | (2u << 8)}, {MUX_OPT, 3u << 16, 0}, {MUX_CTRL_0, 0, 6u}, {MUX_CTRL_0, 6u, 0}
     };
-    const unsigned N = MTK_CAM_CAM_MUX;
     unsigned Sen, Base, Phy, Mux, I; uint32_t Lane; MTK_CAM_STATUS S;
     if (!Ready(C) || !C->Powered || C->Streaming || C->Stream.Route.Port != 0xFF) return MtkCamInvalid;
+    const unsigned N = MtkCamsvConfig[C->Io.Camsv].Mux;
     if (MtkCamSocValidate(T) != MtkCamOk) return MtkCamInvalid;
     C->FailedStatus = MtkCamOk;
     /* Port n feeds SENINF 2n, which feeds SENINF mux 2n. */
@@ -599,8 +608,7 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
         {SV_FBC_CTL1, ~0u, 0}, {SV_FBC_CTL1, 0, 0x800u}
     };
     static const FIELD Dma[] = {        /* 0x10ccd0 */
-        {SV_IMGO_CROP, ~0u, 0}, {SV_IMGO_CON, ~0u, 0x80000080u}, {SV_IMGO_CON2, ~0u, 0x00400030u},
-        {SV_IMGO_CON3, ~0u, 0x00200010u}, {SV_IMGO_OFST, ~0u, 0},
+        {SV_IMGO_OFST, ~0u, 0},
         /* enables of the TG, the frame buffer control (0x110500) and the DMA
          * with its frame header (0x10da90) */
         {SV_TG_SEN_MODE, 0, 1u}, {SV_FBC_CTL1, 0xFF000000u, 0}, {SV_FBC_CTL1, 0, 0x8000u}, {SV_FBC_CTL1, 0, 0x400u},
@@ -621,6 +629,11 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_XSIZE, LineBytes(T) - 1u);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_YSIZE, T->Height - 1u);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | 0x08070000u);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CROP, 0);
+    const MTK_CAMSV_CONFIG *DmaConfig = &MtkCamsvConfig[C->Io.Camsv];
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON, DmaConfig->ImgoCon[0]);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON2, DmaConfig->ImgoCon[1]);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON3, DmaConfig->ImgoCon[2]);
     if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Dma);
     if (S == MtkCamOk) S = MtkCamSocArm(C, Address, Frame);
     /* No IRQ may observe an unarmed output or an old latched status. */
@@ -766,7 +779,7 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
         KEEP(Rmw(C, MtkCamCamsv, SV_FH_EN, 1u, 0));   /* DMAO_NORMALSV_B::_disable, 0x10dcb0 */
         KEEP(Wr(C, MtkCamCamsv, SV_FBC_CTL1, 0));
     }
-    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << MTK_CAM_CAM_MUX, 0));
+    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << MtkCamsvConfig[C->Io.Camsv].Mux, 0));
     KEEP(Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 1u, 0));
     KEEP(Wr(C, MtkCamSeninf, Base + CSI2_EN, 0));
     KEEP(PhyOff(C, Port * 0x4000u));
@@ -782,8 +795,11 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
 void MtkCamSocSnapshot(MTK_CAM_SOC *C, MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES])
 {
     static const uint32_t LeaseBase[] = {0x10006000u, 0x10001000u, 0x10000000u};
-    /* Lease page or camera block, offset on CSI port 0 and step per port. The
-     * CAMSV interrupt status clears on read and is not in the list. */
+    /* Lease page or camera block, offset on CSI port 0 and step per port.
+     * The CAMSV interrupt status clears on read and is not in the list. Keep
+     * the original 44 entries stable; append packing, FIFO, size, stride and
+     * frame-header state for IMGO failures. */
+    /* Both supported outputs share the same CAM_MUX_CTRL word. */
     static const struct { uint8_t Lease, Region; uint16_t Offset, Step; } List[] = {
         {1, MtkCamLeaseSpm, PWR_STATUS, 0}, {1, MtkCamLeaseSpm, PWR_STATUS_2ND, 0}, {1, MtkCamLeaseSpm, CAM_PWR_CON, 0},
         {1, MtkCamLeaseInfra, PROT_STA, 0}, {1, MtkCamLeaseTopckgen, 0x030, 0}, {1, MtkCamLeaseTopckgen, 0x050, 0},
@@ -797,20 +813,34 @@ void MtkCamSocSnapshot(MTK_CAM_SOC *C, MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRI
         {0, MtkCamSeninf, CSI2_PACKET_COUNT, 0x2000}, {0, MtkCamSeninf, MUX_CTRL_0, 0x2000},
         {0, MtkCamSeninf, MUX_CTRL_1, 0x2000}, {0, MtkCamSeninf, MUX_IRQ_STATUS, 0x2000}, {0, MtkCamSeninf, MUX_SIZE, 0x2000},
         {0, MtkCamSeninf, TOP_MUX_CTRL, 0}, {0, MtkCamSeninf, TOP_MUX_CTRL + 4, 0},
-        {0, MtkCamSeninf, CAM_MUX_CTRL + 4u * (MTK_CAM_CAM_MUX / 4u), 0}, {0, MtkCamSeninf, CAM_MUX_EN, 0},
-        {0, MtkCamSeninf, CAM_MUX_IRQ_STATUS, 0}, {0, MtkCamSeninf, CAM_MUX_CHK_RES + 0x10u * MTK_CAM_CAM_MUX, 0},
+        {0, MtkCamSeninf, CAM_MUX_CTRL + 4u, 0}, {0, MtkCamSeninf, CAM_MUX_EN, 0},
+        {0, MtkCamSeninf, CAM_MUX_IRQ_STATUS, 0}, {0, MtkCamSeninf, CAM_MUX_CHK_RES, 0},
         {0, MtkCamCamsv, SV_MODULE_EN, 0}, {0, MtkCamCamsv, SV_TG_SEN_MODE, 0}, {0, MtkCamCamsv, SV_TG_VF_CON, 0},
         {0, MtkCamCamsv, SV_TG_FRMSIZE_ST, 0}, {0, MtkCamCamsv, SV_TG_INTER_ST, 0}, {0, MtkCamCamsv, SV_IMGO_BASE, 0},
-        {0, MtkCamCamsv, SV_IMGO_XSIZE, 0}, {0, MtkCamCamsv, SV_FBC_CTL1, 0}, {0, MtkCamCamsv, SV_FBC_CTL2, 0}
+        {0, MtkCamCamsv, SV_IMGO_XSIZE, 0}, {0, MtkCamCamsv, SV_FBC_CTL1, 0}, {0, MtkCamCamsv, SV_FBC_CTL2, 0},
+        {0, MtkCamCamsv, SV_FMT_SEL, 0}, {0, MtkCamCamsv, SV_INT_EN, 0}, {0, MtkCamCamsv, SV_PAK, 0},
+        {0, MtkCamCamsv, SV_TG_GRAB_PXL, 0}, {0, MtkCamCamsv, SV_TG_GRAB_LIN, 0},
+        {0, MtkCamCamsv, SV_IMGO_OFST, 0}, {0, MtkCamCamsv, SV_IMGO_YSIZE, 0}, {0, MtkCamCamsv, SV_IMGO_STRIDE, 0},
+        {0, MtkCamCamsv, SV_IMGO_CON, 0}, {0, MtkCamCamsv, SV_IMGO_CON2, 0}, {0, MtkCamCamsv, SV_IMGO_CON3, 0},
+        {0, MtkCamCamsv, SV_IMGO_CROP, 0}, {0, MtkCamCamsv, SV_FH_EN, 0}, {0, MtkCamCamsv, SV_IMGO_FH_BASE, 0}
     };
     unsigned I, Port;
     _Static_assert(sizeof(List) / sizeof(List[0]) == MTK_CAM_SNAPSHOT_ENTRIES, "snapshot entries");
     if (!Ready(C)) return;
     Port = C->Stream.Route.Port == 0xFF ? 0 : C->Stream.Route.Port;
+    const MTK_CAMSV_CONFIG *Config = &MtkCamsvConfig[C->Io.Camsv];
     for (I = 0; I < MTK_CAM_SNAPSHOT_ENTRIES; I++) {
+        const unsigned Region = List[I].Region;
         unsigned Offset = List[I].Offset + Port * List[I].Step;
         int (*Read)(void *, unsigned, unsigned, uint32_t *) = List[I].Lease ? C->Io.LeaseRead : C->Io.Read;
-        R[I].Address = (List[I].Lease ? LeaseBase[List[I].Region] : (uint32_t)MtkCamRegionBase[List[I].Region]) + Offset;
+        uint32_t Base = List[I].Lease ? LeaseBase[Region] : (uint32_t)MtkCamRegionBase[Region];
+        if (!List[I].Lease) {
+            if (Region == MtkCamCamsv) Base = Config->Base;
+            if (Region == MtkCamLarb && Offset == LARB_NONSEC_CON + 4u * LARB_CAMSV_PORT)
+                Offset = LARB_NONSEC_CON + 4u * Config->LarbPort;
+            if (Region == MtkCamSeninf && Offset == CAM_MUX_CHK_RES) Offset += Config->Mux * 0x10u;
+        }
+        R[I].Address = Base + Offset;
         if ((!List[I].Lease && !C->Powered) || Read(C->Io.Context, List[I].Region, Offset, &R[I].Value))
             R[I].Value = 0xFFFFFFFFu;
     }
