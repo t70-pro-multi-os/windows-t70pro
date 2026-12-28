@@ -294,6 +294,8 @@ MTK_HUB_STATUS MtkHubListParse(MTK_HUB_LIST *List, const uint8_t *Bytes, size_t 
         const uint8_t *Entry = Bytes + Offset;
         const uint8_t Type = Entry[0];
         const uint32_t Gain = Get32(Entry + 4);
+        if (Type && Type < MTK_HUB_TYPE_LIMIT && !Gain)
+            List->ZeroGainMask[Type / 32U] |= 1U << (Type % 32U);
         if (Type == 0 || Type >= MTK_HUB_TYPE_LIMIT || Gain == 0 || List->Gain[Type]) {
             List->Skipped++;
             continue;

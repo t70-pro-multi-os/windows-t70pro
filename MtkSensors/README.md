@@ -60,17 +60,19 @@ vote results and the READY transmit and receive mailbox status.
 - Prepare: one READY and up to five seconds for the answer (`ready.c`),
   ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor
   list (up to four 100 ms replies, `sensor_list.c`), stored calibration
-  (`CONFIG`), then one SensorsCx object per supported type. When a reply
-  omits the accelerometer or `dev_ori`, combine the next valid list with
-  types found earlier. Existing sensor objects keep their identity and units.
-- While either sensor for auto-rotation is missing, the D0 timer requests up
-  to three additional lists at 500 ms intervals. Register a late sensor as
-  soon as it appears. An SCP restart also starts this check again. Then the
-  timer resumes the normal time sync interval.
+  (`CONFIG`), then one SensorsCx object per confirmed type. PnP proceeds on
+  the first usable list. A registration failure is recorded by type and
+  retried independently when other sensors can run.
+- In D0, up to three 500 ms refreshes merge late entries across the entire
+  catalog. Each SCP restart rechecks the list before restoring subscriptions.
+  Existing Windows objects retain their identifiers. A missing type receives
+  no enable or calibration command, and normal 10 s time sync resumes when
+  discovery finishes.
 - While startup is pending, D0 schedules up to two additional READY
   requests one second after the initial attempt and each failed retry.
   A late READY interrupt also continues startup. This handles late
-  publication of the SPM interface and preserves the shared SCP.
+  publication of the SPM interface and the UMDF timeout 0x80070079. The
+  retry uses a valid firmware READY handoff when available.
 - A D0 return from hibernation or fast startup meets a new SCP started by
   the firmware: READY, shared memory, calibration and enables are sent
   again.
@@ -155,10 +157,12 @@ SCP frame. This preserves the uncalibrated axes and their bias values.
 | Glance, pick-up, stationary detection, motion detection | 24, 25, 29, 30 | 1 |
 | RGBW, gyroscope temperature report, SAR proximity report | 55, 56, 57 | 6 |
 
-For vendor types 55 through 57 the driver also checks the reported model
-against the shipping HAL. The public kernel reference assigns other uses
-to those numbers. All six vendor values are preserved with hub scaling.
-No specific interpretation is assumed for the extra words.
+Vendor types 55 through 57 get the named interpretation only for models in
+the shipping HAL. Unrecognized models after discovery and additional valid
+hub IDs from 1 through 68 use distinct custom subtypes ending in `43xx` and
+persistent IDs ending in `42xx`, where `xx` is the hub type in hex. They
+carry the six gain-scaled hub words. Only an explicit subscription enables
+a stream.
 
 The offline platform test Tests/test-stock-sensor-catalog.py accepts a
 vendor lib64 directory and sensorhub.ko. It runs the two pinned ARM64
@@ -171,8 +175,7 @@ S0 wake path covers proximity, significant motion, step detection, wake
 and glance gestures, pick-up, stationary detection and motion detection.
 These are stock transceiver wake types, exposed only when the running
 hub lists them. A repeated trigger with the same value is still
-delivered. The list is read once; an SCP restart keeps the registered
-sensors.
+delivered.
 
 The pedometer drops negative counts, negative timestamps and samples older
 than the last processed step record in the same session. These records leave
@@ -181,9 +184,10 @@ the step duration untouched. A new stream can start on a new SCP time base.
 ## Diagnostics
 
 `MtkSensorsDiag` (REG_BINARY, `Diagnostics.h`) records the stage reached,
-the first failure and counters. Version 2 adds the requested and armed
-wake sensor masks, the last arm status and the WDF wake signal count.
-Decode either version with
+the first failure and counters. Version 6 adds list attempts and replies,
+types seen with zero gain, Windows objects created, samples delivered by
+type, pending registration failures and the last registration error.
+Decode versions 1 through 6 with
 `Platforms/Teclast/t70proPkg/Tools/decode-sensors-diag.py`.
 
 ## Build and tests

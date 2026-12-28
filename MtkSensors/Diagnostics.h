@@ -14,7 +14,7 @@
  * endian, fixed offsets; a new layout gets a new version.
  */
 #define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
-#define MTK_SENSORS_DIAG_VERSION 5U
+#define MTK_SENSORS_DIAG_VERSION 6U
 
 typedef enum {
     MtkSnsStageNone = 0,
@@ -85,9 +85,18 @@ typedef struct {
     uint32_t ReadyTxSet;         /* 0xD4 outgoing pending register just after trigger */
     uint32_t ReadyWaitTxSet;     /* 0xD8 outgoing pending register after waiting */
     uint32_t ReadyWaitRxSet;     /* 0xDC incoming pending register after waiting */
+    uint32_t ListRequests;       /* 0xE0 requests attempted, including timeouts */
+    uint32_t ListReplies;        /* 0xE4 structurally valid list replies */
+    /* Indexed by wire type. The legacy masks above keep the original kind order. */
+    uint32_t ZeroGainMask[3];    /* 0xE8 types seen with missing scale */
+    uint32_t CreatedByType[3];   /* 0xF4 SensorsCx objects, including vendor reports */
+    uint32_t ReportedByType[3];  /* 0x100 types handed to SensorsCx */
+    uint32_t RegistrationFailed[3]; /* 0x10C unresolved per-sensor failures */
+    int32_t LastRegistrationStatus; /* 0x118 last registration error */
+    uint32_t LastRegistrationType;  /* 0x11C hub type for that error */
 } MTK_SENSORS_DIAG;
 
-#define MTK_SENSORS_DIAG_BYTES 0xE0U
+#define MTK_SENSORS_DIAG_BYTES 0x120U
 
 typedef char MtkSensorsDiagSize[sizeof(MTK_SENSORS_DIAG) == MTK_SENSORS_DIAG_BYTES ? 1 : -1];
 typedef char MtkSensorsDiagStage[offsetof(MTK_SENSORS_DIAG, Stage) == 0x0C ? 1 : -1];
@@ -96,6 +105,7 @@ typedef char MtkSensorsDiagReports[offsetof(MTK_SENSORS_DIAG, Reports) == 0x5C ?
 typedef char MtkSensorsDiagData[offsetof(MTK_SENSORS_DIAG, DataPhys) == 0x78 ? 1 : -1];
 typedef char MtkSensorsDiagAux[offsetof(MTK_SENSORS_DIAG, AuxPhys) == 0x88 ? 1 : -1];
 typedef char MtkSensorsDiagTick[offsetof(MTK_SENSORS_DIAG, TickMs) == 0x9C ? 1 : -1];
+typedef char MtkSensorsDiagCatalog[offsetof(MTK_SENSORS_DIAG, ListRequests) == 0xE0 ? 1 : -1];
 typedef char MtkSensorsDiagWake[offsetof(MTK_SENSORS_DIAG, RequestedWakeMask) == 0xA0 ? 1 : -1];
 
 #endif

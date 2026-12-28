@@ -104,6 +104,8 @@ float MtkQuaternionAngle(const float A[4], const float B[4])
 
 const MTK_WIN_SENSOR_LIMITS *MtkWinSensorLimits(MTK_WIN_SENSOR Sensor)
 {
+    static const MTK_WIN_SENSOR_LIMITS Custom = { 1U, 100U, 1000U, { 0 } };
+    if (Sensor == MtkWinHubCustom) return &Custom;
     return (unsigned)Sensor < MtkWinSensorCount ? &Limits[Sensor] : 0;
 }
 

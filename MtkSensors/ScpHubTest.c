@@ -219,6 +219,7 @@ static void List(void)
     MTK_HUB_LIST L;
     MtkHubListReset(&L);
     CHECK(MtkHubListParse(&L, Bytes, sizeof(Bytes)) == MtkHubOk && L.Count == 2 && L.Skipped == 4);
+    CHECK(L.ZeroGainMask[0] == (1U << MtkHubLight) && !L.ZeroGainMask[1] && !L.ZeroGainMask[2]);
     CHECK(L.Gain[1] == 1000 && L.Gain[4] == 1000000 && !strcmp(L.Name[1], "icm4n607_acc") &&
           !strcmp(L.Vendor[4], "iven_sense"));
     CHECK(MtkHubListHas(&L, 4) && !MtkHubListHas(&L, 5) && !MtkHubListHas(&L, 0) && !MtkHubListHas(&L, 200));

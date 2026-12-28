@@ -484,6 +484,9 @@ if args.framework_entry_map:
 # failed power-state gate. Keep other harness limits unchanged.
 timeout_us=20000000 if args.test_name in ('MtkUfs','MtkUfsPower') else 10000000
 instruction_budget=100000000 if args.test_name in ('MtkUfs','MtkUfsPower') else 50000000
+if args.test_name=='MtkSensors':
+    # Rebuild the SCP rings and WDF device for each of the 29 missing-type cases.
+    instruction_budget=100000000
 if args.test_name=='MtkUsb':
     # The full USB callback run also replays TCPC attach, PD and bounded detach polling.
     instruction_budget=75000000
@@ -698,7 +701,9 @@ elif args.test_name=='MtkSensors':
     coverage=['actual UMDF2 SensorsCx device creation, resource validation and mailbox interrupt registration',
               'stock sensorhub bring-up order: READY, ring headers, SHARE_MEMORY, TIMESYNC, LIST and stored CONFIG',
               '29 conditional SensorsCx types, standard barometer and hinge angle, T70 vendor model checks',
-              'legacy 20-type list, additional sensors after SCP restart and stale private reports suppressed',
+              'late arrival of each of the 29 catalog types, partial restart lists and bounded retries',
+              'all 68 wire IDs, distinct custom reports for unrecognized models, zero gain excluded',
+              'individual SensorsCx failures isolated, startup recovery after a translated SPM timeout',
               'ENABLE/DISABLE payloads, report interval clamping and change sensitivity thresholds',
               '36-byte and 76-byte ring drain, wrap and corrupt cursors, 29 simultaneous sensor reports',
               'frame and unit conversion, quaternion mapping, pedometer reset and invalid or stale step samples',

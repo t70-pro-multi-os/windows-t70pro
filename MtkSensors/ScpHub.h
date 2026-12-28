@@ -165,6 +165,7 @@ typedef struct {
     char Vendor[MTK_HUB_TYPE_LIMIT][16];
     uint32_t Count;
     uint32_t Skipped;
+    uint32_t ZeroGainMask[3];
 } MTK_HUB_LIST;
 
 typedef struct {

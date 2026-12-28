@@ -308,11 +308,85 @@ function Get-T70SensorPnpState {
     return [pscustomobject]@{Enumerated=$enumerated;Present=$present;Status=$status;Problem=$problem;Service=$service}
 }
 
+function Get-T70SensorDiagBitsetWords([byte[]]$Bytes,[int]$Offset) {
+    $words = [uint32[]]::new(3)
+    for ($index = 0; $index -lt $words.Length; $index++) {
+        $words[$index] = [BitConverter]::ToUInt32($Bytes,$Offset + (4 * $index))
+    }
+    return $words
+}
+
+function Get-T70SensorDiagWireTypes([uint32[]]$Words) {
+    $types = New-Object 'System.Collections.Generic.List[int]'
+    for ($type = 1; $type -le 68; $type++) {
+        $wordIndex = [int][Math]::Floor($type / 32)
+        $bitIndex = $type % 32
+        if (([uint64]$Words[$wordIndex] -band ([uint64]1 -shl $bitIndex)) -ne 0) {
+            $types.Add($type)
+        }
+    }
+    return $types.ToArray()
+}
+
+function Get-T70SensorDiagTypeName([int]$Type) {
+    switch ($Type) {
+        1 { 'accelerometer' }
+        2 { 'magnetometer' }
+        3 { 'orientation' }
+        4 { 'gyroscope' }
+        5 { 'ambient light' }
+        6 { 'pressure' }
+        8 { 'proximity' }
+        9 { 'gravity' }
+        10 { 'linear acceleration' }
+        11 { 'rotation vector' }
+        14 { 'uncalibrated magnetometer' }
+        15 { 'game rotation vector' }
+        16 { 'uncalibrated gyroscope' }
+        17 { 'significant motion' }
+        18 { 'step detector' }
+        19 { 'step counter' }
+        20 { 'geomagnetic rotation vector' }
+        22 { 'tilt' }
+        23 { 'wake gesture' }
+        24 { 'glance gesture' }
+        25 { 'pick-up gesture' }
+        27 { 'device orientation' }
+        29 { 'stationary detection' }
+        30 { 'motion detection' }
+        35 { 'uncalibrated accelerometer' }
+        36 { 'hinge angle' }
+        55 { 'vendor 55 (RGBW on supported models)' }
+        56 { 'vendor 56 (gyroscope temperature on supported models)' }
+        57 { 'vendor 57 (SAR proximity on supported models)' }
+        0 { 'none' }
+        default { 'wire sensor' }
+    }
+}
+
+function Format-T70SensorDiagWireTypes([int[]]$Types) {
+    if ($null -eq $Types -or $Types.Count -eq 0) { return 'none' }
+    return (@($Types | ForEach-Object {
+        '{0} {1}' -f $_,(Get-T70SensorDiagTypeName $_)
+    }) -join ', ')
+}
+
+function Get-T70SensorDiagStatusName([int]$Status) {
+    switch ($Status.ToString('X8')) {
+        '00000000' { 'STATUS_SUCCESS' }
+        '80070079' { 'HRESULT_FROM_WIN32(ERROR_SEM_TIMEOUT)' }
+        'C000000D' { 'STATUS_INVALID_PARAMETER' }
+        'C000009A' { 'STATUS_INSUFFICIENT_RESOURCES' }
+        'C00000B5' { 'STATUS_IO_TIMEOUT' }
+        default { 'unknown' }
+    }
+}
+
 function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -lt 0xA0) { throw 'MtkSensorsDiag is truncated.' }
     if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x44534E53) { throw 'MtkSensorsDiag magic is invalid.' }
     $version = [BitConverter]::ToUInt16($Bytes,4)
-    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} 4 {0xC8} 5 {0xE0} default {throw 'MtkSensorsDiag version is unsupported.'} }
+    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} 4 {0xC8} 5 {0xE0} 6 {0x120} default {throw 'MtkSensorsDiag version is unsupported.'} }
     $declared = [BitConverter]::ToUInt16($Bytes,6)
     if ($declared -ne $layout -or $Bytes.Length -lt $layout) { throw 'MtkSensorsDiag size is invalid or truncated.' }
     $u32 = { param([int]$Offset) [BitConverter]::ToUInt32($Bytes,$Offset) }
@@ -324,6 +398,26 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
     $started = & $u32 0x2C
     $enabled = & $u32 0x30
     $list = & $u32 0x1C
+    $listedWireTypes = @()
+    $zeroGainMask = $null
+    $createdByType = $null
+    $reportedByType = $null
+    $registrationFailed = $null
+    $zeroGainWireTypes = @()
+    $createdWireTypes = @()
+    $reportedWireTypes = @()
+    $registrationFailedWireTypes = @()
+    if ($version -ge 6) {
+        $listedWireTypes = @(Get-T70SensorDiagWireTypes (Get-T70SensorDiagBitsetWords $Bytes 0x1C))
+        $zeroGainMask = @(Get-T70SensorDiagBitsetWords $Bytes 0xE8)
+        $createdByType = @(Get-T70SensorDiagBitsetWords $Bytes 0xF4)
+        $reportedByType = @(Get-T70SensorDiagBitsetWords $Bytes 0x100)
+        $registrationFailed = @(Get-T70SensorDiagBitsetWords $Bytes 0x10C)
+        $zeroGainWireTypes = @(Get-T70SensorDiagWireTypes $zeroGainMask)
+        $createdWireTypes = @(Get-T70SensorDiagWireTypes $createdByType)
+        $reportedWireTypes = @(Get-T70SensorDiagWireTypes $reportedByType)
+        $registrationFailedWireTypes = @(Get-T70SensorDiagWireTypes $registrationFailed)
+    }
     $orientationBit = [uint32](1 -shl 11)
     $stage = if ($stageCode -lt $stages.Count) { $stages[$stageCode] } else { 'unknown' }
     $failed = if ($failedCode -eq 0) { 'none' } elseif ($failedCode -lt $stages.Count) { $stages[$failedCode] } else { 'unknown' }
@@ -351,6 +445,15 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
         ReadyTxSet=$(if ($version -ge 5) { & $u32 0xD4 })
         ReadyWaitTxSet=$(if ($version -ge 5) { & $u32 0xD8 })
         ReadyWaitRxSet=$(if ($version -ge 5) { & $u32 0xDC })
+        ListedWireTypes=$listedWireTypes
+        ListRequests=$(if ($version -ge 6) { & $u32 0xE0 })
+        ListReplies=$(if ($version -ge 6) { & $u32 0xE4 })
+        ZeroGainMask=$zeroGainMask; ZeroGainWireTypes=$zeroGainWireTypes
+        CreatedByType=$createdByType; CreatedWireTypes=$createdWireTypes
+        ReportedByType=$reportedByType; ReportedWireTypes=$reportedWireTypes
+        RegistrationFailed=$registrationFailed; RegistrationFailedWireTypes=$registrationFailedWireTypes
+        LastRegistrationStatus=$(if ($version -ge 6) { [BitConverter]::ToInt32($Bytes,0x118) })
+        LastRegistrationType=$(if ($version -ge 6) { & $u32 0x11C })
     }
 }
 
@@ -413,6 +516,18 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
             if ($diag.Version -ge 5) {
                 $Lines.Add(('SCP READY {0} sends={1} sendStatus=0x{2:X8} header=0x{3:X8} setAfterSend=0x{4:X8} setAfterWait=0x{5:X8} receiveAfterWait=0x{6:X8}' -f
                     $Label,$diag.ReadyTxCount,$diag.ReadyTxStatus,$diag.ReadyTxHeader,$diag.ReadyTxSet,$diag.ReadyWaitTxSet,$diag.ReadyWaitRxSet))
+            }
+            if ($diag.Version -ge 6) {
+                $Lines.Add(('Sensor wire IDs {0} listed=[{1}] created=[{2}] reported=[{3}] registrationFailed=[{4}] zeroGain=[{5}]' -f
+                    $Label,(Format-T70SensorDiagWireTypes $diag.ListedWireTypes),
+                    (Format-T70SensorDiagWireTypes $diag.CreatedWireTypes),
+                    (Format-T70SensorDiagWireTypes $diag.ReportedWireTypes),
+                    (Format-T70SensorDiagWireTypes $diag.RegistrationFailedWireTypes),
+                    (Format-T70SensorDiagWireTypes $diag.ZeroGainWireTypes)))
+                $Lines.Add(('Sensor list {0} requests={1} replies={2} lastRegistrationStatus=0x{3:X8}({4}) lastRegistrationType={5} {6}' -f
+                    $Label,$diag.ListRequests,$diag.ListReplies,$diag.LastRegistrationStatus,
+                    (Get-T70SensorDiagStatusName $diag.LastRegistrationStatus),$diag.LastRegistrationType,
+                    (Get-T70SensorDiagTypeName $diag.LastRegistrationType)))
             }
         }
     } catch { $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label)) }

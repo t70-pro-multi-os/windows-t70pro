@@ -120,7 +120,7 @@ static WDFOBJECT MockTimerParent(PWDF_DRIVER_GLOBALS G1, WDFTIMER Timer)
 
 static __declspec(align(16)) ULONG CfgMem[0x1000 / 4], MboxMem[0x110 / 4], DataMem[0x100000 / 4], AuxMem[0x13200 / 4];
 static SNS_DEVICE DeviceContext;
-static SNS_SENSOR_CONTEXT SensorContexts[MtkWinSensorCount];
+static SNS_SENSOR_CONTEXT SensorContexts[SNS_MAX_SENSORS];
 static ULONGLONG Tick;
 static unsigned Depth, Unmaps, Opens, Closes, SpmClears, BadAccess;
 static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
@@ -139,11 +139,11 @@ static UCHAR CalStore[MTK_HUB_TYPE_LIMIT][SNS_CAL_MAX];
 static ULONG CalBytes[MTK_HUB_TYPE_LIMIT];
 
 /* SensorsCx. */
-static unsigned SensorCount, CreateFailAt, InitFailAt, DeletedSensorCount, Reports[MtkWinSensorCount];
-static SENSOROBJECT Objects[MtkWinSensorCount];
-static GUID CreatedType[MtkWinSensorCount];
-static ULONG EnumCount[MtkWinSensorCount];
-static SNS_DATA_LIST LastData[MtkWinSensorCount];
+static unsigned SensorCount, CreateFailAt, InitFailAt, DeletedSensorCount, Reports[SNS_MAX_SENSORS];
+static SENSOROBJECT Objects[SNS_MAX_SENSORS];
+static GUID CreatedType[SNS_MAX_SENSORS];
+static ULONG EnumCount[SNS_MAX_SENSORS];
+static SNS_DATA_LIST LastData[SNS_MAX_SENSORS];
 static BOOLEAN CaptureBatch;
 static unsigned BatchCount;
 static ULONGLONG BatchStamps[SNS_QUEUE + 12];
@@ -160,6 +160,8 @@ static struct {
     BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
     unsigned DropLists, DropAcks;
     unsigned PartialOrientationLists, OmitLightLists, OmitProximityLists;
+    BOOLEAN IncludeExtraTypes;
+    UCHAR OmitType, ZeroGainType;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
     signed char RefuseStatus;
@@ -327,6 +329,7 @@ static void AnswerList(void)
     if (Scp.DropLists) { Scp.DropLists--; return; }
     for (unsigned I = 0; I < sizeof(ListEntries) / sizeof(ListEntries[0]); ++I) {
         if (Scp.LegacyList && I >= 20) continue;
+        if (ListEntries[I].Type == Scp.OmitType) continue;
         if (Scp.OnlyUnsupported && I != 0) continue;
         if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
         if (ListEntries[I].Type == MtkHubLight && Scp.ListRequests <= Scp.OmitLightLists) continue;
@@ -338,12 +341,25 @@ static void AnswerList(void)
         UCHAR *E = Ring + MTK_HUB_RING_HEADER + Bytes;
         memset(E, 0, MTK_HUB_LIST_ENTRY_BYTES);
         E[0] = Scp.OnlyUnsupported ? 34 : ListEntries[I].Type;
-        Put(E + 4, Scp.EmptyList ? 0 : ListEntries[I].Gain);
+        Put(E + 4, Scp.EmptyList || Scp.ZeroGainType == E[0] ? 0 : ListEntries[I].Gain);
         for (unsigned C = 0; C < 15 && ListEntries[I].Name[C]; ++C) E[8 + C] = (UCHAR)ListEntries[I].Name[C];
         for (unsigned C = 0; C < 15 && ListEntries[I].Vendor[C]; ++C) E[24 + C] = (UCHAR)ListEntries[I].Vendor[C];
         if (Scp.Zts && E[0] == 6) memcpy(E + 8, "zts8032", 8);
         if (Scp.WrongPrivateNames && E[0] >= 55 && E[0] <= 57) E[8] = '!';
         Bytes += MTK_HUB_LIST_ENTRY_BYTES;
+    }
+    if (Scp.IncludeExtraTypes) {
+        for (UCHAR Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
+            unsigned Index = 0;
+            while (Index < ARRAYSIZE(ListEntries) && ListEntries[Index].Type != Type) ++Index;
+            if (Index < ARRAYSIZE(ListEntries)) continue;
+            UCHAR *Entry = Ring + MTK_HUB_RING_HEADER + Bytes;
+            memset(Entry, 0, MTK_HUB_LIST_ENTRY_BYTES);
+            Entry[0] = Type;
+            Put(Entry + 4, 10);
+            memcpy(Entry + 8, "extra", 6);
+            Bytes += MTK_HUB_LIST_ENTRY_BYTES;
+        }
     }
     Put(Ring + 4, Bytes);
     {
@@ -573,7 +589,7 @@ static PVOID MockContext(PWDF_DRIVER_GLOBALS Gl, WDFOBJECT O, PCWDF_OBJECT_CONTE
 {
     (void)Gl;
     if (O == (WDFOBJECT)DEV) { CHECK(I == WDF_GET_CONTEXT_TYPE_INFO(SNS_DEVICE)); return &DeviceContext; }
-    if ((ULONG_PTR)O >= SENSOR_BASE && (ULONG_PTR)O < SENSOR_BASE + MtkWinSensorCount * 0x10U) {
+    if ((ULONG_PTR)O >= SENSOR_BASE && (ULONG_PTR)O < SENSOR_BASE + SNS_MAX_SENSORS * 0x10U) {
         CHECK(I == WDF_GET_CONTEXT_TYPE_INFO(SNS_SENSOR_CONTEXT));
         return &SensorContexts[((ULONG_PTR)O - SENSOR_BASE) / 0x10U];
     }
@@ -583,9 +599,11 @@ static PVOID MockContext(PWDF_DRIVER_GLOBALS Gl, WDFOBJECT O, PCWDF_OBJECT_CONTE
 static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, LONGLONG Due)
 {
     (void)Gl;
-    const BOOLEAN Discovering = DeviceContext.CatalogRefreshes &&
-        (!DeviceContext.Sensors[MtkWinAccelerometer].Created || !DeviceContext.Sensors[MtkWinSimpleOrientation].Created ||
-         !DeviceContext.Sensors[MtkWinAmbientLight].Created || !DeviceContext.Sensors[MtkWinProximity].Created);
+    BOOLEAN Discovering = FALSE;
+    if (DeviceContext.CatalogRefreshes)
+        for (unsigned Slot = 0; Slot < DeviceContext.SensorSlots; ++Slot)
+            if (!DeviceContext.Sensors[Slot].Created ||
+                !MtkHubListHas(&DeviceContext.List, DeviceContext.Sensors[Slot].HubType)) Discovering = TRUE;
     const LONGLONG ExpectedDue = DeviceContext.StartupPending ? WDF_REL_TIMEOUT_IN_MS(SNS_READY_RECHECK_MS) :
         Discovering ? WDF_REL_TIMEOUT_IN_MS(500) : WDF_REL_TIMEOUT_IN_SEC(10);
     CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == ExpectedDue && DeviceContext.InD0 &&
@@ -777,8 +795,12 @@ static NTSTATUS CxInitialize(PSENSORSCX_DRIVER_GLOBALS Gl, WDFDEVICE D, PSENSOR_
 static NTSTATUS CxCreate(PSENSORSCX_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_OBJECT_ATTRIBUTES A, SENSOROBJECT *S)
 {
     (void)Gl;
-    CHECK(D == DEV && A->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(SNS_SENSOR_CONTEXT) && SensorCount < MtkWinSensorCount);
-    if (SensorCount >= MtkWinSensorCount || SensorCount + 1 == CreateFailAt) return STATUS_INSUFFICIENT_RESOURCES;
+    CHECK(D == DEV && A->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(SNS_SENSOR_CONTEXT) && SensorCount < SNS_MAX_SENSORS);
+    if (SensorCount >= SNS_MAX_SENSORS) return STATUS_INSUFFICIENT_RESOURCES;
+    if (SensorCount + 1 == CreateFailAt) {
+        CreateFailAt = 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     SensorCount++;
     *S = (SENSOROBJECT)(ULONG_PTR)(SENSOR_BASE + (SensorCount - 1U) * 0x10U);
     return STATUS_SUCCESS;
@@ -792,8 +814,8 @@ static VOID MockDeleteSensor(PWDF_DRIVER_GLOBALS Globals, WDFOBJECT Object)
     }
     unsigned Index = (unsigned)(((ULONG_PTR)Object - SENSOR_BASE) / 0x10U);
     (void)Globals;
-    CHECK(Index < MtkWinSensorCount && Index + 1 == SensorCount && !Objects[Index]);
-    if (Index >= MtkWinSensorCount || Index + 1 != SensorCount) return;
+    CHECK(Index < SNS_MAX_SENSORS && Index + 1 == SensorCount && !Objects[Index]);
+    if (Index >= SNS_MAX_SENSORS || Index + 1 != SensorCount) return;
     memset(&SensorContexts[Index], 0, sizeof(SensorContexts[Index]));
     SensorCount--;
     DeletedSensorCount++;
@@ -803,8 +825,9 @@ static NTSTATUS CxSensorInit(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENS
 {
     unsigned Index = (unsigned)(((ULONG_PTR)S - SENSOR_BASE) / 0x10U);
     (void)Gl;
-    CHECK(C->Size == sizeof(*C) && C->pEnumerationList && Index < MtkWinSensorCount);
-    if (Index >= MtkWinSensorCount || Index + 1 == InitFailAt) return STATUS_INSUFFICIENT_RESOURCES;
+    CHECK(C->Size == sizeof(*C) && C->pEnumerationList && Index < SNS_MAX_SENSORS);
+    if (Index >= SNS_MAX_SENSORS) return STATUS_INSUFFICIENT_RESOURCES;
+    if (SensorContexts[Index].Sensor->HubType == InitFailAt) return STATUS_INVALID_PARAMETER;
     Objects[Index] = S;
     EnumCount[Index] = C->pEnumerationList->Count;
     CHECK(SnsKeyEqual(&C->pEnumerationList->List[0].Key, &DEVPKEY_Sensor_Type) && C->pEnumerationList->List[0].Value.vt == VT_CLSID);
@@ -848,10 +871,10 @@ static VOID CxDataReady(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENSOR_CO
     unsigned Index = (unsigned)(((ULONG_PTR)S - SENSOR_BASE) / 0x10U);
     (void)Gl;
     /* DataReady must run outside the driver lock. */
-    CHECK(Depth == 0 && Index < MtkWinSensorCount && Data->Count <= SNS_MAX_DATA);
-    if (Index >= MtkWinSensorCount) return;
+    CHECK(Depth == 0 && Index < SNS_MAX_SENSORS && Data->Count <= SNS_MAX_DATA);
+    if (Index >= SNS_MAX_SENSORS) return;
     Reports[Index]++;
-    if (CaptureBatch && SensorContexts[Index].Kind == MtkWinAccelerometer) {
+    if (CaptureBatch && SensorContexts[Index].Sensor->Kind == MtkWinAccelerometer) {
         const FILETIME *Stamp = &Data->List[0].Value.filetime;
         CHECK(BatchCount < ARRAYSIZE(BatchStamps));
         if (BatchCount < ARRAYSIZE(BatchStamps)) {
@@ -1215,7 +1238,9 @@ static void PartialOrientationListTest(void)
 {
     Fresh();
     Scp.PartialOrientationLists = 2;
-    CHECK(Prepare() == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == 1);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SnsSyncTimer(SYNC_TIMER);
     SENSOROBJECT Orientation = Object(MtkWinSimpleOrientation);
     CHECK(Scp.ListRequests == 2 && Object(MtkWinAccelerometer) != NULL && Orientation != NULL);
     if (!Orientation) {
@@ -1224,7 +1249,6 @@ static void PartialOrientationListTest(void)
     }
     CHECK(Diag()->ListMask[0] & (1U << MtkHubDeviceOrientation));
     CHECK(Diag()->ListMask[0] & (1U << MtkHubAccelerometer));
-    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinSimpleOrientation)) == STATUS_SUCCESS);
     Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, 2, 0, 0);
     Notify((LONG)Scp.DataWrite);
@@ -1236,13 +1260,13 @@ static void PartialOrientationListTest(void)
 static void LateOrientationListTest(void)
 {
     Fresh();
-    Scp.PartialOrientationLists = SNS_LIST_ATTEMPTS + 1U;
-    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == SNS_LIST_ATTEMPTS);
+    Scp.PartialOrientationLists = SNS_CATALOG_REFRESHES + 1U;
+    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == 1);
     CHECK(Object(MtkWinAccelerometer) && !Object(MtkWinSimpleOrientation));
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     SENSOROBJECT Acc = Object(MtkWinAccelerometer);
     CHECK(SnsStart(Acc) == STATUS_SUCCESS);
-    SnsSyncTimer(SYNC_TIMER);
+    for (unsigned Attempt = 0; Attempt < SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
     SENSOROBJECT Orientation = Object(MtkWinSimpleOrientation);
     CHECK(Orientation && Object(MtkWinAccelerometer) == Acc && SensorCount == MtkWinSensorCount);
     if (Orientation) {
@@ -1252,9 +1276,9 @@ static void LateOrientationListTest(void)
         Fire();
         CHECK(Reports[Slot(MtkWinSimpleOrientation)] == 1);
     }
-    CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.ListRequests == SNS_LIST_ATTEMPTS + 1U);
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.ListRequests == SNS_CATALOG_REFRESHES + 1U);
     SnsSyncTimer(SYNC_TIMER);
-    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + 1U);
+    CHECK(Scp.ListRequests == SNS_CATALOG_REFRESHES + 1U);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1296,13 +1320,80 @@ static void LateOpticalSensorsTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 
     Fresh();
-    Scp.OmitLightLists = Scp.OmitProximityLists = SNS_CATALOG_REFRESHES + 1U;
+    Scp.OmitLightLists = Scp.OmitProximityLists = 1U + SNS_CATALOG_REFRESHES;
     CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
-    CHECK(Scp.ListRequests == SNS_CATALOG_REFRESHES + 1U);
+    CHECK(Scp.ListRequests == 1U + SNS_CATALOG_REFRESHES);
     CHECK(Object(MtkWinSimpleOrientation) && !Object(MtkWinAmbientLight) && !Object(MtkWinProximity));
     CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+/* Drop one catalog member at a time, including every optional type. */
+static void CatalogCoverageTest(void)
+{
+    for (unsigned Missing = 0; Missing < MtkWinSensorCount; ++Missing) {
+        Fresh();
+        UCHAR Type = SnsKinds[Missing].HubType;
+        Scp.OmitType = Type;
+        CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1U);
+        CHECK(!Object((MTK_WIN_SENSOR)Missing) && !Scp.Enabled[Type]);
+        CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+        const MTK_WIN_SENSOR Other = Missing == MtkWinAccelerometer ? MtkWinGyrometer : MtkWinAccelerometer;
+        SENSOROBJECT Existing = Object(Other);
+        CHECK(SnsStart(Existing) == STATUS_SUCCESS);
+        Scp.OmitType = 0;
+        SnsSyncTimer(SYNC_TIMER);
+        CHECK(Object(Other) == Existing && Scp.Enabled[SnsKinds[Other].HubType]);
+        CHECK(SensorCount == MtkWinSensorCount && Object((MTK_WIN_SENSOR)Missing));
+        CHECK(Diag()->CreatedByType[Type / 32U] & SnsTypeBit(Type));
+        CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && !Scp.Enabled[Type]);
+        CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeHeld && !BadAccess);
+    }
+
+    Fresh();
+    Scp.ZeroGainType = MtkHubLight;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1U);
+    CHECK(!Object(MtkWinAmbientLight) && Diag()->ZeroGainMask[0] == (1U << MtkHubLight));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Scp.ZeroGainType = 0;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Object(MtkWinAmbientLight) && Diag()->ListReplies == Diag()->ListRequests);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+static void ExtraHubTypesTest(void)
+{
+    Fresh();
+    Scp.IncludeExtraTypes = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == SNS_MAX_SENSORS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(DeviceContext.SensorSlots == SNS_MAX_SENSORS && Scp.ListRequests == 1);
+    for (UCHAR Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
+        SNS_SENSOR *S = SnsByHubType(&DeviceContext, Type);
+        CHECK(S && S->HubType == Type && SnsFromObject(S->Object) == S);
+        if (!S || S->Kind != MtkWinHubCustom) continue;
+        CHECK(S->UniqueId.Data4[6] == 0x42 && S->UniqueId.Data4[7] == Type);
+        CHECK(S->SubTypeGuid.Data4[6] == 0x43 && S->SubTypeGuid.Data4[7] == Type);
+        CHECK(SnsStart(S->Object) == STATUS_SUCCESS && Scp.Enabled[Type]);
+        Item(Type, MtkHubActionData, 3, Scp.ScpNs, 25, -15, 3);
+    }
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    for (UCHAR Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
+        SNS_SENSOR *S = SnsByHubType(&DeviceContext, Type);
+        if (!S || S->Kind != MtkWinHubCustom) continue;
+        unsigned Index = (unsigned)(((ULONG_PTR)S->Object - SENSOR_BASE) / 0x10U);
+        CHECK(Reports[Index] == 1 && LastData[Index].List.Count == 7);
+        CHECK(Near(LastData[Index].List.List[1].Value.fltVal, 2.5f));
+        CHECK(Near(LastData[Index].List.List[2].Value.fltVal, -1.5f));
+        CHECK(DeviceContext.Diag.ReportedByType[Type / 32U] & SnsTypeBit(Type));
+    }
+    CHECK(!Scp.Enabled[MtkHubLight] && !Scp.Enabled[MtkHubProximity]);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Scp.Enabled[68]);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Enabled[68]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    for (UCHAR Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) CHECK(!Scp.Enabled[Type]);
 }
 
 static void NoDeviceOrientationTest(void)
@@ -1313,7 +1404,7 @@ static void NoDeviceOrientationTest(void)
     CHECK(Object(MtkWinAccelerometer) && !Object(MtkWinSimpleOrientation));
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
-    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + SNS_CATALOG_REFRESHES);
+    CHECK(Scp.ListRequests == 1U + SNS_CATALOG_REFRESHES);
     CHECK(SensorCount == MtkWinSensorCount - 1 && !Object(MtkWinSimpleOrientation));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
@@ -1443,6 +1534,22 @@ static void AwakeTransportTest(void)
     CHECK(DeviceContext.Diag.AwakeErrors == SNS_READY_RETRIES + 1U);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
+    /* On the tablet UMDF translated the first SHARE_MEMORY vote timeout
+     * to ERROR_SEM_TIMEOUT after firmware had already completed READY. */
+    FirmwareSensorReady = TRUE;
+    Scp.NoReady = TRUE;
+    AwakeAcquireFailure = HRESULT_FROM_WIN32(ERROR_SEM_TIMEOUT);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !SensorCount);
+    CHECK(Diag()->FailedStage == MtkSnsStageShare && Diag()->FailedStatus == STATUS_IO_TIMEOUT &&
+          Diag()->AwakeAcquireStatus == (NTSTATUS)0x80070079 && !AwakeCreated);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    AwakeAcquireFailure = STATUS_SUCCESS;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(DeviceContext.HubUp && SensorCount == MtkWinSensorCount && Scp.Readies == 0);
+    CHECK(AwakeAcquires == AwakeReleases && !AwakeHeld);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+
+    Fresh();
     AwakeReleaseFailure = STATUS_IO_TIMEOUT;
     CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && Scp.Readies == 1);
     CHECK(Scp.Shares == 2 && AwakeAcquires == AwakeReleases && !AwakeHeld && !AwakeCreated);
@@ -1523,17 +1630,35 @@ static void FailureTest(void)
     Fresh();
     Memory(3, 0xFFFF0000LL, 0x13200);
     CHECK(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR && Scp.Readies == 0);
-    /* SensorsCx refuses a sensor. */
+    /* A failed object must not prevent registering the remaining types. */
     Fresh();
     CreateFailAt = 3;
-    CHECK(Prepare() == STATUS_INSUFFICIENT_RESOURCES && Diag()->FailedStage == MtkSnsStageSensors && !DeviceContext.HubUp);
-    /* A sensor that exists while the hub is not up refuses to start. */
-    CHECK(Objects[0] && SnsStart(Objects[0]) == STATUS_DEVICE_NOT_READY && Scp.Controls == Scp.LogCount);
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1U && DeviceContext.HubUp);
+    CHECK(!Object(MtkWinMagnetometer) && Object(MtkWinHinge));
+    CHECK(Diag()->LastRegistrationStatus == STATUS_INSUFFICIENT_RESOURCES &&
+          Diag()->RegistrationFailed[0] == (1U << MtkHubMagnetometer));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Object(MtkWinMagnetometer) && SensorCount == MtkWinSensorCount && !Diag()->RegistrationFailed[0]);
+    CHECK(Scp.ListRequests == 1 && SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+
     Fresh();
-    InitFailAt = 3;
-    CHECK(Prepare() == STATUS_INSUFFICIENT_RESOURCES && Diag()->FailedStage == MtkSnsStageSensors &&
-          SensorCount == 2 && DeletedSensorCount == 1);
-    CHECK(Depth == 0 && BadAccess == 0);
+    InitFailAt = MtkHubRotationVector;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1U && DeletedSensorCount == 1);
+    CHECK(!Object(MtkWinOrientation) && Object(MtkWinSimpleOrientation));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SENSOROBJECT Acc = Object(MtkWinAccelerometer);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS);
+    for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(DeletedSensorCount == 1 + SNS_CATALOG_REFRESHES && SyncDue == WDF_REL_TIMEOUT_IN_SEC(10));
+    CHECK(Diag()->RegistrationFailed[0] == (1U << MtkHubRotationVector));
+    CHECK(Diag()->LastRegistrationStatus == STATUS_INVALID_PARAMETER &&
+          Diag()->LastRegistrationType == MtkHubRotationVector);
+    Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, 1000, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 1 && Object(MtkWinAccelerometer) == Acc);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
 }
 
 /* A running hub in D0 with the accelerometer and the light sensor started. */
@@ -1562,6 +1687,23 @@ static void ReadyAgain(void)
     Fire();
 }
 
+static void MissingOnRestartTest(void)
+{
+    Running();
+    SENSOROBJECT Light = Object(MtkWinAmbientLight);
+    Scp.OmitType = MtkHubLight;
+    ReadyAgain();
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && !Scp.Enabled[MtkHubLight]);
+    CHECK(Object(MtkWinAmbientLight) == Light && !(Diag()->ListMask[0] & (1U << MtkHubLight)));
+    CHECK(SnsStart(Light) == STATUS_DEVICE_NOT_READY && !Logged((MtkHubLight << 8) | MtkHubEnable));
+    Scp.OmitType = 0;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Object(MtkWinAmbientLight) == Light && Scp.Enabled[MtkHubLight]);
+    CHECK(Logged((MtkHubAccelerometer << 8) | MtkHubEnable) == 1);
+    CHECK(Logged((MtkHubLight << 8) | MtkHubEnable) == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !BadAccess && !AwakeHeld);
+}
+
 static void OrientationAfterScpRestartTest(void)
 {
     Fresh();
@@ -1577,7 +1719,7 @@ static void OrientationAfterScpRestartTest(void)
     Scp.NoDeviceOrientation = FALSE;
     SnsSyncTimer(SYNC_TIMER);
     CHECK(Object(MtkWinSimpleOrientation) && Object(MtkWinAccelerometer) == Acc);
-    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && Scp.ListRequests == Requests + 1U);
+    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && Scp.ListRequests == Requests + 2U);
     CHECK(Scp.Enabled[MtkHubAccelerometer] && SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1655,7 +1797,7 @@ static void RestartShareFailureTest(void)
     CHECK(Diag()->Stage == MtkSnsStageShare && Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR);
     Scp.RefuseCommand = -1;
     ReadyAgain();
-    CHECK(Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) == 1 && Scp.ListRequests == 1);
+    CHECK(Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) == 1 && Scp.ListRequests == 2);
     CHECK(Acc->Enabled && Light->Enabled && Scp.Enabled[MtkHubAccelerometer] && Scp.Enabled[MtkHubLight] &&
           Diag()->Stage == MtkSnsStageD0 && Diag()->StageStatus == STATUS_SUCCESS);
     {
@@ -2068,8 +2210,11 @@ int TestMain(void)
     PartialOrientationListTest();
     LateOrientationListTest();
     LateOpticalSensorsTest();
+    CatalogCoverageTest();
+    ExtraHubTypesTest();
     NoDeviceOrientationTest();
     OrientationAfterScpRestartTest();
+    MissingOnRestartTest();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinBarometer)], &GUID_SensorType_Barometer));
@@ -2170,13 +2315,21 @@ int TestMain(void)
     CHECK(Object(MtkWinBarometer) == NULL && Object(MtkWinPickup) == NULL);
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     Scp.LegacyList = FALSE;
-    ReadyAgain(); /* a restart restores; it does not list again */
-    CHECK(SensorCount == 20 && Scp.ListRequests == 1);
+    ReadyAgain();
+    CHECK(Scp.ListRequests == 2 && SensorCount == MtkWinSensorCount);
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == 2 && SensorCount == MtkWinSensorCount);
+    CHECK(Object(MtkWinBarometer) && Object(MtkWinPickup));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.WrongPrivateNames = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 26 && Object(MtkWinRgbw) == NULL &&
           Object(MtkWinGyroTemperature) == NULL && Object(MtkWinSar) == NULL);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    for (unsigned Attempt = 0; Attempt < SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(SensorCount == MtkWinSensorCount && !(Diag()->CreatedMask & SnsBit(MtkWinSar)));
+    CHECK(DeviceContext.Sensors[MtkWinSar].Kind == MtkWinHubCustom &&
+          DeviceContext.Sensors[MtkWinSar].SubTypeGuid.Data4[6] == 0x43);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.Zts = TRUE;
@@ -2200,7 +2353,8 @@ int TestMain(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.OnlyUnsupported = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && !SensorCount && Scp.ListRequests == SNS_LIST_ATTEMPTS);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && SensorCount == 1 && Scp.ListRequests == 1);
+    CHECK(!Diag()->CreatedMask && Diag()->CreatedByType[1] == (1U << (34U - 32U)));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.DropLists = 3;

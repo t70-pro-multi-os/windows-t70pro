@@ -56,7 +56,8 @@ typedef enum {
     MtkWinSar,
     MtkWinBarometer,
     MtkWinHinge,
-    MtkWinSensorCount
+    MtkWinSensorCount, /* Stable stock catalog size and diagnostic mask order. */
+    MtkWinHubCustom    /* Shared format for additional, identified-by-wire reports. */
 } MTK_WIN_SENSOR;
 
 /* MAGNETOMETER_ACCURACY values from sensorsdef.h. */

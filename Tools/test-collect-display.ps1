@@ -147,6 +147,46 @@ if ($readyDiag.Version -ne 5 -or $readyDiag.ReadyTxCount -ne 2 -or
     $readyDiag.ReadyWaitRxSet -ne 0x00004000) {
     throw 'MtkSensorsDiag v5 READY mailbox decode failed.'
 }
+$diagV6 = [byte[]]::new(0x120)
+[Array]::Copy($diagV5,$diagV6,$diagV5.Length)
+Put-SensorDiag16 $diagV6 0x04 6
+Put-SensorDiag16 $diagV6 0x06 0x120
+Put-SensorDiag32 $diagV6 0x1C ((1 -shl 1) -bor (1 -shl 27))
+Put-SensorDiag32 $diagV6 0x20 ((1 -shl 0) -bor (1 -shl 4))
+Put-SensorDiag32 $diagV6 0x24 (1 -shl 4)
+Put-SensorDiag32 $diagV6 0xE0 9
+Put-SensorDiag32 $diagV6 0xE4 8
+Put-SensorDiag32 $diagV6 0xE8 ((1 -shl 5) -bor (1 -shl 8))
+Put-SensorDiag32 $diagV6 0xEC (1 -shl 23)
+Put-SensorDiag32 $diagV6 0xF0 (1 -shl 4)
+Put-SensorDiag32 $diagV6 0xF4 (1 -shl 1)
+Put-SensorDiag32 $diagV6 0xF8 (1 -shl 0)
+Put-SensorDiag32 $diagV6 0xFC (1 -shl 4)
+Put-SensorDiag32 $diagV6 0x100 (1 -shl 5)
+Put-SensorDiag32 $diagV6 0x104 ((1 -shl 4) -bor (1 -shl 25))
+Put-SensorDiag32 $diagV6 0x108 0
+Put-SensorDiag32 $diagV6 0x10C (1 -shl 8)
+Put-SensorDiag32 $diagV6 0x110 (1 -shl 23)
+Put-SensorDiag32 $diagV6 0x114 (1 -shl 0)
+Put-SensorDiag32 $diagV6 0x118 ([Convert]::ToUInt32('80070079',16))
+Put-SensorDiag32 $diagV6 0x11C 55
+$wireDiag = ConvertFrom-T70SensorDiag $diagV6
+if ($wireDiag.Version -ne 6 -or $wireDiag.Bytes -ne 0x120 -or
+    $wireDiag.ListRequests -ne 9 -or $wireDiag.ListReplies -ne 8 -or
+    ($wireDiag.ListedWireTypes -join ',') -ne '1,27,32,36,68' -or
+    ($wireDiag.ZeroGainWireTypes -join ',') -ne '5,8,55,68' -or
+    ($wireDiag.CreatedWireTypes -join ',') -ne '1,32,68' -or
+    ($wireDiag.ReportedWireTypes -join ',') -ne '5,36,57' -or
+    ($wireDiag.RegistrationFailedWireTypes -join ',') -ne '8,55,64' -or
+    $wireDiag.LastRegistrationStatus -ne -2147024775 -or
+    $wireDiag.LastRegistrationType -ne 55) {
+    throw 'MtkSensorsDiag v6 fields or wire-ID bitsets failed.'
+}
+if ((Format-T70SensorDiagWireTypes $wireDiag.ListedWireTypes) -ne
+    '1 accelerometer, 27 device orientation, 32 wire sensor, 36 hinge angle, 68 wire sensor' -or
+    (Get-T70SensorDiagStatusName $wireDiag.LastRegistrationStatus) -ne 'HRESULT_FROM_WIN32(ERROR_SEM_TIMEOUT)') {
+    throw 'MtkSensorsDiag v6 readable sensor or registration status output failed.'
+}
 $diagV1 = [byte[]]::new(0xA0)
 [Array]::Copy($diagBytes,$diagV1,0xA0)
 Put-SensorDiag16 $diagV1 0x04 1
