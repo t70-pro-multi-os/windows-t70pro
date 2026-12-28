@@ -280,6 +280,9 @@
   },
   "12/27/2026,0.1.5.41": {
    "MtkMdm.sys": "cac8e5c638deea79e8c7b27cdf1d57e480caffca80fbb3a9252c4c352e767c0a"
+  },
+  "12/28/2026,0.1.5.43": {
+   "MtkMdm.sys": "39203eb2adbf6617dd0d266821767a6810803eeb9db6cec398d0f13bc8cad71a"
   }
  },
  "MtkMdmNet": {
@@ -290,6 +293,9 @@
    "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
   },
   "12/27/2026,0.1.5.41": {
+   "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
+  },
+  "12/28/2026,0.1.5.43": {
    "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
   }
  },
