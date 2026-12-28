@@ -43,6 +43,8 @@ enum {
 static const uint8_t Channels[] = {0, 2, 3, 7, 8};
 #define CHANNELS (sizeof(Channels) / sizeof(Channels[0]))
 _Static_assert(CHANNELS == 1U + 2U * SIM_COUNT, "one pair per SIM");
+_Static_assert(sizeof(((SIM_MUX *)0)->Reopen) == (CHANNELS - 1U) * sizeof(SIM_MUX_REOPEN),
+               "one recovery timer per non-control channel");
 
 static uint64_t After(uint64_t now, unsigned ms)
 {
@@ -89,7 +91,18 @@ static void RecordRawByte(SIM_MUX *m, uint8_t b)
 uint64_t SimMuxDeadline(const SIM_MUX *m)
 {
     if (!m || m->Phase == MuxStopped) return UINT64_MAX;
-    return m->Due < m->FrameDue ? m->Due : m->FrameDue;
+    uint64_t due = m->Due < m->FrameDue ? m->Due : m->FrameDue;
+    if (m->Phase == MuxDual) {
+        for (unsigned i = 0; i < CHANNELS - 1U; ++i)
+            if (m->Reopen[i].Due && m->Reopen[i].Due < due)
+                due = m->Reopen[i].Due;
+    }
+    return due;
+}
+
+static bool SlotOnline(const SIM_MUX *m, unsigned slot)
+{
+    return !m->Reopen[slot * 2U].Due && !m->Reopen[slot * 2U + 1U].Due;
 }
 
 static void ClearRx(SIM_MUX *m, bool flag)
@@ -157,7 +170,7 @@ bool SimMuxWrite(SIM_MUX *m, unsigned slot, const uint8_t *data, size_t length)
     if (m->Phase == MuxRaw)
         return length <= UART_BYTES && m->Write(m->Context, data, length);
     unsigned dlci = Channels[2U + 2U * slot];
-    if (m->FlowOff || (m->Paused & (1U << slot))) return false;
+    if (!SlotOnline(m, slot) || m->FlowOff || (m->Paused & (1U << slot))) return false;
 
     size_t sent = 0;
     while (sent < length) {
@@ -220,7 +233,7 @@ static void SendRaw(SIM_MUX *m, unsigned phase, uint64_t now)
 void SimMuxStart(SIM_MUX *m, uint64_t now)
 {
     if (!m) return;
-    /* The first four fields belong to the caller. */
+    /* Preserve the caller's context and callbacks. */
     size_t state = offsetof(SIM_MUX, Due);
     memset((uint8_t *)m + state, 0, sizeof(*m) - state);
     m->Phase = MuxWaitEind;
@@ -426,7 +439,60 @@ static void Control(SIM_MUX *m, uint8_t *p, size_t n, unsigned pf)
     }
 }
 
-static void Dispatch(SIM_MUX *m, uint8_t *p, size_t bytes)
+/* TS 27.010: only DISC on DLCI 0 closes the multiplexer. A slot may
+ * lose either or both of its pipes. Reopen only those pipes, keeping
+ * the sibling slot's framing, traffic and flow control intact. */
+static void SlotControl(SIM_MUX *m, unsigned index, unsigned control, uint64_t now)
+{
+    const unsigned slot = (index - 1U) / 2U;
+    const unsigned dlci = Channels[index];
+    SIM_MUX_REOPEN *pipe = &m->Reopen[index - 1U];
+    if (control == DISC || control == DM) {
+        const bool online = SlotOnline(m, slot);
+        if (control == DISC) {
+            const bool accept = !pipe->Due || pipe->AckPending;
+            const bool sent = Frame(m, dlci, false, (accept ? UA : DM) | PF, NULL, 0);
+            pipe->AckPending = accept && !sent;
+        }
+        pipe->Posted = false;
+        if (!pipe->Due) pipe->Due = After(now, T1_MS);
+        if (online && m->LinkChanged) m->LinkChanged(m->Context, slot, false);
+        return;
+    }
+    if (control == SABM) {
+        if (!Frame(m, dlci, false, UA | PF, NULL, 0)) return;
+    } else if (control == UA && pipe->Posted) {
+        ++m->Diag.UaSeen;
+    } else {
+        return;
+    }
+    if (!pipe->Due) return;
+    memset(pipe, 0, sizeof(*pipe));
+    if (!(index & 1U)) m->Paused &= ~(1U << slot);
+    if (SlotOnline(m, slot) && m->LinkChanged) m->LinkChanged(m->Context, slot, true);
+}
+
+static void ReopenPipes(SIM_MUX *m, uint64_t now)
+{
+    for (unsigned index = 1; index < CHANNELS; ++index) {
+        SIM_MUX_REOPEN *pipe = &m->Reopen[index - 1U];
+        if (!pipe->Due || pipe->Due == UINT64_MAX || pipe->Due > now) continue;
+        if (pipe->Attempts > N2) {
+            pipe->Due = UINT64_MAX;
+            continue;
+        }
+        ++pipe->Attempts;
+        pipe->Due = After(now, T1_MS);
+        if (pipe->AckPending) {
+            if (!Frame(m, Channels[index], false, UA | PF, NULL, 0)) continue;
+            pipe->AckPending = false;
+        }
+        if (!m->FlowOff && Frame(m, Channels[index], true, SABM | PF, NULL, 0))
+            pipe->Posted = true;
+    }
+}
+
+static void Dispatch(SIM_MUX *m, uint8_t *p, size_t bytes, uint64_t now)
 {
     unsigned dlci = m->Rx[0] >> 2;
     unsigned index = Pipe(dlci);
@@ -447,12 +513,18 @@ static void Dispatch(SIM_MUX *m, uint8_t *p, size_t bytes)
             Control(m, p, bytes, pf);
         } else if (m->Phase == MuxDual) {
             unsigned slot = (index - 1U) / 2U;
+            if (!SlotOnline(m, slot)) return;
             if ((index & 1U) && m->Urc) m->Urc(m->Context, slot, p, bytes);
             else m->Receive(m->Context, slot, p, bytes);
         }
         return;
     }
     if (bytes) return;
+    if (m->Phase == MuxDual && opened && index != 0) {
+        if (control == UA || control == DM || (!response && pf))
+            SlotControl(m, index, control, now);
+        return;
+    }
     /* Stock gsm0710muxd (0xd870, 0xeab8, 0xec6c) matches UA on DLCI only
      * without requiring C/R or P/F; MT6789 modems can clear C/R on UA. */
     if (control == UA && next && m->Posted) {
@@ -511,7 +583,7 @@ static void FrameByte(SIM_MUX *m, uint8_t b, uint64_t now)
     if (m->Used != m->Need) return;
     size_t protectedBytes = (m->Rx[1] & ~PF) == UIH ? header : m->Need - 2U;
     if (b == FLAG && Fcs(m->Rx, protectedBytes) == m->Rx[m->Need - 2U])
-        Dispatch(m, m->Rx + header, m->Need - header - 2U);
+        Dispatch(m, m->Rx + header, m->Need - header - 2U, now);
     ClearRx(m, b == FLAG);
 }
 
@@ -562,6 +634,10 @@ void SimMuxTick(SIM_MUX *m, uint64_t now)
 {
     if (!m || m->Phase == MuxStopped) return;
     if (m->FrameDue != UINT64_MAX && now >= m->FrameDue) ClearRx(m, false);
+    if (m->Phase == MuxDual) {
+        ReopenPipes(m, now);
+        return;
+    }
     if (m->Due == UINT64_MAX || now < m->Due) return;
     switch (m->Phase) {
     case MuxWaitEind:

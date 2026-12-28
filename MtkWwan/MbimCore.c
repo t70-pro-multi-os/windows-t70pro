@@ -36,6 +36,7 @@
 #define JOB_ATTACH 0x10U
 #define JOB_IMS_QUERY 0x20U
 #define JOB_CALL_QUERY 0x40U
+#define JOB_RADIO_RESUME 0x80U
 /* Each unanswered SIM probe already takes five seconds. */
 #define SUBSCRIBER_TIMEOUT_RETRIES 2U
 #define PHONE_QUEUE_MS 5000U
@@ -61,6 +62,7 @@ enum {
   RtSubscriber,
   RtRadioQuery,
   RtRadioSet,
+  RtRadioResume,
   RtPinQuery,
   RtPinSet,
   RtPinList,
@@ -1226,7 +1228,7 @@ static uint32_t ReadyStateNow(const MBIM_CORE *C) {
   if (C->ModemState == MbimModemFailed) {
     return MBIM_SUBSCRIBER_READY_FAILURE;
   }
-  if (C->ModemState != MbimModemReady || !C->InitDone) {
+  if (C->ModemState != MbimModemReady || !C->InitDone || C->TransportDown) {
     return MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
   }
   if (C->SimAbsent || C->Cpin == CpinNotInserted) {
@@ -2513,6 +2515,16 @@ static void ClearSimCache(MBIM_CORE *C) {
   memset(&C->LteAccess, 0, sizeof(C->LteAccess));
 }
 
+static void ClearSubscriberNetwork(MBIM_CORE *C) {
+  memset(C->Reg, 0, sizeof(C->Reg));
+  C->ProviderId[0] = '\0';
+  C->ProviderName[0] = '\0';
+  C->AttachState = 0;
+  C->Rssi = C->ErrorRate = VALUE_UNKNOWN;
+  C->SignalAt = 0;
+  AllSessionsDown(C);
+}
+
 static void ConfirmSimRemoval(MBIM_CORE *C) {
   /* Outstanding AT commands can finish on the wire without publishing old SIM state. */
   C->SimGeneration++;
@@ -2520,11 +2532,7 @@ static void ConfirmSimRemoval(MBIM_CORE *C) {
   C->Cpin = CpinNotInserted;
   ClearSimCache(C);
   C->Jobs &= ~(JOB_REGISTRATION | JOB_SMS_SETUP | JOB_ATTACH);
-  memset(C->Reg, 0, sizeof(C->Reg));
-  C->ProviderId[0] = '\0';
-  C->ProviderName[0] = '\0';
-  C->AttachState = 0;
-  AllSessionsDown(C);
+  ClearSubscriberNetwork(C);
   C->ReadyState = ReadyStateNow(C);
   if (C->ReadyState != C->IndicatedReadyState) {
     IndicateSubscriber(C);
@@ -3096,7 +3104,9 @@ static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
     break;
   case MbimAtRadioQuery:
     K = AtFields(Body, BodyLen, F, 2);
-    if (K >= 1U && FieldU32(&F[0], &V)) {
+    Op->QueryInvalid = K < 1U || !FieldU32(&F[0], &V);
+    if (!Op->QueryInvalid) {
+      Op->Aux = V;
       C->SwRadioOn = V == 1U;
     }
     break;
@@ -3655,6 +3665,7 @@ static void AttachDefaults(MBIM_CORE_ATTACH *Contexts) {
 
 static void FinishSubscriber(MBIM_CORE *C) {
   uint32_t Previous = C->IndicatedReadyState;
+  bool NewCard = false;
   uint32_t State;
   uint32_t I;
   MW W;
@@ -3683,21 +3694,17 @@ static void FinishSubscriber(MBIM_CORE *C) {
     PhoneReset(C, true);
   }
   C->ReadyState = State;
-  if (C->Op.HasCommand) {
-    InfoBegin(C, &W, false);
-    BuildSubscriber(C, &W, State);
-    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
-    C->IndicatedReadyState = State;
-  } else if (State != Previous) {
-    IndicateSubscriber(C);
-  }
   if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
     if (!StrSame(C->Imsi, C->AttachImsi, sizeof(C->Imsi))) { /* another SIM */
-      if (C->AttachImsi[0]) {
+      NewCard = C->AttachImsi[0] != '\0';
+      if (NewCard) {
         SimInvalidate(C);
         ++C->SimGeneration;
         PhoneReset(C, true);
         C->SmsReady = C->SmsStorageKnown = false;
+        /* A replacement can be reported without a preceding removal event. */
+        ClearSubscriberNetwork(C);
+        memset(&C->LteAccess, 0, sizeof(C->LteAccess));
         C->Jobs |= JOB_SMS_SETUP | JOB_REGISTRATION;
         if (C->SwRadioOn) C->Jobs |= JOB_IMS_QUERY;
       }
@@ -3716,6 +3723,15 @@ static void FinishSubscriber(MBIM_CORE *C) {
       C->Jobs |= JOB_ATTACH;
     }
   }
+  if (C->Op.HasCommand) {
+    InfoBegin(C, &W, false);
+    BuildSubscriber(C, &W, State);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+    C->IndicatedReadyState = State;
+  } else if (State != Previous || NewCard) {
+    IndicateSubscriber(C);
+  }
+  if (NewCard) IndicateNetworkChanges(C);
   OpDone(C);
 }
 
@@ -3779,48 +3795,79 @@ static bool ReleaseSessions(MBIM_CORE *C) {
   return true;
 }
 
+enum {
+  RadioResumeQuery = 3,
+  RadioResumeEnable
+};
+
 static void RunRadio(MBIM_CORE *C, bool Set) {
   MBIM_CORE_OP *Op = &C->Op;
-  const bool On = Set && Op->Command.P.Radio.State == MBIM_RADIO_ON;
+  const bool Resume = Op->Routine == RtRadioResume;
+  const bool On = Set && (Resume || Op->Command.P.Radio.State == MBIM_RADIO_ON);
   const bool TwoExec = Dual(C) && C->Routes->Executors == SIM_COUNT;
   MW W;
-  if (Op->Step == 0) {
-    Op->Index = 0;
-    if (!Set) {
-      OpIssue(C, 1, MbimAtRadioQuery, NULL, 0);
-    } else if (On || !ReleaseSessions(C)) {
-      if (TwoExec) {
-        const MBIM_CORE *Other = C->Routes->Lines[1U - C->Slot];
-        const uint32_t Mask = (C->Slot == 0 ? (On ? 1U : 0U) : (Other->SwRadioOn ? 1U : 0U)) |
-                              (C->Slot == 1 ? (On ? 2U : 0U) : (Other->SwRadioOn ? 2U : 0U));
-        const AT_ARG Arg = {Mask, NULL};
-        Op->Aux = Mask;
-        OpIssue(C, 1, MbimAtRadioMask, &Arg, 1);
-      } else {
-        OpIssue(C, 1, On ? (Dual(C) ? MbimAtBothOn : MbimAtRadioOn) : MbimAtRadioOff, NULL, 0);
-      }
+  if (Resume && Op->Step == 0) {
+    if (!C->DesiredRadioOn || Op->Superseded) {
+      OpDone(C);
+      return;
     }
+    OpIssue(C, RadioResumeQuery, MbimAtRadioQuery, NULL, 0);
     return;
   }
-  if (Op->Step == 2) {
+  if (Resume && Op->Step == RadioResumeQuery) {
+    /* Re-enable RF only after a valid modem answer confirms it is off. */
+    if (!OpOk(C) || !Op->GotLine || Op->QueryInvalid ||
+        (Op->Aux != 0U && Op->Aux != 4U) ||
+        !C->DesiredRadioOn || Op->Superseded) {
+      OpDone(C);
+      return;
+    }
+    ClearSubscriberNetwork(C);
+    PhoneReset(C, false);
+    IndicateNetworkChanges(C);
+    OpGoto(C, RadioResumeEnable);
+  }
+  const bool Retry = Op->Step == 2;
+  if (Op->Step == 0 || Op->Step == RadioResumeEnable || Retry) {
+    if (Retry) {
+      if (!C->DesiredRadioOn || Op->Superseded) {
+        OpRespondStatus(C, MBIM_STATUS_BUSY);
+        OpDone(C);
+        return;
+      }
+    } else {
+      Op->Index = 0;
+      if (!Set) {
+        OpIssue(C, 1, MbimAtRadioQuery, NULL, 0);
+        return;
+      }
+      if (!On && ReleaseSessions(C)) return;
+    }
     if (TwoExec) {
-      const AT_ARG Arg = {Op->Aux, NULL};
+      const MBIM_CORE *Other = C->Routes->Lines[1U - C->Slot];
+      const uint32_t LocalMask = On ? 1U << C->Slot : 0U;
+      const uint32_t PeerMask = Other->SwRadioOn && Other->DesiredRadioOn
+          ? 1U << (1U - C->Slot) : 0U;
+      const AT_ARG Arg = {LocalMask | PeerMask, NULL};
+      Op->Aux = LocalMask | PeerMask;
       OpIssue(C, 1, MbimAtRadioMask, &Arg, 1);
     } else {
-      OpIssue(C, 1, MbimAtBothOn, NULL, 0);
+      const uint32_t Id = Retry ? Op->AtId :
+          On ? (Dual(C) ? MbimAtBothOn : MbimAtRadioOn) : MbimAtRadioOff;
+      OpIssue(C, 1, Id, NULL, 0);
     }
     return;
   }
-  if (Set && On && Dual(C) && !OpOk(C) &&
-      (Op->AtId == MbimAtBothOn || (Op->AtId == MbimAtRadioMask && Op->Aux == 3U)) &&
-      (Op->Result == AtResultError || Op->Result == AtResultCmeError)) {
+  if (On && !OpOk(C) && C->DesiredRadioOn && !Op->Superseded &&
+      (Op->Result == AtResultError || Op->Result == AtResultCmeError ||
+       Op->Result == AtResultBusy)) {
     if (Op->Index < 2U) {
       Op->Index++;
       Op->WaitUntil = C->Now + 1000U;
       OpGoto(C, 2);
       return;
     }
-    if (!TwoExec) {
+    if (Op->AtId == MbimAtBothOn && !TwoExec) {
       OpIssue(C, 1, MbimAtRadioOn, NULL, 0);
       return;
     }
@@ -3834,7 +3881,6 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
       C->Jobs |= JOB_SUBSCRIBER;
     }
     C->SwRadioOn = On;
-    C->DesiredRadioOn = On;
     if (TwoExec) {
       if (Op->Aux == 3U || Op->Aux == 2U) C->Routes->DualRadio = true;
     } else if (Dual(C)) {
@@ -3842,7 +3888,7 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
       C->Routes->DualRadio = BothOk;
       MBIM_CORE *other = C->Routes->Lines[1U - C->Slot];
       other->SwRadioOn = BothOk;
-      other->DesiredRadioOn = On;
+      other->DesiredRadioOn = C->DesiredRadioOn;
       if (!BothOk) PhoneReset(other, false);
       other->Jobs |= JOB_REGISTRATION |
                      (BothOk ? JOB_IMS_QUERY | JOB_SUBSCRIBER | JOB_SIGNAL : 0);
@@ -3854,9 +3900,13 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
   } else if (Set && On && OpOk(C) && PhoneOnline(C)) {
     C->Jobs |= JOB_IMS_QUERY;
   }
-  InfoBegin(C, &W, false);
-  BuildRadio(C, &W, C->SwRadioOn);
-  OpRespond(C, OpStatus(C), &W);
+  if (Resume) {
+    IndicateRadio(C);
+  } else {
+    InfoBegin(C, &W, false);
+    BuildRadio(C, &W, C->SwRadioOn);
+    OpRespond(C, OpStatus(C), &W);
+  }
   OpDone(C);
 }
 
@@ -5026,6 +5076,7 @@ static void RunOp(MBIM_CORE *C) {
     RunRadio(C, false);
     break;
   case RtRadioSet:
+  case RtRadioResume:
     RunRadio(C, true);
     break;
   case RtPinQuery:
@@ -5107,7 +5158,7 @@ static void RunOp(MBIM_CORE *C) {
 /* ------------------------------------------------------------------ */
 
 static bool AtReady(const MBIM_CORE *C) {
-  return C->ModemState == MbimModemReady && C->InitDone;
+  return C->ModemState == MbimModemReady && C->InitDone && !C->TransportDown;
 }
 
 /* Answers a command that needs the modem while the modem is not ready. */
@@ -5119,11 +5170,14 @@ static void AnswerNotReady(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
     BuildSubscriber(C, &W, ReadyStateNow(C));
     break;
   case RtRadioSet:
-    C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
-    BuildRadio(C, &W, C->DesiredRadioOn);
+    if (C->TransportDown) {
+      SendDone(C, Cmd, MBIM_STATUS_NOT_INITIALIZED, NULL);
+      return;
+    }
+    BuildRadio(C, &W, Cmd->P.Radio.State == MBIM_RADIO_ON);
     break;
   case RtRadioQuery:
-    BuildRadio(C, &W, C->DesiredRadioOn);
+    BuildRadio(C, &W, C->TransportDown ? C->SwRadioOn : C->DesiredRadioOn);
     break;
   default:
     SendDone(C, Cmd, MBIM_STATUS_NOT_INITIALIZED, NULL);
@@ -5169,6 +5223,12 @@ static void AnswerDeviceCaps(MBIM_CORE *C) {
 
 static bool BeginDataHandover(MBIM_ROUTES *R, uint32_t Slot, uint64_t Now);
 
+static bool PeerChangingRadio(const MBIM_CORE *C) {
+  if (!Dual(C)) return false;
+  const uint32_t Routine = C->Routes->Lines[1U - C->Slot]->Op.Routine;
+  return Routine == RtRadioSet || Routine == RtRadioResume;
+}
+
 static bool StartNextOp(MBIM_CORE *C) {
   static const struct {
     uint32_t Job;
@@ -5180,7 +5240,7 @@ static bool StartNextOp(MBIM_CORE *C) {
               {JOB_REGISTRATION, RtRegistration},
               {JOB_SIGNAL, RtSignal}};
   uint32_t I;
-  if (C->ModemState == MbimModemReady && C->InitPending &&
+  if (C->ModemState == MbimModemReady && C->InitPending && !C->TransportDown &&
       C->Now >= C->InitAt) {
     OpStart(C, RtInit, NULL);
     return true;
@@ -5224,8 +5284,7 @@ static bool StartNextOp(MBIM_CORE *C) {
   }
   for (I = 0; I < C->PendingCount; I++) {
     if (C->Pending[I].Routine != RtDeviceCaps) {
-      if (Dual(C) && C->Pending[I].Routine == RtRadioSet &&
-          C->Routes->Lines[1U - C->Slot]->Op.Routine == RtRadioSet) {
+      if (C->Pending[I].Routine == RtRadioSet && PeerChangingRadio(C)) {
         continue;
       }
       if (Dual(C) && C->Routes->Executors == SIM_COUNT && AtReady(C) &&
@@ -5275,6 +5334,11 @@ static bool StartNextOp(MBIM_CORE *C) {
   }
   if (!AtReady(C)) {
     return false;
+  }
+  if ((C->Jobs & JOB_RADIO_RESUME) && !C->At.Draining && !PeerChangingRadio(C)) {
+    C->Jobs &= ~JOB_RADIO_RESUME;
+    OpStart(C, RtRadioResume, NULL);
+    return true;
   }
   for (I = 0; I < sizeof(Jobs) / sizeof(Jobs[0]); I++) {
     if ((C->Jobs & Jobs[I].Job) != 0 &&
@@ -5363,6 +5427,11 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS) {
     SendDone(C, Cmd, MBIM_STATUS_BUSY, NULL);
     return;
+  }
+  if (Routine == RtRadioSet) {
+    C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
+    C->Jobs &= ~JOB_RADIO_RESUME;
+    if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
   }
   C->Pending[C->PendingCount++] = *Cmd;
 }
@@ -7068,6 +7137,49 @@ void MbimCoreAtReceive(MBIM_CORE *Core, const void *Data, size_t Length,
   Pump(Core);
 }
 
+void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
+  if (On) {
+    if (C->DesiredRadioOn && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
+      C->Jobs |= JOB_RADIO_RESUME;
+  } else {
+    C->Jobs &= ~JOB_RADIO_RESUME;
+    if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
+  }
+}
+
+void MbimLineSetTransport(MBIM_CORE *C, bool Online, uint64_t Now) {
+  C->Now = Now;
+  if (C->TransportDown == !Online) return;
+  C->TransportDown = !Online;
+  if (Online) {
+    if (C->InitDone) C->Jobs |= JOB_SUBSCRIBER;
+    else C->InitAt = Now;
+    return;
+  }
+
+  /* The old transactions cannot complete across a command pipe reset. */
+  ++C->SimGeneration;
+  ClearSimCache(C);
+  C->SimAbsent = false;
+  C->Cpin = CpinUnknown;
+  C->Jobs = 0;
+  ClearSubscriberNetwork(C);
+  IndicateSubscriber(C);
+  IndicateNetworkChanges(C);
+
+  bool UnlockApn = C->Op.AccessLocked ||
+      (C->Op.Routine == RtTask && C->Op.AtId == MbimAtAccessLock);
+  for (uint32_t I = 0; I < C->TaskCount; ++I)
+    if (C->Tasks[I].AtId == MbimAtAccessLock) UnlockApn = true;
+  C->TaskCount = 0;
+  if (UnlockApn) TaskPush(C, MbimAtAccessLock, 0, 0);
+  if (C->Op.HasCommand) AnswerNotReady(C, &C->Op.Command);
+  OpDone(C);
+  AtEngineReset(&C->At);
+  AtEngineReset(&C->Notifications);
+  Pump(C);
+}
+
 void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
                            uint64_t NowMs) {
   Core->Now = NowMs;
@@ -7086,6 +7198,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     Core->InitDone = false;
     Core->UseClcc = false;
     Core->ModemReadyUrc = false;
+    Core->TransportDown = false;
     AtEngineReset(&Core->At);
     AtEngineReset(&Core->Notifications);
     Core->Jobs = 0;
@@ -7155,8 +7268,7 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
           !(Core->Routes->SwitchStep == 1U &&
             (Core->Routes->SwapExecutors || Core->Routes->Executors == 1U)))
         continue;
-      if (Dual(Core) && Cmd->Routine == RtRadioSet &&
-          Core->Routes->Lines[1U - Core->Slot]->Op.Routine == RtRadioSet)
+      if (Cmd->Routine == RtRadioSet && PeerChangingRadio(Core))
         continue;
       return 0;
     }
@@ -7166,12 +7278,13 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
       if (Core->Routes->SwitchDue < Next) Next = Core->Routes->SwitchDue;
       return Next <= Core->Now ? 0 : Next;
     }
-    if (Core->ModemState == MbimModemReady && Core->InitPending &&
+    if (Core->ModemState == MbimModemReady && Core->InitPending && !Core->TransportDown &&
         Core->InitAt < Next)
       Next = Core->InitAt;
+    const uint32_t Jobs = PeerChangingRadio(Core) ? Core->Jobs & ~JOB_RADIO_RESUME : Core->Jobs;
     if (AtReady(Core) &&
-        (Core->TaskCount || (Core->Jobs & ~(JOB_CALL_QUERY | JOB_IMS_QUERY)) ||
-         (!Core->At.Draining && (Core->PhoneQueueUntil || Core->Jobs))))
+        (Core->TaskCount || (Jobs & ~(JOB_CALL_QUERY | JOB_IMS_QUERY | JOB_RADIO_RESUME)) ||
+         (!Core->At.Draining && (Core->PhoneQueueUntil || Jobs))))
       return 0;
   } else if (!Core->Op.InFlight && Core->Op.WaitUntil < Next) {
     Next = Core->Op.WaitUntil;

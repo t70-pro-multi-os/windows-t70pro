@@ -91,11 +91,16 @@ The transport never retries user data. A failed first write returns false.
 A failed write after sending a prefix stops the session to prevent the
 next command from completing that prefix.
 
-A missing CMUX final result after 5 s, a contradictory reply after
-acceptance, exhausted SABM retries, loss of a required DLCI, close-down
-or an unsent control reply stops the session. No incoming text or timer can
-switch a committed link back to raw. The driver must stop both engines and
-wait for a fresh modem boot before calling `SimMuxStart` again.
+After startup, DISC or DM on a slot's DLCI stops that slot's requests and
+drops its old subscriber and bearer state. The driver tries to reopen the
+closed pipe and queries the subscriber once both pipes are online. After
+the retry limit, a peer SABM can still reopen the pipe. The other slot
+continues to use its own pipes.
+
+A missing CMUX final result, a contradictory reply after acceptance,
+exhausted startup retries, loss of DLCI 0, multiplexer close-down or an
+unsent control-channel reply stops the session. Recovery from those faults
+requires a fresh modem boot before `SimMuxStart`.
 
 ## Offline checks
 

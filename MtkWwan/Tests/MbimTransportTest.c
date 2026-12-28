@@ -1193,6 +1193,42 @@ static void CheckRadio(void) {
   assert(!Snapshot.RadioWanted);
 }
 
+static void CheckRadioResume(void) {
+  Start();
+  Discard();
+
+  MbimLineDisplayPower(&Core, false);
+  Tick(60000);
+  Idle();
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CFUN?", "+CFUN: 4\r\n" OK);
+  Expect("AT+EFUN=1", "ERROR\r\n");
+  Tick(1000);
+  Expect("AT+EFUN=1", OK);
+  const uint8_t *Info = Indication(MBIM_CID_RADIO_STATE);
+  assert(Info && Get32(Info + 4) == MBIM_RADIO_ON && Core.SwRadioOn);
+  ImsQuery();
+  Registration();
+  Idle();
+
+  /* An explicit off request during the check takes precedence. */
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+CFUN?", "+CFUN: 4\r\n" OK);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS) && !Core.DesiredRadioOn && !Core.SwRadioOn);
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Idle();
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Idle();
+}
+
 /* OID_WWAN_VISIBLE_PROVIDERS and NDIS_STATUS_WWAN_HOME_PROVIDER. */
 static void CheckProviders(void) {
   const uint8_t *Info, *Provider;
@@ -2187,6 +2223,7 @@ int main(void) {
   CheckServices();
   CheckPacketDetach();
   CheckRadio();
+  CheckRadioResume();
   CheckProviders();
   CheckRegistration();
   CheckSignal();

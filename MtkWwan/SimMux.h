@@ -43,8 +43,16 @@ typedef struct {
     uint8_t RawTail[SIM_MUX_RAW_TAIL_BYTES];
 } SIM_MUX_DIAG;
 
+/* Runtime recovery for the four non-control DLCIs. Due is zero while
+ * connected and UINT64_MAX when waiting for the peer after N2 retries. */
+typedef struct {
+    uint64_t Due;
+    unsigned Attempts;
+    bool Posted, AckPending;
+} SIM_MUX_REOPEN;
+
 /* One per UART2, serialized by ControlLock. Set all callbacks (or NULL for
- * Urc) before Start. Only the receiver callbacks may reenter the mux.
+ * Urc or LinkChanged) before Start. Only receive callbacks may reenter the mux.
  * Write must copy the entire buffer before returning true, or enqueue
  * nothing and return false. Receive and Urc may call SimMuxWrite immediately.
  * Callback buffers are borrowed only for the duration of the call. */
@@ -53,9 +61,11 @@ typedef struct {
     bool (*Write)(void *, const uint8_t *, size_t);
     void (*Receive)(void *, unsigned slot, const uint8_t *, size_t);
     void (*Urc)(void *, unsigned slot, const uint8_t *, size_t); /* optional */
+    void (*LinkChanged)(void *, unsigned slot, bool online); /* optional, observe only */
 
     /* Private transport state. No dynamic buffers or process-wide state. */
     uint64_t Due, FrameDue;
+    SIM_MUX_REOPEN Reopen[4]; /* event and command per slot, in Channels order */
     unsigned Phase, Opened, Attempts, Paused;
     bool ReadySeen, Posted, FlowOff, InFrame, Overflow, SkipLf;
     size_t Used, Need;

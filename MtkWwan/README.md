@@ -64,7 +64,10 @@ Run `Collect-T70Cellular.cmd` before screen-off and after resume. Compare
 `D0Entries` within the same device lifetime, `RadioHeld` and
 `RadioHoldStatus`. LastDx and LastPowerAction retain the most recent exit,
 possibly from a previous start. PowerActionNone by itself cannot distinguish
-ordinary runtime idle from screen-off S0. A held reference shows a WDF
+ordinary runtime idle from screen-off S0. When the display returns from
+off, the driver checks radio state for initialized SIMs with a pending
+Windows preference for RF on. It reapplies RF on if the modem reports
+functionality 0 or 4. A Windows radio-off request cancels this recovery. A held reference shows a WDF
 request. Network registration and power draw need separate device testing.
 
 ## Services the modem needs while it starts

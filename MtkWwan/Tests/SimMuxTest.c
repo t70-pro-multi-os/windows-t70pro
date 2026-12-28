@@ -510,8 +510,8 @@ static void CheckControl(void)
     Peer(9, 0x3f, NULL, 0);
     Out(9, 0x73, NULL, 0);
     Quiet();
-    Peer(33, 0x53, NULL, 0); /* peer disconnect */
-    Out(33, 0x73, NULL, 0);
+    Peer(1, 0x53, NULL, 0); /* control DLCI disconnect closes the multiplexer */
+    Out(1, 0x73, NULL, 0);
     Failed();
     Connect();
     Port.Reject = Port.Posts + 1;
@@ -523,6 +523,44 @@ static void CheckControl(void)
     Failed();
 }
 
+static void CheckSlotReconnect(void)
+{
+    Connect();
+    Peer(33, 0x53, NULL, 0); /* DISC on SIM 2's command pipe */
+    Out(33, 0x73, NULL, 0);
+    assert(!SimMuxFailed(&Mux) && SimMuxSlots(&Mux) == 2);
+    assert(!SimMuxWrite(&Mux, 1, (const uint8_t *)"AT\r", 3));
+    assert(SimMuxWrite(&Mux, 0, (const uint8_t *)"AT\r", 3));
+    Out(15, 0xef, "AT\r", 3);
+    Peer(13, 0xef, "OK\r", 3);
+    Received(0, 0, "OK\r", 3);
+    Peer(33, 0xef, "stale", 5);
+    Feed(Ua[4], 6); /* unsolicited UA before the first reopen request */
+    Quiet();
+    Expire(500);
+    Expect(Sabm[4], 6);
+    Feed(Ua[4], 6);
+    assert(SimMuxWrite(&Mux, 1, (const uint8_t *)"AT\r", 3));
+    Out(35, 0xef, "AT\r", 3);
+    assert(SimMuxDeadline(&Mux) == UINT64_MAX);
+
+    Peer(11, 0x1f, NULL, 0); /* DM on SIM 1's event pipe */
+    for (unsigned attempt = 0; attempt < 9; ++attempt) {
+        Expire(500);
+        Expect(Sabm[1], 6);
+        Peer(11, 0x1f, NULL, 0);
+    }
+    Expire(500);
+    assert(!SimMuxFailed(&Mux) && SimMuxDeadline(&Mux) == UINT64_MAX);
+    Peer(29, 0xef, "live", 4);
+    Received(1, 1, "live", 4);
+    Peer(9, 0x3f, NULL, 0); /* the peer opens the pipe when ready */
+    Out(9, 0x73, NULL, 0);
+    Peer(9, 0xef, "new", 3);
+    Received(0, 1, "new", 3);
+    Quiet();
+}
+
 int main(void)
 {
     assert(!SimMuxSlots(&Mux) && SimMuxDeadline(&Mux) == UINT64_MAX);
@@ -532,6 +570,7 @@ int main(void)
     CheckLengths();
     CheckDamage();
     CheckControl();
+    CheckSlotReconnect();
     puts("SimMux: raw fallback, channel setup, dual streams, framing, flow control and faults passed");
     return 0;
 }

@@ -20,6 +20,10 @@ static void NoticeIn(void *context, unsigned slot, const uint8_t *p, size_t n) {
     assert(context == &Port && slot < 2);
     MbimLineUrc(&Lines[slot], p, n, ++Now);
 }
+static void LinkChanged(void *context, unsigned slot, bool online) {
+    assert(context == &Port && slot < 2);
+    MbimLineSetTransport(&Lines[slot], online, Now);
+}
 static void SendPeer(unsigned address, const char *text) {
     Peer(address, 0xef, text, strlen(text));
 }
@@ -27,6 +31,7 @@ int main(void) {
     Connect();
     Mux.Receive = CommandIn;
     Mux.Urc = NoticeIn;
+    Mux.LinkChanged = LinkChanged;
     for (unsigned i = 0; i < 2; ++i) {
         MBIM_CORE_IO io = {.Context = &Lines[i], .AtWrite = CommandOut};
         MbimCoreInitialize(&Lines[i], NULL, &io);
@@ -85,6 +90,28 @@ int main(void) {
     assert(Lines[1].Phone.State == MDM_PHONE_STATE_ACTIVE && !Lines[0].Phone.State);
     SendPeer(29, "NO CARRIER\r\n");
     assert(!Lines[1].Phone.State);
+    Quiet();
+
+    Peer(33, 0x53, NULL, 0);
+    Out(33, 0x73, NULL, 0);
+    Peer(29, 0x53, NULL, 0);
+    Out(29, 0x73, NULL, 0);
+    assert(Lines[1].TransportDown && Lines[0].ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED);
+    assert(Lines[0].LastSmsIndex == 4 && !SimMuxFailed(&Mux));
+
+    Expire(500);
+    Expect(Sabm[3], 6);
+    Expect(Sabm[4], 6);
+    Feed(Ua[3], 6);
+    MbimCoreTick(&Lines[1], Now);
+    assert(Lines[1].TransportDown);
+    Quiet();
+    Feed(Ua[4], 6);
+    MbimCoreTick(&Lines[1], Now);
+    Out(35, 0xef, "AT+CPIN?\r", 9);
+    SendPeer(33, "+CME ERROR: 10\r\n");
+    assert(Lines[1].ReadyState == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+    assert(Lines[0].LastSmsIndex == 4 && Lines[0].ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED);
     Quiet();
     puts("CMUX to DSDS: simultaneous SIM1 SMS read and SIM2 ringing, stale action and answer passed");
     return 0;

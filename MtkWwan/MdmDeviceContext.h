@@ -80,6 +80,8 @@ struct _MDM_DEVICE {
     KSPIN_LOCK ObjectLock;
     MDM_EXEC Execs[SIM_COUNT];
     volatile LONG Active, Ready;
+    PVOID DisplayNotify;
+    volatile LONG DisplayOff, DisplayChanged;
 };
 
 /* Windows may request cooling while the modem is asleep. Publish only

@@ -684,6 +684,35 @@ static void CheckOnlySecond(void) {
   Quiescent();
 }
 
+/* A quick tray change may leave only a new subscriber notification. */
+static void CheckLiveReplacement(void) {
+  BootPair(true, true);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  Bearer();
+  Discard();
+  SIM_TARGET Old = Target(0), Peer = Target(1);
+  unsigned OtherWrites = Other.Writes;
+  Event(0, "+ESIMS: 1\r\n");
+  Reply(0, "AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Reply(0, "AT+CIMI", "001014\r\n" OK);
+  Reply(0, "AT+ICCID?", OK);
+  Reply(0, "AT+CNUM", OK);
+  assert(Port.LinkDown == 1 && !(Status().Flags & SIM_CONNECTED));
+  assert(!Status().Lines[0].Registered && Target(0).Generation != Old.Generation);
+  assert(Target(1).Generation == Peer.Generation && Status().Lines[1].Registered);
+  assert(Other.Writes == OtherWrites);
+  const uint8_t *Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED && TextIs(Info, 4, "001014"));
+  AttachDefault();
+  SmsSetup();
+  ImsQuery();
+  Network(0);
+  assert(Status().Lines[0].Registered && Routes.DataSlot == 0);
+  Bearer();
+  assert(Port.LinkUp == 2 && (Status().Flags & SIM_CONNECTED));
+  Quiescent();
+}
+
 /* A partial event must not survive a confirmed card replacement. */
 static void CheckPartialUrcOnSwap(void) {
   BootPair(true, true);
@@ -961,6 +990,7 @@ int main(void) {
   CheckInterruptedSwitch();
   CheckRememberedDataSlot();
   CheckOnlySecond();
+  CheckLiveReplacement();
   CheckPartialUrcOnSwap();
   CheckTwoExecutorDsds();
   CheckDualProvisioned();

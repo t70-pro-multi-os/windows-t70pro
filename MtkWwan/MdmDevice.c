@@ -500,6 +500,12 @@ static void AtNotice(void *Context, unsigned Slot, const uint8_t *Bytes, size_t 
     if (Slot < SIM_COUNT) MbimLineUrc(D->Routes.Lines[Slot], Bytes, Length, NowMs());
 }
 
+static void AtLinkChanged(void *Context, unsigned Slot, bool Online)
+{
+    MDM_DEVICE *D = Context;
+    MbimLineSetTransport(D->Routes.Lines[Slot], Online, NowMs());
+}
+
 static void AtReceive(void *Context, const uint8_t *Bytes, uint32_t Length)
 {
     SimMuxFeed(&((MDM_DEVICE *)Context)->Mux, Bytes, Length, NowMs());
@@ -538,6 +544,7 @@ static void LinesState(MDM_DEVICE *D, MBIM_CORE_MODEM_STATE State, uint64_t Now)
     D->Mux.Write = UartWrite;
     D->Mux.Receive = AtResponse;
     D->Mux.Urc = AtNotice;
+    D->Mux.LinkChanged = AtLinkChanged;
     MbimCoreSetModemState(&D->Second, State, Now);
     MbimCoreSetModemState(&D->Mbim, State, Now);
 }
@@ -1214,6 +1221,45 @@ static void WaitForControl(MDM_DEVICE *D, uint64_t Due)
                                 Due == UINT64_MAX ? NULL : &Interval);
 }
 
+/* GUID_CONSOLE_DISPLAY_STATE. The power manager calls at PASSIVE_LEVEL.
+ * The modem thread owns AT commands and takes the control lock. */
+static const GUID ConsoleDisplayState =
+    {0x6fe69556, 0x704a, 0x47a0, {0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+
+static NTSTATUS DisplayPowerChanged(LPCGUID Setting, PVOID Value, ULONG Bytes, PVOID Context)
+{
+    MDM_DEVICE *D = Context;
+    if (!Setting || !Value || Bytes < sizeof(ULONG) ||
+        !RtlEqualMemory(Setting, &ConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+    const LONG Off = *(const ULONG *)Value == 0;
+    const LONG Previous = InterlockedExchange(&D->DisplayOff, Off);
+    if (Previous != Off && (Previous >= 0 || Off)) {
+        InterlockedExchange(&D->DisplayChanged, 1);
+        if (D->Ready)
+            KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS StartDisplayMonitor(WDFDEVICE Device)
+{
+    MDM_DEVICE *D = ModemDevice(Device);
+    D->DisplayOff = -1;
+    (void)PoRegisterPowerSettingCallback(NULL, &ConsoleDisplayState, DisplayPowerChanged,
+                                        D, &D->DisplayNotify);
+    return STATUS_SUCCESS;
+}
+
+static VOID StopDisplayMonitor(WDFDEVICE Device)
+{
+    MDM_DEVICE *D = ModemDevice(Device);
+    if (D->DisplayNotify) {
+        (void)PoUnregisterPowerSettingCallback(D->DisplayNotify);
+        D->DisplayNotify = NULL;
+    }
+}
+
 /* One pass of the control plane, the modem's file requests included. FALSE: the
  * modem or the data path has failed. */
 static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
@@ -1231,6 +1277,11 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
     }
     if (Good) {
         StartLines(D, Now);
+        if (InterlockedExchange(&D->DisplayChanged, 0)) {
+            const bool On = !InterlockedCompareExchange(&D->DisplayOff, 0, 0);
+            MbimLineDisplayPower(&D->Mbim, On);
+            MbimLineDisplayPower(&D->Second, On);
+        }
         MbimCoreTick(&D->Mbim, Now);
         if (D->Routes.Available == SIM_COUNT && D->Mbim.InitDone &&
             D->Second.ModemState == MbimModemBooting)
@@ -1671,6 +1722,8 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
     Pnp.EvtDevicePrepareHardware = PrepareHardware;
     Pnp.EvtDeviceReleaseHardware = ReleaseHardware;
+    Pnp.EvtDeviceSelfManagedIoInit = StartDisplayMonitor;
+    Pnp.EvtDeviceSelfManagedIoCleanup = StopDisplayMonitor;
     Pnp.EvtDeviceD0EntryPostInterruptsEnabled = StartDevice;
     Pnp.EvtDeviceD0ExitPreInterruptsDisabled = StopDevice;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);

@@ -365,6 +365,20 @@ IMPORT(MmMapIoSpaceEx, Map);
 IMPORT(MmUnmapIoSpace, Unmap);
 IMPORT(ObfDereferenceObject, Dereference);
 IMPORT(ObfReferenceObject, Reference);
+static NTSTATUS RegisterDisplay(PDEVICE_OBJECT Object, LPCGUID Guid,
+                                PPOWER_SETTING_CALLBACK Callback, PVOID Context, PVOID *Notify)
+{
+    MUST(!Object && Guid && Callback && Context == &Model);
+    *Notify = KEY;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS UnregisterDisplay(PVOID Notify)
+{
+    MUST(Notify == KEY);
+    return STATUS_SUCCESS;
+}
+IMPORT(PoRegisterPowerSettingCallback, RegisterDisplay);
+IMPORT(PoUnregisterPowerSettingCallback, UnregisterDisplay);
 IMPORT(PsCreateSystemThread, CreateThread);
 IMPORT(PsTerminateSystemThread, EndThread);
 IMPORT(RtlInitUnicodeString, NameOf);
@@ -838,6 +852,8 @@ uint32_t MbimLinesSlotExecutor(const MBIM_ROUTES *R, uint32_t Slot)
 void MbimLinesFallbackRaw(MBIM_ROUTES *R) { UNREFERENCED_PARAMETER(R); }
 void MbimLinesUpdate(MBIM_ROUTES *R, uint64_t Now) { MUST(Locked && R == &Model.Routes); }
 void SimMuxStart(SIM_MUX *M, uint64_t Now) { MUST(Locked && M->Context == &Model && M->Write && M->Urc); }
+void MbimLineSetTransport(MBIM_CORE *C, bool Online, uint64_t Now) { (void)C; (void)Online; (void)Now; MUST(Locked); }
+void MbimLineDisplayPower(MBIM_CORE *C, bool On) { (void)C; (void)On; MUST(Locked); }
 void SimMuxTick(SIM_MUX *M, uint64_t Now) { MUST(Locked); }
 uint64_t SimMuxDeadline(const SIM_MUX *M) { return UINT64_MAX; }
 unsigned SimMuxSlots(const SIM_MUX *M) { return 1; }

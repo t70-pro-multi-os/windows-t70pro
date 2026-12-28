@@ -463,6 +463,7 @@ typedef struct {
 
   /* SIM. */
   bool SimAbsent;
+  bool TransportDown; /* the slot's CMUX pipes are being reopened */
   uint32_t SimGeneration;
   uint32_t SimBusyTries;
   uint64_t SubscriberAt; /* next try after +CME ERROR: 14; 0 = none */
@@ -594,6 +595,11 @@ MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer,
 /* Bytes from the modem's AT channel (CCCI_UART2_RX). */
 void MbimCoreAtReceive(MBIM_CORE *Core, const void *Data, size_t Length,
                        uint64_t NowMs);
+
+/* Reprobe a reopened slot without starting the modem again. */
+void MbimLineSetTransport(MBIM_CORE *Core, bool Online, uint64_t NowMs);
+/* Display-on after standby allows one check of the host's requested radio state. */
+void MbimLineDisplayPower(MBIM_CORE *Core, bool On);
 
 void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
                            uint64_t NowMs);
