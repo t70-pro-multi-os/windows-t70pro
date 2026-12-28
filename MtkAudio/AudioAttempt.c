@@ -63,8 +63,7 @@ static KSPIN_LOCK NotesLock;static MTK_AUDIO_NOTES *NotesNow;
 static void (*const RecordKey[MtkAudioAttemptOwners])(void *,ULONG,NTSTATUS,ULONG,ULONG,ULONG)={
   MtkAudioRecordStartKey,MtkCaptureRecordKey,MtkFmCaptureRecordKey};
 void MtkAudioNotesInitialize(void){KeInitializeSpinLock(&NotesLock);}
-/* The writer thread, no lock held: what was noted since its last pass, then
- * one flush. */
+/* The writer thread writes notes without holding the audio locks. */
 static void WriteNoted(MTK_AUDIO_NOTES *N){
   KIRQL Q;NOTE_OWNER Now[MtkAudioAttemptOwners];
   KeAcquireSpinLock(&NotesLock,&Q);
@@ -82,8 +81,13 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   }
   if(Pending&NOTE_CLEANUP)MtkAudioRecordStartCleanupKey(N->Key,Original,Cleanup);
   if(Pending&NOTE_RENDER)MtkAudioRecordRenderKey(N->Key,&N->RenderOut,sizeof N->RenderOut);
-  const NTSTATUS S=ZwFlushKey(N->Key);
-  if(!NT_SUCCESS(S))DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: notes flush 0x%08lx\n",(ULONG)S);
+  /* The periodic playback snapshot is readable as soon as its key
+   * changes. Let the lazy writer persist it and flush only batches that
+   * also carry recovery notes. */
+  if(Pending & ~NOTE_RENDER){
+    const NTSTATUS S=ZwFlushKey(N->Key);
+    if(!NT_SUCCESS(S))DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: notes flush 0x%08lx\n",(ULONG)S);
+  }
 }
 static void NotesThread(void *Context){
   MTK_AUDIO_NOTES *N=(MTK_AUDIO_NOTES *)Context;KIRQL Q;BOOLEAN Last;

@@ -28,9 +28,10 @@
  * the power callbacks likewise. So no path of this driver writes or flushes
  * the registry: markers, records and MtkRenderDiag are noted in memory
  * (MTK_AUDIO_NOTES, at or below DISPATCH_LEVEL, any lock held) and one
- * system thread per device key, holding no lock, writes what was noted and
- * then flushes once. A marker or record reaches the disk one flush after it
- * was noted. A bugcheck inside that time leaves the earlier state (its
+ * system thread per device key, holding no lock, writes what was noted.
+ * It flushes batches with recovery notes. Routine MtkRenderDiag snapshots
+ * reach the disk through the registry lazy writer. A recovery marker or
+ * record reaches the disk one flush after it was noted. A bugcheck inside that time leaves the earlier state (its
  * minidump names the place); a hang leaves the stage it hangs in; and an
  * attempt whose end was noted but not yet on disk at a reset reads as
  * interrupted at the next start.

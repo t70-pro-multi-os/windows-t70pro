@@ -337,7 +337,11 @@ int main(void){
     Run();
     C(Renders==1&&Rendered.Sequence==10&&Rendered.Magic==MTK_RENDER_DIAG_MAGIC&&Cleanups==1&&
       CleanupOriginal==STATUS_IO_TIMEOUT&&CleanupResult==STATUS_DEVICE_NOT_READY&&Flushes==F+1);
-    Run();C(Renders==1&&Cleanups==1&&Flushes==F+1); }
+    Run();C(Renders==1&&Cleanups==1&&Flushes==F+1);
+    D.Sequence=12;MtkAudioRecordRender(N,&D,sizeof D);Run();
+    C(Renders==2&&Rendered.Sequence==12&&Flushes==F+1);
+    D.Sequence=13;MtkAudioRecordRender(N,&D,sizeof D);Run();
+    C(Renders==3&&Rendered.Sequence==13&&Flushes==F+1); }
 
   /* ---- another device's notes are its own: each thread ends by itself
    * after the last release of its notes ---- */
