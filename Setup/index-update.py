@@ -174,7 +174,10 @@ def build_index(root):
         for stem in ("mtkufs", "emutpmnv"):
             if stem + ".sys" not in seen or seen[stem + ".sys"].parent != seen[stem + ".inf"].parent:
                 raise ValueError(f"{stem}: missing matching driver binary")
-    if not graphics_only and not sd_protection:
+    # This update applies to an existing Windows installation with the base
+    # drivers present. Keep the camera pair and I2C compatibility checks below.
+    camera_gnss_update = infs == {"mtkcamera.inf", "mtkcamerahub.inf", "mtki2c.inf", "mtkgnss.inf"}
+    if not graphics_only and not sd_protection and not camera_gnss_update:
         if "mtkgpio.inf" not in seen:
             raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
         if "mtkusb.inf" not in seen:

@@ -58,10 +58,11 @@ foreach ($item in $tree.EndBlock.Statements) {
         . ([scriptblock]::Create($item.Extent.Text))
     }
 }
-Check (Test-T70PairOnly @('mtkvcu.inf','MaliWddm.inf')) 'graphics only leaves system settings alone'
-Check (Test-T70PairOnly @('MtkUfs.inf','EmuTpmNv.inf')) 'SD protection leaves system settings alone'
-Check (-not (Test-T70PairOnly @('mtkvcu.inf','maliwddm.inf','MtkCpu.inf'))) 'full set still applies settings'
-Check (-not (Test-T70PairOnly @('mtkvcu.inf','MtkCpu.inf'))) 'mixed pair is not a graphics set'
+Check (-not (Test-T70PlatformDefaults @('mtkvcu.inf','MaliWddm.inf'))) 'graphics only leaves system settings alone'
+Check (-not (Test-T70PlatformDefaults @('MtkUfs.inf','EmuTpmNv.inf'))) 'SD protection leaves system settings alone'
+Check (Test-T70PlatformDefaults @('mtkvcu.inf','maliwddm.inf','MtkCpu.inf')) 'full set still applies settings'
+Check (Test-T70PlatformDefaults @('MtkCpu.inf')) 'CPU update still applies its defaults'
+Check (-not (Test-T70PlatformDefaults @('MtkCamera.inf','MtkCameraHub.inf','MtkI2c.inf','MtkGnss.inf'))) 'camera and GNSS update leaves system settings alone'
 
 # CPU power settings: what Windows ships, on AC and on battery, and what older sets left.
 $settings = @{

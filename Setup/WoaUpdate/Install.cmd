@@ -97,12 +97,9 @@ function Test-T70GpuPackage($Drivers) {
     return $true
 }
 
-# Two-package updates leave the existing CPU plan and hardware clock alone.
-function Test-T70PairOnly([string[]]$Names) {
-    return $Names.Count -eq 2 -and (
-        ($Names -contains 'MtkUfs.inf' -and $Names -contains 'EmuTpmNv.inf') -or
-        ($Names -contains 'maliwddm.inf' -and $Names -contains 'mtkvcu.inf')
-    )
+# Only an update that includes the CPU driver applies platform defaults.
+function Test-T70PlatformDefaults([string[]]$Names) {
+    return $Names -contains 'MtkCpu.inf'
 }
 
 # The CPU needs no power setting of ours. Older sets kept every core unparked
@@ -313,8 +310,8 @@ public static class T70InstallApi {
         Where-Object { -not $_.Name.StartsWith('._') })
     $hasGraphics = Test-T70GpuPackage $drivers
     $packages = @($drivers | ForEach-Object { $_.Name })
-    $pairOnly = Test-T70PairOnly $packages
-    if (-not $pairOnly) {
+    $applyPlatformDefaults = Test-T70PlatformDefaults $packages
+    if ($applyPlatformDefaults) {
         try {
             if (Reset-T70CpuPolicy) { Write-Host '예전 세트가 바꾼 CPU 전원 설정을 Windows 기본값으로 되돌렸습니다.' }
         } catch {
@@ -341,7 +338,7 @@ public static class T70InstallApi {
     }
     if ($infs -eq 0) { throw '설치할 INF 파일이 없습니다.' }
 
-    if (-not $pairOnly) {
+    if ($applyPlatformDefaults) {
         & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-Null
     }
 

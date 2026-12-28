@@ -148,6 +148,16 @@ class SetTests(unittest.TestCase):
                 index(self.root)
             write(package)
 
+        for name in ("MtkUsb", "MtkGpio", "MtkBattery"):
+            shutil.rmtree(self.root / "Drivers" / name)
+        self.add_driver("MtkGnss")
+        self.file("Drivers/MtkGnss/libmnl.so")
+        self.file("Drivers/MtkGnss/MNL_Config.xml")
+        self.assertEqual(index(self.root)[1], 4)
+        write(i2c, "0.1.4.3")
+        with self.assertRaisesRegex(ValueError, "requires matching mtki2c.inf"):
+            index(self.root)
+
     def test_usb_requires_output_provider(self):
         folder = self.root / 'Drivers/MtkGpio'
         inf = folder / 'MtkGpio.inf'
