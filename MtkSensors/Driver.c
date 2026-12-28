@@ -45,8 +45,8 @@
 #define SNS_LIST_MS 100U      /* sensor_list.c:73 */
 #define SNS_LIST_ATTEMPTS 4U  /* sensor_list.c:123-128: three retries */
 #define SNS_SYNC_MS 10000U    /* timesync.c:217 */
-#define SNS_ORIENTATION_REFRESHES 3U
-#define SNS_ORIENTATION_RECHECK_MS 500U
+#define SNS_CATALOG_REFRESHES 3U
+#define SNS_CATALOG_RECHECK_MS 500U
 #define SNS_QUEUE 24U
 #define SNS_MAX_DATA 7U
 #define SNS_MAX_PROPERTIES 7U
@@ -144,7 +144,7 @@ struct _SNS_DEVICE {
     MTK_HUB_RING Rings[MtkHubPayloadCount];
     MTK_HUB_LIST List;
     MTK_HUB_LIST ListReply;
-    unsigned OrientationRefreshes;
+    unsigned CatalogRefreshes;
     uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
     BOOLEAN StartupPending; /* mapped, waiting for READY to bring the hub up */
@@ -1401,7 +1401,7 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
     SnsRestoreConfig(D, FALSE);
     Status = SnsResume(D);
-    D->OrientationRefreshes = SNS_ORIENTATION_REFRESHES;
+    D->CatalogRefreshes = SNS_CATALOG_REFRESHES;
     SnsStage(D, MtkSnsStageD0, Status);
     return Status;
 }
@@ -1456,7 +1456,8 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_Model); P[Count].Value.vt = VT_LPWSTR; P[Count++].Value.pwszVal = S->Model;
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_ConnectionType); SnsSetUlong(&P[Count++], SensorConnectionType_Integrated);
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_PersistentUniqueId); P[Count].Value.vt = VT_CLSID; P[Count++].Value.puuid = &S->UniqueId;
-    if (S->Kind == MtkWinAccelerometer || S->Kind == MtkWinSimpleOrientation) {
+    if (S->Kind == MtkWinAccelerometer || S->Kind == MtkWinSimpleOrientation ||
+        S->Kind == MtkWinAmbientLight) {
         SnsSetKey(&P[Count], &DEVPKEY_Sensor_IsPrimary);
         SnsSetBool(&P[Count++], TRUE);
     }
@@ -1947,21 +1948,22 @@ static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
     }
     D->HubUp = D->Running = NT_SUCCESS(Status);
     D->StartupPending = !D->HubUp;
-    if (D->HubUp) D->OrientationRefreshes = SNS_ORIENTATION_REFRESHES;
+    if (D->HubUp) D->CatalogRefreshes = SNS_CATALOG_REFRESHES;
     return Status;
 }
 
-static BOOLEAN SnsOrientationDiscoveryPending(const SNS_DEVICE *D)
+static BOOLEAN SnsCatalogDiscoveryPending(const SNS_DEVICE *D)
 {
-    return D->OrientationRefreshes &&
-           (!D->Sensors[MtkWinAccelerometer].Created || !D->Sensors[MtkWinSimpleOrientation].Created);
+    return D->CatalogRefreshes &&
+           (!D->Sensors[MtkWinAccelerometer].Created || !D->Sensors[MtkWinSimpleOrientation].Created ||
+            !D->Sensors[MtkWinAmbientLight].Created || !D->Sensors[MtkWinProximity].Created);
 }
 
 static VOID SnsStartTimeSync(SNS_DEVICE *D)
 {
     if (D->StartupPending && !D->ReadyRetries) return;
     const ULONG Ms = D->StartupPending ? SNS_READY_RECHECK_MS :
-        SnsOrientationDiscoveryPending(D) ? SNS_ORIENTATION_RECHECK_MS : SNS_SYNC_MS;
+        SnsCatalogDiscoveryPending(D) ? SNS_CATALOG_RECHECK_MS : SNS_SYNC_MS;
     WdfTimerStart(D->SyncTimer, WDF_REL_TIMEOUT_IN_MS(Ms));
 }
 
@@ -2035,12 +2037,14 @@ VOID SnsSyncTimer(WDFTIMER Timer)
         if (!D->HubUp) SnsStartTimeSync(D);
     } else if (D->InD0 && D->HubUp) {
         if (SnsCanConfigure(D)) {
-            if (SnsOrientationDiscoveryPending(D)) {
-                /* dev_ori can register after the first list, including
-                 * after hibernation. Use the existing D0 timer and stop
-                 * requesting lists once both sensors are present. */
-                --D->OrientationRefreshes;
-                NTSTATUS Status = SnsNeedsOrientationList(D) ? SnsReadList(D, 1) : STATUS_SUCCESS;
+            if (SnsCatalogDiscoveryPending(D)) {
+                /* The first SCP list may be partial. Recheck the expected
+                 * motion and optical sensors in D0 without blocking PnP. */
+                --D->CatalogRefreshes;
+                BOOLEAN NeedsList = SnsNeedsOrientationList(D) ||
+                                    !MtkHubListHas(&D->List, MtkHubLight) ||
+                                    !MtkHubListHas(&D->List, MtkHubProximity);
+                NTSTATUS Status = NeedsList ? SnsReadList(D, 1) : STATUS_SUCCESS;
                 if (NT_SUCCESS(Status)) {
                     SnsRestoreConfig(D, TRUE);
                     SnsStage(D, MtkSnsStageD0, SnsCreateSensors(D));

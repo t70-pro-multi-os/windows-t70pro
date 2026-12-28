@@ -375,6 +375,9 @@
   },
   "12/28/2026,0.2.4.18": {
    "MtkSensors.dll": "bf7bae7ef2b98108887d2fc63e6664b36372f089d282a158f8d14abe53ebc05a"
+  },
+  "12/28/2026,0.2.4.19": {
+   "MtkSensors.dll": "40d295962d042ca93ad68e32cf8ee28ecaa1b898af464d6496ddf0c53cf84a59"
   }
  },
  "MtkSpm": {

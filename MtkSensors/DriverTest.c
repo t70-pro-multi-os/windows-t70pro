@@ -159,7 +159,7 @@ static struct {
     unsigned AckCount;
     BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
     unsigned DropLists, DropAcks;
-    unsigned PartialOrientationLists;
+    unsigned PartialOrientationLists, OmitLightLists, OmitProximityLists;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
     signed char RefuseStatus;
@@ -329,6 +329,8 @@ static void AnswerList(void)
         if (Scp.LegacyList && I >= 20) continue;
         if (Scp.OnlyUnsupported && I != 0) continue;
         if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
+        if (ListEntries[I].Type == MtkHubLight && Scp.ListRequests <= Scp.OmitLightLists) continue;
+        if (ListEntries[I].Type == MtkHubProximity && Scp.ListRequests <= Scp.OmitProximityLists) continue;
         if (Scp.PartialOrientationLists) {
             const BOOLEAN Orientation = ListEntries[I].Type == MtkHubDeviceOrientation;
             if (Orientation != (Scp.ListRequests >= Scp.PartialOrientationLists)) continue;
@@ -581,8 +583,9 @@ static PVOID MockContext(PWDF_DRIVER_GLOBALS Gl, WDFOBJECT O, PCWDF_OBJECT_CONTE
 static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, LONGLONG Due)
 {
     (void)Gl;
-    const BOOLEAN Discovering = DeviceContext.OrientationRefreshes &&
-        (!DeviceContext.Sensors[MtkWinAccelerometer].Created || !DeviceContext.Sensors[MtkWinSimpleOrientation].Created);
+    const BOOLEAN Discovering = DeviceContext.CatalogRefreshes &&
+        (!DeviceContext.Sensors[MtkWinAccelerometer].Created || !DeviceContext.Sensors[MtkWinSimpleOrientation].Created ||
+         !DeviceContext.Sensors[MtkWinAmbientLight].Created || !DeviceContext.Sensors[MtkWinProximity].Created);
     const LONGLONG ExpectedDue = DeviceContext.StartupPending ? WDF_REL_TIMEOUT_IN_MS(SNS_READY_RECHECK_MS) :
         Discovering ? WDF_REL_TIMEOUT_IN_MS(500) : WDF_REL_TIMEOUT_IN_SEC(10);
     CHECK(Timer == SYNC_TIMER && Depth == 1 && Due == ExpectedDue && DeviceContext.InD0 &&
@@ -945,7 +948,7 @@ static void BringUpTest(void)
     CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinAccelerometer)], &GUID_SensorType_Accelerometer3D) &&
           SnsGuidEqual(&CreatedType[Slot(MtkWinAmbientLight)], &GUID_SensorType_AmbientLight) &&
           SnsGuidEqual(&CreatedType[Slot(MtkWinRelativeOrientation)], &GUID_SensorType_RelativeOrientation));
-    CHECK(EnumCount[Slot(MtkWinAccelerometer)] == 7 && EnumCount[Slot(MtkWinAmbientLight)] == 7 &&
+    CHECK(EnumCount[Slot(MtkWinAccelerometer)] == 7 && EnumCount[Slot(MtkWinAmbientLight)] == 8 &&
           EnumCount[Slot(MtkWinProximity)] == 7 && EnumCount[Slot(MtkWinGyrometer)] == 6);
     CHECK(DeviceContext.Sensors[MtkWinAccelerometer].Model[0] == L'q' && DeviceContext.Sensors[MtkWinMagnetometer].Manufacturer[0] == L'q');
     CHECK(DeviceContext.Sensors[MtkWinAmbientLight].Model[8] == L'a' &&
@@ -1255,6 +1258,53 @@ static void LateOrientationListTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
+/* The first SCP list can include rotation and still lack the optical sensors. */
+static void LateOpticalSensorsTest(void)
+{
+    Fresh();
+    Scp.OmitLightLists = 1;
+    Scp.OmitProximityLists = 2;
+    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == 1);
+    SENSOROBJECT Orientation = Object(MtkWinSimpleOrientation);
+    CHECK(Orientation && Object(MtkWinAccelerometer) &&
+          !Object(MtkWinAmbientLight) && !Object(MtkWinProximity));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Orientation) == STATUS_SUCCESS);
+    SnsSyncTimer(SYNC_TIMER);
+    SENSOROBJECT Light = Object(MtkWinAmbientLight);
+    CHECK(Light && Scp.ListRequests == 2 && !Object(MtkWinProximity));
+    if (Light) {
+        const SENSOR_COLLECTION_LIST *Description = &DeviceContext.Sensors[MtkWinAmbientLight].Enumeration.List;
+        CHECK(Description->Count == 8 &&
+              SnsKeyEqual(&Description->List[6].Key, &DEVPKEY_Sensor_IsPrimary) &&
+              Description->List[6].Value.boolVal == VARIANT_TRUE &&
+              SnsKeyEqual(&Description->List[7].Key, &DEVPKEY_LightSensor_AutoBrightnessPreferred) &&
+              Description->List[7].Value.boolVal == VARIANT_TRUE);
+        CHECK(SnsStart(Light) == STATUS_SUCCESS);
+        Item(MtkHubLight, MtkHubActionData, 3, Scp.ScpNs, 300, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+        CHECK(Reports[Slot(MtkWinAmbientLight)] == 1 && Near(Value(MtkWinAmbientLight, 1), 300.0f));
+    }
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == 3 && Object(MtkWinProximity) && Object(MtkWinAmbientLight) == Light);
+    CHECK(Object(MtkWinSimpleOrientation) == Orientation && Scp.Enabled[MtkHubDeviceOrientation]);
+    CHECK(Diag()->ListMask[0] & (1U << MtkHubLight));
+    CHECK(Diag()->ListMask[0] & (1U << MtkHubProximity));
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == 3 && SyncDue == WDF_REL_TIMEOUT_IN_SEC(10));
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+
+    Fresh();
+    Scp.OmitLightLists = Scp.OmitProximityLists = SNS_CATALOG_REFRESHES + 1U;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == SNS_CATALOG_REFRESHES + 1U);
+    CHECK(Object(MtkWinSimpleOrientation) && !Object(MtkWinAmbientLight) && !Object(MtkWinProximity));
+    CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10));
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
 static void NoDeviceOrientationTest(void)
 {
     Fresh();
@@ -1262,8 +1312,8 @@ static void NoDeviceOrientationTest(void)
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
     CHECK(Object(MtkWinAccelerometer) && !Object(MtkWinSimpleOrientation));
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
-    for (unsigned Attempt = 0; Attempt <= SNS_ORIENTATION_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
-    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + SNS_ORIENTATION_REFRESHES);
+    for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + SNS_CATALOG_REFRESHES);
     CHECK(SensorCount == MtkWinSensorCount - 1 && !Object(MtkWinSimpleOrientation));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
@@ -1517,7 +1567,7 @@ static void OrientationAfterScpRestartTest(void)
     Fresh();
     Scp.NoDeviceOrientation = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
-    for (unsigned Attempt = 0; Attempt < SNS_ORIENTATION_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    for (unsigned Attempt = 0; Attempt < SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
     CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10) && !Object(MtkWinSimpleOrientation));
     const unsigned Requests = Scp.ListRequests;
     SENSOROBJECT Acc = Object(MtkWinAccelerometer);
@@ -2017,6 +2067,7 @@ int TestMain(void)
     TimeSyncTest();
     PartialOrientationListTest();
     LateOrientationListTest();
+    LateOpticalSensorsTest();
     NoDeviceOrientationTest();
     OrientationAfterScpRestartTest();
     Fresh();
