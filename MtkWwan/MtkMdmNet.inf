@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/28/2026,0.1.5.44
+DriverVer=12/28/2026,0.1.5.45
 CatalogFile=MtkMdmNet.cat
 PnpLockdown=1
 
@@ -42,6 +42,13 @@ HKR,NetworkInterface,*ConnectionType,0x00010001,2
 HKR,NetworkInterface,*DirectionType,0x00010001,0
 HKR,NetworkInterface,*AccessType,0x00010001,3
 HKR,NetworkInterface,*HardwareLoopback,0x00010001,0
+
+[Install.NT.HW]
+AddReg=RadioIdlePower.Reg
+
+[RadioIdlePower.Reg]
+; Keep an active radio out of directed D3 until it can wake from Dx.
+HKR,WDF,WdfDirectedPowerTransitionEnable,0x00010001,0
 
 [Install.NT.Services]
 AddService=MtkMdmNet,2,Service

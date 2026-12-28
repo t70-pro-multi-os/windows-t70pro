@@ -52,6 +52,19 @@ Windows 안에서 MtkSd가 최대 절전 파일을 쓰는 동작은 각각 검�
 | 모뎀, Wi-Fi, Bluetooth, FM, GNSS | MtkMdm은 무선 서비스가 필요하면 S0 유휴 진입을 막지만 S4에서는 전원을 내린다. WLAN과 Bluetooth는 공용 연결 칩 사용권과 재초기화 순서를 확인한다. FM과 GNSS는 D0 이탈 시 타이머를 정지한다. |
 | SD, UFS, CPU | [SD 저장과 복귀](MtkSd/README.md#crash-dump-and-hibernation)는 일반 D3 복귀와 다르다. 펌웨어 재시작으로 무효가 된 전원 사용권을 처리하고 카드를 다시 식별한다. 내부 UFS 전원 시험은 SD 복원 검증을 대신할 수 없다. CPU 복귀는 부팅 시 코어 수와 별도로 확인한다. |
 
+## 무선 연결 대기
+
+Wi-Fi와 셀룰러 드라이버는 수신으로 Windows를 깨우는 Dx 동작을 제공하기 전까지
+Directed PoFx의 강제 장치 전원 전환에서 제외한다. Wi-Fi에서 이 전환은 WCN 사용권을
+놓아 연결을 정지시키며, 모뎀의 일반 S0 유휴를 막는 라디오 참조는 강제 전환에
+적용되지 않는다. 셀룰러 부모와 두 실행기의 공용 INF에 같은 설정을 둔다.
+이 설정은 장치별이다. Windows가 선택한 대기 중 네트워크 정책은 계속 적용된다.
+
+실기에서는 동일 부팅 안의 Kernel-Power 172·506·507과 각 장치의 D0 종료를 대조한다.
+Wi-Fi는 MtkWlanDiag의 시작 횟수와 연결 상태를, 셀룰러는 MtkMdmD0Entries와
+MtkMdmLastPowerAction 및 SIM 망 등록 상태를 절전 전후로 확인한다. 절전 중 수신
+깨우기는 별도 검증 대상이다.
+
 ## 검증 범위
 
 [회귀 시험](MtkButtons/DriverTest.c)의 `TestDisplayOffPowerKey`는 수정 전 전원 키 단독 입력에서
