@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/28/2026,0.1.2.22
+DriverVer=12/28/2026,0.1.2.23
 CatalogFile=MtkSpm.cat
 PnpLockdown=1
 [Manufacturer]
@@ -24,8 +24,9 @@ MtkSpm.sys
 [Install.NT.HW]
 AddReg=DeviceSecurity
 [DeviceSecurity]
-; Permit UMDF driver hosts to write the scoped awake IOCTLs on the SPM device.
-HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GW;;;UD)"
+; CreateFile requests FILE_READ_ATTRIBUTES in addition to FILE_GENERIC_WRITE.
+; Grant that combination (0x00120196) to UMDF hosts for the awake endpoint.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120196;;;UD)"
 [Install.NT.Services]
 AddService=MtkSpm,2,Service
 [Service]
