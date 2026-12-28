@@ -144,8 +144,10 @@ void CaptureBuildDescriptors(CAPTURE_DEVICE *Dev)
             CaptureFillCaps(&V2->ConfigCaps, &CaptureVideoInfo2, S, Bytes, Interval);
             V2->VideoInfoHeader.dwBitRate = CaptureBitRate(Bytes, Interval);
             V2->VideoInfoHeader.AvgTimePerFrame = (REFERENCE_TIME)Interval;
-            V2->VideoInfoHeader.dwPictAspectRatioX = S->Wide ? 16u : 4u;
-            V2->VideoInfoHeader.dwPictAspectRatioY = S->Wide ? 9u : 3u;
+            V2->VideoInfoHeader.dwPictAspectRatioX = Dev->Sensor.Portrait
+                ? (S->Wide ? 9u : 3u) : (S->Wide ? 16u : 4u);
+            V2->VideoInfoHeader.dwPictAspectRatioY = Dev->Sensor.Portrait
+                ? (S->Wide ? 16u : 4u) : (S->Wide ? 9u : 3u);
             CaptureFillBitmap(&V2->VideoInfoHeader.bmiHeader, S, P);
         }
     }

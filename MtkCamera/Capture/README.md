@@ -2,7 +2,10 @@
 
 `MtkCamera.sys` is the AVStream capture driver for `ACPI\HANA67A9` (CAM0,
 rear), `ACPI\HANA67AA` (CAM1, front), and `ACPI\HANA67B1` (CAM2, rear
-auxiliary). Windows reads each endpoint's `_PLD` for panel and rotation.
+auxiliary). Firmware reports the panel with a zero rotation in `_PLD`.
+The rear and front interfaces declare their uncorrected 270° and 90° clockwise
+orientation via `FSSensorOrientation`. Windows Frame Server counter-rotates
+these frames before delivering them to applications.
 The camera hub provides RAW10 frames and owns the sensors, capture path and
 flash. `../CameraIsp.c` processes those frames in software.
 
@@ -44,6 +47,11 @@ first successful hub query. Sizes, in order:
 * 1920x1080 when the centred 16:9 window holds it (rear only);
 * 1280x960, 1280x720, 640x480, 640x360 scaled down from the centred 4:3 or
   16:9 window.
+
+For the rotated rear and front sensors, the driver publishes their
+uncorrected portrait sizes and strides before Frame Server rotation. It
+includes a native widescreen crop when the sensor cannot fill the standard
+720p size. The auxiliary endpoint uses the landscape sizes directly.
 
 Nothing is ever scaled up. Each size is offered as NV12 and YUY2, first as
 `KS_DATARANGE_VIDEO` (`KS_VIDEOINFOHEADER`), then as `KS_DATARANGE_VIDEO2`

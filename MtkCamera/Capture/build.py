@@ -57,7 +57,7 @@ def check_inf():
     strings = {key: value.strip('"') for key, value in inf["Strings"].items()}
     ok = (version["Class"] == "Camera"
           and version["ClassGuid"].lower() == "{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}"
-          and version["DriverVer"] == "12/27/2026,0.1.0.5"
+          and version["DriverVer"] == "12/28/2026,0.1.0.6"
           and version["CatalogFile"] == "MtkCamera.cat"
           and set(inf["SourceDisksFiles"]) == {"MtkCamera.sys"}
           and inf["DestinationDirs"]["DriverCopy"] == "13"
@@ -77,7 +77,11 @@ def check_inf():
         wanted = {f'AddInterface=%{name}%,"GLOBAL",{slot}.Interface' for name in CATEGORIES}
         ok = ok and set(section) == wanted
         reg = text.split(f"[{slot}.Interface.AddReg]\n", 1)[1].split("\n[", 1)[0].splitlines()
-        ok = ok and set(reg) == {"HKR,,CLSID,,%Proxy.CLSID%", f"HKR,,FriendlyName,,%{slot}.FriendlyName%"}
+        wanted_reg = {"HKR,,CLSID,,%Proxy.CLSID%", f"HKR,,FriendlyName,,%{slot}.FriendlyName%"}
+        angle = {"Rear": 270, "Front": 90}.get(slot)
+        if angle is not None:
+            wanted_reg.add(f"HKR,,FSSensorOrientation,0x00010001,{angle}")
+        ok = ok and set(reg) == wanted_reg
     if not ok:
         raise SystemExit("MtkCamera.inf does not match the package")
 

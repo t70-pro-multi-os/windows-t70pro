@@ -450,6 +450,20 @@ static void TestSizes(void)
     ExpectSize(&Sizes[2], 1280, 720, 1632, 918, 1632, 1224);
     ExpectSize(&Sizes[3], 640, 480, 1632, 1224, 1632, 1224);
     ExpectSize(&Sizes[4], 640, 360, 1632, 918, 1632, 1224);
+    /* Frame Server takes portrait media types for the rotated sensors. */
+    S.Portrait = 1u;
+    CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 4);
+    ExpectSize(&Sizes[0], 912, 1216, 912, 1216, 1632, 1224);
+    ExpectSize(&Sizes[1], 480, 640, 918, 1224, 1632, 1224);
+    ExpectSize(&Sizes[2], 360, 640, 688, 1224, 1632, 1224);
+    ExpectSize(&Sizes[3], 684, 1216, 684, 1216, 1632, 1224);
+    CHECK(!Sizes[0].Wide && Sizes[3].Wide);
+    S = MakeSensor(2112, 1568, 1, 600);
+    S.Portrait = 1u;
+    CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 5);
+    ExpectSize(&Sizes[0], 1176, 1568, 1176, 1568, 2112, 1568);
+    ExpectSize(&Sizes[1], 960, 1280, 1176, 1568, 2112, 1568);
+    ExpectSize(&Sizes[2], 720, 1280, 882, 1568, 2112, 1568);
     /* GC030A: the hub supplies VGA in CAMSV's packed RAW10 layout. */
     S = MakeSensor(640, 480, 0, 0);
     S.Layout = MtkIspRawPacked10;

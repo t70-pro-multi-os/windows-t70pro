@@ -411,6 +411,7 @@ static void CaptureAttachHub(CAPTURE_DEVICE *Dev)
     Status = Hub.Query(Hub.Header.Context, Dev->Slot, &Info);
     if (!NT_SUCCESS(Status)) goto Done;
     CaptureSensorFromHub(&Info, &Sensor);
+    Sensor.Portrait = Dev->Slot == MTK_CAMERA_SLOT_REAR || Dev->Slot == MTK_CAMERA_SLOT_FRONT;
     if (MtkCaptureSensorCheck(&Sensor) != MtkCaptureOk) {
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Done;
