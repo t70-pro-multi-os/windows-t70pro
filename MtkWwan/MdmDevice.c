@@ -1665,7 +1665,6 @@ static NTSTATUS CreateChildExec(WDFDEVICE ParentDevice, MDM_DEVICE *D, ULONG Exe
 static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
     T70_TRACE_ENTRY();
-    UNREFERENCED_PARAMETER(Driver);
 
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
@@ -1711,11 +1710,16 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     D->Control.FenceInterrupts = FenceInterrupts;
     D->Control.Report = Report;
     WDFKEY Key;
-    ULONG RadioOff = 0, DataSlot = 0;
+    ULONG RadioOff = 0, DataSlot = 0, BlockHostIms = 0;
     ULONGLONG ModemId = 0;
     DECLARE_CONST_UNICODE_STRING(SlotName, L"MtkMdmDataSlot");
     DECLARE_CONST_UNICODE_STRING(IdName, L"MtkMdmModemId");
     DECLARE_CONST_UNICODE_STRING(RadioName, L"MtkMdmRadioOff");
+    DECLARE_CONST_UNICODE_STRING(ImsBlockName, L"MtkMdmBlockHostIms");
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        (void)WdfRegistryQueryULong(Key, &ImsBlockName, &BlockHostIms);
+        WdfRegistryClose(Key);
+    }
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
         (void)WdfRegistryQueryULong(Key, &RadioName, &RadioOff);
         (void)WdfRegistryQueryULong(Key, &SlotName, &DataSlot);
@@ -1738,7 +1742,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     D->Diagnostics.SavedRadioWanted = !RadioOff;
     MBIM_CORE_CONFIG Mbim = {.MaxControlTransfer = MDM_CONTROL_MTU, .MaxSessions = MDM_EXEC_SESSIONS,
                              .DefaultMtu = MDM_IP_MTU, .HardwareInfo = "MediaTek MT6789",
-                             .RadioOff = RadioOff != 0};
+                             .RadioOff = RadioOff != 0, .BlockHostIms = BlockHostIms == 1};
     MBIM_CORE_IO Io0 = {&D->IoCtx[0], AtWrite, ResponseReady, SessionChanged, PacketStats};
     MBIM_CORE_IO Io1 = {&D->IoCtx[1], AtWrite, ResponseReady, SessionChanged, PacketStats};
     MbimCoreInitialize(&D->Mbim, &Mbim, &Io0);

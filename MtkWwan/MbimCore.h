@@ -165,6 +165,7 @@ typedef struct {
   /* The host switched the radio off: OID_WWAN_RADIO_STATE has the driver
      keep that across restarts. RadioWanted in the snapshot says it. */
   bool RadioOff;
+  bool BlockHostIms; /* Diagnostic switch for host IMS data activations. */
 } MBIM_CORE_CONFIG;
 
 typedef struct {
@@ -398,6 +399,8 @@ typedef struct {
   uint32_t LastInitAtId; /* MBIM_AT_ID, zero before the first AT command */
   uint32_t InitFlags;
   uint32_t DataSlot, SlotCount, SimState[2], Registered[2], SwitchError;
+  uint32_t HostImsBlockEnabled;
+  uint32_t HostImsBlocks; /* Rejected host IMS activations, across executors. */
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {

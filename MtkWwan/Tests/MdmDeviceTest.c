@@ -458,11 +458,20 @@ static NTSTATUS AddStaticChild(PVOID G, WDFDEVICE Parent, WDFDEVICE Child)
     ++ChildPdosAdded;
     return STATUS_SUCCESS;
 }
+static NTSTATUS OpenParameters(PVOID G, WDFDRIVER Driver, ACCESS_MASK Access,
+                               PWDF_OBJECT_ATTRIBUTES Attributes, WDFKEY *KeyOut)
+{
+    (void)G; (void)Driver;
+    MUST(Access == KEY_READ && Attributes == WDF_NO_OBJECT_ATTRIBUTES);
+    *KeyOut = (WDFKEY)KEY;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS QueryRadio(PVOID G, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value)
 {
     (void)G; (void)Key;
     if (SameName(Name->Buffer, L"MtkMdmDataSlot")) { *Value = 0; return STATUS_SUCCESS; }
-    MUST(SameName(Name->Buffer, L"MtkMdmRadioOff"));
+    MUST(SameName(Name->Buffer, L"MtkMdmRadioOff") ||
+         SameName(Name->Buffer, L"MtkMdmBlockHostIms"));
     *Value = 1;
     return STATUS_SUCCESS;
 }
@@ -597,6 +606,7 @@ static void Bind(void)
         ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, AssignPreprocessor), ENTRY(DeviceCreate, DeviceCreate),
         ENTRY(DeviceCreateDeviceInterface, RegisterPhone), ENTRY(DeviceWdmDispatchPreprocessedIrp, Forward),
         ENTRY(ObjectGetTypedContextWorker, ContextOf), ENTRY(DeviceOpenRegistryKey, Succeed),
+        ENTRY(DriverOpenParametersRegistryKey, OpenParameters),
         ENTRY(RegistryQueryValue, ReadModemId), ENTRY(RegistryQueryULong, QueryRadio), ENTRY(RegistryClose, Succeed), ENTRY(WaitLockCreate, LockCreate),
         ENTRY(WaitLockAcquire, LockAcquire), ENTRY(WaitLockRelease, LockRelease), ENTRY(WorkItemCreate, ItemCreate),
         ENTRY(WorkItemEnqueue, ItemQueue), ENTRY(WorkItemFlush, ItemFlush), ENTRY(WorkItemGetParentObject, ParentOf),
@@ -760,7 +770,8 @@ void MdmDataGetSnapshot(MDM_DATA *Data, MDM_DATA_SNAPSHOT *Snapshot)
 
 void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config, const MBIM_CORE_IO *Io)
 {
-    MUST((Core == &Model.Mbim || Core == &Model.Second) && Config->RadioOff &&
+    MUST((Core == &Model.Mbim || Core == &Model.Second) &&
+         Config->RadioOff && Config->BlockHostIms &&
          Config->MaxSessions == MDM_EXEC_SESSIONS &&
          (Io->Context == &Model.IoCtx[0] || Io->Context == &Model.IoCtx[1]));
 }

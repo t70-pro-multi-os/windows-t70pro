@@ -623,6 +623,33 @@ static void Bearer(void) {
   Idle();
 }
 
+static void CheckHostImsBlock(void) {
+  static const uint8_t Ims[16] = MBIM_CONTEXT_TYPE_IMS_BYTES;
+  MBIM_CORE_SNAPSHOT Snapshot;
+  Config.BlockHostIms = true;
+  Start();
+  Discard();
+
+  Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Ims, "", "", "", 0, 0);
+  assert(Answer(MBIM_STATUS_CONTEXT_NOT_SUPPORTED));
+  Idle();
+  Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Internet,
+          "IMS.mnc006.mcc450.gprs", "", "", 0, 0);
+  assert(Answer(MBIM_STATUS_CONTEXT_NOT_SUPPORTED));
+  Idle();
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.HostImsBlockEnabled == 1 && Snapshot.HostImsBlocks == 2);
+
+  Bearer();
+  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
+
+  Config.BlockHostIms = false;
+  Start();
+  Discard();
+  Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Ims, "ims", "", "", 0, 0);
+  assert(!strcmp(Port.LastAt, "AT+EAPNLOCK=1"));
+}
+
 static void CheckConnect(void) {
   static const uint8_t V4[] = {10, 1, 2, 3}, Dns[] = {10, 0, 0, 53, 10, 0, 0, 54};
   static const uint8_t None[16] = MBIM_CONTEXT_TYPE_NONE_BYTES;
@@ -2111,6 +2138,7 @@ int main(void) {
   CheckStart();
   CheckBusySim();
   CheckSubscriberRecovery();
+  CheckHostImsBlock();
   CheckConnect();
   CheckAccessPoint();
   CheckRefusals();

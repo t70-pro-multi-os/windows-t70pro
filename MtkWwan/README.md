@@ -121,6 +121,13 @@ every change and get the final counts when the device stops. `MtkMdmPowerStopSte
 is the `MTK_MD_POWER_STEP` (`MdPower.h`) that failed at the stop. `MtkMdmRadioOff`
 keeps the radio switch of Windows across restarts.
 
+For IMS diagnosis, set the `MtkMdmBlockHostIms` DWORD to 1 under
+`HKLM\SYSTEM\CurrentControlSet\Services\MtkMdm\Parameters` and restart the
+modem device. The driver rejects new
+Windows IMS data sessions before issuing modem commands and records the
+switch value and the number of rejected requests in `MtkMdmMbimDiag`.
+Set the value to 0 and restart the modem device to restore normal handling.
+
 When the modem raises an exception, its watchdog fires or a handshake times
 out, the driver runs the stock exception flow (`MdException.c`:
 `ccci_fsm_ee.c`, `mdee_dumper_v3.h`) and stores what the modem reports:

@@ -5446,6 +5446,15 @@ static uint32_t InAccess(const uint8_t *B, size_t Len, size_t Base, size_t Off,
   return MBIM_STATUS_SUCCESS;
 }
 
+static bool IsHostImsAccess(const MBIM_CORE_ACCESS *Access) {
+  static const uint8_t Ims[16] = MBIM_CONTEXT_TYPE_IMS_BYTES;
+  const char *Apn = Access->Apn;
+  /* The host may also submit a qualified IMS APN as an Internet context. */
+  return UuidEqual(Access->ContextType, Ims) ||
+         (Lower(Apn[0]) == 'i' && Lower(Apn[1]) == 'm' && Lower(Apn[2]) == 's' &&
+          (Apn[3] == '\0' || Apn[3] == '.'));
+}
+
 static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
                              const uint8_t *Info, size_t Len) {
   MBIM_CORE_ACCESS *Access = &Cmd->P.Connect.Access;
@@ -5483,6 +5492,11 @@ static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
         Access->Auth = Prov->Access.Auth;
       }
     }
+  }
+  if (C->Config.BlockHostIms && IsHostImsAccess(Access)) {
+    C->Stats.HostImsBlocks++;
+    SendDone(C, Cmd, MBIM_STATUS_CONTEXT_NOT_SUPPORTED, NULL);
+    return;
   }
   Queue(C, Cmd, RtConnect);
 }
@@ -7166,14 +7180,17 @@ void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot) {
   uint32_t Class;
   uint32_t I;
   *Snapshot = Core->Stats;
+  Snapshot->HostImsBlockEnabled = Core->Config.BlockHostIms;
   if (Core->Routes) {
     MBIM_ROUTES *R = Core->Routes;
     Snapshot->SlotCount = R->Available;
     Snapshot->DataSlot = R->DataSlot;
     Snapshot->SwitchError = R->SwitchError;
+    Snapshot->HostImsBlocks = 0;
     for (unsigned N = 0; N < R->Available; ++N) {
       Snapshot->SimState[N] = LineState(R->Lines[N]);
       Snapshot->Registered[N] = R->Lines[N]->SwRadioOn && Registered(R->Lines[N]);
+      Snapshot->HostImsBlocks += R->Lines[N]->Stats.HostImsBlocks;
     }
   }
   RegistrationNow(Core, &State, &Class);
