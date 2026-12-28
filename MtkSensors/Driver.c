@@ -489,6 +489,8 @@ static NTSTATUS SnsAwakeIoctl(SNS_DEVICE *D, ULONG Code)
     return Status;
 }
 
+static BOOLEAN SnsWaitFlag(SNS_DEVICE *D, BOOLEAN *Flag, ULONG Ms);
+
 static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes, BOOLEAN Ready)
 {
     NTSTATUS Status = SnsOpenAwakeTarget(D);
@@ -503,7 +505,8 @@ static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
         /* A provider may disappear between interface discovery and open. */
         if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_NO_SUCH_DEVICE ||
             Status == STATUS_DEVICE_REMOVED || Status == STATUS_DELETE_PENDING)
-            return STATUS_DEVICE_NOT_READY;
+            Status = STATUS_DEVICE_NOT_READY;
+        if (Ready) D->Diag.ReadyTxStatus = Status;
         return Status;
     }
     ++D->Diag.AwakeTransactions;
@@ -528,6 +531,15 @@ static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
         if (Ready) {
             ++D->Diag.ReadyTxCount;
             D->Diag.ReadyTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
+        }
+    }
+    if (Ready) {
+        D->Diag.ReadyTxStatus = Status;
+        if (NT_SUCCESS(Status)) {
+            /* Keep the hub awake while its sensor task prepares its startup reply. */
+            if (!SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_DEVICE_NOT_READY;
+            D->Diag.ReadyWaitTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
+            D->Diag.ReadyWaitRxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
         }
     }
     D->Diag.AwakeReleaseStatus = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_RELEASE);
@@ -1289,15 +1301,21 @@ static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
     while (SnsPoll(D) && GetTickCount64() - Start < SNS_READY_MS) { }
     D->ReadySeen = FALSE;
     NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady);
-    D->Diag.ReadyTxStatus = Status;
-    if (NT_SUCCESS(Status)) {
-        if (!SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_DEVICE_NOT_READY;
-        D->Diag.ReadyWaitTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
-        D->Diag.ReadyWaitRxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
-    }
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
     SnsStage(D, MtkSnsStageReady, Status);
     return Status;
+}
+
+static NTSTATUS SnsInitialReady(SNS_DEVICE *D)
+{
+    UCHAR Table[MTK_HUB_FIRMWARE_STATUS_BYTES];
+    /* ACPI provider, little-endian table ID "T7SC". */
+    ULONG Size = GetSystemFirmwareTable(0x41435049U, 0x43533754U, Table, sizeof(Table));
+    if (!MtkHubFirmwareReady(Table, Size)) return SnsRequestReady(D);
+    D->ReadySeen = TRUE;
+    D->Diag.ReadyWaitMs = 0;
+    SnsStage(D, MtkSnsStageReady, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
 }
 
 /* After READY: shared memory, time base, list, calibration. */
@@ -1985,7 +2003,7 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
         SnsLoadCalibration(D);
         D->Running = FALSE;
         D->StartupPending = TRUE;
-        Status = SnsRequestReady(D);
+        Status = SnsInitialReady(D);
         if (NT_SUCCESS(Status)) Status = SnsInitializeHub(D);
         /* A silent hub leaves the driver loaded, waiting for the next READY. */
         if (Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY || Status == STATUS_IO_TIMEOUT)
@@ -2171,7 +2189,7 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         if (FromHibernate) {
             D->Running = FALSE;
             /* SnsD0Ready continues a start that was still pending. */
-            if (!NT_SUCCESS(SnsRequestReady(D))) D->HubUp = FALSE;
+            if (!NT_SUCCESS(SnsInitialReady(D))) D->HubUp = FALSE;
             D->Running = D->RestartPending = D->HubUp;
             D->StartupPending = !D->HubUp;
         }

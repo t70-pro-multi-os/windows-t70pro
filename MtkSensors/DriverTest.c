@@ -17,6 +17,8 @@
 
 ULONGLONG TestTick(void);
 VOID TestSleep(DWORD Ms);
+static UINT WINAPI TestFirmwareTable(DWORD Provider, DWORD Id, PVOID Buffer, DWORD Bytes);
+#define GetSystemFirmwareTable TestFirmwareTable
 VOID TestFileTime(LPFILETIME Time);
 VOID TestInterruptTime(PULONGLONG Time);
 VOID TestUnbiasedTime(PULONGLONG Time);
@@ -88,7 +90,7 @@ void __cdecl __security_init_cookie(void) {}
 #define SERVICE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8100)
 #define STORE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8200)
 #define AWAKE_TARGET ((WDFIOTARGET)(ULONG_PTR)0x8300)
-static BOOLEAN AwakeAvailable, AwakeCreated, AwakeOpened, AwakeHeld;
+static BOOLEAN AwakeAvailable, AwakeCreated, AwakeOpened, AwakeHeld, FirmwareSensorReady;
 static NTSTATUS AwakeOpenFailure, AwakeAcquireFailure, AwakeReleaseFailure;
 static unsigned AwakeAcquires, AwakeReleases;
 static LONGLONG SyncDue;
@@ -164,6 +166,8 @@ static struct {
     UCHAR LastSeq, LastType, LastCmd;
     ULONG Busy;
     unsigned Controls, Log[160], LogCount, ListRequests, Readies;
+    unsigned ReadyDelay;
+    ULONGLONG ReadyDue;
     UCHAR Payload[MTK_HUB_TYPE_LIMIT][16][56];
     UCHAR LastPayload[56];
     unsigned LastLength;
@@ -184,8 +188,32 @@ static BOOLEAN Near(float A, float B) { float D = A - B; return D < 0.0005f && D
 static void Put(UCHAR *P, ULONG V) { P[0] = (UCHAR)V; P[1] = (UCHAR)(V >> 8); P[2] = (UCHAR)(V >> 16); P[3] = (UCHAR)(V >> 24); }
 static ULONG Get(const UCHAR *P) { return (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24); }
 
+static void QueueNotify(UCHAR Type, UCHAR Cmd, const LONG *Values);
 ULONGLONG TestTick(void) { return Tick; }
-VOID TestSleep(DWORD Ms) { CHECK(Ms >= 1 && Ms <= 10); Tick += Ms; }
+VOID TestSleep(DWORD Ms)
+{
+    CHECK(Ms >= 1 && Ms <= 10);
+    Tick += Ms;
+    if (Scp.ReadyDue && Tick >= Scp.ReadyDue) {
+        Scp.ReadyDue = 0;
+        if (AwakeHeld) QueueNotify(0, MtkHubNotifyReady, NULL);
+    }
+}
+static UINT WINAPI TestFirmwareTable(DWORD Provider, DWORD Id, PVOID Buffer, DWORD Bytes)
+{
+    UCHAR Table[MTK_HUB_FIRMWARE_STATUS_BYTES] = { 'T','7','S','C',56,0,0,0,1 };
+    CHECK(Provider == 0x41435049U && Id == 0x43533754U);
+    if (!FirmwareSensorReady) return 0;
+    if (Bytes < sizeof(Table)) return sizeof(Table);
+    memcpy(Table + 10, "T70PROT70SCP01", 14);
+    Put(Table + 36, 12);
+    Put(Table + 44, 0x10FF);
+    UCHAR Sum = 0;
+    for (size_t Index = 0; Index < sizeof(Table); ++Index) Sum += Table[Index];
+    Table[9] = (UCHAR)(0U - Sum);
+    memcpy(Buffer, Table, sizeof(Table));
+    return sizeof(Table);
+}
 VOID TestFileTime(LPFILETIME T) { ULONGLONG V = 0x01DB000000000000ULL + Tick * 10000ULL; T->dwLowDateTime = (DWORD)V; T->dwHighDateTime = (DWORD)(V >> 32); }
 VOID TestInterruptTime(PULONGLONG Time) { *Time = Tick * 10000ULL; }
 VOID TestUnbiasedTime(PULONGLONG Time) { *Time = Tick * 9000ULL; }
@@ -379,7 +407,8 @@ static void Doorbell(ULONG Bits)
         if (F[2] == MtkHubNotifyReady) {
             CHECK(F[0] == 0);
             Scp.Readies++;
-            if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL);
+            if (Scp.ReadyDelay) Scp.ReadyDue = Tick + Scp.ReadyDelay;
+            else if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL);
         }
         else if (F[2] == MtkHubNotifyList) AnswerList();
         else CHECK(0);
@@ -836,7 +865,7 @@ static void Fresh(void)
 {
     memset(&Scp, 0, sizeof(Scp));
     AwakeAvailable = TRUE;
-    AwakeCreated = AwakeOpened = AwakeHeld = FALSE;
+    AwakeCreated = AwakeOpened = AwakeHeld = FirmwareSensorReady = FALSE;
     AwakeAcquires = AwakeReleases = 0;
     AwakeOpenFailure = AwakeAcquireFailure = AwakeReleaseFailure = STATUS_SUCCESS;
     Scp.RefuseCommand = Scp.RefuseType = -1;
@@ -1344,6 +1373,21 @@ static void AwakeTransportTest(void)
     CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && Scp.Readies == 1);
     CHECK(Scp.Shares == 2 && AwakeAcquires == AwakeReleases && !AwakeHeld && !AwakeCreated);
     CHECK(Diag()->AwakeReleaseStatus == STATUS_IO_TIMEOUT && Diag()->AwakeErrors == AwakeReleases);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+static void StartupReadyTest(void)
+{
+    Fresh();
+    Scp.ReadyDelay = 7;
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && Scp.Readies == 1);
+    CHECK(Diag()->ReadyWaitMs >= 7 && AwakeAcquires == AwakeReleases && !AwakeHeld);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    FirmwareSensorReady = TRUE;
+    Scp.NoReady = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.HubUp && Scp.Readies == 0 && Scp.Shares == 2);
+    CHECK(Object(MtkWinSimpleOrientation) && Diag()->ReadyWaitMs == 0);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1937,6 +1981,7 @@ int TestMain(void)
     PowerTest();
     RobustnessTest();
     AwakeTransportTest();
+    StartupReadyTest();
     FailureTest();
     AckFloodTest();
     D0UnmaskFailureTest();

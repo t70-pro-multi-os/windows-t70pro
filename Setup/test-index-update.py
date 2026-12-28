@@ -365,6 +365,11 @@ class SetTests(unittest.TestCase):
             index(self.root)
         spm.write_bytes(spm.read_bytes().replace(b"0.1.2.21", b"0.1.2.22"))
         self.assertEqual(index(self.root)[1], 5)
+        sensor.write_bytes(sensor.read_bytes().replace(b"0.2.4.15", b"0.2.4.16"))
+        with self.assertRaisesRegex(ValueError, "requires MtkSpm 0.1.2.23"):
+            index(self.root)
+        spm.write_bytes(spm.read_bytes().replace(b"0.1.2.22", b"0.1.2.23"))
+        self.assertEqual(index(self.root)[1], 5)
 
     def test_each_pmic_client_requires_spm(self):
         for name, version in (("MtkButtons", "0.1.5.15"), ("MtkThermal", "0.1.6.5"),

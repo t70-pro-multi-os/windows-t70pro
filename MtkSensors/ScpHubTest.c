@@ -107,6 +107,24 @@ static void Notify(void)
     CHECK(MtkHubParseNotify(In, &N) == MtkHubCorrupt);
 }
 
+static void FirmwareReady(void)
+{
+    uint8_t Table[MTK_HUB_FIRMWARE_STATUS_BYTES] = { 'T','7','S','C',56,0,0,0,1 };
+    memcpy(Table + 10, "T70PROT70SCP01", 14);
+    Put32(Table + 36, 12);
+    Put32(Table + 44, 0x10FF);
+    uint8_t Sum = 0;
+    for (size_t Index = 0; Index < sizeof(Table); ++Index) Sum += Table[Index];
+    Table[9] = (uint8_t)(0U - Sum);
+    CHECK(MtkHubFirmwareReady(Table, sizeof(Table)));
+    CHECK(!MtkHubFirmwareReady(Table, sizeof(Table) - 1));
+    ++Table[9];
+    CHECK(!MtkHubFirmwareReady(Table, sizeof(Table)));
+    Table[9] += 15; /* compensate for dropping the optional sensor READY bit */
+    Table[45] = 0;
+    CHECK(!MtkHubFirmwareReady(Table, sizeof(Table)));
+}
+
 static void Share(void)
 {
     MTK_HUB_LINK Link = { 0 };
@@ -246,6 +264,7 @@ int main(void)
     Control();
     Ack();
     Notify();
+    FirmwareReady();
     Share();
     Rings();
     Items();

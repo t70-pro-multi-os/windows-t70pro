@@ -173,6 +173,9 @@ typedef struct {
 } MTK_HUB_SHARE_ENTRY;
 
 uint8_t MtkHubCrc8(const uint8_t *Bytes, size_t Count);
+/* T7SC revision 1 contains an optional boot-time sensor READY acknowledgement. */
+#define MTK_HUB_FIRMWARE_STATUS_BYTES 56U
+int MtkHubFirmwareReady(const uint8_t *Table, size_t Bytes);
 
 /* Item size of each shared-memory payload type (stock .data table). */
 uint32_t MtkHubPayloadItemBytes(MTK_HUB_PAYLOAD Payload);

@@ -187,7 +187,12 @@ def build_index(root):
             raise ValueError("PMIC clients require MtkSpm 0.1.2.13 or later")
     sensors_version = pmic_versions.get("mtksensors.inf", ())
     if sensors_version >= (0, 2, 4, 14):
-        required_spm = (0, 1, 2, 22) if sensors_version >= (0, 2, 4, 15) else (0, 1, 2, 21)
+        if sensors_version >= (0, 2, 4, 16):
+            required_spm = (0, 1, 2, 23)
+        elif sensors_version >= (0, 2, 4, 15):
+            required_spm = (0, 1, 2, 22)
+        else:
+            required_spm = (0, 1, 2, 21)
         if pmic_versions.get("mtkspm.inf", ()) < required_spm:
             version = ".".join(map(str, required_spm))
             raise ValueError(f"MtkSensors SCP awake transport requires MtkSpm {version} or later")

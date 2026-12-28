@@ -34,6 +34,20 @@ static void Zero(void *Buffer, size_t Bytes)
     while (Bytes--) *Byte++ = 0;
 }
 
+int MtkHubFirmwareReady(const uint8_t *Table, size_t Bytes)
+{
+    static const char Oem[] = "T70PROT70SCP01";
+    if (!Table || Bytes != MTK_HUB_FIRMWARE_STATUS_BYTES || Get32(Table) != 0x43533754U ||
+        Get32(Table + 4) != Bytes || Table[8] != 1 || Get32(Table + 36) != 12 ||
+        Get32(Table + 40) != 0 || (Get32(Table + 44) & 0x10FFU) != 0x10FFU)
+        return 0;
+    for (size_t Index = 0; Index < sizeof(Oem) - 1; ++Index)
+        if (Table[10 + Index] != (uint8_t)Oem[Index]) return 0;
+    unsigned Sum = 0;
+    for (size_t Index = 0; Index < Bytes; ++Index) Sum += Table[Index];
+    return (Sum & 0xFFU) == 0;
+}
+
 /* Maxim/Dallas CRC-8 (reflected 0x8C, init 0): equals the stock table. */
 uint8_t MtkHubCrc8(const uint8_t *Bytes, size_t Count)
 {

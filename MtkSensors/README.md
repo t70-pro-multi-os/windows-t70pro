@@ -49,9 +49,13 @@ the send. This follows the stock `scp_ipidev` callbacks in
 the INFRACFG_AO page. SPM0 performs the two fixed requests and releases
 a vote if the UMDF host closes the target. Starting with MtkSpm 0.1.2.22,
 the awake interface has its own file namespace in the SPM function driver.
-The UMDF host opens it with GENERIC_WRITE under the device ACL. MtkSensors
-0.2.4.15 pairs with this provider. Sensor diagnostics version 4 reports
-target-open status, acquire requests, and the acquire and release results.
+The UMDF host opens it with GENERIC_WRITE under the device ACL. Use
+MtkSpm 0.1.2.23 for the FILE_READ_ATTRIBUTES access that CreateFile
+also requests. MtkSensors 0.2.4.17 accepts the sensor READY reply
+recorded by firmware in T7SC. On older firmware the driver sends READY
+and retains the SCP awake vote until the reply or the startup timeout.
+Sensor diagnostics version 5 includes the target open result, the awake
+vote results and the READY transmit and receive mailbox status.
 
 - Prepare: one READY and up to five seconds for the answer (`ready.c`),
   ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor
