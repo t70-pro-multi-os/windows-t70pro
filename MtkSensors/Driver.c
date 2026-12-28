@@ -244,18 +244,20 @@ static const SNS_KIND SnsKinds[MtkWinSensorCount] = {
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_PedometerReset, &PKEY_SensorData_PedometerStepType,
           &PKEY_SensorData_PedometerStepCount, &PKEY_SensorData_PedometerStepDuration_Ms },
         { &PKEY_SensorData_PedometerStepCount }, 0.0f, 0.0f },
-    [MtkWinOrientation] = { MtkHubRotationVector, &GUID_SensorType_Orientation, &GUID_SensorCategory_Orientation, 6,
+    [MtkWinOrientation] = { MtkHubRotationVector, &GUID_SensorType_Orientation, &GUID_SensorCategory_Orientation, 7,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_QuaternionX, &PKEY_SensorData_QuaternionY,
-          &PKEY_SensorData_QuaternionZ, &PKEY_SensorData_QuaternionW, &PKEY_SensorData_MagnetometerAccuracy },
+          &PKEY_SensorData_QuaternionZ, &PKEY_SensorData_QuaternionW, &PKEY_SensorData_MagnetometerAccuracy,
+          &PKEY_SensorData_DeclinationAngle_Degrees },
         { &PKEY_SensorData_RotationAngle_Degrees }, 0.0f, 0.0f },
     [MtkWinRelativeOrientation] = { MtkHubGameRotationVector, &GUID_SensorType_RelativeOrientation, &GUID_SensorCategory_Orientation, 5,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_QuaternionX, &PKEY_SensorData_QuaternionY,
           &PKEY_SensorData_QuaternionZ, &PKEY_SensorData_QuaternionW },
         { &PKEY_SensorData_RotationAngle_Degrees }, 0.0f, 0.0f },
     [MtkWinGeomagneticOrientation] = { MtkHubGeomagneticRotationVector, &GUID_SensorType_GeomagneticOrientation,
-        &GUID_SensorCategory_Orientation, 6,
+        &GUID_SensorCategory_Orientation, 7,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_QuaternionX, &PKEY_SensorData_QuaternionY,
-          &PKEY_SensorData_QuaternionZ, &PKEY_SensorData_QuaternionW, &PKEY_SensorData_MagnetometerAccuracy },
+          &PKEY_SensorData_QuaternionZ, &PKEY_SensorData_QuaternionW, &PKEY_SensorData_MagnetometerAccuracy,
+          &PKEY_SensorData_DeclinationAngle_Degrees },
         { &PKEY_SensorData_RotationAngle_Degrees }, 0.0f, 0.0f },
     [MtkWinGravityVector] = { MtkHubGravity, &GUID_SensorType_GravityVector, &GUID_SensorCategory_Motion, 4,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_AccelerationX_Gs, &PKEY_SensorData_AccelerationY_Gs, &PKEY_SensorData_AccelerationZ_Gs },
@@ -751,7 +753,12 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         break;
     case MtkWinOrientation: case MtkWinRelativeOrientation: case MtkWinGeomagneticOrientation:
         for (unsigned Index = 0; Index < 4; ++Index) SnsSetFloat(&Pairs[1 + Index], Values[Index]);
-        if (S->Kind != MtkWinRelativeOrientation) SnsSetUlong(&Pairs[5], Accuracy);
+        if (S->Kind != MtkWinRelativeOrientation) {
+            SnsSetUlong(&Pairs[5], Accuracy);
+            /* SensorsCx requires this field at initialization and fills it
+             * with the location-derived magnetic declination on each report. */
+            SnsSetFloat(&Pairs[6], 0.0f);
+        }
         break;
     default:
         for (unsigned Index = 0; Index < 3; ++Index) SnsSetFloat(&Pairs[1 + Index], Values[Index]);

@@ -806,6 +806,20 @@ static NTSTATUS CxSensorInit(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENS
     EnumCount[Index] = C->pEnumerationList->Count;
     CHECK(SnsKeyEqual(&C->pEnumerationList->List[0].Key, &DEVPKEY_Sensor_Type) && C->pEnumerationList->List[0].Value.vt == VT_CLSID);
     CreatedType[Index] = *C->pEnumerationList->List[0].Value.puuid;
+    if (SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_Orientation) ||
+        SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_GeomagneticOrientation)) {
+        /* SensorsCx queries the field list during these classes' initialization. */
+        SNS_KEY_LIST Fields;
+        ULONG Bytes = 0;
+        BOOLEAN HasDeclination = FALSE;
+        CHECK(Controller.EvtSensorGetSupportedDataFields(S, NULL, &Bytes) == STATUS_SUCCESS);
+        CHECK(Bytes == SNS_KEYS_BYTES(7));
+        SENSOR_PROPERTY_LIST_INIT(&Fields.List, sizeof(Fields));
+        CHECK(Controller.EvtSensorGetSupportedDataFields(S, &Fields.List, &Bytes) == STATUS_SUCCESS);
+        for (ULONG Field = 0; Field < Fields.List.Count; ++Field)
+            HasDeclination |= SnsKeyEqual(&Fields.List.List[Field], &PKEY_SensorData_DeclinationAngle_Degrees);
+        CHECK(HasDeclination);
+    }
     for (ULONG Property = 0; Property < EnumCount[Index]; ++Property)
         CHECK(!SnsKeyEqual(&C->pEnumerationList->List[Property].Key, &PKEY_Sensor_WakeCapable));
     if (SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_Custom)) {
@@ -1092,12 +1106,22 @@ static void DataTest(void)
     CHECK(Reports[Slot(MtkWinProximity)] == 2 && Last(MtkWinProximity)->List[1].Value.boolVal == VARIANT_FALSE);
     /* Orientation: identity rotation vector -> Windows frame quaternion. */
     CHECK(SnsStart(Object(MtkWinOrientation)) == STATUS_SUCCESS && SnsStart(Object(MtkWinRelativeOrientation)) == STATUS_SUCCESS);
-    Item(11, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 0);
-    Item(15, MtkHubActionData, 0, Scp.ScpNs, 0, 0, 0);
+    CHECK(SnsStart(Object(MtkWinGeomagneticOrientation)) == STATUS_SUCCESS);
+    Item(MtkHubRotationVector, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 0);
+    Item(MtkHubGameRotationVector, MtkHubActionData, 0, Scp.ScpNs, 0, 0, 0);
+    Item(MtkHubGeomagneticRotationVector, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
     CHECK(Near(Value(MtkWinOrientation, 1), 0.0f) && Near(Value(MtkWinOrientation, 3), -0.7071068f) &&
           Near(Value(MtkWinOrientation, 4), 0.7071068f) && Last(MtkWinOrientation)->List[5].Value.ulVal == MTK_WIN_MAG_HIGH);
     CHECK(Last(MtkWinRelativeOrientation)->Count == 5 && Near(Value(MtkWinRelativeOrientation, 4), 0.7071068f));
+    const SENSOR_COLLECTION_LIST *Orientation = Last(MtkWinOrientation);
+    const SENSOR_COLLECTION_LIST *Geomagnetic = Last(MtkWinGeomagneticOrientation);
+    CHECK(Orientation->Count == 7 &&
+          SnsKeyEqual(&Orientation->List[6].Key, &PKEY_SensorData_DeclinationAngle_Degrees) &&
+          Orientation->List[6].Value.vt == VT_R4 && Orientation->List[6].Value.fltVal == 0.0f);
+    CHECK(Geomagnetic->Count == 7 &&
+          SnsKeyEqual(&Geomagnetic->List[6].Key, &PKEY_SensorData_DeclinationAngle_Degrees) &&
+          Geomagnetic->List[6].Value.vt == VT_R4 && Geomagnetic->List[6].Value.fltVal == 0.0f);
     /* Pedometer: count, accumulated time, reset when the hub counter drops. */
     CHECK(SnsStart(Object(MtkWinPedometer)) == STATUS_SUCCESS);
     Item(19, MtkHubActionData, 3, Scp.ScpNs, 100, 0, 0);
