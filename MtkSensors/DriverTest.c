@@ -89,7 +89,7 @@ void __cdecl __security_init_cookie(void) {}
 #define STORE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8200)
 #define AWAKE_TARGET ((WDFIOTARGET)(ULONG_PTR)0x8300)
 static BOOLEAN AwakeAvailable, AwakeCreated, AwakeOpened, AwakeHeld;
-static NTSTATUS AwakeAcquireFailure, AwakeReleaseFailure;
+static NTSTATUS AwakeOpenFailure, AwakeAcquireFailure, AwakeReleaseFailure;
 static unsigned AwakeAcquires, AwakeReleases;
 static LONGLONG SyncDue;
 static BOOLEAN WorkEnqueued, StorePending;
@@ -466,9 +466,10 @@ static NTSTATUS MockAwakeTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Tar
 {
     (void)Globals;
     CHECK(Target == AWAKE_TARGET && AwakeCreated && !AwakeOpened &&
-          P->Type == WdfIoTargetOpenByName && P->DesiredAccess == FILE_WRITE_DATA);
+          P->Type == WdfIoTargetOpenByName && P->DesiredAccess == GENERIC_WRITE);
     CHECK(P->ShareAccess == (FILE_SHARE_READ | FILE_SHARE_WRITE) &&
           P->TargetDeviceName.Length == sizeof(AwakeName) - 2 * sizeof(WCHAR));
+    if (!NT_SUCCESS(AwakeOpenFailure)) return AwakeOpenFailure;
     AwakeOpened = TRUE;
     return STATUS_SUCCESS;
 }
@@ -833,7 +834,7 @@ static void Fresh(void)
     AwakeAvailable = TRUE;
     AwakeCreated = AwakeOpened = AwakeHeld = FALSE;
     AwakeAcquires = AwakeReleases = 0;
-    AwakeAcquireFailure = AwakeReleaseFailure = STATUS_SUCCESS;
+    AwakeOpenFailure = AwakeAcquireFailure = AwakeReleaseFailure = STATUS_SUCCESS;
     Scp.RefuseCommand = Scp.RefuseType = -1;
     Scp.ScpNs = 5000000000LL;
     memset(CfgMem, 0, sizeof(CfgMem)); memset(MboxMem, 0, sizeof(MboxMem));
@@ -1307,17 +1308,25 @@ static void AwakeTransportTest(void)
     Fresh();
     AwakeAvailable = FALSE;
     CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !Scp.Readies && !AwakeAcquires);
-    CHECK(DeviceContext.Diag.AwakeAcquireStatus == STATUS_DEVICE_NOT_READY && DeviceContext.Diag.AwakeErrors == 1);
+    CHECK(DeviceContext.Diag.AwakeOpenStatus == STATUS_DEVICE_NOT_READY &&
+          !DeviceContext.Diag.AwakeAcquireRequests && DeviceContext.Diag.AwakeErrors == 1);
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && SyncDue);
     AwakeAvailable = TRUE;
     SyncDue = 0;
     SnsSyncTimer(SYNC_TIMER);
     CHECK(Scp.Readies == 1 && DeviceContext.HubUp && Object(MtkWinSimpleOrientation));
-    CHECK(AwakeAcquires == AwakeReleases && AwakeAcquires == DeviceContext.Diag.AwakeTransactions && !AwakeHeld);
+    CHECK(AwakeAcquires == AwakeReleases && AwakeAcquires == DeviceContext.Diag.AwakeTransactions &&
+          AwakeAcquires == DeviceContext.Diag.AwakeAcquireRequests && !AwakeHeld);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeCreated && !AwakeHeld);
+    Fresh();
+    AwakeOpenFailure = (NTSTATUS)0x80070005; /* E_ACCESSDENIED from UMDF */
+    CHECK(Prepare() == AwakeOpenFailure && !Scp.Readies && !AwakeCreated);
+    CHECK(Diag()->AwakeOpenStatus == AwakeOpenFailure && !Diag()->AwakeAcquireRequests);
     Fresh();
     AwakeAcquireFailure = STATUS_IO_TIMEOUT;
     CHECK(Prepare() == STATUS_SUCCESS && !Scp.Readies && !AwakeAcquires && !AwakeCreated);
+    CHECK(Diag()->AwakeOpenStatus == STATUS_SUCCESS && Diag()->AwakeAcquireStatus == STATUS_IO_TIMEOUT &&
+          Diag()->AwakeAcquireRequests == 1);
     CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && DeviceContext.ReadyRetries == SNS_READY_RETRIES);
     for (unsigned Attempt = 0; Attempt < SNS_READY_RETRIES; ++Attempt) {
         SyncDue = 0;

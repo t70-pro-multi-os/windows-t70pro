@@ -468,6 +468,23 @@ static NTSTATUS ShPassComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
     if(Irp->PendingReturned)IoMarkIrpPending(Irp);
     IoReleaseRemoveLock(&H->RemoveLock,Irp);return STATUS_CONTINUE_COMPLETION;
 }
+static BOOLEAN ShScpAwakeName(PCUNICODE_STRING Name)
+{
+    static const UNICODE_STRING Path=RTL_CONSTANT_STRING(L"\\" MTK_SCP_AWAKE_REFERENCE);
+    static const UNICODE_STRING Reference=RTL_CONSTANT_STRING(MTK_SCP_AWAKE_REFERENCE);
+    return Name->Buffer && (RtlEqualUnicodeString(Name,&Path,TRUE) ||
+                            RtlEqualUnicodeString(Name,&Reference,TRUE));
+}
+
+static NTSTATUS ShCompleteLocked(MTK_SPM_HOST *H,PIRP Irp,NTSTATUS Status,ULONG_PTR Info)
+{
+    Irp->IoStatus.Status=Status;
+    Irp->IoStatus.Information=Info;
+    IoReleaseRemoveLock(&H->RemoveLock,Irp);
+    IoCompleteRequest(Irp,IO_NO_INCREMENT);
+    return Status;
+}
+
 NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
     MTK_SPM_HOST *H=ShHost(Device);NTSTATUS S=STATUS_INVALID_PARAMETER;
     if(!Irp)return S;
@@ -511,33 +528,51 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
         } else IoReleaseRemoveLock(&H->RemoveLock,Irp);
         IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
+    PFILE_OBJECT File=Stack->FileObject;
+    BOOLEAN AwakeFile=File && File->FsContext==&H->ScpAwakeLink;
+    if (AwakeFile && (Stack->MajorFunction==IRP_MJ_CLEANUP || Stack->MajorFunction==IRP_MJ_CLOSE)) {
+        /* The FDO opened this file. Its cleanup must drain the awake vote
+         * without sending cleanup for a file the ACPI PDO never opened. */
+        (void)MtkSpmScpAwake(&H->Spm,File,MtkScpAwakeCleanup);
+        if (Stack->MajorFunction==IRP_MJ_CLOSE) File->FsContext=NULL;
+        return ShCompleteLocked(H,Irp,STATUS_SUCCESS,0);
+    }
     if(InterlockedCompareExchange(&H->Removing,0,0)) {
         S=STATUS_DEVICE_REMOVED;
         if(Stack->MajorFunction==IRP_MJ_POWER)PoStartNextPowerIrp(Irp);
         IoReleaseRemoveLock(&H->RemoveLock,Irp);
         Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
+    /* FILE_DEVICE_SECURE_OPEN and the device ACL apply to this namespace.
+     * The named endpoint belongs to MtkSpm, while other opens still go down
+     * the original ACPI stack. No new access is granted to the old links. */
+    if (Stack->MajorFunction==IRP_MJ_CREATE && File && ShScpAwakeName(&File->FileName)) {
+        if (!InterlockedCompareExchange(&H->Published,0,0))
+            return ShCompleteLocked(H,Irp,STATUS_DEVICE_NOT_READY,0);
+        if (File->FsContext)
+            return ShCompleteLocked(H,Irp,STATUS_INVALID_PARAMETER,0);
+        File->FsContext=&H->ScpAwakeLink;
+        return ShCompleteLocked(H,Irp,STATUS_SUCCESS,FILE_OPENED);
+    }
     if (Stack->MajorFunction==IRP_MJ_DEVICE_CONTROL) {
         const ULONG Code=Stack->Parameters.DeviceIoControl.IoControlCode;
         if (Code==IOCTL_MTK_SCP_AWAKE_ACQUIRE || Code==IOCTL_MTK_SCP_AWAKE_RELEASE) {
-            if (KeGetCurrentIrql()!=PASSIVE_LEVEL || !Stack->FileObject ||
-                Stack->Parameters.DeviceIoControl.InputBufferLength ||
-                Stack->Parameters.DeviceIoControl.OutputBufferLength) {
+            if (!AwakeFile) {
+                S=STATUS_ACCESS_DENIED;
+            } else if (KeGetCurrentIrql()!=PASSIVE_LEVEL ||
+                       Stack->Parameters.DeviceIoControl.InputBufferLength ||
+                       Stack->Parameters.DeviceIoControl.OutputBufferLength) {
                 S=STATUS_INVALID_PARAMETER;
             } else if (!InterlockedCompareExchange(&H->Published,0,0)) {
                 S=STATUS_DEVICE_NOT_READY;
             } else {
-                S=MtkSpmScpAwake(&H->Spm,Stack->FileObject,
+                S=MtkSpmScpAwake(&H->Spm,File,
                     Code==IOCTL_MTK_SCP_AWAKE_ACQUIRE ? MtkScpAwakeAcquire : MtkScpAwakeRelease);
             }
-            Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
-            IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+            return ShCompleteLocked(H,Irp,S,0);
         }
     }
-    if ((Stack->MajorFunction==IRP_MJ_CLEANUP || Stack->MajorFunction==IRP_MJ_CLOSE) &&
-        Stack->FileObject && KeGetCurrentIrql()==PASSIVE_LEVEL) {
-        (void)MtkSpmScpAwake(&H->Spm,Stack->FileObject,MtkScpAwakeCleanup);
-    }
+    if (AwakeFile) return ShCompleteLocked(H,Irp,STATUS_INVALID_DEVICE_REQUEST,0);
     if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER) {
         if(Stack->Parameters.Power.Type==DevicePowerState) {
             S=ShPower(H,Irp);Irp->IoStatus.Status=S;
@@ -581,7 +616,10 @@ NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_CAM_POWER,0,&H->CamLink);
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_VCODEC_POWER,0,&H->VcodecLink);
     if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_MD_POWER,0,&H->MdLink);
-    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_SCP_AWAKE,0,&H->ScpAwakeLink);
+    if(NT_SUCCESS(S)) {
+        UNICODE_STRING Reference=RTL_CONSTANT_STRING(MTK_SCP_AWAKE_REFERENCE);
+        S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_SCP_AWAKE,&Reference,&H->ScpAwakeLink);
+    }
     if(NT_SUCCESS(S))S=STATUS_SUCCESS;
     if(S!=STATUS_SUCCESS)goto Fail;
     S=ShExact(IoAttachDeviceToDeviceStackSafe(Device,Pdo,&H->Lower));if(S!=STATUS_SUCCESS)goto Fail;

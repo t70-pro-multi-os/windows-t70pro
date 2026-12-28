@@ -312,7 +312,7 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -lt 0xA0) { throw 'MtkSensorsDiag is truncated.' }
     if ([BitConverter]::ToUInt32($Bytes,0) -ne 0x44534E53) { throw 'MtkSensorsDiag magic is invalid.' }
     $version = [BitConverter]::ToUInt16($Bytes,4)
-    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} default {throw 'MtkSensorsDiag version is unsupported.'} }
+    $layout = switch ($version) { 1 {0xA0} 2 {0xB0} 3 {0xC0} 4 {0xC8} default {throw 'MtkSensorsDiag version is unsupported.'} }
     $declared = [BitConverter]::ToUInt16($Bytes,6)
     if ($declared -ne $layout -or $Bytes.Length -lt $layout) { throw 'MtkSensorsDiag size is invalid or truncated.' }
     $u32 = { param([int]$Offset) [BitConverter]::ToUInt32($Bytes,$Offset) }
@@ -343,6 +343,8 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
         AwakeAcquireStatus=$(if ($version -ge 3) { & $u32 0xB4 })
         AwakeReleaseStatus=$(if ($version -ge 3) { & $u32 0xB8 })
         AwakeErrors=$(if ($version -ge 3) { & $u32 0xBC })
+        AwakeOpenStatus=$(if ($version -ge 4) { & $u32 0xC0 })
+        AwakeAcquireRequests=$(if ($version -ge 4) { & $u32 0xC4 })
     }
 }
 
@@ -397,6 +399,10 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
             if ($diag.Version -ge 3) {
                 $Lines.Add(('SCP awake {0} transactions={1} acquire=0x{2:X8} release=0x{3:X8} errors={4}' -f
                     $Label,$diag.AwakeTransactions,$diag.AwakeAcquireStatus,$diag.AwakeReleaseStatus,$diag.AwakeErrors))
+            }
+            if ($diag.Version -ge 4) {
+                $Lines.Add(('SCP target {0} open=0x{1:X8} acquireRequests={2}' -f
+                    $Label,$diag.AwakeOpenStatus,$diag.AwakeAcquireRequests))
             }
         }
     } catch { $Lines.Add(('MtkSensorsDiag {0} unavailable or invalid' -f $Label)) }

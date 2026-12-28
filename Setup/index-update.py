@@ -185,9 +185,12 @@ def build_index(root):
            for name, minimum in PMIC_CLIENT_VERSIONS.items()):
         if pmic_versions.get("mtkspm.inf", ()) < PMIC_PROVIDER_VERSION:
             raise ValueError("PMIC clients require MtkSpm 0.1.2.13 or later")
-    if (pmic_versions.get("mtksensors.inf", ()) >= (0, 2, 4, 14)
-            and pmic_versions.get("mtkspm.inf", ()) < (0, 1, 2, 21)):
-        raise ValueError("MtkSensors SCP awake transport requires MtkSpm 0.1.2.21 or later")
+    sensors_version = pmic_versions.get("mtksensors.inf", ())
+    if sensors_version >= (0, 2, 4, 14):
+        required_spm = (0, 1, 2, 22) if sensors_version >= (0, 2, 4, 15) else (0, 1, 2, 21)
+        if pmic_versions.get("mtkspm.inf", ()) < required_spm:
+            version = ".".join(map(str, required_spm))
+            raise ValueError(f"MtkSensors SCP awake transport requires MtkSpm {version} or later")
     # GPU0 takes one driver: maliwddm, or the display-only MtkDisplay.
     if len(gpu_drivers) > 1 or not {"maliwddm.inf", "mtkdisplay.inf"}.issuperset(gpu_drivers):
         raise ValueError("Conflicting display providers: " + ", ".join(gpu_drivers))

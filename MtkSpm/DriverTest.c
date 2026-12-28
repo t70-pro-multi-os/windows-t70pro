@@ -483,8 +483,10 @@ static NTSTATUS MockRegister(PDEVICE_OBJECT Target,const GUID *Class,PUNICODE_ST
     static WCHAR Names[][24]={L"MT6789-ConnPower",L"MT6789-MfgPower",L"MT6789-CamPower",
         L"MT6789-VcodecPower",L"MT6789-MdPower",L"MT6789-ScpAwake"};
     const ULONG I=LinkIndex(Link);
-    CHECK(Store && Target==&Pdo && !Reference && Class && I<RTL_NUMBER_OF(Classes));
+    CHECK(Store && Target==&Pdo && Class && I<RTL_NUMBER_OF(Classes));
     if (I>=RTL_NUMBER_OF(Classes)) return STATUS_INVALID_PARAMETER;
+    static const UNICODE_STRING AwakeReference=RTL_CONSTANT_STRING(MTK_SCP_AWAKE_REFERENCE);
+    CHECK(I==5 ? Reference && RtlEqualUnicodeString(Reference,&AwakeReference,TRUE) : !Reference);
     CHECK(RtlEqualMemory(Classes[I],Class,sizeof(*Class)) && !Registered[I] && (!I || Registered[I-1]) && !Link->Buffer);
     if(RegistrationCount+1==RegisterFailAt)return STATUS_INSUFFICIENT_RESOURCES;
     ++RegistrationCount;Registered[I]=1;
@@ -2254,13 +2256,26 @@ static NTSTATUS AwakeDispatch(UCHAR Major,PFILE_OBJECT File,ULONG Code,ULONG Inp
 
 static void ScpAwakeLifecycle(void)
 {
-    FILE_OBJECT First={0},Second={0};
+    FILE_OBJECT First={0},Second={0},OldInterface={0};
+    const UNICODE_STRING Name=RTL_CONSTANT_STRING(L"\\" MTK_SCP_AWAKE_REFERENCE);
     const ULONG Acquire=IOCTL_MTK_SCP_AWAKE_ACQUIRE, Release=IOCTL_MTK_SCP_AWAKE_RELEASE;
+    First.FileName=Second.FileName=Name;
     ResetAll();
     CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
-    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_DEVICE_NOT_READY && !AwakeWrites);
+    CHECK(AwakeDispatch(IRP_MJ_CREATE,&First,0,0)==STATUS_DEVICE_NOT_READY &&
+          !First.FsContext && !AwakeWrites);
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    unsigned Before=LowerCalls;
+    CHECK(AwakeDispatch(IRP_MJ_CREATE,&OldInterface,0,0)==STATUS_SUCCESS && LowerCalls==Before+1 &&
+          !OldInterface.FsContext);
+    Before=LowerCalls;
+    CHECK(AwakeDispatch(IRP_MJ_CREATE,&First,0,0)==STATUS_SUCCESS && LowerCalls==Before &&
+          First.FsContext==&Store->ScpAwakeLink && PassIrp.IoStatus.Information==FILE_OPENED);
+    CHECK(AwakeDispatch(IRP_MJ_CREATE,&Second,0,0)==STATUS_SUCCESS && LowerCalls==Before &&
+          Second.FsContext==&Store->ScpAwakeLink);
+    CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&OldInterface,Acquire,0)==STATUS_ACCESS_DENIED && !AwakeWrites);
     CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,1)==STATUS_INVALID_PARAMETER && !AwakeWrites);
+    CHECK(AwakeDispatch(IRP_MJ_READ,&First,0,0)==STATUS_INVALID_DEVICE_REQUEST && LowerCalls==Before);
     AwakeStuck=SCP_AWAKE_LOCK;
     CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_IO_TIMEOUT);
     CHECK(!Store->Spm.ScpAwakeOwner && AwakeWrites==1 && AwakeClears==1 && !AwakeCommand);
@@ -2282,6 +2297,9 @@ static void ScpAwakeLifecycle(void)
     CHECK(AwakeWrites==6 && AwakeClears==6 && !Store->Spm.ScpAwakeOwner);
     Second.Flags=FO_CLEANUP_COMPLETE;
     CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&Second,Acquire,0)==STATUS_FILE_CLOSED && AwakeWrites==6);
+    Before=LowerCalls;
+    CHECK(AwakeDispatch(IRP_MJ_CLOSE,&Second,0,0)==STATUS_SUCCESS && AwakeWrites==6 &&
+          LowerCalls==Before && !Second.FsContext);
     CHECK(MtkSpmSuspend(&Store->Spm)==STATUS_SUCCESS);
     CHECK(AwakeDispatch(IRP_MJ_DEVICE_CONTROL,&First,Acquire,0)==STATUS_DEVICE_NOT_READY && AwakeWrites==6);
     CHECK(MtkSpmResume(&Store->Spm)==STATUS_SUCCESS);

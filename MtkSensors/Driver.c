@@ -467,7 +467,7 @@ static NTSTATUS SnsOpenAwakeTarget(SNS_DEVICE *D)
     if (!NT_SUCCESS(Status)) return Status;
     UNICODE_STRING Name = {(USHORT)(Length * sizeof(WCHAR)), (USHORT)((Length + 1) * sizeof(WCHAR)), Names};
     WDF_IO_TARGET_OPEN_PARAMS Open;
-    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open, &Name, FILE_WRITE_DATA);
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open, &Name, GENERIC_WRITE);
     Open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
     Status = WdfIoTargetOpen(Target, &Open);
     if (!NT_SUCCESS(Status)) {
@@ -492,8 +492,12 @@ static NTSTATUS SnsAwakeIoctl(SNS_DEVICE *D, ULONG Code)
 static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes)
 {
     NTSTATUS Status = SnsOpenAwakeTarget(D);
-    if (NT_SUCCESS(Status)) Status = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_ACQUIRE);
-    D->Diag.AwakeAcquireStatus = Status;
+    D->Diag.AwakeOpenStatus = Status;
+    if (NT_SUCCESS(Status)) {
+        ++D->Diag.AwakeAcquireRequests;
+        Status = SnsAwakeIoctl(D, IOCTL_MTK_SCP_AWAKE_ACQUIRE);
+        D->Diag.AwakeAcquireStatus = Status;
+    }
     if (!NT_SUCCESS(Status)) {
         SnsCount(D, &D->Diag.AwakeErrors);
         /* A provider may disappear between interface discovery and open. */

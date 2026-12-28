@@ -47,8 +47,11 @@ MtkSpm 0.1.2.21 before sending each mailbox frame, and release it after
 the send. This follows the stock `scp_ipidev` callbacks in
 `scp_ipi_table.h`. The current firmware already gives SPM0 ownership of
 the INFRACFG_AO page. SPM0 performs the two fixed requests and releases
-a vote if the UMDF host closes the target. Sensor diagnostics version 3
-reports the acquire and release statuses and transaction/error counts.
+a vote if the UMDF host closes the target. Starting with MtkSpm 0.1.2.22,
+the awake interface has its own file namespace in the SPM function driver.
+The UMDF host opens it with GENERIC_WRITE under the device ACL. MtkSensors
+0.2.4.15 pairs with this provider. Sensor diagnostics version 4 reports
+target-open status, acquire requests, and the acquire and release results.
 
 - Prepare: one READY and up to five seconds for the answer (`ready.c`),
   ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor

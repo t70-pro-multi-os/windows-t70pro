@@ -363,6 +363,9 @@
   },
   "12/28/2026,0.2.4.14": {
    "MtkSensors.dll": "fd713a49b7b89d56c4aa92f47014120c8841f995336f1d1e87728ed4c471794e"
+  },
+  "12/28/2026,0.2.4.15": {
+   "MtkSensors.dll": "8e21b8a675881519f4a6163fd8b25b4156339e0c2c30ca4ff03150e1b9a2af52"
   }
  },
  "MtkSpm": {
@@ -389,6 +392,9 @@
   },
   "12/28/2026,0.1.2.21": {
    "MtkSpm.sys": "eafa140dcbb7d59a352f4523cc720dc914ea66225a4de873fc925d0a71aa06eb"
+  },
+  "12/28/2026,0.1.2.22": {
+   "MtkSpm.sys": "ad03614566de547664b884429a60b09db31edd834962a970c8c8322af568d12b"
   }
  },
  "MtkSystTimer": {
