@@ -38,8 +38,8 @@ if (engine_dir/'build_engine.py').is_file():
  spec=importlib.util.spec_from_file_location('build_engine',engine_dir/'build_engine.py')
  engine=importlib.util.module_from_spec(spec);spec.loader.exec_module(engine)
 engine_sources=sorted(p for p in engine_dir.glob('*') if p.suffix in ('.c','.h','.py')) if engine else []
-# DLLs the driver may import: its own (WDF registry flush in advapi32) and the engine's.
-allowed_dlls={'kernel32.dll','advapi32.dll','ntdll.dll',*(engine.ALLOWED_DLLS if engine else ())}
+# DLLs the driver may import: its own and the engine's.
+allowed_dlls={'kernel32.dll','ntdll.dll',*(engine.ALLOWED_DLLS if engine else ())}
 allowed_prefixes=tuple(engine.ALLOWED_DLL_PREFIXES) if engine else ()
 production=[P/n for n in ('Driver.c','Lower.c','Nmea.c','Runtime.c')]
 headers=[P/n for n in ('Nmea.h','Lower.h','Diag.h','MnlHost.h')]
@@ -107,7 +107,7 @@ with workdir() as d:
   raise SystemExit(0)
  dll=B/'MtkGnss.dll'
  run([*Linker,'/nologo','/threads:6','/dll','/machine:arm64','/subsystem:windows,10.00','/entry:GnDllMain','/nodefaultlib','/opt:ref','/Brepro','/dynamicbase','/nxcompat','/noimplib','/out:'+str(dll),*objects,
-  wdk/'Lib/wdf/umdf/ARM64/2.33/WdfDriverStubUm.lib',sdk_lib/'kernel32.Lib',sdk_lib/'AdvAPI32.Lib',sdk_lib/'ntdll.lib',sdk_lib/'BufferOverflowU.lib',
+  wdk/'Lib/wdf/umdf/ARM64/2.33/WdfDriverStubUm.lib',sdk_lib/'kernel32.Lib',sdk_lib/'ntdll.lib',sdk_lib/'BufferOverflowU.lib',
   *[sdk_lib/name for name in (engine.LIBRARIES if engine else ())],T/'microsoft.windows.sdk.cpp.arm64/c/ucrt/arm64/ucrt.lib'])
  info=run(['xcrun','llvm-objdump','--file-headers','--private-headers',dll] if Darwin else ['llvm-readobj','--file-headers','--coff-imports','--coff-exports',dll])
  assert ('file format coff-arm64' in info if Darwin else 'IMAGE_FILE_MACHINE_ARM64' in info) and 'DLL' in info and 'FxDriverEntryUm' in info

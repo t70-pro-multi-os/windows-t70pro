@@ -18,7 +18,6 @@
 
 ULONGLONG TestTick(void);
 VOID TestSleep(DWORD Ms);
-LONG TestRegFlushKey(HKEY Key);
 BOOL TestMitigation(HANDLE Process,PROCESS_MITIGATION_POLICY Policy,PVOID Buffer,SIZE_T Length);
 HANDLE TestCurrentProcess(void);
 BOOL TestModuleHandle(DWORD Flags,LPCWSTR Name,HMODULE *Module);
@@ -35,7 +34,6 @@ BOOL TestQpc(LARGE_INTEGER *Count);
 BOOL TestQpf(LARGE_INTEGER *Frequency);
 #define GetTickCount64 TestTick
 #define Sleep TestSleep
-#define RegFlushKey TestRegFlushKey
 #define GetProcessMitigationPolicy TestMitigation
 #define GetCurrentProcess TestCurrentProcess
 #define GetModuleHandleExW TestModuleHandle
@@ -119,7 +117,6 @@ void __cdecl __security_init_cookie(void) {}
 #define MEMIN ((WDFMEMORY)(ULONG_PTR)0x8100)
 #define MEMOUT ((WDFMEMORY)(ULONG_PTR)0x8200)
 #define KEY ((WDFKEY)(ULONG_PTR)0x9000)
-#define WDMKEY ((HANDLE)(ULONG_PTR)0x9001)
 #define STRING ((WDFSTRING)(ULONG_PTR)0x9100)
 #define MODULE ((HMODULE)(ULONG_PTR)0x40000000)
 #define IMAGEFILE ((HANDLE)(ULONG_PTR)0xF11E)
@@ -152,7 +149,7 @@ static BOOLEAN AddFails(void) { return ++AddStep==AddFailure; }
 
 /* ---- registry record ---- */
 typedef struct {
-  ULONG Attempt,Stage,Status,Detail,Poison,Flushes,FlushedAttempt,DiagWrites,Opens,EnableL5;
+  ULONG Attempt,Stage,Status,Detail,Poison,DiagWrites,Opens,EnableL5;
   ULONG Log[128],LogCount,Details[64],DetailCount;
   BOOLEAN HavePoison,HaveEnableL5;
   NTSTATUS OpenStatus;
@@ -379,8 +376,6 @@ static NTSTATUS MockAssignValue(PWDF_DRIVER_GLOBALS G,WDFKEY K,PCUNICODE_STRING 
   memcpy(MtkGnssDiagCapture,Value,sizeof(MtkGnssDiagCapture)); Reg.DiagWrites++;
   return STATUS_SUCCESS;
 }
-static HANDLE MockWdmKey(PWDF_DRIVER_GLOBALS G,WDFKEY K) { (void)G; CHECK(K==KEY); return WDMKEY; }
-LONG TestRegFlushKey(HKEY K) { CHECK((HANDLE)K==WDMKEY && Held[LockEngine]==1); Reg.Flushes++; Reg.FlushedAttempt=Reg.Attempt; return ERROR_SUCCESS; }
 /* Engine image and directories. */
 static NTSTATUS MockStringCreate(PWDF_DRIVER_GLOBALS G,PCUNICODE_STRING U,PWDF_OBJECT_ATTRIBUTES A,WDFSTRING *S) { (void)G; CHECK(!U && !A); *S=STRING; return STATUS_SUCCESS; }
 static NTSTATUS MockDataDirectory(PWDF_DRIVER_GLOBALS G,WDFDRIVER D,WDFSTRING S) { (void)G; CHECK(D==DRIVER && S==STRING); return DataFails?STATUS_NOT_SUPPORTED:STATUS_SUCCESS; }
@@ -451,7 +446,7 @@ static VOID Setup(void) {
   SET(WdfDeviceInitSetFileObjectConfig,MockFileConfig); SET(WdfDeviceCreate,MockDeviceCreate); SET(WdfIoQueueCreate,MockQueueCreate);
   SET(WdfDeviceCreateDeviceInterface,MockInterface); SET(WdfDriverCreate,MockDriverCreate); SET(WdfDeviceOpenRegistryKey,MockOpenKey);
   SET(WdfRegistryAssignULong,MockAssignULong); SET(WdfRegistryQueryULong,MockQueryULong); SET(WdfRegistryAssignValue,MockAssignValue);
-  SET(WdfRegistryWdmGetHandle,MockWdmKey); SET(WdfDeviceSetFailed,MockSetFailed); SET(WdfStringCreate,MockStringCreate);
+  SET(WdfDeviceSetFailed,MockSetFailed); SET(WdfStringCreate,MockStringCreate);
   SET(WdfDriverRetrieveDriverDataDirectoryString,MockDataDirectory); SET(WdfStringGetUnicodeString,MockStringGet); SET(WdfObjectDelete,MockDelete);
 #undef SET
   Globals.Driver=DRIVER;
@@ -645,7 +640,7 @@ static VOID CreationTest(void) {
   NoImage=TRUE;
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_OBJECT_NAME_NOT_FOUND && !Device.Ready && !Mc.TargetOpen && !HeapInUse);
   CHECK(Reg.Stage==GN_STAGE_IMAGE_LOAD && Reg.Status==(ULONG)STATUS_OBJECT_NAME_NOT_FOUND && Reg.Attempt==GN_STAGE_IMAGE_LOAD);
-  CHECK(Reg.Log[0]==(GN_ATTEMPT_MARK|GN_STAGE_IMAGE_LOAD) && Reg.Flushes>=2);
+  CHECK(Reg.Log[0]==(GN_ATTEMPT_MARK|GN_STAGE_IMAGE_LOAD) && Reg.DiagWrites==1);
   NoImage=FALSE; DataFails=TRUE;
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_NOT_SUPPORTED && !Device.Ready && !HeapInUse);
   DataFails=FALSE; Mc.TargetOpenStatus=STATUS_DEVICE_NOT_CONNECTED;
@@ -1130,7 +1125,7 @@ static VOID FailureTest(void) {
   EngineBusy=FALSE;
   /* An unusable diagnostic key does not stop the driver. */
   Blank(); McAttach(0x04); Reg.OpenStatus=STATUS_ACCESS_DENIED; AddDevice();
-  CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && !Reg.DiagWrites && !Reg.Flushes);
+  CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && !Reg.DiagWrites);
   Blank(); McAttach(0x04); AddDevice(); EngineBusy=TRUE;
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_IO_TIMEOUT && !Device.Ready);
   EngineBusy=FALSE;

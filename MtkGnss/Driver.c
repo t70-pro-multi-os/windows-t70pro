@@ -207,12 +207,11 @@ static ULONG GnGetULong(GN_DEVICE *D,PCWSTR Name,USHORT Bytes) {
   if (!NT_SUCCESS(WdfRegistryQueryULong(D->Key,&N,&Value))) Value=0;
   return Value;
 }
-static VOID GnFlush(GN_DEVICE *D) {
-  if (D->Key) (void)RegFlushKey((HKEY)WdfRegistryWdmGetHandle(D->Key));
-}
+/* Registry values survive a UMDF host exit and are visible immediately.
+ * Let the registry write the hive lazily. A synchronous flush can block the
+ * PnP start request on writes to the entire SYSTEM hive on the boot disk. */
 static VOID GnAttempt(GN_DEVICE *D,ULONG Stage) {
   GN_SET(D,GnNameAttempt,GN_ATTEMPT_MARK|Stage);
-  GnFlush(D);
 }
 static VOID GnFill(GN_DEVICE *D) {
   GN_DIAG *R=&D->Diag; GN_LOWER_VIEW V;
@@ -258,7 +257,6 @@ static VOID GnRecord(GN_DEVICE *D,ULONG Stage,NTSTATUS Status,LONG Detail) {
   (void)WdfRegistryAssignValue(D->Key,&N,REG_BINARY,sizeof(D->Diag),&D->Diag);
   GN_SET(D,GnNameStage,Stage); GN_SET(D,GnNameStatus,Status); GN_SET(D,GnNameDetail,Detail);
   GN_SET(D,GnNameAttempt,Stage);
-  GnFlush(D);
 }
 
 /* ---- Request queues (complete outside Gate) ---- */
@@ -486,7 +484,7 @@ static VOID GnPoison(GN_DEVICE *D) {
   GnLowerAbortReads(&D->Lower,TRUE);
   GnLowerCloseAll(&D->Lower);
   D->PoisonCount++;
-  GN_SET(D,GnNamePoison,D->PoisonCount); GnFlush(D);
+  GN_SET(D,GnNamePoison,D->PoisonCount);
   WdfWaitLockAcquire(D->Gate,NULL);
   D->EngineUp=FALSE; GnFault(D,STATUS_INTERNAL_ERROR);
   WdfWaitLockRelease(D->Gate);

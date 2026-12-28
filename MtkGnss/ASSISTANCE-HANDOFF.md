@@ -172,9 +172,10 @@ The CONN bus owner offers this as the radio channel interface
   does not stop, or that aborted, fails the device so that it restarts in a
   new host process. The framework stops restarting a device that keeps
   failing within a short time (MSDN "Reporting Device Failures").
-- Diagnostics: `Device Parameters\MtkGnss` holds the flushed record
+- Diagnostics: `Device Parameters\MtkGnss` holds the record
   ([Diag.h](Diag.h)); `Platforms/Teclast/t70proPkg/Tools/decode-gnss-diag.py`
-  decodes it. `stage-gnss-package.py` adds the two stock files to a package
+  decodes it. The driver leaves disk persistence to the registry lazy writer.
+  `stage-gnss-package.py` adds the two stock files to a package
   after checking their SHA-256. `Windows/Setup/build-signed-update.py` runs it
   on the stock vendor image, so every signed set contains the package.
 

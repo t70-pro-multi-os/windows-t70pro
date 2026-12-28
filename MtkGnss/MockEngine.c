@@ -38,7 +38,7 @@ static VOID MeInit(void) {
 /* Provider rules for every MnlHost* call. */
 static VOID MeCall(ULONG Stage) {
   CHECK(OnlyEngineHeld());
-  if (Stage) CHECK(Reg.FlushedAttempt==(GN_ATTEMPT_MARK|Stage));
+  if (Stage) CHECK(Reg.Attempt==(GN_ATTEMPT_MARK|Stage));
 }
 static BOOLEAN MeSame(const char *A,const char *B) {
   while (*A && *A==*B) { A++; B++; }
