@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
 #define T70_TRACE_DRIVER "MtkGpio"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <gpioclx.h>
@@ -61,14 +62,13 @@ typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
  * valid samples. The PMIC route has no pad and counts no input. These sample
  * counters cover the whole driver lifetime; a power transition skips a tick.
  * The record is written at PASSIVE_LEVEL only: after a failed controller
- * start, on every tick for the first 120 s after a successful one and on
- * every 15th tick (30 s) after that. DIRQL callbacks only update the
+ * start, at the first tick after arming and then every 15th tick (30 s).
+ * DIRQL callbacks only update the
  * enable, mask and query counters, with interlocked operations. */
 #define MG_DIAG_VERSION 2UL
 #define MG_DIAG_SLOTS 8U
 #define MG_DIAG_PERIOD 2L
-#define MG_DIAG_FAST_TICKS 60L
-#define MG_DIAG_SLOW_TICKS 15L
+#define MG_DIAG_SAVE_TICKS 15L
 #define MG_DIAG_FLAG_ACTIVE 0x01UL
 #define MG_DIAG_FLAG_SUSPENDED 0x02UL
 #define MG_DIAG_FLAG_TRANSITION 0x04UL
@@ -640,13 +640,13 @@ static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
 /* Writes the record without adding a sample (failed controller start). */
 static VOID MgDiagWrite(MG_DEVICE *D) { MgDiagUpdate(D,FALSE,TRUE); }
 /* Passive WDF timer, re-armed only from here; stopped only by MgDiagDisarm.
- * Every 2 s tick samples; the record is written on the ticks of the
- * 2 s/120 s then 30 s schedule. */
+ * Each 2 s tick samples. Publish the first sample and every 30 s after
+ * arming so a display or D0 transition does not start a burst of writes. */
 VOID MgDiagTimer(WDFTIMER Timer) {
   MG_DEVICE *D=MgGetDiagTimerContext(Timer)->Controller; LONG Ticks;
-  if (!D) return;
+  if (!D || !InterlockedCompareExchange(&D->Diag.Run,0,0)) return;
   Ticks=InterlockedIncrement(&D->Diag.Ticks);
-  MgDiagUpdate(D,TRUE,Ticks<=MG_DIAG_FAST_TICKS || !(Ticks%MG_DIAG_SLOW_TICKS));
+  MgDiagUpdate(D,TRUE,Ticks==1 || !(Ticks%MG_DIAG_SAVE_TICKS));
   if (InterlockedCompareExchange(&D->Diag.Run,2,1)==1) {
     (VOID)WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
     InterlockedExchange(&D->Diag.Run,1);
@@ -1282,4 +1282,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
   return (NTSTATUS)T70_TRACE_RESULT(GPIO_CLX_RegisterClient(Driver,&R,Path));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

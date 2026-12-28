@@ -1505,11 +1505,11 @@ static void DiagTimerLifecycle(void) {
   FireTimer(); CHECK(Device.Diag.Ticks==1 && TimerArmed && TimerStarts==2);
   CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && !TimerArmed && TimerStops==1 && !TimerWaits && Device.Diag.Run==0);
   Before=Operations; TimerCallback((WDFTIMER)11);
-  CHECK(!TimerArmed && TimerStarts==2 && Operations==Before && DiagWrites==2 &&
-        (LastDiag.Flags&(MG_DIAG_FLAG_TRANSITION|MG_DIAG_FLAG_SAMPLED|MG_DIAG_FLAG_TIMER))==MG_DIAG_FLAG_TRANSITION);
+  CHECK(!TimerArmed && TimerStarts==2 && Operations==Before && DiagWrites==1 &&
+        LastDiag.Ticks==1 && Device.Diag.Ticks==1);
   /* A restore start re-arms the 2 s phase from tick 0. */
   CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && TimerArmed && TimerStarts==3 &&
-        TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && Device.Diag.Ticks==0 && DiagWrites==2);
+        TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && Device.Diag.Ticks==0 && DiagWrites==1);
   FireTimer();
   CHECK(LastDiag.Starts==2 && LastDiag.LastStartStatus==STATUS_SUCCESS && (LastDiag.Flags&MG_DIAG_FLAG_SAMPLED));
   /* Release without a stop disarms too. */
@@ -1537,7 +1537,10 @@ static void DiagTimerLifecycle(void) {
   Start(); Enable.BankId=0; Enable.InterruptMode=Latched; Enable.Polarity=InterruptActiveLow;
   for (Before=0;Before<9;Before++) { Enable.PinNumber=Before; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS); }
   CHECK(Device.Diag.Pins[MG_DIAG_SLOTS-1].Key==MG_DIAG_SLOTS && Device.Diag.UntrackedEnables==1);
-  FireTimer(); CHECK(LastDiag.UntrackedEnables==1 && LastDiag.Pins[MG_DIAG_SLOTS-1].Pin==MG_DIAG_SLOTS-1);
+  CHECK(Device.Diag.UntrackedEnables==1 && DiagWrites==0);
+  FireTimer();
+  CHECK(DiagWrites==1 && LastDiag.UntrackedEnables==1 &&
+        LastDiag.Pins[MG_DIAG_SLOTS-1].Pin==MG_DIAG_SLOTS-1);
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(ReleaseController()==STATUS_SUCCESS);
 }
@@ -1561,8 +1564,10 @@ static void CoverLine(void) {
   Registers[0][0x200/4]|=1U; Registers[1][0]|=1U;
   Active.BankId=0; Active.EnabledMask=1U;
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==1U);
-  FireTimer(); Slot=LastDiag.Pins[0];
-  CHECK(Slot.Hits==1 && Slot.Samples==2 && Slot.DinHighSamples==1 && Slot.DinTransitions==1 && Slot.PendingSamples==1);
+  FireTimer();
+  CHECK(Device.Diag.Pins[0].Hits==1 && Device.Diag.Pins[0].Samples==2 &&
+        Device.Diag.Pins[0].DinHighSamples==1 && Device.Diag.Pins[0].DinTransitions==1 &&
+        Device.Diag.Pins[0].PendingSamples==1 && DiagWrites==1 && LastDiag.Ticks==1);
   Reconfigure.BankId=0; Reconfigure.PinNumber=0; Reconfigure.InterruptMode=LevelSensitive;
   Reconfigure.Polarity=InterruptActiveLow;
   CHECK(MgReconfigure(&Device,&Reconfigure)==STATUS_SUCCESS && !(Registers[1][0x300/4]&1U));
@@ -1920,31 +1925,34 @@ int TestMain(void) {
     CHECK(LastDiag.ActiveQueries==2 && LastDiag.ActiveQueriesWithBits==1 && LastDiag.Pins[1].Pin==MAXULONG);
     /* The sampler counts what each tick saw. */
     CHECK(R->Samples==1 && R->DinHighSamples==1 && R->DinTransitions==0 && R->PendingSamples==0);
-    Registers[0][0x200/4]&=~(1U<<9); FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(R->Samples==2 && R->DinHighSamples==1 && R->DinTransitions==1 && R->PendingSamples==0);
-    Registers[1][0]|=1U<<9; FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(R->Samples==3 && R->DinHighSamples==1 && R->DinTransitions==1 && R->PendingSamples==1);
-    CHECK((R->HwBits&(MG_SNAPSHOT_PENDING|MG_SNAPSHOT_INPUT))==MG_SNAPSHOT_PENDING);
+    Registers[0][0x200/4]&=~(1U<<9); FireTimer();
+    CHECK(Device.Diag.Pins[0].Samples==2 && Device.Diag.Pins[0].DinTransitions==1 &&
+          DiagWrites==1 && LastDiag.Ticks==1);
+    Registers[1][0]|=1U<<9; FireTimer();
+    CHECK(Device.Diag.Pins[0].Samples==3 && Device.Diag.Pins[0].PendingSamples==1 && DiagWrites==1);
     Registers[1][0]&=~(1U<<9); Registers[0][0x200/4]|=1U<<9;
-    for (Tick=4;Tick<MG_DIAG_FAST_TICKS;Tick++) FireTimer();
-    CHECK(Device.Diag.Ticks==MG_DIAG_FAST_TICKS-1 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
-    FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(Device.Diag.Ticks==MG_DIAG_FAST_TICKS && DiagWrites==MG_DIAG_FAST_TICKS && TimerStops==0);
-    CHECK(R->Samples==MG_DIAG_FAST_TICKS && R->DinTransitions==2 && R->DinHighSamples==MG_DIAG_FAST_TICKS-2);
-    /* After 120 s the sampler keeps its 2 s period; the record is written every 30 s. */
-    for (Count=1;Count<MG_DIAG_SLOW_TICKS;Count++) {
-      if (Count==7) Registers[0][0x200/4]&=~(1U<<9);
+    for (Tick=4;Tick<MG_DIAG_SAVE_TICKS;Tick++) {
       FireTimer();
-      CHECK(TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && DiagWrites==MG_DIAG_FAST_TICKS);
+      CHECK(DiagWrites==1 && TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
     }
     FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(Device.Diag.Ticks==MG_DIAG_FAST_TICKS+MG_DIAG_SLOW_TICKS && !(Device.Diag.Ticks%MG_DIAG_SLOW_TICKS));
-    CHECK(DiagWrites==1+MG_DIAG_FAST_TICKS && LastDiag.Ticks==MG_DIAG_FAST_TICKS+MG_DIAG_SLOW_TICKS);
-    CHECK(R->Samples==MG_DIAG_FAST_TICKS+MG_DIAG_SLOW_TICKS && R->DinTransitions==3);
-    CHECK(R->DinHighSamples==MG_DIAG_FAST_TICKS-2+6 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
+    CHECK(Device.Diag.Ticks==MG_DIAG_SAVE_TICKS && DiagWrites==2 && TimerStops==0);
+    CHECK(R->Samples==MG_DIAG_SAVE_TICKS && R->DinTransitions==2 &&
+          R->DinHighSamples==MG_DIAG_SAVE_TICKS-2 && R->PendingSamples==1);
+    /* The second save interval still observes changes between writes. */
+    for (Count=1;Count<MG_DIAG_SAVE_TICKS;Count++) {
+      if (Count==7) Registers[0][0x200/4]&=~(1U<<9);
+      FireTimer();
+      CHECK(TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && DiagWrites==2);
+    }
+    FireTimer(); Slot=LastDiag.Pins[0];
+    CHECK(Device.Diag.Ticks==2*MG_DIAG_SAVE_TICKS &&
+          DiagWrites==3 && LastDiag.Ticks==2*MG_DIAG_SAVE_TICKS);
+    CHECK(R->Samples==2*MG_DIAG_SAVE_TICKS && R->DinTransitions==3);
+    CHECK(R->DinHighSamples==MG_DIAG_SAVE_TICKS-2+6 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
     /* Above PASSIVE_LEVEL the write is skipped, and so is the sample. */
     CurrentIrql=DISPATCH_LEVEL; MgDiagWrite(&Device); MgDiagUpdate(&Device,TRUE,TRUE); CurrentIrql=PASSIVE_LEVEL;
-    CHECK(DiagWrites==1+MG_DIAG_FAST_TICKS && Device.Diag.Pins[0].Samples==MG_DIAG_FAST_TICKS+MG_DIAG_SLOW_TICKS);
+    CHECK(DiagWrites==3 && Device.Diag.Pins[0].Samples==2*MG_DIAG_SAVE_TICKS);
     Registers[0][0x200/4]|=1U<<9;
   }
   Before=Writes; Enable.BankId=3; Enable.PinNumber=30;

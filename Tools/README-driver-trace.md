@@ -9,6 +9,16 @@ state. Mdm also mirrors stage/status/substep to the trace. For CONN use its
 existing PRM acquire/release and guard records for the raw lock and unwind
 results; Busy alone does not identify the owner.
 
+MtkI2c, MtkGpio and HimaxTouch use the failure-only trace policy. These three
+drivers publish per-device power failures or service counters for offline
+diagnosis. Their lifecycle and stage failures use the IHVDRIVER warning or
+error bit according to NTSTATUS severity. MtkI2c emits its detailed power
+failure stage once, alongside its existing device record. MtkGpio samples
+at two-second intervals while its diagnostic timer is armed and saves the
+first sample and a snapshot every 30 seconds. Startup failures are saved immediately. The first tick after
+resume records the restored state.
+[Microsoft debug print filter masks](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/reading-and-filtering-debugging-messages)
+
 The UMDF GNSS, Sensors and FM drivers emit the same prefix through the user-mode
 Debugger (OutputDebugStringA in WUDFHost), not the kernel mask.
 

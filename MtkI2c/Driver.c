@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
 #define T70_TRACE_DRIVER "MtkI2c"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <spbcx.h>
@@ -195,10 +196,6 @@ NTSTATUS TargetConnect(WDFDEVICE Device,SPBTARGET Target) {
     return STATUS_NOT_SUPPORTED;
   T->Address=I->Address;
   T->Speed=I->Speed;
-  if (PowerTarget)
-    DbgPrintEx(DPFLTR_IHVBUS_ID, DPFLTR_TRACE_LEVEL,
-               "MtkI2c: I2C6 connect address=0x%02x speed=%lu Hz shared=%u\n",
-               (unsigned)T->Address, T->Speed, (unsigned)(I->Bus.GeneralFlags==6));
   return STATUS_SUCCESS;
 }
 /* D->Buffer is an uncached DMA common buffer (Device memory on Windows ARM64).
@@ -481,7 +478,7 @@ static NTSTATUS RecordPower(DEVICE_CONTEXT *D,BOOLEAN Enter,ULONG Stage,
   WDFKEY Key; UNICODE_STRING Name; LARGE_INTEGER Time;
   I2C_POWER_RECORD Record={0};
   T70_TRACE_STAGE(Stage,S,Raw);
-  if (NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  if (NT_SUCCESS(S)) return S;
   Record.Version=1; Record.Bytes=sizeof(Record); Record.Stage=Stage;
   Record.PowerState=(ULONG)State; Record.Status=(ULONG)S; Record.RawStatus=(ULONG)Raw;
   Record.Ready=Ready; Record.Clock=Clock;
@@ -494,7 +491,7 @@ static NTSTATUS RecordPower(DEVICE_CONTEXT *D,BOOLEAN Enter,ULONG Stage,
     (VOID)WdfRegistryAssignValue(Key,&Name,REG_BINARY,sizeof(Record),&Record);
     WdfRegistryClose(Key);
   }
-  return (NTSTATUS)T70_TRACE_RESULT(S);
+  return S;
 }
 NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   T70_TRACE_POWER(Previous);
@@ -574,4 +571,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
   return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Object,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

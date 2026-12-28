@@ -20,6 +20,9 @@
   },
   "12/25/2026,0.1.12.8": {
    "HimaxTouch.sys": "735e7e93d9b04fd43bf9a59efd2879b97fa62c6795aa19cab4f4338c59f35446"
+  },
+  "12/28/2026,0.1.12.9": {
+   "HimaxTouch.sys": "01cc9504fa49f7410808b8fa337855dddb53d84518e81a7394ce5cbfb15bb568"
   }
  },
  "MtkAudio": {
@@ -207,6 +210,9 @@
   },
   "12/25/2026,0.1.7.14": {
    "MtkGpio.sys": "98769fceb56bf22431865d2a61ed5ada4bfa3ef3310e501292055774bcd205a7"
+  },
+  "12/28/2026,0.1.7.15": {
+   "MtkGpio.sys": "4fa8d6f08b99f729179bfb64abf6da4b59623a2e12c7c75936fdff44131fa01f"
   }
  },
  "MtkI2c": {
@@ -227,6 +233,9 @@
   },
   "12/26/2026,0.1.4.12": {
    "MtkI2c.sys": "d15fa0cee0c7048936f4f02e7c8430b48b973358b1630fb6587db8a3c2c53bc5"
+  },
+  "12/28/2026,0.1.4.13": {
+   "MtkI2c.sys": "b415e3e8c769abf05353b74b85abb08f1047f768d2c4f4cf210cbcc97f0e2caa"
   }
  },
  "MtkMdm": {

@@ -49,38 +49,56 @@ static __inline long T70UmdfTrace(const char *driver, const char *function,
 
 static __inline void T70TraceLifecycle(const char *driver, const char *function,
                                       unsigned long line, const char *event,
-                                      unsigned long state, unsigned long status)
+                                      unsigned long state, unsigned long status, unsigned level)
 {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, level,
                "[T70/%s] %s:%lu %s state=%lu status=0x%08lx\n",
                driver, function, line, event, state, status);
 }
 
+#ifdef T70_TRACE_FAILURES_ONLY
+/* Use NTSTATUS severity for modules with persistent success diagnostics.
+ * The bit test also works when long is 64 bits in the host harness. */
+#define T70_TRACE_STATUS_ENABLED(status) (((status) & 0x80000000UL) != 0)
+#define T70_TRACE_STATUS_LEVEL(status) \
+    (((status) & 0x40000000UL) ? DPFLTR_ERROR_LEVEL : DPFLTR_WARNING_LEVEL)
+#define T70_TRACE_ENTRY() ((void)0)
+#define T70_TRACE_POWER(state) ((void)0)
+#define T70_TRACE_DONE() ((void)0)
+#else
+#define T70_TRACE_STATUS_ENABLED(status) 1
+#define T70_TRACE_STATUS_LEVEL(status) DPFLTR_TRACE_LEVEL
+#define T70_TRACE_ENTRY() \
+    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "enter", 0, 0, DPFLTR_TRACE_LEVEL)
+#define T70_TRACE_POWER(state) \
+    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "power-enter", (unsigned long)(state), 0, DPFLTR_TRACE_LEVEL)
+#define T70_TRACE_DONE() \
+    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "done", 0, 0, DPFLTR_TRACE_LEVEL)
+#endif
+
 static __inline long T70TraceResult(const char *driver, const char *function,
                                     unsigned long line, long status)
 {
-    T70TraceLifecycle(driver, function, line, "exit", 0, (unsigned long)status & 0xffffffffUL);
+    const unsigned long code = (unsigned long)status & 0xffffffffUL;
+    if (T70_TRACE_STATUS_ENABLED(code))
+        T70TraceLifecycle(driver, function, line, "exit", 0, code, T70_TRACE_STATUS_LEVEL(code));
     return status;
 }
 
-#define T70_TRACE_ENTRY() \
-    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "enter", 0, 0)
-#define T70_TRACE_POWER(state) \
-    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "power-enter", (unsigned long)(state), 0)
 #define T70_TRACE_RESULT(status) \
     T70TraceResult(T70_TRACE_DRIVER, __func__, __LINE__, (long)(status))
-#define T70_TRACE_DONE() \
-    T70TraceLifecycle(T70_TRACE_DRIVER, __func__, __LINE__, "done", 0, 0)
 #define T70_TRACE_STAGE(stage, status, substep) \
     do { \
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL) \
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL, \
-                       "[T70/%s] %s:%lu stage=%lu status=0x%08lx substep=%lu\n", \
-                       T70_TRACE_DRIVER, __func__, (unsigned long)__LINE__, \
-                       (unsigned long)(stage), (unsigned long)(status) & 0xffffffffUL, \
-                       (unsigned long)(substep)); \
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) { \
+            const unsigned long T70TraceStageStatus = (unsigned long)(status) & 0xffffffffUL; \
+            if (T70_TRACE_STATUS_ENABLED(T70TraceStageStatus)) \
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, T70_TRACE_STATUS_LEVEL(T70TraceStageStatus), \
+                           "[T70/%s] %s:%lu stage=%lu status=0x%08lx substep=%lu\n", \
+                           T70_TRACE_DRIVER, __func__, (unsigned long)__LINE__, \
+                           (unsigned long)(stage), T70TraceStageStatus, (unsigned long)(substep)); \
+        } \
     } while (0)
 #else
 #define T70_TRACE_ENTRY() ((void)0)

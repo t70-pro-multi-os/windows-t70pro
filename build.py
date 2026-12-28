@@ -1132,6 +1132,7 @@ if battery or buttons or thermal or pmic_wake:
     source_files += [w/'MtkSpm'/name for name in ('PmicInterface.h','PmicLease.h','ConnPowerInterface.h')]
     source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h']
 source_files += [inf_source,Path(__file__).resolve(),w/'build_output.py']
+if i2c or gpio or himax: source_files.append(w/'Tools/T70DriverTrace.h')
 if boot_inf_validation is not None: source_files.append(w/'test-storage-boot-inf.py')
 report={'state':'cross-compiled, unsigned, not installed or hardware-tested',
         'compiler':subprocess.check_output(['clang','--driver-mode=cl','--version'] if Darwin else ['clang-cl','--version'],text=True).splitlines()[0],
