@@ -80,6 +80,7 @@ static const struct {
     DIAG_VALUE(FsLastRequest), DIAG_VALUE(FsFailedRequest), DIAG_VALUE(FsFailedStatus),
     DIAG_VALUE(RpcRequestFlags), DIAG_VALUE(RpcLastRequest), DIAG_VALUE(RpcRefusedRequest),
     DIAG_VALUE(DrdiStatus), DIAG_VALUE(DrdiLoadStatus),
+    DIAG_VALUE(BootNotifyPending), DIAG_VALUE(BootNotifyDeferred), DIAG_VALUE(BootNotifyKicks),
 };
 #undef DIAG_VALUE
 
@@ -1190,7 +1191,7 @@ static uint64_t ControlDeadline(MDM_DEVICE *D, uint64_t Now)
     const MBIM_CORE *Line = D->VoiceSlot ? &D->Second : &D->Mbim;
     if (C->Voice.Step == VoiceRunning && Line->VoiceValidUntil < Due)
         Due = Line->VoiceValidUntil;
-    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify;
+    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify || C->Hif.BootNotifyPending;
     for (unsigned I = 0; !Retry && I < MTK_FS_SLOTS; ++I)
         Retry = C->Fs.Slots[I].ReplyOffset < C->Fs.Slots[I].ReplyBytes;
     if (Retry && Due > Now + MDM_POLL_MS)

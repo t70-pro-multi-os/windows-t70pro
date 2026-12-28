@@ -727,6 +727,7 @@ static int NextEvent(void *Context, MTK_MD_EVENT *Event)
         Event->Id = MtkMdEventWatchdog;
         return 1;
     }
+    MtkCcifHifRetryBootNotify(&C->Hif, &C->Ap);
     MdmFsPump(&C->Fs);
     const uint32_t Pending = (uint32_t)InterlockedExchange(&C->Pending, 0);
     /* md_fsm_exp_info starts the exception flow on D2H_EXCEPTION_INIT
@@ -863,7 +864,7 @@ static NTSTATUS InterfaceArrived(PVOID Notification, PVOID Context)
 }
 
 /* Calls Try again for every device of the class, present or arriving, while it
- * returns STATUS_PENDING. */
+ * returns STATUS_PENDING, or after the recheck interval. */
 static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(MDM_CONTROL *C),
                         PLARGE_INTEGER Recheck)
 {
@@ -888,8 +889,8 @@ static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(M
 }
 
 /* ccci_rpcd has md1drdi before it takes a request (0x9238-0x9338); without it
- * the modem asserts (dmmgr_amms_v2.c:574). An image that is there but cannot
- * be used does not hold the start: DrdiLoadStatus tells why. */
+ * the modem can assert (dmmgr_amms_v2.c:574). Wait for storage to become
+ * readable, and stop the start if neither available image can supply it. */
 static NTSTATUS LoadDrdi(MDM_CONTROL *C)
 {
     uint8_t *Image = NULL;
@@ -898,7 +899,7 @@ static NTSTATUS LoadDrdi(MDM_CONTROL *C)
     const NTSTATUS Status = MdmDiskLoadDrdi(C->CheckHeader, C->CheckHeaderBytes, &Image, &C->Rpc.DrdiBytes);
     C->Rpc.Drdi = Image;
     C->Diag.DrdiLoadStatus = (uint32_t)Status;
-    return Status == STATUS_NO_SUCH_DEVICE ? STATUS_PENDING : STATUS_SUCCESS;
+    return MdmDiskNotReady(Status) ? STATUS_PENDING : Status;
 }
 
 /* ccci_mdinit waits without a limit for its NVRAM before it starts the modem
@@ -906,28 +907,13 @@ static NTSTATUS LoadDrdi(MDM_CONTROL *C)
  * driver; a drive that cannot be read ends the start. */
 static NTSTATUS ImportNvram(MDM_CONTROL *C)
 {
-    PVOID Notification = NULL;
-    NTSTATUS Status;
     C->Diag.Stage = MdmDiagStageBootImport;
-    for (;;) {
-        C->Diag.NvImportStatus = MdmDiskImportNvram(&C->Files, StopRequested, C, &C->Diag.NvImportCount);
-        Status = IsStopping(C) ? STATUS_CANCELLED : !C->Diag.NvImportStatus ? STATUS_SUCCESS :
-                 MdmDiskMissing(C->Diag.NvImportStatus) ? STATUS_PENDING : STATUS_DEVICE_DATA_ERROR;
-        if (Status != STATUS_PENDING)
-            break;
-        if (!Notification) {
-            Status = MdmDiskNotify(&C->Wake, &Notification);
-            if (!NT_SUCCESS(Status))
-                break;
-            C->Diag.Status = (uint32_t)STATUS_PENDING;
-            C->Report(C->Context);
-        }
-        (void)KeWaitForSingleObject(&C->Wake, Executive, KernelMode, FALSE, NULL);
-    }
-    if (Notification)
-        (void)IoUnregisterPlugPlayNotificationEx(Notification);
-    C->Diag.Status = (uint32_t)Status;
-    return Status;
+    C->Diag.NvImportStatus = MdmDiskImportNvram(&C->Files, StopRequested, C, &C->Diag.NvImportCount);
+    if (IsStopping(C))
+        return STATUS_CANCELLED;
+    if (!C->Diag.NvImportStatus)
+        return STATUS_SUCCESS;
+    return MdmDiskMissing(C->Diag.NvImportStatus) ? STATUS_PENDING : STATUS_DEVICE_DATA_ERROR;
 }
 
 NTSTATUS MdmControlStart(MDM_CONTROL *C)
@@ -952,10 +938,12 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
        Recheck readiness on this passive thread even without another arrival. */
     LARGE_INTEGER PrmRecheck = {.QuadPart = -1000000LL}; /* 100 ms, or wake sooner on arrival/stop. */
     NTSTATUS Status = WaitFor(C, &GUID_PRM_DEVICE, DiscoverPrm, &PrmRecheck);
+    /* Disk arrival can precede a readable GPT or firmware sector. */
+    LARGE_INTEGER DiskRecheck = {.QuadPart = -2500000LL}; /* 250 ms. */
     if (NT_SUCCESS(Status))
-        Status = ImportNvram(C);
+        Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, ImportNvram, &DiskRecheck);
     if (NT_SUCCESS(Status))
-        Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, LoadDrdi, NULL);
+        Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, LoadDrdi, &DiskRecheck);
     if (!NT_SUCCESS(Status))
         return Status;
     const MTK_MD_BOOT_OPS Ops = {C, StartHif, ClearViolation, StartPower, NextEvent, DropEvents,
@@ -976,6 +964,9 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     C->Diag.Hs1Bytes = C->Boot.Hs1Bytes;
     C->Diag.Hs1TimeDetail = C->Boot.Hs1Ms;
     C->Diag.WaitTimeDetail = C->Boot.WaitMs;
+    C->Diag.BootNotifyPending = C->Hif.BootNotifyPending;
+    C->Diag.BootNotifyDeferred = C->Hif.BootNotifyDeferred;
+    C->Diag.BootNotifyKicks = C->Hif.BootNotifyKicks;
     C->Diag.BootState = (uint32_t)C->Boot.State;
     C->Diag.Status = (uint32_t)Status;
     if (Result == MtkMdBootOk)

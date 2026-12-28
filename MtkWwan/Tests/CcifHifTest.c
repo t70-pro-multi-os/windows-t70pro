@@ -170,6 +170,31 @@ static void ReceivePath(void) {
   CHECK(MtkCcifHifReceive(&Hif, 5, Out, sizeof(Out), &P) == MtkCcifHifCorrupt);
 }
 
+static void BootNotify(void) {
+  uint8_t M[32];
+  const uint32_t FsQueue = 4, RpcQueue = 1;
+  CHECK(MtkCcifHifResetQueues(&Hif) == MtkCcifHifOk);
+  memset(&ApBlock, 0, sizeof(ApBlock));
+  ApBlock.Regs[1] = (1U << FsQueue) | (1U << RpcQueue);
+  const uint32_t Before = Hif.TxPackets;
+  Message(M, sizeof(M), MTK_CCCI_FS_TX, 0, 0, sizeof(M));
+  CHECK(MtkCcifHifSend(&Hif, &Ap, FsQueue, M, sizeof(M), 1) == MtkCcifHifOk);
+  Message(M, sizeof(M), MTK_CCCI_RPC_TX, 0, 0, sizeof(M));
+  CHECK(MtkCcifHifSend(&Hif, &Ap, RpcQueue, M, sizeof(M), 1) == MtkCcifHifOk);
+  CHECK(Hif.BootNotifyPending == ApBlock.Regs[1] && Hif.BootNotifyDeferred == 2);
+  MtkCcifHifRetryBootNotify(&Hif, &Ap);
+  CHECK(Hif.BootNotifyPending == ApBlock.Regs[1] && !Hif.BootNotifyKicks);
+
+  /* The modem consumed the RPC reply under its earlier notification. */
+  Hif.Normal.View[RpcQueue].Shared->Transmit.Read = Hif.Normal.View[RpcQueue].Shared->Transmit.Write;
+  ApBlock.Regs[1] = 0;
+  MtkCcifHifRetryBootNotify(&Hif, &Ap);
+  CHECK(!Hif.BootNotifyPending && Hif.BootNotifyKicks == 1);
+  CHECK(ApBlock.Regs[1] == (1U << FsQueue) && ApBlock.LastChannel == FsQueue);
+  CHECK(Hif.Normal.View[FsQueue].Shared->Transmit.Write == 48 && Hif.TxPackets == Before + 2);
+  CHECK(Hif.TxSequence[MTK_CCCI_FS_TX] == 1 && Hif.TxSequence[MTK_CCCI_RPC_TX] == 1);
+}
+
 static void ResetAndException(void) {
   uint8_t M[32];
   CHECK(MtkCcifHifResetQueues(&Hif) == MtkCcifHifOk);
@@ -305,6 +330,7 @@ int main(void) {
   SendPath();
   ReceivePath();
   ResetAndException();
+  BootNotify();
   Sram();
   CoolingPath();
   printf("CcifHifTest: %u checks, %u failures\n", Checks, Failures);

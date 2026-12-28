@@ -4,7 +4,6 @@
 #include "Ext4Read.h"
 #include "MdImage.h"
 #include <ntdddisk.h>
-#include <wdf.h>
 
 #define DISK_TAG 'dDkM'
 #define BLOCK_BYTES 4096U /* a multiple of every sector size in use */
@@ -16,6 +15,7 @@ typedef struct {
     ULONGLONG Start, Bytes;
     PUCHAR Block;
     ULONGLONG Cached; /* image offset of Block, MAXULONGLONG = none */
+    NTSTATUS ReadStatus;
 } PARTITION;
 
 /* STATUS_SUCCESS ends the search. */
@@ -25,10 +25,10 @@ typedef NTSTATUS USE_PARTITION(PARTITION *P, void *Context);
  * sector boundaries. */
 static NTSTATUS ReadBlocks(const PARTITION *P, ULONGLONG Offset, PVOID Buffer, ULONG Bytes)
 {
-    IO_STATUS_BLOCK Io;
+    IO_STATUS_BLOCK Io = {0};
     LARGE_INTEGER At = {.QuadPart = (LONGLONG)(P->Start + Offset)};
     NTSTATUS Status = ZwReadFile(P->Disk, NULL, NULL, NULL, &Io, Buffer, Bytes, &At, NULL);
-    return NT_SUCCESS(Status) && Io.Information != Bytes ? STATUS_END_OF_FILE : Status;
+    return Status == STATUS_SUCCESS && Io.Information != Bytes ? STATUS_END_OF_FILE : Status;
 }
 
 static int ReadImage(void *Context, uint64_t Offset, void *Buffer, uint32_t Bytes)
@@ -42,7 +42,8 @@ static int ReadImage(void *Context, uint64_t Offset, void *Buffer, uint32_t Byte
         const ULONG Part = min(BLOCK_BYTES - Skip, Bytes - Done);
         if (P->Cached != Block) {
             P->Cached = MAXULONGLONG;
-            if (!NT_SUCCESS(ReadBlocks(P, Block, P->Block, BLOCK_BYTES)))
+            P->ReadStatus = ReadBlocks(P, Block, P->Block, BLOCK_BYTES);
+            if (P->ReadStatus != STATUS_SUCCESS)
                 return -1;
             P->Cached = Block;
         }
@@ -53,7 +54,7 @@ static int ReadImage(void *Context, uint64_t Offset, void *Buffer, uint32_t Byte
 }
 
 static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUCHAR Block,
-                           PCWSTR Partition, USE_PARTITION *Use, void *Context)
+                           PCWSTR Partition, USE_PARTITION *Use, void *Context, BOOLEAN *Found)
 {
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Attributes;
@@ -72,18 +73,20 @@ static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUC
         Status = STATUS_NOT_FOUND;
         for (ULONG Index = 0; Index < Count && Status != STATUS_SUCCESS; ++Index) {
             const PARTITION_INFORMATION_EX *Entry = &Layout->PartitionEntry[Index];
+            if (Entry->PartitionStyle != PARTITION_STYLE_GPT ||
+                wcsncmp(Entry->Gpt.Name, Partition, RTL_NUMBER_OF(Entry->Gpt.Name)))
+                continue;
             PARTITION P = {Disk, (ULONGLONG)Entry->StartingOffset.QuadPart,
-                           (ULONGLONG)Entry->PartitionLength.QuadPart, Block, MAXULONGLONG};
-            if (Entry->PartitionStyle == PARTITION_STYLE_GPT &&
-                !wcsncmp(Entry->Gpt.Name, Partition, RTL_NUMBER_OF(Entry->Gpt.Name)))
-                Status = Use(&P, Context);
+                           (ULONGLONG)Entry->PartitionLength.QuadPart, Block, MAXULONGLONG, STATUS_SUCCESS};
+            *Found = TRUE;
+            Status = Use(&P, Context);
         }
     }
     ZwClose(Disk);
     return Status;
 }
 
-/* STATUS_NO_SUCH_DEVICE without a disk, STATUS_NOT_FOUND without the partition. */
+/* Only disks that report the named partition can decide its read status. */
 static NTSTATUS WithPartition(PCWSTR Partition, USE_PARTITION *Use, void *Context)
 {
     PWSTR Links = NULL;
@@ -92,12 +95,14 @@ static NTSTATUS WithPartition(PCWSTR Partition, USE_PARTITION *Use, void *Contex
         return Status;
     PUCHAR Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, LAYOUT_BYTES + BLOCK_BYTES, DISK_TAG);
     Status = Buffer ? STATUS_NO_SUCH_DEVICE : STATUS_INSUFFICIENT_RESOURCES;
+    BOOLEAN Matched = FALSE;
     for (PCWSTR Link = Links; Buffer && *Link && Status != STATUS_SUCCESS; Link += wcslen(Link) + 1) {
-        const NTSTATUS Found = SearchDisk(Link, (DRIVE_LAYOUT_INFORMATION_EX *)(Buffer + BLOCK_BYTES), Buffer,
-                                          Partition, Use, Context);
-        /* Keep the reason of the disk that holds the partition. */
-        if (Found != STATUS_NOT_FOUND || Status == STATUS_NO_SUCH_DEVICE)
-            Status = Found;
+        BOOLEAN Found = FALSE;
+        const NTSTATUS Result = SearchDisk(Link, (DRIVE_LAYOUT_INFORMATION_EX *)(Buffer + BLOCK_BYTES), Buffer,
+                                           Partition, Use, Context, &Found);
+        if (Found && (!Matched || Result == STATUS_SUCCESS || MdmDiskNotReady(Result)))
+            Status = Result;
+        Matched |= Found;
     }
     if (Buffer)
         ExFreePool(Buffer);
@@ -110,7 +115,6 @@ typedef struct {
     uint32_t CheckBytes;
     uint8_t *Image;
     uint32_t Bytes;
-    NTSTATUS Status;
 } DRDI;
 
 static NTSTATUS ReadDrdi(PARTITION *P, DRDI *Drdi)
@@ -119,15 +123,15 @@ static NTSTATUS ReadDrdi(PARTITION *P, DRDI *Drdi)
     uint64_t Offset;
     uint32_t Size;
     if (!MtkMdImageMatches(&View, Drdi->Check, Drdi->CheckBytes))
-        return STATUS_REVISION_MISMATCH;
+        return P->ReadStatus == STATUS_SUCCESS ? STATUS_REVISION_MISMATCH : P->ReadStatus;
     if (!MtkMdImageFind(&View, "md1drdi", &Offset, &Size) || !Size || Size > DRDI_LIMIT)
-        return STATUS_NOT_FOUND;
+        return P->ReadStatus == STATUS_SUCCESS ? STATUS_INVALID_IMAGE_FORMAT : P->ReadStatus;
     PUCHAR Data = ExAllocatePool2(POOL_FLAG_PAGED, Size, DISK_TAG);
     if (!Data)
         return STATUS_INSUFFICIENT_RESOURCES;
     if (ReadImage(P, Offset, Data, Size)) {
         ExFreePool(Data);
-        return STATUS_IO_DEVICE_ERROR;
+        return P->ReadStatus == STATUS_SUCCESS ? STATUS_IO_DEVICE_ERROR : P->ReadStatus;
     }
     Drdi->Image = Data;
     Drdi->Bytes = Size;
@@ -136,18 +140,23 @@ static NTSTATUS ReadDrdi(PARTITION *P, DRDI *Drdi)
 
 static NTSTATUS LoadDrdi(PARTITION *P, void *Context)
 {
-    DRDI *Drdi = Context;
-    return Drdi->Status = ReadDrdi(P, Drdi);
+    return ReadDrdi(P, Context);
 }
 
 NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, uint8_t **Image, uint32_t *Bytes)
 {
-    DRDI Drdi = {Check, CheckBytes, NULL, 0, STATUS_NO_SUCH_DEVICE};
-    if (!NT_SUCCESS(WithPartition(L"md1img_a", LoadDrdi, &Drdi)))
-        (void)WithPartition(L"md1img_b", LoadDrdi, &Drdi);
+    DRDI Drdi = {Check, CheckBytes, NULL, 0};
+    NTSTATUS Status = WithPartition(L"md1img_a", LoadDrdi, &Drdi);
+    if (Status != STATUS_SUCCESS) {
+        const NTSTATUS Other = WithPartition(L"md1img_b", LoadDrdi, &Drdi);
+        /* Keep an actual read failure over an absent alternate slot. */
+        if (Other == STATUS_SUCCESS || Status == STATUS_NO_SUCH_DEVICE ||
+            (Other != STATUS_NO_SUCH_DEVICE && MdmDiskNotReady(Other)))
+            Status = Other;
+    }
     *Image = Drdi.Image;
     *Bytes = Drdi.Bytes;
-    return Drdi.Status;
+    return Status;
 }
 
 typedef struct {
@@ -188,7 +197,7 @@ static NTSTATUS ImportDrive(PARTITION *P, void *Context)
         I->Status = MtkExt4Copy(I->Fs, I->Folder, I->Store->Server.Io, I->Store, I->Drive, I->Files);
     if (I->Status == MtkExt4NotFound)
         I->Status = MtkExt4Ok; /* stock creates a missing folder (FS_Init, init.cccimdinit.rc) */
-    return STATUS_SUCCESS;
+    return MdmDiskNotReady(P->ReadStatus) ? P->ReadStatus : STATUS_SUCCESS;
 }
 
 /* The marker is written after the last file, and never removed: from then on
@@ -222,25 +231,11 @@ uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context),
         I.Drive = Drives[Index].Drive;
         I.Folder = Drives[Index].Folder;
         uint32_t Code = 0xf;
-        if (I.Fs && NT_SUCCESS(WithPartition(Drives[Index].Partition, ImportDrive, &I)))
+        if (I.Fs && WithPartition(Drives[Index].Partition, ImportDrive, &I) == STATUS_SUCCESS)
             Code = I.Status || Marker(Store, I.Drive, TRUE) ? (uint32_t)I.Status : MtkExt4WriteFailed;
         Result |= Code << (Index * 4U);
     }
     if (I.Fs)
         ExFreePool(I.Fs);
     return Result;
-}
-
-static NTSTATUS DiskChanged(PVOID Notification, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Notification);
-    KeSetEvent(Context, IO_NO_INCREMENT, FALSE);
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS MdmDiskNotify(PKEVENT Wake, PVOID *Notification)
-{
-    return IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
-        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES, (PVOID)&GUID_DEVINTERFACE_DISK,
-        WdfDriverWdmGetDriverObject(WdfGetDriver()), DiskChanged, Wake, Notification);
 }

@@ -113,6 +113,9 @@ typedef struct {
     uint32_t RpcRefusedRequest;
     uint32_t DrdiStatus;        /* 1 = copied, ~0 = refused */
     uint32_t DrdiLoadStatus;    /* MdmDiskLoadDrdi */
+    uint32_t BootNotifyPending; /* unnotified CCIF queues at the end of startup */
+    uint32_t BootNotifyDeferred;
+    uint32_t BootNotifyKicks;
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

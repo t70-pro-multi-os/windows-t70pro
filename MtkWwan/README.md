@@ -82,13 +82,15 @@ answer makes it assert, so each service follows its stock counterpart:
   the Windows copy. `Imported-<drive>` marks a finished copy. The folders hold
   the same device identity and calibration as the partitions: do not share them.
   The modem starts only when all five drives are copied, so that it never runs
-  on, or creates, an empty NVRAM. A disk or partition that is not there is waited
-  for without a limit, as `check_nvram_ready` in `ccci_mdinit` does; a partition
-  that cannot be read ends the start.
+  on, or creates, an empty NVRAM. Disk arrival wakes the modem thread. It also
+  checks every 250 ms while storage becomes readable, since a disk interface
+  can appear before Windows can read its GPT or partitions. A permanent
+  import error ends the start.
 - RPC (`MdRpc.c`, stock `port_rpc.c` and `ccci_rpcd`): device-tree GPIO and
   interrupt data, and the `md1drdi` part of the modem image LK loaded. As
-  `ccci_rpcd` does, the driver has that part before the modem runs, and waits
-  for the disk if it must (`DrdiLoadStatus` 0xC000000E). ADC requests get -1:
+  `ccci_rpcd` does, the driver loads this part before releasing the modem.
+  It waits for temporary storage errors and reports incompatible or malformed
+  images through `DrdiLoadStatus`. ADC requests get -1:
   no stock image has the driver behind `md-auxadc`.
 - System channel, once the modem is up (`port_sysmsg.c`, `ccci_swtp.c`): battery
   voltage, the two echo tests and the transmit-power request.
@@ -153,7 +155,11 @@ A later start preserves the `MtkMdmEx*` values. Starting with 0.1.5.41 an
 HS1 or HS2 timeout before READY runs exception handling and the ordinary
 DMA, CCIF and modem power teardown on the modem thread. Only a clean stop
 allows one new boot in the same D0 entry. A second timeout keeps the failure
-visible to MBIM. The 30 s handshake deadline still applies. A concurrent D0
+visible to MBIM. During HS2, a file or RPC reply with a busy CCIF notification
+stays in its TX ring. The driver checks for unread replies and retries just
+their notifications. `BootNotifyPending`, `BootNotifyDeferred` and
+`BootNotifyKicks` show how this went. The 30 s handshake deadline still
+applies. A concurrent D0
 exit cancels recovery and joins this thread before touching the hardware.
 
 This avoids a [PnP removal and reload](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)

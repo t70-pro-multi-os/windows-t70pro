@@ -100,6 +100,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifResetQueues(MTK_CCIF_HIF *Hif) {
   ResetSet(&Hif->Exception);
   ResetSet(&Hif->Normal);
   Hif->UseException = 0;
+  Hif->BootNotifyPending = Hif->BootNotifyDeferred = Hif->BootNotifyKicks = 0;
   ResetSeq(Hif);
   return MtkCcifHifOk;
 }
@@ -107,6 +108,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifResetQueues(MTK_CCIF_HIF *Hif) {
 MTK_CCIF_HIF_STATUS MtkCcifHifEnterException(MTK_CCIF_HIF *Hif) {
   if (!Hif || !Hif->Ready) return MtkCcifHifInvalid;
   Hif->UseException = 1;
+  Hif->BootNotifyPending = 0;
   ResetSet(&Hif->Exception);
   ResetSeq(Hif);
   return MtkCcifHifOk;
@@ -150,8 +152,16 @@ uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue) {
   return MtkCcciTransmitFreeBytes(&Set->View[Queue], &Free) == MtkCcciSuccess ? Free : 0;
 }
 
-static MTK_CCIF_HIF_STATUS NotifyRing(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
+static MTK_CCIF_HIF_STATUS NotifyRing(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
+                                     uint32_t Queue, int WaitingForHs2) {
   MTK_CCCI_CCIF_STATUS Notify = MtkCcciCcifSend(Ap, Queue);
+  const uint32_t Mask = 1U << Queue;
+  if (Notify == MtkCcciCcifSuccess) {
+    Hif->BootNotifyPending &= ~Mask;
+  } else if (WaitingForHs2 && !Hif->UseException) {
+    Hif->BootNotifyPending |= Mask;
+    Hif->BootNotifyDeferred++;
+  }
   if (Notify == MtkCcciCcifBusy) {
     Hif->BusySkips++;
     return MtkCcifHifOk;
@@ -182,7 +192,26 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   if (Ring != MtkCcciSuccess) return MtkCcifHifCorrupt;
   Hif->TxSequence[Channel] = (uint16_t)((Sequence + 1U) & 0x7FFFU);
   Hif->TxPackets++;
-  return NotifyRing(Hif, Ap, Queue);
+  return NotifyRing(Hif, Ap, Queue, WaitingForHs2);
+}
+
+void MtkCcifHifRetryBootNotify(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap) {
+  if (!Hif || !Hif->Ready || Hif->UseException || !Ap || !Hif->BootNotifyPending) return;
+  const MTK_CCIF_RING_SET *Set = &Hif->Normal;
+  for (uint32_t Queue = 0; Queue < MTK_CCIF_QUEUES && Hif->BootNotifyPending; Queue++) {
+    const uint32_t Mask = 1U << Queue;
+    uint32_t Free;
+    if (!(Hif->BootNotifyPending & Mask) ||
+        MtkCcciTransmitFreeBytes(&Set->View[Queue], &Free) != MtkCcciSuccess)
+      continue;
+    /* The earlier doorbell may already have caused the modem to drain it. */
+    if (Free == Set->TxBytes[Queue] - 1U) {
+      Hif->BootNotifyPending &= ~Mask;
+    } else if (MtkCcciCcifSend(Ap, Queue) == MtkCcciCcifSuccess) {
+      Hif->BootNotifyPending &= ~Mask;
+      Hif->BootNotifyKicks++;
+    }
+  }
 }
 
 /* /md-cooler/pa1/mutt-pa1 is the first and only amplifier (index 0).

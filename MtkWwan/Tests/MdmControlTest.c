@@ -27,7 +27,7 @@ static DECLSPEC_ALIGN(4096) uint8_t Smem[0x100000];
 static uint64_t Clock;
 static char Order[32]; /* what the hardware saw */
 static unsigned Steps, Held, Notified, Reports, Imports, AtBytes, Waits, Wakes;
-static BOOLEAN TimedWait;
+static BOOLEAN TimedWait, BootFsBusy;
 static int Broken; /* the line of the first MUST that failed */
 static ULONG64 PrmResult;
 static uint32_t Import, Doorbells, Released, StuckOn, Served, M[256];
@@ -75,10 +75,12 @@ static void FakeWrite(volatile ULONG *Register, ULONG Value)
     MUST(!Gated());
     if (Register == Ap + Ack)
         Ap[Rchnum] &= ~Value;
+    else if (Register == Ap + Busy)
+        Ap[Busy] |= Value; /* each written bit sets a separate busy lane */
     else
         *Register = Value;
     if (Register == Ap + Tchnum) { /* the modem takes every doorbell at once */
-        Ap[Busy] = 0;
+        Ap[Busy] &= ~BIT(Value);
         Doorbells |= BIT(Value);
         if (Value == 15)
             Step('H');
@@ -251,13 +253,6 @@ uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context),
     return Import;
 }
 
-NTSTATUS MdmDiskNotify(PKEVENT Wake, PVOID *Notification)
-{
-    MUST(Wake == &C.Wake && !Notified++);
-    *Notification = &Notified;
-    return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI AcquirePower(PVOID Context, PULONGLONG Token)
 {
     (void)Context;
@@ -426,11 +421,17 @@ static void Boots(void)
         Doorbells = 0;
         Raise(BIT(15));
     } else if (Doorbells & BIT(15) && !Served++) {
+        if (BootFsBusy)
+            Ap[Busy] |= BIT(MDM_FS_QUEUE);
         Publish(5, 10, 21, 0, "+EIND", 5);
         Publish(4, 14, 24, 0, LockFat, sizeof(LockFat));
         Publish(1, 32, 32, 0, Trng, sizeof(Trng));
         Publish(0, 2, 0x105, 0, "", 0);
-    } else if (Served == 2) {
+    } else if (BootFsBusy && !(Doorbells & BIT(MDM_FS_QUEUE))) {
+        /* The modem has ended the old notification. It needs a new one
+         * before it will consume the queued reply and finish booting. */
+        Ap[Busy] &= ~BIT(MDM_FS_QUEUE);
+    } else if (Served == 2 || BootFsBusy) {
         Publish(0, 0, 0, 0, "", 0);
     } else if (Served) {
         ++Served;
@@ -439,7 +440,7 @@ static void Boots(void)
 
 static void Arrives(void)
 {
-    MUST(!Steps);
+    MUST(TimedWait && !Steps);
     if (Imports == 2) {
         Import = 0;
         OnWait = Boots;
@@ -476,6 +477,14 @@ static void DiskArrives(void)
     DrdiState = STATUS_SUCCESS;
     OnWait = Boots;
     MUST(NT_SUCCESS(Arrival(NULL, ArrivalContext)));
+}
+
+static void DiskBecomesReadable(void)
+{
+    MUST(TimedWait && !Steps &&
+         C.Diag.DrdiLoadStatus == (uint32_t)STATUS_DEVICE_NOT_READY);
+    DrdiState = STATUS_SUCCESS;
+    OnWait = Boots;
 }
 
 static int Gate(void)
@@ -520,7 +529,10 @@ static int Start(void)
     Import = 0xfffff;
     Imports = Reports = 0;
     OnWait = Arrives;
+    BootFsBusy = TRUE;
     CHECK(MdmControlStart(&C) == STATUS_SUCCESS && !Notified && Reports == 1 && Imports == 3);
+    BootFsBusy = FALSE;
+    CHECK(!C.Diag.BootNotifyPending && C.Diag.BootNotifyDeferred == 1 && C.Diag.BootNotifyKicks == 1);
     /* fsm_routine_start: CCIF clocks and reset, DPMAIF wakeup routing and clocks,
      * violation clear, BROM check and first power-off, rails, power-on, release. */
     CHECK(Saw("KRWNSIECOBPGH") && !Held && C.Diag.Stage == MdmDiagStageReady && !C.Diag.Status);
@@ -644,6 +656,21 @@ static int LateDisk(void)
     CHECK(MdmControlStart(&C) == STATUS_SUCCESS && Reports == 2 && !Notified && Saw("KRNSIEBPGH"));
     CHECK(C.Rpc.Drdi == DrdiImage && !C.Diag.DrdiLoadStatus);
     CHECK(StopAll() == STATUS_SUCCESS && Saw("ORSFknD"));
+
+    /* The disk is already enumerated but no new notification arrives. */
+    C.Rpc.Drdi = NULL;
+    DrdiState = STATUS_DEVICE_NOT_READY;
+    OnWait = DiskBecomesReadable;
+    CHECK(MdmControlStart(&C) == STATUS_SUCCESS && Reports == 3 && !Notified && Saw("KRNSIEBPGH"));
+    CHECK(C.Rpc.Drdi == DrdiImage && !C.Diag.DrdiLoadStatus);
+    CHECK(StopAll() == STATUS_SUCCESS && Saw("ORSFknD"));
+
+    C.Rpc.Drdi = NULL;
+    DrdiState = STATUS_REVISION_MISMATCH;
+    OnWait = Cancels;
+    CHECK(MdmControlStart(&C) == STATUS_REVISION_MISMATCH && Reports == 3 && !Notified && Saw(""));
+    CHECK(C.Diag.Stage == MdmDiagStageBootImport &&
+          C.Diag.DrdiLoadStatus == (uint32_t)STATUS_REVISION_MISMATCH);
     return Broken;
 }
 
@@ -681,10 +708,10 @@ static int Exception(void)
 {
     static MTK_MD_EE_INFO Info;
     C.Rpc.Drdi = NULL;
-    DrdiState = STATUS_REVISION_MISMATCH; /* no reason to wait */
+    DrdiState = STATUS_SUCCESS;
     OnWait = Asserts;
     CHECK(MdmControlStart(&C) == STATUS_DEVICE_HARDWARE_ERROR && Saw("KRNSIEBPGH"));
-    CHECK(C.Diag.DrdiLoadStatus == (uint32_t)STATUS_REVISION_MISMATCH);
+    CHECK(!C.Diag.DrdiLoadStatus);
     CHECK(C.Diag.BootResult == MtkMdBootEarlyException && C.Fault == MtkMdEeException);
     C.RpcReplyBytes = 40; /* the RPC thread's wait ends */
     MdmControlException(&C);
