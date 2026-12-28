@@ -75,13 +75,13 @@ static void Card(unsigned S, unsigned CardId) {
   Reply(S, "AT+ICCID?", OK);
   Reply(S, "AT+CNUM", OK);
   Reply(S, "AT+EIAAPN=\"\",0", OK);
+  Network(S);
   Reply(S, "AT+CMGF=0", OK);
   Reply(S, "AT+CNMI=1,1,0,0,1", OK);
   Reply(S, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
   Reply(S, "AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
   Reply(S, "AT+CSCA?", OK);
   Reply(S, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
-  Network(S);
 }
 
 static void BootLine(unsigned S, bool Present) {
@@ -704,9 +704,9 @@ static void CheckLiveReplacement(void) {
   const uint8_t *Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED && TextIs(Info, 4, "001014"));
   AttachDefault();
+  Network(0);
   SmsSetup();
   ImsQuery();
-  Network(0);
   assert(Status().Lines[0].Registered && Routes.DataSlot == 0);
   Bearer();
   assert(Port.LinkUp == 2 && (Status().Flags & SIM_CONNECTED));
@@ -829,8 +829,8 @@ static void CheckTwoExecutorDsds(void) {
     P = FetchFrom(&Second, MBIM_CID_RADIO_STATE, MBIM_STATUS_SUCCESS);
     assert(Get32(P) == MBIM_RADIO_ON && Get32(P + 4) == MBIM_RADIO_ON);
     assert(Core.SwRadioOn && Second.SwRadioOn);
-    Reply(1, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
     Network(1);
+    Reply(1, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
     DiscardFrom(&Second);
   }
 
@@ -923,26 +923,26 @@ static void CheckDualProvisioned(void) {
   Reply(0, "AT+ICCID?", OK);
   Reply(0, "AT+CNUM", OK);
   Reply(0, "AT+EIAAPN=\"\",0", OK);
+  Network(0);
   Reply(0, "AT+CMGF=0", OK);
   Reply(0, "AT+CNMI=1,1,0,0,1", OK);
   Reply(0, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
   Reply(0, "AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
   Reply(0, "AT+CSCA?", OK);
   Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
-  Network(0);
   Event(1, "+ESIMS: 1\r\n");
   Reply(1, "AT+CPIN?", "+CPIN: READY\r\n" OK);
   Reply(1, "AT+CIMI", "450080000000002\r\n" OK);
   Reply(1, "AT+ICCID?", OK);
   Reply(1, "AT+CNUM", OK);
   Reply(1, "AT+EIAAPN=\"\",0", OK);
+  Network(1);
   Reply(1, "AT+CMGF=0", OK);
   Reply(1, "AT+CNMI=1,1,0,0,1", OK);
   Reply(1, "AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS: 1,10,1,10,1,10\r\n" OK);
   Reply(1, "AT+CPMS?", "+CPMS: \"SM\",1,10,\"SM\",1,10,\"SM\",1,10\r\n" OK);
   Reply(1, "AT+CSCA?", OK);
   Reply(1, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
-  Network(1);
   DiscardFrom(&Core);
   DiscardFrom(&Second);
 

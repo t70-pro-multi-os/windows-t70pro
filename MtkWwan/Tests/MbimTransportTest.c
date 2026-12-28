@@ -360,9 +360,9 @@ static void Start(void) {
   Settings();
   Subscriber();
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Expect("AT+ECSQ", "+ECSQ: 21,99,-284,1,1,-40,-360,4096,1,3\r\n" OK);
   Idle();
 }
@@ -497,6 +497,9 @@ static void CheckSilentModem(void) {
 static void CheckStart(void) {
   const uint8_t *Info;
   Start();
+  assert(Core.Stats.InitElapsedMs > 0);
+  assert(Core.Stats.SubscriberElapsedMs > Core.Stats.InitElapsedMs);
+  assert(Core.Stats.RegistrationElapsedMs > Core.Stats.SubscriberElapsedMs);
   Info = Indication(MBIM_CID_RADIO_STATE);
   assert(Info && Get32(Info + 4) == MBIM_RADIO_ON);
   Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
@@ -571,9 +574,9 @@ static void CheckSubscriberRecovery(void) {
   Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
 
   Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
@@ -595,9 +598,9 @@ static void CheckSubscriberRecovery(void) {
   Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
 }
 
@@ -623,9 +626,9 @@ static void CheckSubscriberTimeoutRecovery(void) {
   Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
   Discard();
 
@@ -1066,9 +1069,9 @@ static void CheckLteAttach(void) {
   Settings();
   Subscriber();
   ATTACH("Internet");
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Expect("AT+ECSQ", OK);
   AttachConfig(MBIM_LTE_ATTACH_OPERATION_RESTORE_FACTORY, 0, 1, First);
   AttachDefault();
@@ -1165,8 +1168,8 @@ static void CheckRadio(void) {
   Set(MBIM_CID_RADIO_STATE, &On, 1);
   Expect("AT+EFUN=1", OK);
   assert(Answer(MBIM_STATUS_SUCCESS));
-  ImsQuery();
   Registration();
+  ImsQuery();
   Idle();
   Bearer();
 
@@ -1208,8 +1211,8 @@ static void CheckRadioResume(void) {
   Expect("AT+EFUN=1", OK);
   const uint8_t *Info = Indication(MBIM_CID_RADIO_STATE);
   assert(Info && Get32(Info + 4) == MBIM_RADIO_ON && Core.SwRadioOn);
-  ImsQuery();
   Registration();
+  ImsQuery();
   Idle();
 
   /* An explicit off request during the check takes precedence. */
@@ -1403,9 +1406,9 @@ static void CheckPin(void) {
   Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Bearer();
   Discard();
 
@@ -1547,9 +1550,9 @@ static void CheckInterruptedConnect(void) {
   Settings();
   Subscriber();
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Expect("AT+ECSQ", "+ECSQ: 21,99,-284,1,1,-40,-360,4096,1,3\r\n" OK);
   Discard();
   Query(MBIM_CID_SUBSCRIBER_READY_STATUS); /* OID_WWAN_READY_INFO never fails */
@@ -1582,10 +1585,10 @@ static void CheckSms(void) {
   Info = Answer(MBIM_STATUS_SUCCESS);
   assert(Info && Get32(Info) == MBIM_SMS_STORAGE_NOT_INITIALIZED);
   AttachDefault();
+  Registration();
   Expect("AT+CMGF=0", OK);
   Expect("AT+CNMI=1,1,0,0,1", "+CMS ERROR: 314\r\n");
   ImsQuery();
-  Registration();
   Expect("AT+ECSQ", OK);
   Idle();
   assert(!Indication(MBIM_CID_SMS_CONFIGURATION));
@@ -2111,9 +2114,9 @@ static void CheckProvisionedContexts(void) {
   Expect("AT+ICCID?", "+ICCID: 8982050000000000001F\r\n" OK);
   Expect("AT+CNUM", OK);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
   Discard();
   Query(MBIM_CID_PROVISIONED_CONTEXTS);
@@ -2154,9 +2157,9 @@ static void CheckProvisionedContexts(void) {
   Expect("AT+ICCID?", "+ICCID: 8982050000000000001F\r\n" OK);
   Expect("AT+CNUM", OK);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Expect("AT+ECSQ", OK);
   Idle();
   Discard();
@@ -2174,9 +2177,9 @@ static void CheckProvisionedContexts(void) {
   Expect("AT+ICCID?", "+ICCID: 8982080000000000002F\r\n" OK);
   Expect("AT+CNUM", OK);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
   Discard();
   Query(MBIM_CID_PROVISIONED_CONTEXTS);
@@ -2192,9 +2195,9 @@ static void CheckProvisionedContexts(void) {
   Expect("AT+ICCID?", "+ICCID: 8982060000000000003F\r\n" OK);
   Expect("AT+CNUM", OK);
   AttachDefault();
+  Registration();
   SmsSetup();
   ImsQuery();
-  Registration();
   Idle();
   Discard();
   Query(MBIM_CID_PROVISIONED_CONTEXTS);

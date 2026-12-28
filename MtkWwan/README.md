@@ -126,6 +126,12 @@ every change and get the final counts when the device stops. `MtkMdmPowerStopSte
 is the `MTK_MD_POWER_STEP` (`MdPower.h`) that failed at the stop. `MtkMdmRadioOff`
 keeps the radio switch of Windows across restarts.
 
+After SIM readiness and attach APN setup, the first registration refresh runs
+ahead of background SMS and IMS setup. The last three DWORDs of the MBIM
+snapshot measure milliseconds from AT transport readiness to initialization,
+SIM readiness and the first registered state. A zero means there is no timing
+sample for that milestone yet. These timings are reset at modem boot.
+
 For IMS diagnosis, set the `MtkMdmBlockHostIms` DWORD to 1 under
 `HKLM\SYSTEM\CurrentControlSet\Services\MtkMdm\Parameters` and restart the
 modem device. The driver rejects new

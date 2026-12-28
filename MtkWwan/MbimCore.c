@@ -37,6 +37,7 @@
 #define JOB_IMS_QUERY 0x20U
 #define JOB_CALL_QUERY 0x40U
 #define JOB_RADIO_RESUME 0x80U
+#define JOB_INITIAL_REGISTRATION 0x100U
 /* Each unanswered SIM probe already takes five seconds. */
 #define SUBSCRIBER_TIMEOUT_RETRIES 2U
 #define PHONE_QUEUE_MS 5000U
@@ -2204,6 +2205,9 @@ static void IndicateNetworkChanges(MBIM_CORE *C) {
   MW W;
   RegistrationNow(C, &State, &Class);
   AttachCondition(C, State);
+  if (C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED && C->SwRadioOn &&
+      Registered(C) && !C->Stats.RegistrationElapsedMs && C->InitStartedAt)
+    C->Stats.RegistrationElapsedMs = (uint32_t)(C->Now - C->InitStartedAt);
   if (!C->Opened) {
     return;
   }
@@ -2531,7 +2535,7 @@ static void ConfirmSimRemoval(MBIM_CORE *C) {
   C->SimAbsent = true;
   C->Cpin = CpinNotInserted;
   ClearSimCache(C);
-  C->Jobs &= ~(JOB_REGISTRATION | JOB_SMS_SETUP | JOB_ATTACH);
+  C->Jobs &= ~(JOB_REGISTRATION | JOB_INITIAL_REGISTRATION | JOB_SMS_SETUP | JOB_ATTACH);
   ClearSubscriberNetwork(C);
   C->ReadyState = ReadyStateNow(C);
   if (C->ReadyState != C->IndicatedReadyState) {
@@ -3600,6 +3604,7 @@ static void RunInit(MBIM_CORE *C) {
   default:
     C->InitDone = true;
     C->Stats.InitFlags |= MbimInitCompleted;
+    C->Stats.InitElapsedMs = (uint32_t)(C->Now - C->InitStartedAt);
     C->InitPending = false;
     C->Jobs |= JOB_SUBSCRIBER | JOB_REGISTRATION | JOB_SIGNAL;
     IndicateRadio(C);
@@ -3695,6 +3700,8 @@ static void FinishSubscriber(MBIM_CORE *C) {
   }
   C->ReadyState = State;
   if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    if (!C->Stats.SubscriberElapsedMs && C->InitStartedAt)
+      C->Stats.SubscriberElapsedMs = (uint32_t)(C->Now - C->InitStartedAt);
     if (!StrSame(C->Imsi, C->AttachImsi, sizeof(C->Imsi))) { /* another SIM */
       NewCard = C->AttachImsi[0] != '\0';
       if (NewCard) {
@@ -3705,8 +3712,6 @@ static void FinishSubscriber(MBIM_CORE *C) {
         /* A replacement can be reported without a preceding removal event. */
         ClearSubscriberNetwork(C);
         memset(&C->LteAccess, 0, sizeof(C->LteAccess));
-        C->Jobs |= JOB_SMS_SETUP | JOB_REGISTRATION;
-        if (C->SwRadioOn) C->Jobs |= JOB_IMS_QUERY;
       }
       AttachDefaults(C->Attach);
       memcpy(C->AttachImsi, C->Imsi, sizeof(C->Imsi));
@@ -3714,8 +3719,8 @@ static void FinishSubscriber(MBIM_CORE *C) {
       memcpy(C->ProvisionedImsi, C->Imsi, sizeof(C->Imsi));
     }
     ProvisionedSync(C);
-    if (Previous != State) {
-      C->Jobs |= JOB_ATTACH | JOB_SMS_SETUP | JOB_REGISTRATION;
+    if (Previous != State || NewCard) {
+      C->Jobs |= JOB_ATTACH | JOB_SMS_SETUP | JOB_INITIAL_REGISTRATION;
       if (C->SwRadioOn) {
         C->Jobs |= JOB_IMS_QUERY;
       }
@@ -3873,7 +3878,8 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     }
   }
   if (Set && OpOk(C)) {
-    if (On && !C->SwRadioOn &&
+    const bool RadioRestored = On && !C->SwRadioOn;
+    if (RadioRestored &&
         (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE ||
          C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED)) {
       C->SimBusyTries = 0;
@@ -3893,7 +3899,7 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
       other->Jobs |= JOB_REGISTRATION |
                      (BothOk ? JOB_IMS_QUERY | JOB_SUBSCRIBER | JOB_SIGNAL : 0);
     }
-    C->Jobs |= JOB_REGISTRATION;
+    C->Jobs |= RadioRestored ? JOB_INITIAL_REGISTRATION : JOB_REGISTRATION;
   }
   if (!C->SwRadioOn) {
     PhoneReset(C, false);
@@ -4118,6 +4124,8 @@ static void RunRegistrationTail(MBIM_CORE *C) {
   MW W;
   switch (Op->Step) {
   case STEP_REG_TAIL:
+    /* A host query can satisfy either scheduled registration refresh. */
+    C->Jobs &= ~(JOB_INITIAL_REGISTRATION | JOB_REGISTRATION);
     OpIssue(C, STEP_REG_TAIL + 1U, MbimAtPsQuery, NULL, 0);
     return;
   case STEP_REG_TAIL + 1U:
@@ -5235,6 +5243,9 @@ static bool StartNextOp(MBIM_CORE *C) {
     uint32_t Routine;
   } Jobs[] = {{JOB_SUBSCRIBER, RtSubscriber},
               {JOB_ATTACH, RtAttach},
+              /* One priority refresh per SIM or radio recovery. Recurring
+                 registration events remain behind SMS and IMS work. */
+              {JOB_INITIAL_REGISTRATION, RtRegistration},
               {JOB_SMS_SETUP, RtSmsSetup},
               {JOB_IMS_QUERY, RtImsQuery},
               {JOB_REGISTRATION, RtRegistration},
@@ -7186,6 +7197,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
   if (State == MbimModemReady && Core->ModemState != MbimModemReady) {
     Core->ModemState = MbimModemReady;
     Core->InitPending = true;
+    Core->InitStartedAt = NowMs;
     Core->InitAt = (Core->ModemReadyUrc || (Core->Routes && Core->Routes->Available))
                        ? 0 : NowMs + MBIM_CORE_MODEM_READY_WAIT_MS;
   } else if ((uint32_t)State != Core->ModemState) {
@@ -7193,6 +7205,9 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     if (State == MbimModemBooting) {
       Core->Stats.LastInitAtId = MbimAtNone;
       Core->Stats.InitFlags = 0;
+      Core->Stats.InitElapsedMs = 0;
+      Core->Stats.SubscriberElapsedMs = 0;
+      Core->Stats.RegistrationElapsedMs = 0;
     }
     Core->InitPending = false;
     Core->InitDone = false;

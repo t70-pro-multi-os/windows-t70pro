@@ -64,10 +64,10 @@ typedef struct {
     void (*LinkChanged)(void *, unsigned slot, bool online); /* optional, observe only */
 
     /* Private transport state. No dynamic buffers or process-wide state. */
-    uint64_t Due, FrameDue;
+    uint64_t Due, FrameDue, ReadyDeadline;
     SIM_MUX_REOPEN Reopen[4]; /* event and command per slot, in Channels order */
     unsigned Phase, Opened, Attempts, Paused;
-    bool ReadySeen, Posted, FlowOff, InFrame, Overflow, SkipLf;
+    bool ReadySeen, Posted, FlowOff, InFrame, Overflow, SkipLf, EarlyProbe;
     size_t Used, Need;
     SIM_MUX_DIAG Diag;
     uint8_t Rx[SIM_MUX_FRAME_BYTES];

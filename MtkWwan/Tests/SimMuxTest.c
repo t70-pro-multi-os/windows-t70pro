@@ -210,10 +210,57 @@ static void Failed(void)
     Quiet();
 }
 
+static void CheckEarlyProbe(void)
+{
+    Boot();
+    Expire(1500);
+    ExpectText("AT\r");
+    Text("OK\r\n");
+    ExpectText("ATE0\r");
+    Text("OK\r\n");
+    ExpectText("AT+CMUX=0,0,5,512\r");
+    Text("+CMUX: READY\r\nOK\r\n");
+    OpenAll();
+
+    Boot();
+    Expire(1500);
+    ExpectText("AT\r");
+    Text("ERROR\r\n");
+    assert(!SimMuxSlots(&Mux));
+    Quiet();
+    Expire(8500);
+    ExpectText("AT\r");
+    Quiet();
+
+    Boot();
+    Expire(1500);
+    ExpectText("AT\r");
+    Text("+EIND: 128\r\n");
+    Quiet();
+    Expire(5000);
+    Quiet();
+    SimMuxTick(&Mux, Now);
+    ExpectText("AT\r");
+    Quiet();
+
+    Boot();
+    Port.Reject = Port.Posts + 1;
+    Expire(1500);
+    assert(!SimMuxSlots(&Mux));
+    Quiet();
+    Expire(8500);
+    ExpectText("AT\r");
+    Quiet();
+}
+
 static void CheckRaw(void)
 {
     Boot();
-    Expire(10000);
+    Expire(1500);
+    ExpectText("AT\r");
+    Expire(5000);
+    Quiet();
+    Expire(3500);
     ExpectText("AT\r");
     Expire(5000);
     ExpectText("AT\r");
@@ -564,6 +611,7 @@ static void CheckSlotReconnect(void)
 int main(void)
 {
     assert(!SimMuxSlots(&Mux) && SimMuxDeadline(&Mux) == UINT64_MAX);
+    CheckEarlyProbe();
     CheckRaw();
     CheckEstablish();
     CheckStreams();

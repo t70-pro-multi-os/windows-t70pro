@@ -25,6 +25,7 @@
 #define MCC_MSC 0xe1U
 
 #define EIND_MS 10000U
+#define FIRST_PROBE_MS 1500U
 #define AT_MS 5000U
 #define SETTLE_MS 1000U
 #define T1_MS 500U
@@ -205,6 +206,13 @@ static void Advance(SIM_MUX *m)
     m->Due = UINT64_MAX;
 }
 
+static void WaitForReady(SIM_MUX *m, uint64_t now)
+{
+    m->EarlyProbe = false;
+    m->Phase = MuxWaitEind;
+    m->Due = now < m->ReadyDeadline ? m->ReadyDeadline : now;
+}
+
 /* No CMUX command is repeated. Before it was queued, the original port
  * can still perform its own synchronization. After it was queued, only
  * a definitive rejection before any acceptance allows raw fallback. */
@@ -221,13 +229,16 @@ static void SendRaw(SIM_MUX *m, unsigned phase, uint64_t now)
     } else if (phase == MuxEnter) {
         p = enter;
         n = sizeof(enter) - 1U;
-    } else {
+    } else if (!m->EarlyProbe) {
         ++m->Attempts;
     }
     m->Phase = phase;
     m->Due = After(now, AT_MS);
     ClearRx(m, false);
-    if (!m->Write(m->Context, p, n)) Finish(m, MuxRaw, SimMuxFailNone);
+    if (!m->Write(m->Context, p, n)) {
+        if (m->EarlyProbe) WaitForReady(m, now);
+        else Finish(m, MuxRaw, SimMuxFailNone);
+    }
 }
 
 void SimMuxStart(SIM_MUX *m, uint64_t now)
@@ -238,7 +249,8 @@ void SimMuxStart(SIM_MUX *m, uint64_t now)
     memset((uint8_t *)m + state, 0, sizeof(*m) - state);
     m->Phase = MuxWaitEind;
     m->FrameDue = UINT64_MAX;
-    m->Due = After(now, EIND_MS);
+    m->ReadyDeadline = After(now, EIND_MS);
+    m->Due = After(now, FIRST_PROBE_MS);
     if (!m->Write || !m->Receive) Finish(m, MuxFailed, SimMuxFailCallbacks);
 }
 
@@ -290,12 +302,18 @@ static void RawLine(SIM_MUX *m, uint64_t now)
         } else {
             Finish(m, MuxFailed, SimMuxFailUnexpectedReady);
         }
-    } else if (m->Phase == MuxWaitEind) {
-        if (Match(m, "+EIND: 128") || Match(m, "+EIND:128"))
+    } else if (Match(m, "+EIND: 128") || Match(m, "+EIND:128")) {
+        if (m->Phase == MuxWaitEind) {
             SendRaw(m, MuxProbe, now);
-    } else if (Match(m, "OK")) {
+        } else if (m->EarlyProbe) {
+            /* Let the probe already on the wire finish. READY permits a
+             * regular probe sooner if the early AT gets no final result. */
+            m->ReadyDeadline = now;
+        }
+    } else if (m->Phase != MuxWaitEind && Match(m, "OK")) {
         switch (m->Phase) {
         case MuxProbe:
+            m->EarlyProbe = false;
             SendRaw(m, MuxEchoOff, now);
             break;
         case MuxEchoOff:
@@ -311,8 +329,11 @@ static void RawLine(SIM_MUX *m, uint64_t now)
             }
             break;
         }
-    } else if (Match(m, "ERROR") || StartsWith(m, "+CME ERROR:")) {
-        if (m->Phase == MuxProbe && m->Attempts < 2U)
+    } else if (m->Phase != MuxWaitEind &&
+               (Match(m, "ERROR") || StartsWith(m, "+CME ERROR:"))) {
+        if (m->EarlyProbe)
+            WaitForReady(m, now);
+        else if (m->Phase == MuxProbe && m->Attempts < 2U)
             SendRaw(m, MuxProbe, now);
         else if (m->ReadySeen || m->Phase == MuxSettle)
             Finish(m, MuxFailed, SimMuxFailErrorAfterCommit);
@@ -641,10 +662,14 @@ void SimMuxTick(SIM_MUX *m, uint64_t now)
     if (m->Due == UINT64_MAX || now < m->Due) return;
     switch (m->Phase) {
     case MuxWaitEind:
+        /* HS2 has completed. A single AT can establish readiness before
+         * EIND arrives without spending either regular probe attempt. */
+        m->EarlyProbe = now < m->ReadyDeadline;
         SendRaw(m, MuxProbe, now);
         break;
     case MuxProbe:
-        if (m->Attempts < 2U) SendRaw(m, MuxProbe, now);
+        if (m->EarlyProbe) WaitForReady(m, now);
+        else if (m->Attempts < 2U) SendRaw(m, MuxProbe, now);
         else Finish(m, MuxRaw, SimMuxFailNone);
         break;
     case MuxEchoOff:

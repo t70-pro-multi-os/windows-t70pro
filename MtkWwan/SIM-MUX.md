@@ -36,7 +36,9 @@ was read through a pipe from the existing EROFS image.
    `Write`, `Receive` and optionally `Urc`. Call `SimMuxStart` once under
    the same control lock used for the AT engines. The function preserves
    the callbacks. Never use it to retry on an already multiplexed port.
-2. Wait up to 10 s for `+EIND: 128`. Try `AT` at most twice, then
+2. Start AT synchronization on `+EIND: 128`. If the event has not arrived
+   after 1.5 s, send one `AT` probe. If it fails, keep the 10 s readiness
+   deadline and both regular attempts. After a successful probe, send
    `ATE0` and `AT+CMUX=0,0,5,512`, each terminated by CR. The transport
    leaves profile reset, PIN handling and per-slot initialization to the
    existing control layer. The basic-mode formatter at 0x11fd4 takes speed

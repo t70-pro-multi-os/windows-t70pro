@@ -401,6 +401,8 @@ typedef struct {
   uint32_t DataSlot, SlotCount, SimState[2], Registered[2], SwitchError;
   uint32_t HostImsBlockEnabled;
   uint32_t HostImsBlocks; /* Rejected host IMS activations, across executors. */
+  /* Milliseconds from AT transport readiness to each first milestone. */
+  uint32_t InitElapsedMs, SubscriberElapsedMs, RegistrationElapsedMs;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
@@ -452,7 +454,7 @@ typedef struct {
   uint32_t ModemState;
   bool InitPending;
   bool InitDone;
-  uint64_t InitAt;
+  uint64_t InitAt, InitStartedAt;
   bool ModemReadyUrc; /* "+EIND: 128" since the modem started */
 
   /* Device. */
