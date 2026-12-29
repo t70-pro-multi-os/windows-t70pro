@@ -104,6 +104,8 @@ typedef struct {
     uint32_t LaneMbps;       /* per-lane data rate, decides HS trail */
     uint8_t DataType;        /* CSI-2 data type, 0x2B for RAW10 */
     uint32_t GrabX;          /* first input pixel, before RAW10 packing */
+    uint8_t TwoPixels;       /* unpack two pixels per receiver clock instead of four */
+    uint8_t SkipLeader;      /* one non-image row reported at the timing generator */
 } MTK_CAM_STREAM;
 
 /* CAMSV writes a frame header beside every image (DMAO_NORMALSV_B::_enable,
@@ -139,6 +141,7 @@ typedef struct {
     MTK_CAM_STATUS FailedStatus;
     uint32_t FailedValue;     /* last value read in the failed step, or the
                                * offset of the register that failed */
+    uint8_t ExtraInputLine;   /* exact one-row discrepancy on the last timed-out capture */
     uint32_t CamsvStatus;     /* last INT_STATUS read by the interrupt path */
     uint32_t MaskedErrors;    /* owned by the synchronized ISR during capture */
     volatile uint32_t CaptureErrors; /* raw error bits from ISR, retained until next capture */

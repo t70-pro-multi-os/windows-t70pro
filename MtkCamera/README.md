@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.9 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.10 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after a supported sensor and its frame buffers are ready.
@@ -73,6 +73,17 @@ their sensor widths. The stock reference for the grab is MT6789
 `e28ed6e947005f31222a3faa4417d98494ba6084f22ddc264846f6056c6c56c2`,
 `NORMALSV_TG_CTRL::_config` at 0x109f0c and `DMAO_NORMALSV_B::_config`
 at 0x10ccd0. The narrower window is a Windows choice.
+
+Testing 0.1.3.9 on the tablet still gave 11 completed, 11 discarded
+and zero published OV13855 frames. The recorded mux size was 2112×1568,
+the CSI packet counts were both 1569 and the timing generator measured
+2112×1569. Hub 0.1.3.10 selects two pixels per clock for this module in
+SENINF, TG, packer and DMA. The four input lanes are unchanged.
+If an IMGO timeout coincides with exactly this size discrepancy, the
+existing one restart tests a one-row offset before packing. A successful
+offset is reused until reprobe. The measurements do not by themselves
+establish whether the extra row is leading metadata. Both cases keep
+the same buffer bounds and reject faulty frames. Validate on hardware.
 
 Capture 0.1.0.7 rotates at YUV conversion, using the same two RGB lines
 for both preview and stills. The advertised sizes and pitches describe

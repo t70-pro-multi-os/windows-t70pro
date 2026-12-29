@@ -845,10 +845,22 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
     (void)Reason; (void)Mode;
     CHECK(Irql == PASSIVE_LEVEL && !Alertable && Timeout && Timeout->QuadPart < 0);
     if (!E->Signaled && DroppedOutput) {
-        /* IMGO reports an error and never produces DONE for this start. */
         --DroppedOutput;
-        Raise(1u << 16);
-        CHECK(!(*Cr(MtkCamCamsv, 0x18) & (1u << 16)));
+        if (M.PacketCounters) {
+            /* The tablet completed each DMA but reported IMGO_ERR.
+             * Eleven discarded frames still mean no first frame. */
+            for (unsigned N = 0; N < 11; ++N) {
+                CamsvSof(); Raise(0);
+                CamsvDone(); Raise(MTK_CAM_SV_IMGO_ERROR);
+                CHECK(!E->Signaled);
+            }
+            CHECK(Ctx->Hub.Dones == 11 && Ctx->Hub.Errors == 11 &&
+                  Ctx->Hub.Discarded == 11 && !Ctx->Hub.Published);
+        } else {
+            /* IMGO reports an error and never produces DONE for this start. */
+            Raise(MTK_CAM_SV_IMGO_ERROR);
+        }
+        CHECK(!(*Cr(MtkCamCamsv, 0x18) & MTK_CAM_SV_IMGO_ERROR));
     } else if (!E->Signaled && FramesOnWait) SimulateFrame();
     if (!E->Signaled && InterruptAtTimeout) {
         /* A DONE can arrive after the wait times out but before Stop
@@ -1770,8 +1782,25 @@ static void TestLargeCamsvResources(void)
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !CamDomainOn());
             CHECK(Record()->StartFailures == 2 && RegisterWrites == 1 && !Record()->Published);
             CHECK(Register(0x1A094138u) == 0x06A001A0u && Register(0x1A094430u) == 1599u);
-            CHECK(Register(0x1A094438u) == 0x08070640u && Register(0x1A09443Cu) == 0x80000500u);
+            CHECK(Register(0x1A094438u) == 0x08030640u && Register(0x1A09443Cu) == 0x80000500u);
+            /* Replay the actual receiver/TG mismatch on CAMSV4. Incomplete
+             * packet evidence must never move the image window. */
+            CHECK(!Ctx->Hub.RearSkipLeader && Register(0x1A09413Cu) == 0x06200000u);
+            *Cr(MtkCamSeninf, 0x2d30) = 0x06200840;
+            *Cr(MtkCamCamsv, 0x168) = 0x08400621;
+            M.PacketCounters = 0x06200621;
+            DroppedOutput = 2;
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearSkipLeader);
+            CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
+            M.PacketCounters = 0x06210621;
+            DroppedOutput = 2;
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearSkipLeader);
+            CHECK(Register(0x1A09413Cu) == 0x06210001u && !Record()->Published);
+            CHECK(!CamDomainOn() && !Ctx->PendingEvents && !Ctx->OutputFault);
+            DroppedOutput = 1;
             CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
+            CHECK(Ctx->Hub.RearSkipLeader && *Cr(MtkCamCamsv, 0x13C) == 0x06210001u);
+            CHECK(Ctx->Hub.Stream.Height == Info.Height && Ctx->Hub.Stream.Stride == Info.Stride);
             CHECK(Regs[1][0x3808] == 8 && Regs[1][0x3809] == 0x40 && Regs[1][0x0100] == 1);
             CHECK(Record()->Capture == 0x00010701u && Record()->Slots[0].Size == 0x06200840u);
             unsigned Before = Writes;

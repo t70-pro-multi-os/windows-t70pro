@@ -168,6 +168,7 @@ MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H)
     MTK_HUB_STATUS Result = MtkHubNoSensor;
     if (!Ready(H) || H->Active >= 0) return MtkHubInvalid;
     Mark(H, MtkHubStageProbe);
+    H->RearSkipLeader = 0;
     for (unsigned S = 0; S < H->SlotCount; S++) {
         MTK_SENSOR_IO Io;
         MTK_SENSOR_STATUS Status;
@@ -260,6 +261,10 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     if (Free < 3) return MtkHubBusy;
     S = &H->Sensor[Slot];
     T.GrabX = (S->Desc->Width - T.Width) / 2u;
+    /* OV13855 preview carries 216 Mpixels/s. SENINF at 208 MHz can
+     * accept that rate on the two-pixel bus with all four lanes live. */
+    T.TwoPixels = Slot == MTK_SENSOR_SLOT_REAR && S->Desc->Id == OV13855_SENSOR_ID;
+    T.SkipLeader = T.TwoPixels && H->RearSkipLeader;
     T.Route.Port = SlotConfig[Slot].Port; T.Route.Lanes = S->Desc->Lanes;
     T.LaneMbps = S->Desc->LaneMbps; T.DataType = S->Desc->CsiDataType;
     H->Stream = T; H->Route[Slot] = T.Route;
@@ -294,6 +299,11 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
         MTK_CAM_STATUS N = MtkCamSocNoFrame(&H->Soc);
         R = N == MtkCamNoSignal ? MtkHubNoSignal : N == MtkCamNoFrame ? MtkHubNoFrame : MtkHubSocFailed;
         H->RouteFound[Slot] = R == MtkHubNoFrame;
+        /* Keep the same output geometry. Try the measured one-line
+         * alignment only through the existing fenced restart. A failed
+         * shifted attempt restores line zero for the next open. */
+        if (T.TwoPixels)
+            H->RearSkipLeader = R == MtkHubNoFrame && H->Soc.ExtraInputLine && !T.SkipLeader;
         goto Out;
     }
     H->RouteFound[Slot] = H->CaptureFound = 1;

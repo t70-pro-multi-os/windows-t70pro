@@ -134,6 +134,7 @@ typedef struct _MTK_HUB {
     uint8_t RouteFound[MTK_SENSOR_SLOTS];
     MTK_CAM_ROUTE Route[MTK_SENSOR_SLOTS];
     uint8_t CaptureFound;
+    uint8_t RearSkipLeader;  /* OV13855 only, reset on probe */
     uint16_t RouteTries, CaptureTries; /* packed into the two halves of Diag.Tries */
     /* Ring */
     MTK_HUB_BUFFER Buffer[MTK_HUB_BUFFERS_MAX];

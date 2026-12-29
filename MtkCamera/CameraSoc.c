@@ -438,6 +438,7 @@ MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *T)
     if (T->Width < 64 || T->Width > 8192 || T->Height < 64 || T->Height > 8192 || (T->Width & 7)) return MtkCamInvalid;
     /* The crop must start on a full RAW10 group and end inside the supported raster. */
     if ((T->GrabX & 3u) || T->GrabX > 8192u - T->Width) return MtkCamInvalid;
+    if (T->TwoPixels > 1 || T->SkipLeader > 1 || T->Height + T->SkipLeader > 8192u) return MtkCamInvalid;
     if (T->Stride & 15u || T->Stride < LineBytes(T) || T->Stride > 0xFFF0u) return MtkCamInvalid;
     if (T->DataType != 0x2B || !T->LaneMbps || T->LaneMbps > 2500) return MtkCamInvalid;
     return MtkCamOk;
@@ -506,13 +507,13 @@ static MTK_CAM_STATUS PhyOff(MTK_CAM_SOC *C, unsigned B)
 MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
 {
     /* csi2_setting (0x5ba00), top_setting (0x5bc70), setSeninfMuxCtrl (0x5ac00)
-     * and setSeninfCamMuxVC (0x5a1c0); 4 pixels per clock. */
+     * and setSeninfCamMuxVC (0x5a1c0). */
     static const FIELD CsiInit[] = {
         {CSI2_DBG_CTRL, 0, 1u << 17}, {CSI2_RESYNC_MERGE, 0, 1u << 8}, {CSI2_OPT, 1u, 0}
     };
     static const FIELD CsiEnable[] = {{CSI2_HDR_MODE_0, 0x7FFu, 0}, {CSI2_CTRL, 0, 1u}, {SENINF_CTRL, 0, 1u}};
     static const FIELD MuxInit[] = {
-        {MUX_CTRL_1, 0x30Fu, 8u | (2u << 8)}, {MUX_OPT, 3u << 16, 0}, {MUX_CTRL_0, 0, 6u}, {MUX_CTRL_0, 6u, 0}
+        {MUX_OPT, 3u << 16, 0}, {MUX_CTRL_0, 0, 6u}, {MUX_CTRL_0, 6u, 0}
     };
     unsigned Sen, Base, Phy, Mux, I; uint32_t Lane; MTK_CAM_STATUS S;
     if (!Ready(C) || !C->Powered || C->Streaming || C->Stream.Route.Port != 0xFF) return MtkCamInvalid;
@@ -563,7 +564,9 @@ MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
     if (S != MtkCamOk) return Fail(C, S, Phy);
 
     Stage(C, MtkCamStageSeninfMux);
-    S = APPLY(C, MtkCamSeninf, Base, MuxInit);
+    /* Pixel mode is per clock, independent of the number of CSI lanes. */
+    S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_1, 0x30Fu, 8u | ((T->TwoPixels ? 1u : 2u) << 8));
+    if (S == MtkCamOk) S = APPLY(C, MtkCamSeninf, Base, MuxInit);
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_MUX_CTRL + 4u * (Sen / 4u), 0xFu << Mux, Sen << Mux);
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 0, 1u);
     if (S != MtkCamOk) return Fail(C, S, Base);
@@ -598,14 +601,19 @@ static int BufferFits(const MTK_CAM_STREAM *T, uint32_t Address)
         (uint64_t)Address + (uint64_t)T->Stride * T->Height + MTK_CAM_FRAME_HEADER_BYTES <= 0x100000000ull;
 }
 
-/* RAW10 packed, 4 pixels per clock. Registers without a public name keep
+/* Packed RAW10. Registers without a public name keep
  * their offsets. */
 MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
 {
-    static const FIELD Top[] = {        /* TG 0x109450, TOP 0x10a3a0, FBC 0x1102a0 */
-        {SV_TG_SEN_MODE, 0x00062003u, 0x00012000u}, {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 2u, 0},
+    if (!Ready(C)) return MtkCamInvalid;
+    const MTK_CAM_STREAM *T = &C->Stream;
+    /* NORMALSV_TG_CTRL::_config (0x109450), TOP (0x10a3a0) and
+     * DMAO_NORMALSV_B::BusSizeCal (0x10d870) must agree with SENINF.
+     * Both data paths use packed RAW10 and the same byte pitch. */
+    const FIELD Top[] = {
+        {SV_TG_SEN_MODE, 0x00062003u, T->TwoPixels ? 0x00010002u : 0x00012000u}, {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 2u, 0},
         {SV_MODULE_EN, 0x31FF0048u, SV_EN_DB | SV_EN_PAK | SV_EN_TG}, {0x05C, 1u, 0}, {0x058, 0x80u, 0},
-        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, 0}, {SV_PAK, 0x7Fu, 0x49u}, {0x2D0, 0x1F0000u, 0x0E0000u},
+        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, 0}, {SV_PAK, 0x7Fu, T->TwoPixels ? 0x29u : 0x49u}, {0x2D0, 0x1F0000u, 0x0E0000u},
         {SV_FH_EN, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x418, 0, 0x61000000u},
         {SV_FBC_CTL1, ~0u, 0}, {SV_FBC_CTL1, 0, 0x800u}
     };
@@ -619,8 +627,9 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     static const FIELD Run[] = {        /* 0x10bb60 */
         {SV_CLK_EN, 0, 0x8005u}, {SV_MODULE_EN, SV_EN_DB, 0}, {SV_MODULE_EN, 0, SV_EN_DB}, {SV_TG_VF_CON, 0, 1u}
     };
-    const MTK_CAM_STREAM *T = &C->Stream; MTK_CAM_STATUS S;
-    if (!Ready(C) || !C->Powered || C->Streaming || T->Route.Port == 0xFF || !BufferFits(T, Address)) return MtkCamInvalid;
+    MTK_CAM_STATUS S;
+    if (!C->Powered || C->Streaming || T->Route.Port == 0xFF || !BufferFits(T, Address)) return MtkCamInvalid;
+    C->ExtraInputLine = 0;
     S = CamsvReset(C); if (S != MtkCamOk) return S;
     Stage(C, MtkCamStageCamsv);
     C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
@@ -629,10 +638,10 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     /* NORMALSV_TG_CTRL::_config (0x109f0c): [start, start + width).
      * IMGO sees the result of the grab, so its own crop stays at zero. */
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->GrabX | ((T->GrabX + T->Width) << 16));
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_LIN, T->Height << 16);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_LIN, T->SkipLeader | ((T->Height + T->SkipLeader) << 16));
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_XSIZE, LineBytes(T) - 1u);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_YSIZE, T->Height - 1u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | 0x08070000u);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | (T->TwoPixels ? 0x08030000u : 0x08070000u));
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CROP, 0);
     const MTK_CAMSV_CONFIG *DmaConfig = &MtkCamsvConfig[C->Io.Camsv];
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON, DmaConfig->ImgoCon[0]);
@@ -690,6 +699,17 @@ MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *C)
     if (S != MtkCamOk) return Fail(C, S, Base);
     if (!Packets) return Fail(C, MtkCamNoSignal, V);
     Stage(C, MtkCamStageFrame);
+    /* Check the input while powered. An IMGO error alone cannot tell
+     * whether the sensor sent an extra packet. Do not infer this from
+     * a short frame, a partial read, or an unrelated port's last frame. */
+    if ((C->CaptureErrors & MTK_CAM_SV_IMGO_ERROR) && !C->Stream.SkipLeader) {
+        uint32_t Mux, Tg;
+        const uint32_t Height = C->Stream.Height, Width = C->Stream.Width + 2u * C->Stream.GrabX;
+        if ((Packets & 0xffffu) == Height + 1u && (Packets >> 16) == Height + 1u &&
+            Rd(C, MtkCamSeninf, Base + MUX_SIZE, &Mux) == MtkCamOk && Mux == ((Height << 16) | Width) &&
+            Rd(C, MtkCamCamsv, SV_TG_FRMSIZE_ST, &Tg) == MtkCamOk && Tg == ((Width << 16) | (Height + 1u)))
+            C->ExtraInputLine = 1;
+    }
     return Fail(C, MtkCamNoFrame, V);
 }
 

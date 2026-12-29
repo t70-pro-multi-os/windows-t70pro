@@ -386,6 +386,8 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK(Hub.Route[1].Lanes == 2 && Hub.Route[1].Port == 0 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 1, &Held, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
         CHECK(Bytes == 2048u * 1224u);
+        CHECK((*Cr(MtkCamSeninf, 0xD04) & 0x30F) == 0x208 && *Cr(MtkCamSeninf, 0xA00) == 3);
+        CHECK((*Cr(MtkCamCamsv, 0x130) & 0x12003u) == 0x12001u && (*Cr(MtkCamCamsv, 0x04c) & 0x7f) == 0x49);
         CHECK(*Cr(MtkCamCamsv, 0x138) == 1632u << 16 && Hub.Stream.GrabX == 0);
         CHECK(Hub.RouteTries == 256u + 2u * I && Hub.CaptureTries == Hub.RouteTries);
         CheckFrame(Held, 1);
@@ -400,7 +402,9 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK(*Cr(MtkCamCamsv, 0x138) == (1696u << 16 | 416u));
         CHECK(*Cr(MtkCamCamsv, 0x13c) == 1568u << 16);
         CHECK(*Cr(MtkCamCamsv, 0x430) == 1599u && *Cr(MtkCamCamsv, 0x434) == 1567u);
-        CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08070640u && *Cr(MtkCamCamsv, 0x448) == 0);
+        CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08030640u && *Cr(MtkCamCamsv, 0x448) == 0);
+        CHECK((*Cr(MtkCamSeninf, 0x2D04) & 0x30F) == 0x108 && *Cr(MtkCamSeninf, 0x2A00) == 15);
+        CHECK((*Cr(MtkCamCamsv, 0x130) & 0x12003u) == 0x10003u && (*Cr(MtkCamCamsv, 0x04c) & 0x7f) == 0x29);
         CHECK(M.LatchedHeader == M.Latched + Bytes && Mem[Index][Bytes] == 0x5a);
         CHECK(Mem[Index][0] == Pattern(1, 0, 520) && Mem[Index][1599] == Pattern(1, 0, 2119));
         CheckFrame(Index, 1);

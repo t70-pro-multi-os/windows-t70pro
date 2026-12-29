@@ -22,6 +22,7 @@ static struct {
     unsigned StatusLag;       /* microseconds before PWR status follows PWR_CON */
     unsigned PendingUs;
     int SensorPort; uint32_t SensorDt, SensorWc;   /* port with a streaming sensor or -1 */
+    uint32_t PacketCounters; /* recorded CSI short/long packet counts, or zero for the normal link */
     unsigned TgBusyUs;        /* TG stays busy this long after VF off */
     int DmaBusy;              /* SW_CTL never reports the DMA idle */
     MTK_CAMSV Camsv;           /* independently selected by the simulated board */
@@ -118,7 +119,7 @@ static int CamRead(void *Ctx, unsigned R, unsigned O, uint32_t *V)
     (void)Ctx; CHECK(R < MtkCamRegions && O < MtkCamRegionLength[R] && !(O & 3));
     if (!CamDomainOn()) { M.Hang = 1; *V = 0xFFFFFFFFu; return 0; }
     if (R == MtkCamSeninf && (O & 0x1FFF) == 0xADC && Link() && (int)(O / 0x2000) == M.SensorPort) {
-        *Cr(R, O) = PacketCount += 7;
+        *Cr(R, O) = M.PacketCounters ? M.PacketCounters : (PacketCount += 7);
         *Cr(R, O - 0xADC + 0xAC8) |= 0xF00;
         *Cr(R, O - 0xADC + 0xAD4) = M.SensorDt | (M.SensorWc << 16);
     }
