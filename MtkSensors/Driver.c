@@ -93,6 +93,7 @@ typedef struct {
     BOOLEAN WakeRequested;
     BOOLEAN IdleReference;
     BOOLEAN TimingDirty;
+    BOOLEAN StopPending; /* last control may have left a producer running */
     SENSOROBJECT Object;
     MTK_REPORT_STATE Report;
     ULONG BatchLatencyMs; /* Requested SensorsCx policy, including across D0. */
@@ -171,6 +172,7 @@ struct _SNS_DEVICE {
     /* The first slots keep the stock ordering. Additional hub types each
      * get one slot, keyed by their wire ID for the lifetime of this device. */
     unsigned SensorSlots;
+    unsigned NextStop;
     SNS_SENSOR Sensors[SNS_MAX_SENSORS];
     SNS_SENSOR *ByType[MTK_HUB_TYPE_LIMIT];
     MTK_SENSORS_DIAG Diag;
@@ -513,6 +515,8 @@ static NTSTATUS SnsAwakeIoctl(SNS_DEVICE *D, ULONG Code)
 }
 
 static BOOLEAN SnsWaitFlag(SNS_DEVICE *D, BOOLEAN *Flag, ULONG Ms);
+static BOOLEAN SnsPollPins(SNS_DEVICE *D, NTSTATUS *Control);
+static VOID SnsQueueService(SNS_DEVICE *D);
 
 static NTSTATUS SnsAcquireAwake(SNS_DEVICE *D, BOOLEAN Ready)
 {
@@ -557,6 +561,11 @@ static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
             Status = STATUS_DEVICE_BUSY;
             break;
         }
+        /* A previous transmit can itself be blocked by an inbound pin. */
+        if (Pin == MTK_HUB_PIN_CONTROL && SnsPollPins(D, NULL)) {
+            SnsQueueService(D);
+            if (D->RestartPending) return STATUS_DEVICE_NOT_READY;
+        }
         Sleep(1);
     }
     if (NT_SUCCESS(Status)) {
@@ -588,15 +597,18 @@ static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
     return Status;
 }
 
-/* Send one control frame and wait for its acknowledgement; caller holds the
- * lock. Only the acknowledgement pin is consumed here: notifications stay
- * pending for the interrupt (or the bring-up poll). */
+/* The passive ISR needs this same lock. While waiting for a control reply
+ * we own both receive pins, including DATA produced by other streams. */
 static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const void *Payload, uint8_t PayloadBytes)
 {
     uint8_t Frame[MTK_HUB_CONTROL_MAX];
     NTSTATUS Status = STATUS_IO_TIMEOUT;
+    if (D->RestartPending) return STATUS_DEVICE_NOT_READY;
     D->Diag.LastCommand = ((uint32_t)Type << 8) | Command;
-    for (unsigned Attempt = 0; Attempt < SNS_ACK_ATTEMPTS; ++Attempt) {
+    /* An unconfirmed D0 stop has a deferred recovery path. Keep one
+     * immediate retry for a lost reply. Final power-down has no timer. */
+    const unsigned Attempts = Command == MtkHubDisable && D->InD0 ? 2U : SNS_ACK_ATTEMPTS;
+    for (unsigned Attempt = 0; Attempt < Attempts; ++Attempt) {
         MTK_HUB_LINK Next = D->Link;
         size_t Bytes = MtkHubBuildControl(&Next, Type, Command, Payload, PayloadBytes, Frame);
         ULONGLONG Start;
@@ -612,33 +624,23 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
             continue;
         }
         Start = GetTickCount64();
-        for (Status = STATUS_IO_TIMEOUT;;) {
-            const BOOLEAN Seen = (SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR) & (1U << MTK_HUB_PIN_ACK)) != 0;
-            if (Seen) {
-                uint8_t Ack[MTK_HUB_ACK_BYTES];
-                int Firmware = 0;
-                MTK_HUB_STATUS Result;
-                SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
-                SnsMboxClear(D, 1U << MTK_HUB_PIN_ACK);
-                Result = MtkHubAcceptAck(&D->Link, Ack, &Firmware);
-                if (Result == MtkHubOk) { D->Diag.Acks++; Status = STATUS_SUCCESS; break; }
-                if (Result == MtkHubRefused) {
-                    D->LastAckStatus = Firmware;
-                    D->Diag.LastFirmwareStatus = Firmware;
-                    SnsCount(D, &D->Diag.Refused);
-                    Status = STATUS_DEVICE_PROTOCOL_ERROR; /* stock repeats a refused frame too */
-                    break;
-                }
-                /* Corrupt, stale or foreign acknowledgement: keep waiting
-                 * for ours, but only within this attempt's time. */
-            }
-            if (GetTickCount64() - Start >= SNS_ACK_MS) break;
-            if (!Seen) Sleep(1);
+        Status = STATUS_IO_TIMEOUT;
+        for (;;) {
+            const BOOLEAN Received = SnsPollPins(D, &Status);
+            if (D->RestartPending) { Status = STATUS_DEVICE_NOT_READY; break; }
+            if (Status != STATUS_IO_TIMEOUT || GetTickCount64() - Start >= SNS_ACK_MS) break;
+            if (!Received) Sleep(1);
         }
         SnsReleaseAwake(D);
         if (NT_SUCCESS(Status)) return Status;
         MtkHubCancelPending(&D->Link);
-        if (Status == STATUS_IO_TIMEOUT) SnsCount(D, &D->Diag.AckTimeouts);
+        if (D->RestartPending) return STATUS_DEVICE_NOT_READY;
+        if (Status == STATUS_IO_TIMEOUT) {
+            SnsCount(D, &D->Diag.AckTimeouts);
+            /* A timed-out clock payload is already stale. The next tick
+             * supplies a fresh clock pair without holding up other streams. */
+            if (Command == MtkHubTimeSync) break;
+        }
     }
     return Status;
 }
@@ -923,11 +925,16 @@ static NTSTATUS SnsEnable(SNS_DEVICE *D, SNS_SENSOR *S)
     uint8_t Payload[16];
     const uint64_t Latency = SnsBatchLatency(S);
     uint8_t Bytes = MtkHubEnablePayload(Payload, MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs), Latency);
+    const uint32_t Timeouts = D->Diag.AckTimeouts;
     NTSTATUS Status = SnsControl(D, S->HubType, MtkHubEnable, Payload, Bytes);
     if (NT_SUCCESS(Status)) {
         S->Enabled = TRUE;
+        S->StopPending = FALSE;
         if (Latency > S->MaxBatchLatencyNs) S->MaxBatchLatencyNs = Latency;
         D->Diag.EnabledMask |= SnsBit(S->Kind);
+    } else if (!S->Enabled && D->Diag.AckTimeouts != Timeouts) {
+        /* The SCP may have acted on ENABLE before its reply was lost. */
+        S->StopPending = TRUE;
     }
     return Status;
 }
@@ -938,6 +945,7 @@ static NTSTATUS SnsDisable(SNS_DEVICE *D, SNS_SENSOR *S)
     /* Without an acknowledgement the hub may keep sending; samples of a
      * stopped sensor are dropped either way. */
     S->Enabled = FALSE;
+    S->StopPending = Status == STATUS_IO_TIMEOUT || Status == STATUS_DEVICE_BUSY;
     D->Diag.EnabledMask &= ~SnsBit(S->Kind);
     return Status;
 }
@@ -965,6 +973,20 @@ static BOOLEAN SnsWakeCapable(const SNS_SENSOR *S)
 static BOOLEAN SnsWanted(const SNS_SENSOR *S)
 {
     return S->Started || S->WakeRequested;
+}
+
+/* One outstanding stop per healthy sync tick. Rotate the starting slot
+ * so one silent sensor cannot block the rest. A new enable supersedes
+ * the old request, including enables for wake. */
+static VOID SnsRetryStop(SNS_DEVICE *D)
+{
+    for (unsigned N = 0; N < D->SensorSlots; ++N) {
+        if (D->NextStop >= D->SensorSlots) D->NextStop = 0;
+        SNS_SENSOR *S = &D->Sensors[D->NextStop++];
+        if (!S->StopPending || SnsWanted(S) || !MtkHubListHas(&D->List, S->HubType)) continue;
+        (VOID)SnsDisable(D, S);
+        break;
+    }
 }
 
 static WDFKEY SnsOpenKey(SNS_DEVICE *D)
@@ -1196,38 +1218,50 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
     }
 }
 
-/* Consume every pending inbound pin once; caller holds the lock. Returns
- * TRUE when any pin was pending, and every pending pin is cleared: mailbox 2
- * has no enable mask, so a pin left set keeps GSIV 502 asserted. */
-static BOOLEAN SnsPoll(SNS_DEVICE *D)
+/* Snapshot both inbound frames before freeing their pins. Clearing the
+ * shared SPM latch after freeing either pin could lose a new wakeup. */
+static BOOLEAN SnsPollPins(SNS_DEVICE *D, NTSTATUS *Control)
 {
-    const ULONG Owned = (1U << MTK_HUB_PIN_ACK) | (1U << MTK_HUB_PIN_NOTIFY_IN);
-    ULONG Pending = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
-    if (Pending & (1U << MTK_HUB_PIN_ACK)) {
-        /* No control is waiting outside SnsControl: a late acknowledgement. */
-        uint8_t Ack[MTK_HUB_ACK_BYTES];
-        int Firmware;
-        SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
-        SnsMboxClear(D, 1U << MTK_HUB_PIN_ACK);
-        (VOID)MtkHubAcceptAck(&D->Link, Ack, &Firmware);
+    const ULONG AckPin = 1U << MTK_HUB_PIN_ACK;
+    const ULONG NotifyPin = 1U << MTK_HUB_PIN_NOTIFY_IN;
+    const ULONG Pending = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
+    if (!Pending) return FALSE;
+    uint8_t Ack[MTK_HUB_ACK_BYTES], Frame[MTK_HUB_NOTIFY_BYTES];
+    if (Pending & AckPin) SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
+    if (Pending & NotifyPin) SnsReadWords(D, SnsMbox, MTK_HUB_PIN_NOTIFY_IN * 8U, Frame, sizeof(Frame));
+    SnsMboxClear(D, Pending);
+
+    if ((Pending & AckPin) && Control) {
+        int Firmware = 0;
+        MTK_HUB_STATUS Result = MtkHubAcceptAck(&D->Link, Ack, &Firmware);
+        if (Result == MtkHubOk) {
+            ++D->Diag.Acks;
+            *Control = STATUS_SUCCESS;
+        } else if (Result == MtkHubRefused) {
+            D->LastAckStatus = Firmware;
+            D->Diag.LastFirmwareStatus = Firmware;
+            SnsCount(D, &D->Diag.Refused);
+            *Control = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        /* Stale, corrupt and mismatched replies leave the deadline intact. */
     }
-    if (Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)) {
-        uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
+    if (Pending & NotifyPin) {
         MTK_HUB_NOTIFY Notify;
-        SnsReadWords(D, SnsMbox, MTK_HUB_PIN_NOTIFY_IN * 8U, Frame, sizeof(Frame));
-        SnsMboxClear(D, 1U << MTK_HUB_PIN_NOTIFY_IN);
         ++D->Diag.Notifies;
         if (MtkHubParseNotify(Frame, &Notify) == MtkHubOk) SnsHandleNotify(D, &Notify);
         else SnsCount(D, &D->Diag.OtherDropped);
+        /* The ISR will no longer see this pin. Dispatch from the normal
+         * worker after the caller has committed the stream state. */
+        if (Control) SnsQueueService(D);
     }
-    if (Pending & ~Owned) {
-        /* IPI 42 (speaker, pin 18) has no Windows owner, and no other
-         * inbound pin is routed here; stock mtk_mbox would log a pin table
-         * error. Clear them all so the level line drops. */
-        SnsMboxClear(D, Pending & ~Owned);
-        SnsCount(D, &D->Diag.OtherDropped);
-    }
-    return Pending != 0;
+    /* Mailbox 2 is level-triggered. Clear unused inbound pins as well. */
+    if (Pending & ~(AckPin | NotifyPin)) SnsCount(D, &D->Diag.OtherDropped);
+    return TRUE;
+}
+
+static BOOLEAN SnsPoll(SNS_DEVICE *D)
+{
+    return SnsPollPins(D, NULL);
 }
 
 static BOOLEAN SnsDispatch(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue)
@@ -1503,6 +1537,7 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     /* Whatever was enabled went away with the old SCP instance. */
     for (unsigned Kind = 0; Kind < D->SensorSlots; ++Kind) {
         D->Sensors[Kind].Enabled = FALSE;
+        D->Sensors[Kind].StopPending = FALSE;
         D->Sensors[Kind].MaxBatchLatencyNs = 0;
         D->Diag.EnabledMask &= ~SnsBit(D->Sensors[Kind].Kind);
     }
@@ -1945,9 +1980,6 @@ static NTSTATUS SnsSetTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLatency
             (VOID)SnsControl(D, S->HubType, MtkHubFlush, NULL, 0);
         }
     }
-    /* Capture a notification whose shared SPM latch the ACK clear dropped. */
-    (VOID)SnsPoll(D);
-    SnsQueueService(D);
     return Status;
 }
 
@@ -2216,7 +2248,7 @@ VOID SnsSyncTimer(WDFTIMER Timer)
                 SnsStage(D, MtkSnsStageD0, Status);
             }
             const BOOLEAN Quick = SnsCatalogDiscoveryPending(D);
-            if (!Quick) (VOID)SnsTimeSync(D);
+            if (!Quick && NT_SUCCESS(SnsTimeSync(D))) SnsRetryStop(D);
             /* Some hubs publish the optical pair late. Bound these checks
              * to two normal sync ticks. Never start a polling timer for a
              * part that may not be fitted. */
@@ -2266,7 +2298,8 @@ static NTSTATUS SnsQuiesceStreams(SNS_DEVICE *D, BOOLEAN KeepWake)
     NTSTATUS Status = STATUS_SUCCESS;
     for (unsigned Kind = 0; Kind < D->SensorSlots; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
-        if (S->Enabled && (!KeepWake || !S->WakeRequested)) {
+        if ((S->Enabled || (S->StopPending && MtkHubListHas(&D->List, S->HubType))) &&
+            (!KeepWake || !S->WakeRequested)) {
             NTSTATUS Stop = SnsDisable(D, S);
             if (NT_SUCCESS(Status)) Status = Stop;
         }

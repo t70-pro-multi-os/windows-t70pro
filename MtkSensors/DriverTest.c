@@ -170,7 +170,7 @@ static struct {
     ULONG Busy;
     unsigned Controls, Log[160], LogCount, ListRequests, Readies;
     unsigned ReadyDelay;
-    BOOLEAN DelayReplies, AckDue, ListDue;
+    BOOLEAN DelayReplies, AckDue, ListDue, NotifyBlocksAck;
     ULONGLONG ReadyDue;
     UCHAR Payload[MTK_HUB_TYPE_LIMIT][16][56];
     UCHAR LastPayload[56];
@@ -203,7 +203,7 @@ VOID TestSleep(DWORD Ms)
 {
     CHECK(Ms >= 1 && Ms <= 10);
     Tick += Ms;
-    if (Scp.AckDue) {
+    if (Scp.AckDue && !(Scp.NotifyBlocksAck && (Scp.Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)))) {
         Scp.AckDue = FALSE;
         if (AwakeHeld) QueueAck(Scp.LastSeq, Scp.LastType, Scp.LastCmd, 0);
     }
@@ -605,7 +605,10 @@ static SIZE_T MockRead(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, WDF_DEVICE_HWACCESS_
         return 0;
     }
     if (Target == &MboxMem[MTK_HUB_MBOX_CLR / 4]) return Scp.Pending;
-    if (Target == &MboxMem[MTK_HUB_MBOX_SET / 4]) return Scp.Busy;
+    if (Target == &MboxMem[MTK_HUB_MBOX_SET / 4]) {
+        if (Scp.NotifyBlocksAck && !(Scp.Pending & (1U << MTK_HUB_PIN_NOTIFY_IN))) return 0;
+        return Scp.Busy;
+    }
     return *(ULONG *)Target;
 }
 
@@ -1985,6 +1988,113 @@ static void SyncAfter10s(void)
     SnsSyncTimer(SYNC_TIMER);
 }
 
+/* Simulate an SCP worker waiting for the receive pin to be released
+ * before sending a control reply. The ISR cannot run while we hold Lock. */
+static void ControlWithDataTest(void)
+{
+    Running();
+    Scp.DelayReplies = Scp.NotifyBlocksAck = TRUE;
+    Scp.LogCount = 0;
+    const ULONGLONG Start = Tick;
+    Scp.ScpNs += 1000000000LL;
+    Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, 1000, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    SyncAfter10s();
+    CHECK(Logged(MtkHubTimeSync) == 1 && !DeviceContext.Diag.AckTimeouts);
+    CHECK(Tick - Start < 10000 + SNS_ACK_MS && !AwakeHeld && !Scp.Pending && WorkEnqueued);
+    RunService();
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 1 && DataMem[0] == Scp.DataWrite);
+
+    /* An immediate reply may also arrive together with the last DATA. */
+    Scp.DelayReplies = FALSE;
+    Scp.ScpNs += 1000000000LL;
+    Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, -1000, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_SUCCESS && !Scp.Pending && WorkEnqueued);
+    RunService();
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 2 && !Scp.SequenceErrors);
+
+    /* A notification may hold up consumption of the previous transmit. */
+    Scp.Busy = 1U << MTK_HUB_PIN_CONTROL;
+    Notify((LONG)Scp.DataWrite);
+    CHECK(SnsStart(Object(MtkWinMagnetometer)) == STATUS_SUCCESS && !Scp.Pending);
+    Scp.Busy = 0;
+    RunService();
+    CHECK(SnsStop(Object(MtkWinMagnetometer)) == STATUS_SUCCESS);
+
+    /* A lost DISABLE can leave the real producer running after close. */
+    Scp.DropAcks = SNS_ACK_ATTEMPTS;
+    const ULONGLONG CloseStart = Tick;
+    CHECK(SnsStop(Object(MtkWinGyrometer)) == STATUS_SUCCESS && Scp.Enabled[MtkHubGyroscope]);
+    CHECK(Tick - CloseStart == 2 * SNS_ACK_MS && DeviceContext.Diag.AckTimeouts == 2);
+    /* No replay of the same clock packet or deferred stop on a silent hub. */
+    const unsigned Before = Scp.Controls;
+    SyncAfter10s();
+    CHECK(Scp.Controls == Before + 1 && DeviceContext.Diag.AckTimeouts == 3 &&
+          Scp.Enabled[MtkHubGyroscope] && !AwakeHeld && SyncDue);
+    Scp.DropAcks = 0;
+    SyncAfter10s();
+    CHECK(!Scp.Enabled[MtkHubGyroscope] && Scp.Enabled[MtkHubAccelerometer]);
+
+    /* Reopening before recovery must supersede a pending stop. */
+    CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_SUCCESS);
+    Scp.DropAcks = 2;
+    CHECK(SnsStop(Object(MtkWinGyrometer)) == STATUS_SUCCESS && Scp.Enabled[MtkHubGyroscope]);
+    CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_SUCCESS);
+    SyncAfter10s();
+    CHECK(Scp.Enabled[MtkHubGyroscope] && !DeviceContext.Sensors[MtkWinGyrometer].StopPending);
+    CHECK(SnsStop(Object(MtkWinGyrometer)) == STATUS_SUCCESS);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
+}
+
+static void StopIsolationTest(void)
+{
+    Running();
+    SENSOROBJECT Gyro = Object(MtkWinGyrometer);
+    SENSOROBJECT Mag = Object(MtkWinMagnetometer);
+    AwakeAcquireFailure = STATUS_IO_TIMEOUT;
+    CHECK(SnsStart(Gyro) == STATUS_IO_TIMEOUT && !DeviceContext.Sensors[MtkWinGyrometer].StopPending);
+    AwakeAcquireFailure = STATUS_SUCCESS;
+    CHECK(SnsStart(Gyro) == STATUS_SUCCESS && SnsStart(Mag) == STATUS_SUCCESS);
+    Scp.DropAcks = 4;
+    CHECK(SnsStop(Gyro) == STATUS_SUCCESS && SnsStop(Mag) == STATUS_SUCCESS);
+    CHECK(Scp.Enabled[MtkHubGyroscope] && Scp.Enabled[MtkHubMagnetometer]);
+    SyncAfter10s();
+    CHECK(Scp.Enabled[MtkHubGyroscope] != Scp.Enabled[MtkHubMagnetometer]);
+    SyncAfter10s();
+    CHECK(!Scp.Enabled[MtkHubGyroscope] && !Scp.Enabled[MtkHubMagnetometer]);
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.Enabled[MtkHubLight]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
+}
+
+static void SharedMailboxStressTest(void)
+{
+    Running();
+    Scp.DelayReplies = Scp.NotifyBlocksAck = TRUE;
+    const unsigned Saves = DiagWrites;
+    for (unsigned I = 0; I < 300; ++I) {
+        Scp.ScpNs += 1000000000LL;
+        Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, I & 1U ? -1000 : 1000, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        if (I % 3 == 0) Scp.StaleOnce = TRUE;
+        SyncAfter10s();
+        RunService();
+        CHECK(!Scp.Pending && !AwakeHeld && !Scp.SequenceErrors && !DeviceContext.Diag.AckTimeouts);
+    }
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 300 && DiagWrites == Saves + 1);
+    /* READY during the wait invalidates the old request, even when the
+     * control ACK is in the same mailbox snapshot. */
+    Scp.DelayReplies = FALSE;
+    QueueNotify(0, MtkHubNotifyReady, NULL);
+    CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_DEVICE_NOT_READY &&
+          !DeviceContext.Link.Pending && !AwakeHeld && WorkEnqueued);
+    memset(Scp.Enabled, 0, sizeof(Scp.Enabled));
+    Scp.DataWrite = 0;
+    RunService();
+    CHECK(!DeviceContext.RestartPending && !Scp.Enabled[MtkHubGyroscope] && Scp.Enabled[MtkHubAccelerometer]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
+}
+
 /* timesync.c: every 10 s while awake, never while suspended. */
 static void TimeSyncTest(void)
 {
@@ -2392,6 +2502,9 @@ int TestMain(void)
     RestartEnableRefusedTest();
     DelayedStartupTest();
     HibernateTest();
+    ControlWithDataTest();
+    SharedMailboxStressTest();
+    StopIsolationTest();
     TimeSyncTest();
     PartialOrientationListTest();
     LateOrientationListTest();

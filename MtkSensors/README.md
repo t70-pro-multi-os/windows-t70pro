@@ -146,9 +146,21 @@ vote results and the READY transmit and receive mailbox status.
   time sync, then restores the ordinary streams. The wake ISR can deliver a
   retained report when the sensor has a wake request without a data
   subscription. Ordinary subscribers hold a D0 reference.
-- A control is sent up to eleven times, 100 ms each, until the hub accepts
-  it (`sensor_comm.c`, `ipi_comm.c`). A restart whose `SHARE_MEMORY` failed
-  is recorded and runs again at the next READY.
+- Mailbox 2 carries both control replies and notifications. Since
+  0.2.4.24, the control waiter reads both pins while it owns the lock
+  needed by the passive interrupt. It snapshots pending frames before
+  clearing the shared wake latch and pins. A queued worker handles
+  samples after the lock is released. READY cancels an old request.
+- The general control budget is eleven attempts of 100 ms each
+  (`sensor_comm.c`, `ipi_comm.c`). After a time sync timeout the next
+  tick sends a fresh clock pair. An in-D0 DISABLE gets one immediate
+  retry. If its outcome is unknown, a successful time sync can retry one
+  pending stop in round-robin order. A successful enable cancels the
+  pending stop. Only listed types with no subscription or wake request
+  are eligible for deferred shutdown. Final power-down retains the full
+  retry budget.
+  A restart whose `SHARE_MEMORY` failed is recorded and runs again at
+  the next READY.
 - Calibration (bias/cali/temperature items) is kept as `CalNN` REG_BINARY
   values under `Device Parameters\MtkSensors`; proximity starts from the
   stock HAL thresholds when nothing is stored. A work item of its own
@@ -238,6 +250,13 @@ armed idle cycle and samples later successful returns at powers of two.
 The worker still records power failures, wake mask changes and updated
 calibration. It may combine several requests into
 one registry write. Check TickMs before interpreting saved counters.
+
+AckTimeouts counts posted attempts that did not receive a matching
+reply by the deadline. One operation can account for multiple timeouts.
+LastCommand records the latest control, which can change after a timeout.
+Compare changes in Acks, AckTimeouts, AwakeTransactions, DataNotifies,
+Reports, StartedMask and EnabledMask across fresh TickMs snapshots.
+The 0.2.4.24 mailbox fix keeps the v6 layout and adds no logging timer.
 
 For a missing light sensor, compare wire type 5 in ListMask, CreatedByType,
 RegistrationFailed and ReportedByType. Confirm Windows enumeration with
