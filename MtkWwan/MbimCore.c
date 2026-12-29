@@ -38,6 +38,7 @@
 #define JOB_CALL_QUERY 0x40U
 #define JOB_RADIO_RESUME 0x80U
 #define JOB_INITIAL_REGISTRATION 0x100U
+#define JOB_DEFERRED_REGISTRATION 0x200U
 #define PHONE_QUEUE_MS 5000U
 #define PHONE_DIAL_POLL_MS 2000U
 #define PHONE_RING_POLL_MS 6000U
@@ -2163,6 +2164,12 @@ static void SignalEvaluate(MBIM_CORE *C) {
     C->IndicatedErrorRate = MBIM_ERROR_RATE_UNKNOWN;
     return;
   }
+  /* While the display sleeps, keep the latest sample for queries and
+     coalesce the default signal-bar indications. Honor custom thresholds. */
+  if ((C->Standby & MbimStandbyDisplayOff) &&
+      C->SignalInterval == SIGNAL_INTERVAL_DEFAULT && C->RssiThreshold == RSSI_THRESHOLD_DEFAULT &&
+      C->ErrorRateThreshold == MBIM_SIGNAL_THRESHOLD_DISABLED)
+    return;
   if (!SignalMoved(Rssi, C->IndicatedRssi, C->RssiThreshold) &&
       !SignalMoved(Ber, C->IndicatedErrorRate, C->ErrorRateThreshold)) {
     return;
@@ -2204,6 +2211,9 @@ static void IndicateNetworkChanges(MBIM_CORE *C) {
   const bool Lte = PacketClass == MBIM_DATA_CLASS_LTE;
   MW W;
   RegistrationNow(C, &State, &Class);
+  if ((C->Standby & MbimStandbyDisplayOff) && (C->Standby & MbimStandbyRegisteredAtEntry) &&
+      (!C->SwRadioOn || !Registered(C)))
+    C->Standby |= MbimStandbyRegistrationLost;
   AttachCondition(C, State);
   if (C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED && C->SwRadioOn &&
       Registered(C) && !C->Stats.RegistrationElapsedMs && C->InitStartedAt)
@@ -2250,6 +2260,8 @@ static void SessionDown(MBIM_CORE *C, uint32_t SessionId, bool Indicate) {
   S->InterfaceId = INTERFACE_NONE;
   memset(&S->Ip, 0, sizeof(S->Ip));
   if (WasUp) {
+    if (C->Standby & MbimStandbyDisplayOff)
+      C->Standby |= MbimStandbySessionEnded;
     if (C->Io.DataSessionChanged != NULL) {
       C->Io.DataSessionChanged(C->Io.Context, SessionId, false, NULL);
     }
@@ -2520,6 +2532,7 @@ static void ClearSimCache(MBIM_CORE *C) {
 }
 
 static void ClearSubscriberNetwork(MBIM_CORE *C) {
+  C->Jobs &= ~JOB_DEFERRED_REGISTRATION;
   memset(C->Reg, 0, sizeof(C->Reg));
   C->ProviderId[0] = '\0';
   C->ProviderName[0] = '\0';
@@ -3418,9 +3431,21 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
   AtBody(Line, Length, &Body, &BodyLen);
   if (LineIs(Line, Length, "+EREG") || LineIs(Line, Length, "+EGREG")) {
     if (!C->SimAbsent) {
-      ParseRegistration(C, LineIs(Line, Length, "+EREG") ? REG_CS : REG_PS,
-                        Body, BodyLen, false);
-      C->Jobs |= JOB_REGISTRATION;
+      const uint32_t Domain = LineIs(Line, Length, "+EREG") ? REG_CS : REG_PS;
+      const MBIM_CORE_REGISTRATION Before = C->Reg[Domain];
+      ParseRegistration(C, Domain, Body, BodyLen, false);
+      const MBIM_CORE_REGISTRATION *Current = &C->Reg[Domain];
+      /* A repeated home registration normally initiates six AT commands.
+         Only defer it when both service and radio technology are unchanged.
+         A real change, including roaming, still refreshes the operator now. */
+      const bool Repeat = RegKind(Current->Stat) == 0U && Current->Stat == Before.Stat &&
+                          Current->Act == Before.Act && !Before.RejectCause;
+      if (Repeat && C->SwRadioOn && C->DesiredRadioOn && C->ProviderId[0] &&
+          C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+          ((C->Standby & MbimStandbyDisplayOff) || C->IdleHint))
+        C->Jobs |= JOB_DEFERRED_REGISTRATION;
+      else
+        C->Jobs |= JOB_REGISTRATION;
     }
   } else if (LineIs(Line, Length, "+CPIN") ||
              LineIs(Line, Length, "+ESIMS")) {
@@ -4141,8 +4166,8 @@ static void RunRegistrationTail(MBIM_CORE *C) {
   MW W;
   switch (Op->Step) {
   case STEP_REG_TAIL:
-    /* A host query can satisfy either scheduled registration refresh. */
-    C->Jobs &= ~(JOB_INITIAL_REGISTRATION | JOB_REGISTRATION);
+    /* A host query also satisfies scheduled registration refreshes. */
+    C->Jobs &= ~(JOB_INITIAL_REGISTRATION | JOB_REGISTRATION | JOB_DEFERRED_REGISTRATION);
     OpIssue(C, STEP_REG_TAIL + 1U, MbimAtPsQuery, NULL, 0);
     return;
   case STEP_REG_TAIL + 1U:
@@ -5257,10 +5282,12 @@ static bool PeerChangingRadio(const MBIM_CORE *C) {
 static uint32_t RunnableJobs(const MBIM_CORE *C) {
   uint32_t Jobs = C->Jobs;
   if (PeerChangingRadio(C)) Jobs &= ~JOB_RADIO_RESUME;
+  if ((C->Standby & MbimStandbyDisplayOff) || C->IdleHint)
+    Jobs &= ~JOB_DEFERRED_REGISTRATION;
   /* Registration and signal probes share the same port. Do not queue
      them in front of a scheduled SIM retry during timeout recovery. */
   if (C->Cpin == CpinNoReply && C->SubscriberAt)
-    Jobs &= ~(JOB_REGISTRATION | JOB_INITIAL_REGISTRATION | JOB_SIGNAL);
+    Jobs &= ~(JOB_REGISTRATION | JOB_INITIAL_REGISTRATION | JOB_DEFERRED_REGISTRATION | JOB_SIGNAL);
   return Jobs;
 }
 
@@ -5276,6 +5303,7 @@ static bool StartNextOp(MBIM_CORE *C) {
               {JOB_SMS_SETUP, RtSmsSetup},
               {JOB_IMS_QUERY, RtImsQuery},
               {JOB_REGISTRATION, RtRegistration},
+              {JOB_DEFERRED_REGISTRATION, RtRegistration},
               {JOB_SIGNAL, RtSignal}};
   uint32_t I;
   if (C->ModemState == MbimModemReady && C->InitPending && !C->TransportDown &&
@@ -5474,8 +5502,12 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   }
   if (Routine == RtRadioSet) {
     C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
-    if (!C->DesiredRadioOn && C->Cpin == CpinNoReply)
-      C->SubscriberAt = 0;
+    if (!C->DesiredRadioOn) {
+      if (C->Standby & MbimStandbyDisplayOff)
+        C->Standby |= MbimStandbyHostRadioOff;
+      C->Jobs &= ~JOB_DEFERRED_REGISTRATION;
+      if (C->Cpin == CpinNoReply) C->SubscriberAt = 0;
+    }
     C->Jobs &= ~JOB_RADIO_RESUME;
     if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
   }
@@ -6865,6 +6897,8 @@ static void HandleCommand(MBIM_CORE *C, uint32_t Tid, const uint8_t *Payload,
 static void CloseFunction(MBIM_CORE *C) {
   uint32_t I;
   C->Opened = false;
+  C->IdleHint = MBIM_NETWORK_IDLE_HINT_DISABLED;
+  C->Jobs &= ~JOB_DEFERRED_REGISTRATION;
   if (C->Routes && DataOwner(C)) C->Routes->HostRequest = false;
   C->ReasmActive = false;
   /* Closing the host MBIM session must not orphan a local SMS request. */
@@ -7194,6 +7228,10 @@ void MbimCoreAtReceive(MBIM_CORE *Core, const void *Data, size_t Length,
 
 void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
   if (On) {
+    if (C->Standby & MbimStandbyDisplayOff) {
+      C->Standby &= ~MbimStandbyDisplayOff;
+      SignalEvaluate(C);
+    }
     if (C->DesiredRadioOn && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
       C->Jobs |= JOB_RADIO_RESUME;
     /* A screen wake can supply one new opportunity after retry exhaustion.
@@ -7202,6 +7240,15 @@ void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
         C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE && AtReady(C))
       C->Jobs |= JOB_SUBSCRIBER;
   } else {
+    if (!(C->Standby & MbimStandbyDisplayOff)) {
+      C->Standby = MbimStandbyDisplayOff;
+      if (C->SwRadioOn && Registered(C))
+        C->Standby |= MbimStandbyRegisteredAtEntry;
+      for (uint32_t I = 0; I < C->Config.MaxSessions; ++I)
+        if (C->Sessions[I].State == MBIM_ACTIVATION_STATE_ACTIVATED)
+          C->Standby |= MbimStandbyDataAtEntry;
+      SignalEvaluate(C);
+    }
     C->Jobs &= ~JOB_RADIO_RESUME;
     if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
   }
@@ -7362,12 +7409,16 @@ void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot) {
   uint32_t I;
   *Snapshot = Core->Stats;
   Snapshot->HostImsBlockEnabled = Core->Config.BlockHostIms;
-  if (Core->Routes) {
+  if (!Core->Routes) {
+    Snapshot->Standby[0] = Core->Standby;
+  } else {
     MBIM_ROUTES *R = Core->Routes;
     Snapshot->SlotCount = R->Available;
     Snapshot->DataSlot = R->DataSlot;
     Snapshot->SwitchError = R->SwitchError;
     Snapshot->HostImsBlocks = 0;
+    for (unsigned N = 0; N < SIM_COUNT; ++N)
+      Snapshot->Standby[N] = R->Lines[N]->Standby;
     for (unsigned N = 0; N < R->Available; ++N) {
       Snapshot->SimState[N] = LineState(R->Lines[N]);
       Snapshot->Registered[N] = R->Lines[N]->SwRadioOn && Registered(R->Lines[N]);

@@ -1314,6 +1314,113 @@ static void CheckRadio(void) {
   assert(!Snapshot.RadioWanted);
 }
 
+/* Replay a long screen-off interval with two kinds of modem traffic:
+   duplicate registration reports and changing signal bars. */
+static void CheckStandbyLink(void) {
+  Start();
+  Bearer();
+  Discard();
+  Modem("+ECSQ: 0,99,-324,1,1,-40,-360,4096,1,3\r\n");
+  assert(Core.SignalAt && MbimCoreNextDeadline(&Core) == Core.SignalAt);
+  const unsigned Writes = Port.Writes;
+  MBIM_CORE_SNAPSHOT Snapshot;
+  MbimLineDisplayPower(&Core, false);
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX);
+  for (unsigned Minute = 0; Minute < 60; ++Minute) {
+    Tick(60000);
+    Modem("+EGREG: 1,\"1234\",\"01234567\",4096,\"00\",0,0\r\n");
+    Modem("+EREG: 1,\"1234\",\"01234567\",4096,0,0\r\n");
+    Modem("+ECSQ: 0,99,-324,1,1,-40,-360,4096,1,3\r\n");
+    assert(MbimCoreNextDeadline(&Core) == UINT64_MAX && !Fetch());
+  }
+  assert(Port.Writes == Writes && Port.LinkUp == 1 && !Port.LinkDown);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.Standby[0] == (MbimStandbyDisplayOff | MbimStandbyRegisteredAtEntry | MbimStandbyDataAtEntry));
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATED);
+  assert(Core.SwRadioOn && Core.ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  Modem("+CMTI: \"SM\",1\r\n");
+  const uint8_t *Info = Indication(MBIM_CID_SMS_MESSAGE_STORE_STATUS);
+  assert(Info && Get32(Info + 4) == 2);
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CFUN?", "+CFUN: 1\r\n" OK);
+  Registration();
+  Info = Indication(MBIM_CID_SIGNAL_STATE);
+  assert(Info && Get32(Info) == 16);
+  Idle();
+  assert(!Port.LinkDown && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+
+  /* Network idle hints can arrive independently of the display. A real
+     registration loss and an explicit host request still need a reply. */
+  Start();
+  Discard();
+  const uint32_t Enabled = MBIM_NETWORK_IDLE_HINT_ENABLED;
+  const uint32_t Disabled = MBIM_NETWORK_IDLE_HINT_DISABLED;
+  Set(MBIM_CID_NETWORK_IDLE_HINT, &Enabled, 1);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == Enabled);
+  Modem("+EGREG: 1\r\n");
+  Idle();
+  Query(MBIM_CID_REGISTER_STATE);
+  Registration();
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Modem("+EGREG: 0\r\n");
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Info = Indication(MBIM_CID_REGISTER_STATE);
+  assert(Info && Get32(Info + 4) == MBIM_REGISTER_STATE_DEREGISTERED);
+  Modem("+EGREG: 1\r\n");
+  Registration();
+  Modem("+EGREG: 1\r\n");
+  Idle();
+  Set(MBIM_CID_NETWORK_IDLE_HINT, &Disabled, 1);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Registration();
+  Idle();
+
+  /* An explicit signal interval and queries keep working in standby. */
+  Start();
+  Discard();
+  Set(MBIM_CID_SIGNAL_STATE, (const uint32_t[]){1, 1, 0}, 3);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  MbimLineDisplayPower(&Core, false);
+  Tick(5000);
+  Modem("+ECSQ: 0,99,-324,1,1,-40,-360,4096,1,3\r\n");
+  Info = Indication(MBIM_CID_SIGNAL_STATE);
+  assert(Info && Get32(Info) == 16 && Get32(Info + 8) == 1);
+  Query(MBIM_CID_SIGNAL_STATE);
+  Expect("AT+ECSQ", "+ECSQ: 0,99,-276,1,1,-40,-360,4096,1,3\r\n" OK);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 22);
+  Idle();
+
+  /* Even with the screen off, a radio-off request must release the bearer. */
+  Start();
+  Bearer();
+  Discard();
+  MbimLineDisplayPower(&Core, false);
+  Modem("+EGREG: 1\r\n");
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EAPNACT=0,5,1", "+CGEV: ME PDN DEACT 5\r\n" OK);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Idle();
+  assert(!Core.SwRadioOn && !Core.DesiredRadioOn && Port.LinkDown == 1);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.Standby[0] == (MbimStandbyRegisteredAtEntry | MbimStandbyDataAtEntry |
+                                  MbimStandbyHostRadioOff | MbimStandbyRegistrationLost | MbimStandbySessionEnded));
+  MbimLineDisplayPower(&Core, false);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.Standby[0] == MbimStandbyDisplayOff);
+}
+
 static void CheckRadioResume(void) {
   Start();
   Modem("+EGREG: 0\r\n");
@@ -2362,6 +2469,7 @@ int main(void) {
   CheckPacketDetach();
   CheckRadio();
   CheckRadioResume();
+  CheckStandbyLink();
   CheckProviders();
   CheckRegistration();
   CheckSignal();

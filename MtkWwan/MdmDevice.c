@@ -463,16 +463,29 @@ static void ArmServiceTimer(MDM_DEVICE *D)
     ArmServiceAt(D, NowMs() + MDM_POLL_MS);
 }
 
-static BOOLEAN UplinkOutstanding(MDM_DATA *Data)
+/* Shared uplink descriptors have no completion IRQ guarantee. Back off
+ * only when every pending queue has been stalled for a full watchdog
+ * interval with the display off. A new send still arms the fast timer. */
+static void ScheduleUplinkCheck(MDM_DEVICE *D)
 {
+    MDM_DATA *Data = &D->Data;
     KIRQL Irql;
-    BOOLEAN Outstanding = FALSE;
+    ULONG Delay = 0;
+    const BOOLEAN ScreenOff = InterlockedCompareExchange(&D->DisplayOff, 0, 0) == 1;
     KeAcquireSpinLock(&Data->Lock, &Irql);
-    for (unsigned I = 0; I < MDM_UL_QUEUES; ++I)
-        if (Data->Ul[I].Write != Data->Ul[I].Release)
-            Outstanding = TRUE;
+    const uint64_t Now = KeQueryInterruptTime();
+    for (unsigned I = 0; I < MDM_UL_QUEUES; ++I) {
+        if (Data->Ul[I].Write == Data->Ul[I].Release)
+            continue;
+        if (!ScreenOff || Now - Data->Ul[I].Since < MDM_UL_STALL) {
+            Delay = MDM_POLL_MS;
+            break;
+        }
+        Delay = MDM_STALLED_IDLE_POLL_MS;
+    }
     KeReleaseSpinLock(&Data->Lock, Irql);
-    return Outstanding;
+    if (Delay)
+        ArmServiceAt(D, NowMs() + Delay);
 }
 
 /* While the modem thread is booting or collecting a fault, ServiceWork
@@ -972,7 +985,8 @@ static NTSTATUS ExecFetchResponse(PVOID BusCtx, ULONG ExecIndex, void *Buffer, s
     }
     MBIM_CORE_RESULT Result = MbimCoreFetchResponse(ExecLine(D, ExecIndex), Buffer, Capacity, &OutBytes, &OutMore);
     WdfWaitLockRelease(D->ControlLock);
-    ControlChanged(D);
+    /* Fetch consumes buffered output only. MBBCx uses More for subsequent
+     * fragments, so no modem wake or additional timer is needed. */
     *Bytes = Result == MbimCoreOk ? OutBytes : 0;
     *More = OutMore ? TRUE : FALSE;
     return Result == MbimCoreOk ? STATUS_SUCCESS :
@@ -1358,6 +1372,8 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
             const bool On = !InterlockedCompareExchange(&D->DisplayOff, 0, 0);
             MbimLineDisplayPower(&D->Mbim, On);
             MbimLineDisplayPower(&D->Second, On);
+            if (On)
+                ScheduleUplinkCheck(D);
         }
         MbimCoreTick(&D->Mbim, Now);
         if (D->Routes.Available == SIM_COUNT && D->Mbim.InitDone &&
@@ -1507,8 +1523,8 @@ static VOID ServiceWork(WDFWORKITEM Item)
         NotifyQueues(D, Rx, Tx);
         if (D->Data.Failed)
             KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
-        else if (UplinkOutstanding(&D->Data))
-            ArmServiceTimer(D);
+        else
+            ScheduleUplinkCheck(D);
         return;
     }
     WdfWaitLockAcquire(D->ControlLock, NULL);

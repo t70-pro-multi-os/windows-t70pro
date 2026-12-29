@@ -163,6 +163,30 @@ static bool CallOn(unsigned S, uint32_t Action) {
   return MbimLineCall(&Routes, &Call, ++Now);
 }
 
+static void CheckStandbyEvents(void) {
+  BootPair(true, true);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  MbimLineDisplayPower(&Core, false);
+  MbimLineDisplayPower(&Second, false);
+  Event(0, "+EGREG: 1\r\n");
+  Event(1, "+EREG: 1\r\n");
+  Quiescent();
+  Event(0, "+CMTI: \"SM\",1\r\n");
+  Event(1, "+CRING: VOICE\r\n");
+  assert(Status().Lines[0].SmsIndex == 2 && Status().Lines[1].Phone.State == MDM_PHONE_STATE_RINGING);
+  Event(1, "NO CARRIER\r\n");
+  Event(1, "+CPIN: REMOVED\r\n");
+  Reply(1, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  MBIM_CORE_SNAPSHOT Snapshot;
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.Standby[0] == (MbimStandbyDisplayOff | MbimStandbyRegisteredAtEntry));
+  assert(Snapshot.Standby[1] == (Snapshot.Standby[0] | MbimStandbyRegistrationLost));
+  assert(Status().Lines[0].Registered && Status().Lines[1].State == SIM_EMPTY);
+  MbimLineDisplayPower(&Second, true);
+  MbimCoreTick(&Second, ++Now);
+  Quiescent();
+}
+
 static void CheckSlotTimeout(void) {
   BootPair(true, true);
   MbimLinesSetExecutors(&Routes, SIM_COUNT);
@@ -1000,6 +1024,7 @@ static void CheckDualProvisioned(void) {
 }
 
 int main(void) {
+  CheckStandbyEvents();
   CheckSlotTimeout();
   CheckDualCalls();
   CheckDualSms();

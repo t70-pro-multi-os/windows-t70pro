@@ -62,10 +62,19 @@ directed D0 exit still drains DMA, drops sessions and powers off the modem.
 
 At rest the control thread waits on CCIF, host activity, cooling, faults
 or a real MBIM deadline. The data worker runs on DPMAIF interrupts, with
-one initial drain after HS2. Only outstanding shared uplink descriptors
-or blocked control replies need 10 ms rechecks. A TX credit arriving
-between Advance and notification enable remains pending. The first
-D0 work item and pre-READY MBIM requests use the same one-shot timer.
+one initial drain after HS2. Outstanding uplink descriptors and blocked
+control replies use a 10 ms recheck. When the screen is off and all pending
+uplink queues have stalled for a second, the uplink recheck backs off to
+250 ms. New sends, progress and display wake restore the fast check. Empty
+queues need no timer. Reading a buffered MBIM reply lets MBBCx consume
+the next fragment without waking the modem thread.
+
+While the display is off, the driver caches default signal-bar updates.
+Custom thresholds, host queries, SIM changes, calls, SMS and actual
+registration changes still run. Repeated home registration reports with
+the same radio technology share one refresh when the display or Windows
+network idle hint permits it. Windows can still request radio off during
+standby. This ends the data session and takes precedence over retention.
 
 Run `Collect-T70Cellular.cmd` before screen-off and after resume. Compare
 `D0Entries` within the same device lifetime, `RadioHeld` and
@@ -142,10 +151,17 @@ uses aligned runs up to 64 KiB and falls back to 4 KiB if the disk
 rejects larger transfers.
 
 After SIM readiness and attach APN setup, the first registration refresh runs
-ahead of background SMS and IMS setup. The last three DWORDs of the MBIM
+ahead of background SMS and IMS setup. Zero-based DWORDs 30–32 of the MBIM
 snapshot measure milliseconds from AT transport readiness to initialization,
 SIM readiness and the first registered state. A zero means there is no timing
 sample for that milestone yet. These timings are reset at modem boot.
+
+Starting with 0.1.5.53, DWORDs 33 and 34 describe the last screen-off
+interval on physical SIM 1 and SIM 2. Check for at least 140 bytes before
+reading them. Bit 0 means the display is off. Bits 1 and 2 record registration
+and an active data session at entry. Bit 3 records a host radio-off request,
+bit 4 loss of registration and bit 5 the end of a data session. Wake clears
+bit 0. The next display-off transition starts a new record.
 
 For IMS diagnosis, set the `MtkMdmBlockHostIms` DWORD to 1 under
 `HKLM\SYSTEM\CurrentControlSet\Services\MtkMdm\Parameters` and restart the

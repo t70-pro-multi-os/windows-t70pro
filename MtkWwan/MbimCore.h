@@ -375,6 +375,16 @@ enum {
   MbimInitCompleted = 32U
 };
 
+/* Per physical slot, reset at the next display-off transition. */
+enum {
+  MbimStandbyDisplayOff = 1U,
+  MbimStandbyRegisteredAtEntry = 2U,
+  MbimStandbyDataAtEntry = 4U,
+  MbimStandbyHostRadioOff = 8U,
+  MbimStandbyRegistrationLost = 16U,
+  MbimStandbySessionEnded = 32U
+};
+
 /* For the registry. The field order is the record format: append only. */
 typedef struct {
   uint32_t ModemState;     /* MBIM_CORE_MODEM_STATE */
@@ -403,6 +413,7 @@ typedef struct {
   uint32_t HostImsBlocks; /* Rejected host IMS activations, across executors. */
   /* Milliseconds from AT transport readiness to each first milestone. */
   uint32_t InitElapsedMs, SubscriberElapsedMs, RegistrationElapsedMs;
+  uint32_t Standby[SIM_COUNT];
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
@@ -427,6 +438,7 @@ typedef struct {
 
   /* Host link. */
   bool Opened;
+  uint32_t IdleHint; /* Windows executor preference moves with the host link. */
   uint32_t Mct;
   bool ReasmActive;
   uint32_t ReasmTid;
@@ -503,7 +515,7 @@ typedef struct {
   uint32_t IndicatedErrorRate;
   uint64_t LastSignalIndication;
   uint64_t SignalAt; /* a change waits for the interval; 0 = none */
-  uint32_t IdleHint;
+  uint32_t Standby; /* display state and events on this physical slot */
   MBIM_CORE_PROVIDER Providers[MBIM_CORE_PROVIDERS];
   uint32_t ProviderCount;
 

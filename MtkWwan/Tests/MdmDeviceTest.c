@@ -918,8 +918,14 @@ UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Leng
 UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
 UNUSED(void, MdmDataSetSession, (MDM_DATA *Data, ULONG Session, BOOLEAN Connected), )
 UNUSED(MBIM_CORE_RESULT, MbimCoreSubmitFragment, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), 0)
-UNUSED(MBIM_CORE_RESULT, MbimCoreFetchResponse, (MBIM_CORE *Core, void *Buffer, size_t Capacity, size_t *Length,
-                                                 bool *More), 0)
+MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer, size_t Capacity,
+                                         size_t *Length, bool *More)
+{
+    MUST(Locked && Core == &Model.Mbim && Buffer && Capacity == 16);
+    *Length = 16;
+    *More = true;
+    return MbimCoreOk;
+}
 UNUSED(void, MbimCoreAtReceive, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), )
 UNUSED(uint32_t, MtkMdSmemDescribe, (const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *Out, uint32_t Capacity), 0)
 #pragma clang diagnostic pop
@@ -1194,6 +1200,7 @@ static void WhileConnected(void)
         /* A real outstanding UL descriptor re-arms one timer. Clearing
          * the last one lets the timer expire with no further service. */
         Model.Data.Ul[0].Write = 2;
+        Model.Data.Ul[0].Since = Clock;
         ArmServiceAt(&Model, NowMs() + 5000);
         ArmServiceTimer(&Model);
         MUST(TimerOn && Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
@@ -1201,6 +1208,20 @@ static void WhileConnected(void)
         MUST(Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
         Elsewhere();
         MUST(TimerOn);
+        Model.DisplayOff = 1;
+        Clock += MDM_UL_STALL;
+        Elsewhere();
+        MUST(TimerOn && Model.ServiceDueMs == NowMs() + MDM_STALLED_IDLE_POLL_MS);
+        Model.Data.Ul[1].Write = 2;
+        Model.Data.Ul[1].Since = Clock;
+        ScheduleUplinkCheck(&Model);
+        MUST(Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
+        Model.Data.Ul[1].Release = 2;
+        Elsewhere();
+        MUST(Model.ServiceDueMs == NowMs() + MDM_STALLED_IDLE_POLL_MS);
+        Model.DisplayOff = 0;
+        ScheduleUplinkCheck(&Model);
+        MUST(Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
         Model.Data.Ul[0].Release = 2;
         Elsewhere();
         MUST(!TimerOn && !Model.ServiceDueMs);
@@ -1530,6 +1551,17 @@ static int ChildExecutors(void)
         If->SetActive(If->Header.Context, E, TRUE);
         CHECK(Model.Execs[E].Active && ClientResponses[E] == 1 && ClientHoldSyncs[E] == 1 &&
               If->IsRadioWanted(If->Header.Context, E));
+    }
+    /* A buffered response is consumed without waking the modem thread. */
+    {
+        const unsigned Before = Wakes;
+        uint8_t Buffer[16];
+        size_t Bytes = 0;
+        BOOLEAN More = FALSE;
+        Model.Ready = 1;
+        CHECK(ChildPdoInterface[0].FetchResponse(&Model, 0, Buffer, sizeof(Buffer), &Bytes, &More) == STATUS_SUCCESS);
+        CHECK(More && Bytes == sizeof(Buffer) && !TimerOn && Wakes == Before);
+        Model.Ready = 0;
     }
     /* Queue notification splits global session mask across EXEC0 and EXEC1. */
     NotifyQueues(&Model, (1U << 0) | (1U << 5), TRUE);
