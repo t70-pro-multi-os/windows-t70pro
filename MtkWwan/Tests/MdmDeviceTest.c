@@ -842,7 +842,8 @@ void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot)
 {
     (void)Core;
     MUST(Locked);
-    *Snapshot = (MBIM_CORE_SNAPSHOT){.ModemState = Modem, .RadioWanted = 1};
+    *Snapshot = (MBIM_CORE_SNAPSHOT){.ModemState = Modem, .RadioWanted = 1,
+                                     .InitDone = Modem == MbimModemReady};
 }
 MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Io, MTK_MD_COOLING *Cooling,
                                          uint32_t Reduction)
@@ -1135,6 +1136,7 @@ static int Normal(void)
     CHECK(NT_SUCCESS(Enter()) && Saw("TS") && Modem == MbimModemBooting && !Starts);
     Elsewhere();
     CHECK(Ticks == 1 && !DataPasses);
+    CHECK(Recorded(L"MtkMdmRadioOff") == MAXULONGLONG); /* no early write during boot */
     (void)Saw("");
     Waits = 0;
     OnWait = Steady;
@@ -1146,6 +1148,29 @@ static int Normal(void)
     CHECK(Irq[0].Isr(LINE(0), 0) && Irq[2].Isr(LINE(2), 0) && !Dpc && Saw("gc"));
     CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && Modem == MbimModemOff && !Model.Ready && !Model.Thread);
     CHECK(!Recorded(L"MtkMdmPowerStopStatus") && !Recorded(L"MtkMdmDpmaifCleanupFinalArmedState"));
+    return Broken;
+}
+
+/* An adapter replacement can publish a partial snapshot before D0 settles. */
+static int RadioPersistence(void)
+{
+    MBIM_CORE_SNAPSHOT Status = {.InitDone = 1, .RadioOn = 1, .RadioWanted = 0};
+    MDM_DATA_SNAPSHOT Data = {0};
+    SIM_MUX_DIAG Mux = {0};
+    CHECK(Model.Diagnostics.SavedRadioWanted && Recorded(L"MtkMdmRadioOff") == 0);
+    WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
+    CHECK(Recorded(L"MtkMdmRadioOff") == 0);
+    Status.RadioOn = 0;
+    Status.SessionsUp = 1;
+    WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
+    CHECK(Recorded(L"MtkMdmRadioOff") == 0);
+    Status.SessionsUp = 0;
+    WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
+    CHECK(Recorded(L"MtkMdmRadioOff") == 1 && !Model.Diagnostics.SavedRadioWanted);
+    Status.RadioWanted = Status.RadioOn = 1;
+    WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
+    CHECK(Recorded(L"MtkMdmRadioOff") == 0 && Model.Diagnostics.SavedRadioWanted);
+    (void)Saw("");
     return Broken;
 }
 
@@ -1608,6 +1633,7 @@ int TestMain(void)
     RUN(ChildExecutors());
     RUN(PhoneRequests());
     RUN(Normal());
+    RUN(RadioPersistence());
     RUN(DeferredDiagnostics());
     RUN(ConnectedIdle());
     RUN(EarlyStop());

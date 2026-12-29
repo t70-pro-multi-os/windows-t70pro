@@ -1258,6 +1258,65 @@ static void CheckPacketDetach(void) {
   Idle();
 }
 
+/* A radio request can be queued, rejected, or abandoned by a disappearing
+   Windows adapter. None of those transitions is a confirmed radio change. */
+static void CheckRadioPreference(void) {
+  MBIM_CORE_SNAPSHOT Snapshot;
+  const uint32_t Off = MBIM_RADIO_OFF, On = MBIM_RADIO_ON;
+  Start();
+  Discard();
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.RadioWanted && Snapshot.RadioOn);
+  Expect("AT+EFUN=0", "ERROR\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE));
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.RadioWanted && Core.DesiredRadioOn && Core.SwRadioOn);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(!Snapshot.RadioWanted && !Snapshot.RadioOn);
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Set(MBIM_CID_RADIO_STATE, &On, 1);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(!Snapshot.RadioWanted);
+  Expect("AT+EFUN=1", "ERROR\r\n");
+  Tick(1000);
+  Expect("AT+EFUN=1", "ERROR\r\n");
+  Tick(1000);
+  Expect("AT+EFUN=1", "ERROR\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE));
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(!Snapshot.RadioWanted && !Core.DesiredRadioOn && !Core.SwRadioOn);
+
+  /* A partial query followed by an error never toggles the slot. */
+  Query(MBIM_CID_RADIO_STATE);
+  Expect("AT+CFUN?", "+CFUN: 1\r\nERROR\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE));
+  assert(!Core.SwRadioOn && !Core.DesiredRadioOn);
+
+  Start();
+  Discard();
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  MbimCoreSetModemState(&Core, MbimModemOff, ++Now);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.RadioWanted && Core.DesiredRadioOn);
+  assert(Answer(MBIM_STATUS_NOT_INITIALIZED));
+
+  Start();
+  Discard();
+  Query(MBIM_CID_SIGNAL_STATE);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Open(); /* a new client replaces the previous one before the SET ran */
+  Expect("AT+ECSQ", OK);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.RadioWanted && Core.DesiredRadioOn);
+  Idle();
+}
+
 static void CheckRadio(void) {
   const uint32_t Off = MBIM_RADIO_OFF, On = MBIM_RADIO_ON;
   const uint8_t *Info;
@@ -2467,6 +2526,7 @@ int main(void) {
   CheckProvisionedContexts();
   CheckServices();
   CheckPacketDetach();
+  CheckRadioPreference();
   CheckRadio();
   CheckRadioResume();
   CheckStandbyLink();

@@ -403,7 +403,7 @@ typedef struct {
   uint32_t ConnectResult;
   uint32_t ConnectError;
   uint32_t ConnectCause;   /* from +EPDN */
-  uint32_t RadioWanted;    /* the host's last choice */
+  uint32_t RadioWanted;    /* last accepted software radio preference */
   uint32_t RejectCause;    /* TS 24.008, of the last registration attempt */
   uint32_t AttachAccess;   /* the modem took the LTE attach access point */
   uint32_t LastInitAtId; /* MBIM_AT_ID, zero before the first AT command */
@@ -473,7 +473,8 @@ typedef struct {
   char Imei[24];
   char Firmware[64];
   bool SwRadioOn;
-  bool DesiredRadioOn;
+  bool DesiredRadioOn;  /* newest request, including one in flight */
+  bool AcceptedRadioOn; /* last accepted Windows preference */
 
   /* SIM. */
   bool SimAbsent;

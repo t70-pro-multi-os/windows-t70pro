@@ -347,7 +347,10 @@ static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const M
                                             PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
         return;
     UNICODE_STRING Name;
-    if (Mbim->RadioWanted != D->Diagnostics.SavedRadioWanted) {
+    /* Keep the last accepted setting through boot and adapter teardown.
+     * Never latch OFF while the modem still reports an active radio or bearer. */
+    if (Mbim->InitDone && (Mbim->RadioWanted || (!Mbim->RadioOn && !Mbim->SessionsUp)) &&
+        Mbim->RadioWanted != D->Diagnostics.SavedRadioWanted) {
         RtlInitUnicodeString(&Name, L"MtkMdmRadioOff");
         ULONG Off = !Mbim->RadioWanted;
         if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Off, sizeof(Off))))
@@ -557,8 +560,11 @@ static void StartLines(MDM_DEVICE *D, uint64_t Now)
         if (D->Routes.Executors == SIM_COUNT)
             MbimCoreSetModemState(&D->Second, MbimModemFailed, Now);
     }
-    if (D->Routes.Executors < SIM_COUNT)
-        D->Mbim.DesiredRadioOn = HostLine(D)->DesiredRadioOn;
+    if (D->Routes.Executors < SIM_COUNT) {
+        const MBIM_CORE *Host = HostLine(D);
+        D->Mbim.DesiredRadioOn = Host->DesiredRadioOn;
+        D->Mbim.AcceptedRadioOn = Host->AcceptedRadioOn;
+    }
     MbimCoreSetModemState(&D->Mbim, MbimModemReady, Now);
     if (Count == SIM_COUNT)
         MbimCoreSetModemState(&D->Second, MbimModemReady, Now);
@@ -1892,6 +1898,8 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             ModemId = 0;
         WdfRegistryClose(Key);
     }
+    /* A malformed DWORD must not silently disable both executors. */
+    RadioOff = RadioOff == 1U;
     D->Diagnostics.SavedRadioWanted = !RadioOff;
     MBIM_CORE_CONFIG Mbim = {.MaxControlTransfer = MDM_CONTROL_MTU, .MaxSessions = MDM_EXEC_SESSIONS,
                              .DefaultMtu = MDM_IP_MTU, .HardwareInfo = "MediaTek MT6789",

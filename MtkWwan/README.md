@@ -140,8 +140,17 @@ for the internal disk.
 sessions, the last failed AT command and how far the traffic got. They follow
 every change and get the final counts when the device stops. `MtkMdmPowerStopStep`
 is the `MTK_MD_POWER_STEP` (`MdPower.h`) that failed at the stop. `MtkMdmRadioOff`
-keeps the radio switch of Windows across restarts. CMUX frame counts are
-sampled with changes in modem, transport or connection state. Frame counts
+keeps the Windows software radio switch across restarts. Only DWORD 1
+means off. A queued radio command is tentative until it succeeds. Boot
+preferences are held in memory until initialization finishes. The driver
+writes off only when both Windows executors have accepted off and the host
+reports no active radio or data session. The setting affects RF after the
+firmware handshakes. A new MBIM client rechecks a failed subscriber on a
+powered line. On a repeated ON request the dual-executor driver verifies
+the current radio before rewriting the shared power mask.
+
+CMUX frame counts are sampled with changes in modem, transport or
+connection state. Frame counts
 alone do not schedule a registry write.
 
 The boot record separates firmware reads before modem release

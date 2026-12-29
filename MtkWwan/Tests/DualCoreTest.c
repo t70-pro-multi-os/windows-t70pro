@@ -84,7 +84,7 @@ static void Card(unsigned S, unsigned CardId) {
   Reply(S, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
 }
 
-static void BootLine(unsigned S, bool Present) {
+static void BootLine(unsigned S, bool Present, unsigned Mask) {
   MBIM_CORE *C = Routes.Lines[S];
   MbimCoreSetModemState(C, MbimModemReady, ++Now);
   Reply(S, "AT", OK);
@@ -113,13 +113,14 @@ static void BootLine(unsigned S, bool Present) {
   Reply(S, "AT+CLIP=1", OK);
   Reply(S, "AT+CIREG=2", OK);
   if (!S) {
-    Reply(S, "AT+EFUN=3", OK);
-    Reply(S, "AT+CFUN?", "+CFUN: 1\r\n" OK);
+    const char *const Power[] = {"AT+EFUN=0", "AT+EFUN=1", "AT+EFUN=2", "AT+EFUN=3"};
+    Reply(S, Power[Mask], OK);
+    Reply(S, "AT+CFUN?", Mask ? "+CFUN: 1\r\n" OK : "+CFUN: 4\r\n" OK);
   }
   if (Present) Card(S, S + 1U);
   else Reply(S, "AT+CPIN?", "+CME ERROR: 10\r\n");
   Strength(S);
-  assert(C->InitDone && C->SwRadioOn);
+  assert(C->InitDone && C->SwRadioOn == ((Mask & (1U << S)) != 0));
 }
 
 static void BootPair(bool FirstCard, bool SecondCard) {
@@ -131,8 +132,8 @@ static void BootPair(bool FirstCard, bool SecondCard) {
   MbimLinesInitialize(&Routes, &Core, &Second, UINT64_C(0x12340000abcdef01));
   assert(!Status().Flags);
   Routes.Available = 2;
-  BootLine(0, FirstCard);
-  BootLine(1, SecondCard);
+  BootLine(0, FirstCard, 3);
+  BootLine(1, SecondCard, 3);
   Quiescent();
   SIM_STATUS S = Status();
   assert(S.Flags == SIM_DUAL && !S.DataSlot && !S.SwitchError);
@@ -185,6 +186,35 @@ static void CheckStandbyEvents(void) {
   MbimLineDisplayPower(&Second, true);
   MbimCoreTick(&Second, ++Now);
   Quiescent();
+}
+
+static void CheckClientRebind(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Reply(0, "AT+CPIN?", "+CME ERROR: 100\r\n");
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_FAILURE && Core.SwRadioOn);
+  const unsigned PeerWrites = Other.Writes;
+  Open();
+  Discard();
+  Card(0, 1);
+  Quiescent();
+  assert(Status().Lines[0].State == SIM_READY && Status().Lines[0].Registered);
+  assert(Status().Lines[1].State == SIM_EMPTY && Other.Writes == PeerWrites);
+
+  /* The host also sends ON for a line it already believes to be on.
+     Confirm the radio before changing a mask shared with its sibling. */
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Reply(0, "AT+CPIN?", "+CME ERROR: 100\r\n");
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  const uint32_t On = MBIM_RADIO_ON;
+  Set(MBIM_CID_RADIO_STATE, &On, 1);
+  Reply(0, "AT+CFUN?", "+CFUN: 1\r\n" OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Card(0, 1);
+  Quiescent();
+  assert(Other.Writes == PeerWrites && Status().Lines[0].Registered);
 }
 
 static void CheckSlotTimeout(void) {
@@ -706,8 +736,8 @@ static void CheckRememberedDataSlot(void) {
   Second.Opened = true;
   Routes.DataSlot = 1;
   Routes.Available = 2;
-  BootLine(0, true);
-  BootLine(1, true);
+  BootLine(0, true, 3);
+  BootLine(1, true, 3);
   Quiescent();
   SIM_STATUS S = Status();
   assert(S.DataSlot == 1 && S.Lines[0].Registered && S.Lines[1].Registered);
@@ -1023,8 +1053,46 @@ static void CheckDualProvisioned(void) {
   Quiescent();
 }
 
+/* Power requests can arrive independently on the two Windows executors
+   before CMUX is up. A global CFUN=1 does not enable the other slot. */
+static void CheckBootRadioMask(void) {
+  for (unsigned Mask = 0; Mask < 4; ++Mask) {
+    const MBIM_CORE_IO Io = {.Context = &Other, .AtWrite = WriteOther};
+    Initialize();
+    memset(&Other, 0, sizeof(Other));
+    MbimCoreInitialize(&Second, &Config, &Io);
+    MbimCoreSetModemState(&Second, MbimModemBooting, Now);
+    MbimLinesInitialize(&Routes, &Core, &Second, 17);
+    MbimLinesSetExecutors(&Routes, SIM_COUNT);
+    uint8_t Request[16];
+    Put32(Request, MBIM_OPEN_MSG);
+    Put32(Request + 4, sizeof(Request));
+    Put32(Request + 8, ++Tid);
+    Put32(Request + 12, Config.MaxControlTransfer);
+    assert(MbimCoreSubmitFragment(&Second, Request, sizeof(Request), ++Now) == MbimCoreOk);
+    DiscardFrom(&Second);
+    for (unsigned Slot = 0; Slot < SIM_COUNT; ++Slot) {
+      uint8_t State[4];
+      Put32(State, (Mask >> Slot) & 1U);
+      MBIM_CORE *Line = Routes.Lines[Slot];
+      SubmitTo(Line, Basic, MBIM_CID_RADIO_STATE, MBIM_COMMAND_TYPE_SET, State, sizeof(State));
+      const uint8_t *Info = FetchFrom(Line, MBIM_CID_RADIO_STATE, MBIM_STATUS_SUCCESS);
+      assert(Get32(Info + 4) == Get32(State));
+    }
+    Routes.Available = 2;
+    BootLine(0, false, Mask);
+    BootLine(1, false, Mask);
+    Quiescent();
+    MBIM_CORE_SNAPSHOT Snapshot;
+    MbimCoreGetSnapshot(&Core, &Snapshot);
+    assert(Snapshot.RadioWanted == (Mask != 0));
+  }
+}
+
 int main(void) {
+  CheckBootRadioMask();
   CheckStandbyEvents();
+  CheckClientRebind();
   CheckSlotTimeout();
   CheckDualCalls();
   CheckDualSms();
