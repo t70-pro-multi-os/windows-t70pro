@@ -672,7 +672,11 @@ static MTK_MD_EVENT_ID Deliver(MDM_CONTROL *C, const MTK_CCIF_PACKET *Packet)
             MdmVoiceReceive(&C->Voice, C->CcifPacket, Packet->Bytes, KeQueryInterruptTime() / 10000U);
         break;
     case MDM_CCCI_AT_RX:
-        C->AtReceive(C->Context, C->CcifPacket + 16, Packet->Bytes - 16);
+        /* Boot and exception drains do not own the MBIM control lock.
+         * A channel can arrive on a queue other than MDM_AT_QUEUE. */
+        if (C->ServingRuntime && C->Boot.State == MtkMdBootReady &&
+            !C->Stopping && !C->Hif.UseException && !C->ForceAsserted)
+            C->AtReceive(C->Context, C->CcifPacket + 16, Packet->Bytes - 16);
         break;
     case MDM_CCCI_FS_RX:
         if (!MdmFsIngest(&C->Fs, C->CcifPacket, Packet->Bytes))

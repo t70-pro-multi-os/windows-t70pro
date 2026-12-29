@@ -466,6 +466,7 @@ typedef struct {
   uint32_t ModemState;
   bool InitPending;
   bool InitDone;
+  bool DataSetupPending; /* refresh only on a host activation of this slot */
   uint64_t InitAt, InitStartedAt;
   bool ModemReadyUrc; /* "+EIND: 128" since the modem started */
 

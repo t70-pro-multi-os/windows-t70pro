@@ -1053,6 +1053,69 @@ static void CheckDualProvisioned(void) {
   Quiescent();
 }
 
+/* MD1 recovered with both Windows endpoints still alive. A solicited
+ * response cannot stand in for the change after a timed-out Windows query. */
+static void CheckRuntimeRecovery(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  MbimCoreSetModemState(&Second, MbimModemBooting, ++Now);
+  MbimCoreSetModemState(&Core, MbimModemBooting, ++Now);
+  const uint8_t *Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Tick(15500);
+  BootLine(0, true, 3);
+  BootLine(1, false, 3);
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  Info = Indication(MBIM_CID_REGISTER_STATE);
+  assert(Info && Get32(Info + 4) == MBIM_REGISTER_STATE_HOME);
+  assert(Status().Lines[0].Registered && Status().Lines[1].State == SIM_EMPTY);
+  Discard();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Reply(0, "AT+CPIN?", "+CME ERROR: 100\r\n");
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Card(0, 1);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  assert(!Indication(MBIM_CID_SUBSCRIBER_READY_STATUS));
+  Quiescent();
+}
+
+/* An unclassified activation rejection is returned to the caller as-is.
+ * Only the next host request may refresh data setup on the same slot. */
+static void CheckDataSetupAfterRefusal(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  Activate(0);
+  AccessPoints();
+  Expect("AT+EAPNACT=1,\"internet\",\"default\",0", "+CME ERROR: 5847\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE) && Core.Stats.ConnectError == 5847);
+  Idle();
+  assert(!Port.LinkUp && !Routes.DataSlot && !Routes.SwitchStep);
+
+  Activate(0);
+  Reply(0, "AT+EDALLOW=2,1", OK);
+  Reply(0, "AT+EDALLOW=1", "ERROR\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE) && !Port.LinkUp);
+  Idle();
+  Activate(0);
+  Reply(0, "AT+EDALLOW=2,1", OK);
+  Reply(0, "AT+EDALLOW=1", OK);
+  Reply(0, "AT+ECNCFG=1,1,,0", OK);
+  AccessPoints();
+  Expect("AT+EAPNACT=1,\"internet\",\"default\",0", "+CME ERROR: 3355\r\n");
+  assert(Answer(MBIM_STATUS_INVALID_ACCESS_STRING));
+  Idle();
+  /* A classified APN error does not invalidate the data assignment. */
+  Bearer();
+  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
+  assert(!Routes.SwitchStep && !Routes.DataSlot);
+  Quiescent();
+}
+
 /* Power requests can arrive independently on the two Windows executors
    before CMUX is up. A global CFUN=1 does not enable the other slot. */
 static void CheckBootRadioMask(void) {
@@ -1090,6 +1153,8 @@ static void CheckBootRadioMask(void) {
 }
 
 int main(void) {
+  CheckRuntimeRecovery();
+  CheckDataSetupAfterRefusal();
   CheckBootRadioMask();
   CheckStandbyEvents();
   CheckClientRebind();

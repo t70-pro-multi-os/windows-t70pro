@@ -1812,6 +1812,81 @@ static void CheckSimRemovalDuringConnect(void) {
   Idle();
 }
 
+/* MbbCx can close its link before the parent leaves D0. The new
+   client first learns NOT_INITIALIZED, then must get READY even when
+   the same card was already initialized in the previous host session. */
+static void CheckReadyAfterIdle(void) {
+  const uint8_t *Info;
+  uint8_t Close[MBIM_MESSAGE_HEADER_SIZE] = {0};
+  Start();
+  Discard();
+  Submit(MBIM_CLOSE_MSG, Close, sizeof(Close));
+  assert(Fetch() && Get32(Message) == MBIM_CLOSE_DONE);
+  MbimCoreSetModemState(&Core, MbimModemOff, ++Now);
+  Tick(15U * 60U * 1000U);
+  MbimCoreSetModemState(&Core, MbimModemBooting, ++Now);
+  Open();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Tick(74000);
+  Modem("+EIND: 128\r\n");
+  MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  Handshake();
+  Settings();
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  Registration();
+  Info = Indication(MBIM_CID_REGISTER_STATE);
+  assert(Info && Get32(Info + 4) == MBIM_REGISTER_STATE_HOME);
+  SmsSetup();
+  ImsQuery();
+  Expect("AT+ECSQ", OK);
+  Idle();
+  assert(!Indication(MBIM_CID_SUBSCRIBER_READY_STATUS));
+}
+
+/* Readiness can change while Windows edits the subscription list or has
+   not yet drained the control queue. Replay the live state exactly once. */
+static void CheckDeferredReady(void) {
+  uint8_t List[36] = {0};
+  const uint8_t *Info;
+  const uint32_t Ready = MBIM_CID_SUBSCRIBER_READY_STATUS;
+  Start();
+  Discard();
+  Command(Basic, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST, MBIM_COMMAND_TYPE_SET, List, 4);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Modem("+CPIN: REMOVED\r\n");
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  assert(!Fetch());
+  Put32(List, 1);
+  Put32(List + 4, 12);
+  Put32(List + 8, 24);
+  memcpy(List + 12, Basic, 16);
+  Put32(List + 28, 1);
+  Put32(List + 32, Ready);
+  Command(Basic, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST, MBIM_COMMAND_TYPE_SET, List, sizeof(List));
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Info = Indication(Ready);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  assert(!Indication(Ready));
+
+  Start();
+  Discard();
+  while (Core.OutUsed < MBIM_CORE_OUT_QUEUE_BYTES - MBIM_CORE_INDICATION_HEADROOM + 256U) {
+    const size_t Before = Core.OutUsed;
+    Query(MBIM_CID_PACKET_STATISTICS);
+    assert(Core.OutUsed > Before);
+  }
+  Modem("+CPIN: REMOVED\r\n");
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  Info = Indication(Ready);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  assert(!Indication(Ready));
+}
+
 /* The host closes the function, or the modem dies, while a session starts. */
 static void CheckInterruptedConnect(void) {
   uint8_t Close[MBIM_MESSAGE_HEADER_SIZE] = {0};
@@ -2536,6 +2611,8 @@ int main(void) {
   CheckPin();
   CheckSimRemoval();
   CheckSimRemovalDuringConnect();
+  CheckReadyAfterIdle();
+  CheckDeferredReady();
   CheckInterruptedConnect();
   CheckSms();
   CheckPhoneIms();

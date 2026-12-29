@@ -423,9 +423,13 @@ static uint64_t NowMs(void)
 static void UpdateRadioReference(MDM_DEVICE *D)
 {
     const BOOLEAN AnySession = (D->Execs[0].SessionMask | D->Execs[1].SessionMask) != 0;
+    /* During screen-off Windows can switch both radios off for Wi-Fi.
+     * Honor EFUN and release the child holds, but keep an already-running
+     * parent warm so waking up does not need another firmware boot. */
+    const BOOLEAN KeepWarm = D->Ready && D->RadioHeld && D->DisplayOff == 1;
     const BOOLEAN Wanted = D->Active &&
         (D->Mbim.DesiredRadioOn || D->Second.DesiredRadioOn ||
-         D->Mbim.SwRadioOn || D->Second.SwRadioOn || AnySession);
+         D->Mbim.SwRadioOn || D->Second.SwRadioOn || AnySession || KeepWarm);
     if (Wanted != D->RadioHeld) {
         if (Wanted) {
             D->RadioHoldStatus = WdfDeviceStopIdle(D->Device, FALSE);
@@ -948,6 +952,10 @@ static VOID ExecSetActive(PVOID BusCtx, ULONG ExecIndex, BOOLEAN Active)
         (void)KeWaitForSingleObject(&E->CallbacksDrained, Executive, KernelMode, FALSE, NULL);
     if (Active) {
         WdfWaitLockAcquire(D->ControlLock, NULL);
+        /* The last notification may have preceded D0 exit without a fetch.
+         * Re-signal the existing queue, including partially read fragments. */
+        if (ExecLine(D, ExecIndex)->OutUsed)
+            InterlockedExchange(&E->Response, 1);
         UpdateRadioReference(D);
         WdfWaitLockRelease(D->ControlLock);
         Publish(D);
@@ -1355,7 +1363,7 @@ static VOID StopNotifications(WDFDEVICE Device)
 
 /* One pass of the control plane, the modem's file requests included. FALSE: the
  * modem or the data path has failed. */
-static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
+static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due, BOOLEAN CanRecover)
 {
     WdfWaitLockAcquire(D->ControlLock, NULL);
     BOOLEAN Good = !D->Data.Failed && MdmControlService(&D->Control);
@@ -1397,7 +1405,9 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due)
         D->MuxFailed = MuxFailed;
         SimMuxGetDiag(&D->Mux, &D->LastMuxDiag);
         InterlockedExchange(&D->Ready, 0);
-        LinesState(D, MbimModemFailed, Now);
+        /* Both Windows clients remain attached while MD1 recovers.
+         * Publish initialization until the local recovery actually fails. */
+        LinesState(D, CanRecover ? MbimModemBooting : MbimModemFailed, Now);
     }
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
@@ -1441,13 +1451,13 @@ static NTSTATUS StartOnce(MDM_DEVICE *D)
 
 /* Returns once the runtime stops or the modem has a fault. The executor
  * PDOs stay bound across recovery, including asynchronous MBBCx callbacks. */
-static BOOLEAN RunReadyModem(MDM_DEVICE *D)
+static BOOLEAN RunReadyModem(MDM_DEVICE *D, BOOLEAN CanRecover)
 {
     QueueBootStatus(D, MdmControlDiag(&D->Control), TRUE);
     /* The first RX interrupt can precede READY. */
     WdfWorkItemEnqueue(D->ServiceWork);
     uint64_t Due = UINT64_MAX;
-    while (D->Active && ServiceModem(D, &Due)) {
+    while (D->Active && ServiceModem(D, &Due, CanRecover)) {
         RecordProgress(D);
         if (D->Active)
             WaitForControl(D, Due);
@@ -1478,7 +1488,7 @@ static void RunModem(MDM_DEVICE *D)
             return;
         BOOLEAN Retry;
         if (NT_SUCCESS(Status)) {
-            if (!RunReadyModem(D))
+            if (!RunReadyModem(D, Attempt == 0))
                 return;
             Retry = TRUE;
         } else {
@@ -1491,17 +1501,21 @@ static void RunModem(MDM_DEVICE *D)
         /* The control thread owns teardown until D0 exit has joined it.
          * Recover once per D0 entry, only after the engine is fully gated. */
         const NTSTATUS Stop = StopEngines(D);
-        if (!Retry || Stop != STATUS_SUCCESS || D->Data.Armed || D->Control.NeedsPowerOff ||
-            D->Control.CcifPowered || D->Control.Boot.State != MtkMdBootGated ||
-            Attempt || !D->Active || D->Control.Stopping)
+        if (!Retry || Attempt || !D->Active || D->Control.Stopping)
             return;
-
+        const BOOLEAN Gated = Stop == STATUS_SUCCESS && !D->Data.Armed &&
+            !D->Control.NeedsPowerOff && !D->Control.CcifPowered &&
+            D->Control.Boot.State == MtkMdBootGated;
         WdfWaitLockAcquire(D->ControlLock, NULL);
         if (D->Active && !D->Control.Stopping) {
-            LinesState(D, MbimModemBooting, NowMs());
+            LinesState(D, Gated ? MbimModemBooting : MbimModemFailed, NowMs());
             UpdateRadioReference(D);
         }
         WdfWaitLockRelease(D->ControlLock);
+        if (!Gated) {
+            Publish(D);
+            return;
+        }
         if (!D->Active || D->Control.Stopping)
             return;
     }

@@ -47,9 +47,12 @@ A request only indicates user intent. The queue revalidates the sequence and the
 With LTE requested, RF still on, or a data session up, MtkMdm holds
 one [nonblocking WDF power reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nf-wdfdevice-wdfdevicestopidle).
 A registered phone needs unsolicited CCIF messages even with no IP bearer.
-A confirmed radio-off with all sessions down releases the reference. The
-driver respects Windows radio requests. A failed acquisition is recorded,
-and only successful requests (including STATUS_PENDING) are released.
+After a confirmed radio-off with all sessions down, both child devices
+release their references. If the display is off and the parent is already
+running, the parent retains its existing reference until display wake.
+This avoids a fresh firmware boot during S0 idle. Screen-off alone never
+starts an idle device. The driver records failed power requests and
+releases only successful requests (including STATUS_PENDING).
 
 The Linux references are eccci/fsm/modem_sys1.c and the noirq callbacks in
 eccci/hif/ccci_hif_ccif.c and ccci_dpmaif_com.c. Ordinary suspend preserves
@@ -74,7 +77,7 @@ Custom thresholds, host queries, SIM changes, calls, SMS and actual
 registration changes still run. Repeated home registration reports with
 the same radio technology share one refresh when the display or Windows
 network idle hint permits it. Windows can still request radio off during
-standby. This ends the data session and takes precedence over retention.
+standby. This ends the data session even when the parent stays in D0.
 
 Run `Collect-T70Cellular.cmd` before screen-off and after resume. Compare
 `D0Entries` within the same device lifetime, `RadioHeld` and
@@ -85,6 +88,27 @@ off, the driver checks radio state for initialized SIMs with a pending
 Windows preference for RF on. It reapplies RF on if the modem reports
 functionality 0 or 4. A Windows radio-off request cancels this recovery. A held reference shows a WDF
 request. Network registration and power draw need separate device testing.
+
+## Windows state after recovery
+
+Each MBIM OPEN starts a new record of the indications sent to that client.
+The physical SIM state stays with its slot. After a temporary subscription
+gap or a full response queue, the driver rebuilds the pending ready status
+from the current card. A child returning to D0 signals unread output again.
+During the first local runtime recovery Windows sees initialization in
+progress. A failed shutdown of the engine or a second failure in the same
+D0 interval ends recovery and reports failure. Boot and exception drains
+do not deliver AT responses to the runtime parser.
+
+After an unclassified modem rejection of activation with no assigned
+context, the next Windows activation can reapply the current dual-SIM
+data settings. This also covers a restored radio and incomplete data
+setup during initialization. Both data paths must be idle and the slot
+assignment confirmed. A rejected setup ends that request. The driver
+does not automatically repeat activation, change the APN or cycle RF.
+The offline tests inject CME 5847 without assuming a carrier cause.
+Hardware validation requires a new data session and a separate screen-off
+cycle with matching Windows and modem readiness and registration.
 
 ## Services the modem needs while it starts
 

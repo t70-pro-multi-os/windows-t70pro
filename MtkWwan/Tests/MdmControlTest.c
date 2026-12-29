@@ -572,6 +572,13 @@ static int Start(void)
     /* The system channel does not, and the AT port is not open yet. */
     CHECK(!Take(0) && !AtBytes);
     CHECK(MdmControlService(&C) && AtBytes == 5 && !Take(0));
+    /* The exception drain runs outside the MBIM control lock. A packet
+     * identified by channel on another queue cannot enter that engine. */
+    Publish(0, 10, 21, 0, "+EIND", 5);
+    (void)ServiceException(&C);
+    CHECK(AtBytes == 5);
+    Publish(0, 10, 21, 0, "+EIND", 5);
+    CHECK(MdmControlService(&C) && AtBytes == 10);
     return Broken;
 }
 
@@ -624,7 +631,7 @@ static int Service(void)
     Publish(1, 32, 32, 0, Trng, sizeof(Trng));
     Publish(1, 32, 32, 1, Trng, sizeof(Trng));
     Publish(5, 10, 21, 0, "+EIND", 5);
-    CHECK(MdmControlService(&C) && MdmControlService(&C) && AtBytes == 10);
+    CHECK(MdmControlService(&C) && MdmControlService(&C) && AtBytes == 15);
     CHECK(C.RpcReplyBytes == 40 && R->Receive.Read != R->Receive.Write);
     R->Transmit.Read = Free;
     CHECK(MdmControlService(&C) && !C.RpcReplyBytes && R->Receive.Read == R->Receive.Write);
@@ -636,7 +643,7 @@ static int Service(void)
     Publish(5, 10 | 10U << 16 | BIT(31), 21, 0, "+EIND", 5);
     Doorbells = 0;
     C.Hif.RxSequence[10] = 6;
-    CHECK(MdmControlService(&C) && AtBytes == 20 && Doorbells == BIT(21));
+    CHECK(MdmControlService(&C) && AtBytes == 25 && Doorbells == BIT(21));
     CHECK(Assert[0] == 0x200 && Assert[1] == 10 && Assert[2] == 7 && Assert[3] == 10);
     CHECK(C.Diag.ForceAssertReason == 0x200 && C.Diag.SequenceGapDetail == (10U << 16 | 7));
     return Broken;

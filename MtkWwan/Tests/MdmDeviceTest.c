@@ -751,7 +751,7 @@ NTSTATUS MdmControlStop(MDM_CONTROL *C)
 {
     if (OnThread) {
         MUST(!Locked && !Model.Ready && Model.Active && !C->Stopping);
-        MUST(Modem == MbimModemFailed);
+        MUST(Modem == MbimModemFailed || Modem == MbimModemBooting);
         ++LocalStops;
         if (CancelAtLocalStop) StopBegins();
         if (NT_SUCCESS(PowerResult)) C->Boot.State = MtkMdBootGated;
@@ -786,7 +786,7 @@ NTSTATUS MdmDataStop(MDM_DATA *Data)
 {
     if (OnThread) {
         MUST(!Locked && Model.Active && !Model.Ready);
-        MUST(Modem == MbimModemFailed);
+        MUST(Modem == MbimModemFailed || Modem == MbimModemBooting);
     } else {
         MUST(!Queued && (!Thread || Ended));
     }
@@ -1293,8 +1293,19 @@ static int ConnectedIdle(void)
     UpdateRadioReference(&Model);
     CHECK(Model.RadioHeld);
     Model.Execs[0].SessionMask = 0;
+    /* With RF off, only the running parent stays in D0 until display wake. */
+    Model.Ready = 1;
+    Model.DisplayOff = 1;
+    UpdateRadioReference(&Model);
+    CHECK(Model.RadioHeld && !Model.Execs[0].WantRadioHold && !Model.Execs[1].WantRadioHold);
+    Model.DisplayOff = 0;
     UpdateRadioReference(&Model);
     CHECK(!Model.RadioHeld && Holds == Releases);
+    Model.DisplayOff = 1;
+    UpdateRadioReference(&Model);
+    CHECK(!Model.RadioHeld && Holds == Releases);
+    Model.DisplayOff = 0;
+    Model.Ready = 0;
     RefStatus = STATUS_INVALID_DEVICE_STATE;
     Model.Mbim.DesiredRadioOn = true;
     UpdateRadioReference(&Model);
@@ -1398,7 +1409,7 @@ static int FailedStart(void)
     PowerResult = STATUS_IO_TIMEOUT;
     CHECK(NT_SUCCESS(Enter()));
     RunThread();
-    CHECK(Starts == Before + 1 && !Model.Ready && Model.Control.NeedsPowerOff);
+    CHECK(Starts == Before + 1 && !Model.Ready && Model.Control.NeedsPowerOff && Modem == MbimModemFailed);
     CHECK(PnpFailures == FailedBefore);
     PowerResult = STATUS_SUCCESS;
     CHECK(NT_SUCCESS(Exit()) && !Model.Control.NeedsPowerOff);
@@ -1426,6 +1437,7 @@ static void DataFails(void)
 
 static void FaultAgain(void)
 {
+    MUST(Modem == (Services == 3 ? MbimModemBooting : MbimModemFailed));
     FaultAt = Services + 2;
 }
 
@@ -1577,6 +1589,13 @@ static int ChildExecutors(void)
         CHECK(Model.Execs[E].Active && ClientResponses[E] == 1 && ClientHoldSyncs[E] == 1 &&
               If->IsRadioWanted(If->Header.Context, E));
     }
+    /* Windows left D0 after being notified but before fetching its reply.
+     * The other executor is idle and must not receive a notification. */
+    Model.Mbim.OutUsed = 64;
+    ChildPdoInterface[0].SetActive(&Model, 0, FALSE);
+    ChildPdoInterface[0].SetActive(&Model, 0, TRUE);
+    CHECK(ClientResponses[0] == 2 && ClientResponses[1] == 1 && Model.Mbim.OutUsed == 64);
+    Model.Mbim.OutUsed = 0;
     /* A buffered response is consumed without waking the modem thread. */
     {
         const unsigned Before = Wakes;

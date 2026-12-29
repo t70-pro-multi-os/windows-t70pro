@@ -1316,7 +1316,7 @@ static void InfoBegin(MBIM_CORE *C, MW *W, bool Indication) {
   MwInit(W, C->Build + Header, sizeof(C->Build) - Header);
 }
 
-static void SendDoneRaw(MBIM_CORE *C, uint32_t Tid, const uint8_t *Uuid,
+static bool SendDoneRaw(MBIM_CORE *C, uint32_t Tid, const uint8_t *Uuid,
                         uint32_t Cid, uint32_t Status, const MW *W) {
   uint8_t *M = C->Build;
   size_t InfoLen = 0;
@@ -1343,7 +1343,9 @@ static void SendDoneRaw(MBIM_CORE *C, uint32_t Tid, const uint8_t *Uuid,
     Wr32(M + 40, MBIM_STATUS_FAILURE);
     Wr32(M + 44, 0);
     (void)OutPush(C, M, MBIM_COMMAND_DONE_HEADER_SIZE);
+    return false;
   }
+  return W == NULL || !W->Overflow;
 }
 
 /* SMS from the two-line client uses the same serialized AT routines as
@@ -1386,14 +1388,14 @@ static void SmsClientComplete(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd, uint32
   A->Expire = C->Now + 60000U;
 }
 
-static void SendDone(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
+static bool SendDone(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
                      uint32_t Status, const MW *W) {
   if (Cmd->AppTicket) {
     SmsClientComplete(C, Cmd, Status);
-    return;
+    return true;
   }
-  SendDoneRaw(C, Cmd->TransactionId, mServices[Cmd->Service].Uuid, Cmd->Cid,
-              Status, W);
+  return SendDoneRaw(C, Cmd->TransactionId, mServices[Cmd->Service].Uuid, Cmd->Cid,
+                     Status, W);
 }
 
 static bool Subscribed(const MBIM_CORE *C, uint32_t Service, uint32_t Cid) {
@@ -1403,17 +1405,17 @@ static bool Subscribed(const MBIM_CORE *C, uint32_t Service, uint32_t Cid) {
   return Cid < 32U && (C->SubscribeMask[Service] & (1U << Cid)) != 0;
 }
 
-static void SendIndication(MBIM_CORE *C, uint32_t Service, uint32_t Cid,
+static bool SendIndication(MBIM_CORE *C, uint32_t Service, uint32_t Cid,
                            const MW *W) {
   uint8_t *M = C->Build;
   size_t Total;
   if (!C->Opened || !Subscribed(C, Service, Cid) || W->Overflow) {
-    return;
+    return false;
   }
   Total = MBIM_INDICATE_STATUS_HEADER_SIZE + W->Len;
   if (Total + 4U + MBIM_CORE_INDICATION_HEADROOM >
       sizeof(C->Out) - C->OutUsed) {
-    return;
+    return false;
   }
   Wr32(M, MBIM_INDICATE_STATUS_MSG);
   Wr32(M + 4, (uint32_t)Total);
@@ -1423,7 +1425,7 @@ static void SendIndication(MBIM_CORE *C, uint32_t Service, uint32_t Cid,
   memcpy(M + 20, mServices[Service].Uuid, 16);
   Wr32(M + 36, Cid);
   Wr32(M + 40, (uint32_t)W->Len);
-  (void)OutPush(C, M, Total);
+  return OutPush(C, M, Total);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2100,17 +2102,29 @@ static MBIM_CORE_SESSION *SessionByInterface(MBIM_CORE *C, uint32_t Id) {
 /* Indications                                                         */
 /* ------------------------------------------------------------------ */
 
-static void IndicateSubscriber(MBIM_CORE *C) {
+/* ReadyState follows the physical card. IndicatedReadyState belongs to
+   the open Windows link, including the answers to early startup queries. */
+static void ReportSubscriber(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd, uint32_t State) {
+  if (!C->Opened) return;
   MW W;
-  uint32_t State = ReadyStateNow(C);
-  C->ReadyState = State;
-  if (!C->Opened) {
-    return;
-  }
-  InfoBegin(C, &W, true);
+  InfoBegin(C, &W, Cmd == NULL);
   BuildSubscriber(C, &W, State);
-  SendIndication(C, SVC_BASIC, MBIM_CID_SUBSCRIBER_READY_STATUS, &W);
-  C->IndicatedReadyState = State;
+  const bool Queued = Cmd ? SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W)
+                          : SendIndication(C, SVC_BASIC, MBIM_CID_SUBSCRIBER_READY_STATUS, &W);
+  C->IndicatedReadyState = Queued ? State : VALUE_UNKNOWN;
+}
+
+/* Rebuild from the current slot after resubscription or queue pressure.
+   Never retain the contents of a previous card's notification. */
+static void RetrySubscriberNotice(MBIM_CORE *C) {
+  if (C->IndicatedReadyState == VALUE_UNKNOWN && C->Op.Routine != RtSubscriber &&
+      Subscribed(C, SVC_BASIC, MBIM_CID_SUBSCRIBER_READY_STATUS))
+    ReportSubscriber(C, NULL, C->ReadyState);
+}
+
+static void IndicateSubscriber(MBIM_CORE *C) {
+  C->ReadyState = ReadyStateNow(C);
+  ReportSubscriber(C, NULL, C->ReadyState);
 }
 
 static void IndicateConnect(MBIM_CORE *C, uint32_t SessionId) {
@@ -3572,6 +3586,9 @@ static void RunInit(MBIM_CORE *C) {
     OpGoto(C, 2);
     return;
   case 2:
+    if (Dual(C) && (Op->AtId == MbimAtDataAllow || Op->AtId == MbimAtDataSettings) &&
+        !OpOk(C))
+      C->DataSetupPending = true;
     /* Never authorize a new packet session on an unconfirmed data assignment. */
     if (Dual(C) && Op->AtId == MbimAtSelectData && !OpOk(C)) {
       C->Routes->SwitchError = OpStatus(C);
@@ -3728,11 +3745,10 @@ static void FinishSubscriber(MBIM_CORE *C) {
      the two fast retries and leave the next attempt to a wake or SIM event. */
   static const uint32_t NoReplyDelay[] = {
       MBIM_CORE_SIM_BUSY_MS, MBIM_CORE_SIM_BUSY_MS, 2000U, 5000U, 15000U};
-  uint32_t Previous = C->IndicatedReadyState;
+  const uint32_t Previous = C->ReadyState;
   bool NewCard = false;
   uint32_t State;
   uint32_t I;
-  MW W;
   if (!OpLostSim(C) && C->Cpin != CpinNotInserted) {
     C->SimAbsent = false;
   }
@@ -3794,12 +3810,13 @@ static void FinishSubscriber(MBIM_CORE *C) {
     }
   }
   if (C->Op.HasCommand) {
-    InfoBegin(C, &W, false);
-    BuildSubscriber(C, &W, State);
-    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
-    C->IndicatedReadyState = State;
-  } else if (State != Previous || NewCard) {
-    IndicateSubscriber(C);
+    ReportSubscriber(C, &C->Op.Command, State);
+    /* Windows may already have timed out the query behind radio setup.
+       An actual transition to ready still warrants its own notification. */
+    if (State == MBIM_SUBSCRIBER_READY_INITIALIZED && (Previous != State || NewCard))
+      ReportSubscriber(C, NULL, State);
+  } else if (State != C->IndicatedReadyState || NewCard) {
+    ReportSubscriber(C, NULL, State);
   }
   if (NewCard) IndicateNetworkChanges(C);
   OpDone(C);
@@ -3981,6 +3998,7 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
   }
   if (Set && OpOk(C)) {
     const bool RadioRestored = On && !C->SwRadioOn;
+    if (TwoExec && RadioRestored && DataOwner(C)) C->DataSetupPending = true;
     if (On && C->DesiredRadioOn) RecoverSubscriber(C);
     C->SwRadioOn = On;
     if (TwoExec) {
@@ -4056,7 +4074,7 @@ static void RunPinTail(MBIM_CORE *C, bool Query) {
                  !Query && Op->FinalStatus == MBIM_STATUS_FAILURE &&
                      Op->Command.P.Pin.Operation != MBIM_PIN_OPERATION_ENTER);
     OpRespond(C, Op->FinalStatus, &W);
-    if (ReadyStateNow(C) != C->IndicatedReadyState) { /* PIN1 or PUK1 blocked */
+    if (ReadyStateNow(C) != C->ReadyState) { /* PIN1 or PUK1 blocked */
       C->Jobs |= JOB_SUBSCRIBER;
     }
     OpDone(C);
@@ -4586,6 +4604,12 @@ static void ConnectAbort(MBIM_CORE *C) {
   C->Stats.ConnectResult = Op->Result;
   C->Stats.ConnectError = Op->Error;
   C->Stats.ConnectCause = Op->Cause;
+  /* Preserve an unclassified rejection (observed CME 5847) verbatim.
+     Do not infer an APN, repeat activation or cycle either radio. */
+  if (Dual(C) && C->Routes->Executors == SIM_COUNT && DataOwner(C) &&
+      Op->AtId == MbimAtContextActivate && Op->Result == AtResultCmeError &&
+      !S->AidCount && !Op->Cause && !NwErrorFromAt(Op->Result, Op->Error))
+    C->DataSetupPending = true;
   if (S->State == MBIM_ACTIVATION_STATE_ACTIVATING) {
     S->NwError = Op->Cause != 0 ? NwErrorFromCause(Op->Cause)
                                 : NwErrorFromAt(Op->Result, Op->Error);
@@ -4600,6 +4624,9 @@ static void ConnectAbort(MBIM_CORE *C) {
 
 enum {
   ConnectStart = 0,
+  ConnectSelected,
+  ConnectAllowed,
+  ConnectConfigured,
   ConnectListed,
   ConnectActivated,
   ConnectWait,
@@ -4607,6 +4634,8 @@ enum {
   ConnectInterface,
   ConnectServers
 };
+
+static bool HasData(const MBIM_CORE *C);
 
 /* activatePdn and updatePdnInformation in libmtk-ril.so. */
 static void RunConnect(MBIM_CORE *C) {
@@ -4639,8 +4668,32 @@ static void RunConnect(MBIM_CORE *C) {
       ConnectRespond(C, MBIM_STATUS_RADIO_POWER_OFF);
       return;
     }
+    /* Reapply the existing DSDS assignment only for a fresh request
+       with both bearers down. A slot change belongs to RunSelectData. */
+    if (C->DataSetupPending && Dual(C) && C->Routes->Executors == SIM_COUNT &&
+        DataOwner(C) && !C->Routes->Uncertain && !HasData(C) &&
+        !HasData(C->Routes->Lines[1U - C->Slot])) {
+      S->State = MBIM_ACTIVATION_STATE_ACTIVATING;
+      Args[0].U = C->Slot + 1U;
+      OpIssue(C, ConnectSelected, MbimAtSelectData, Args, 1);
+      return;
+    }
     S->State = MBIM_ACTIVATION_STATE_ACTIVATING;
     OpGoto(C, STEP_ACCESS);
+    return;
+  case ConnectSelected:
+  case ConnectAllowed:
+  case ConnectConfigured:
+    if (!OpOk(C)) {
+      ConnectAbort(C);
+    } else if (Op->Step == ConnectSelected) {
+      OpIssue(C, ConnectAllowed, MbimAtDataAllow, NULL, 0);
+    } else if (Op->Step == ConnectAllowed) {
+      OpIssue(C, ConnectConfigured, MbimAtDataSettings, NULL, 0);
+    } else {
+      C->DataSetupPending = false;
+      OpGoto(C, STEP_ACCESS);
+    }
     return;
   case ConnectListed:
     AccessIssue(C, ConnectActivated, MbimAtContextActivate, Session);
@@ -5272,8 +5325,8 @@ static void AnswerNotReady(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
   InfoBegin(C, &W, false);
   switch (Cmd->Routine) {
   case RtSubscriber:
-    BuildSubscriber(C, &W, ReadyStateNow(C));
-    break;
+    ReportSubscriber(C, Cmd, ReadyStateNow(C));
+    return;
   case RtRadioSet:
     if (C->TransportDown || C->ModemState == MbimModemOff || C->ModemState == MbimModemFailed) {
       SendDone(C, Cmd, MBIM_STATUS_NOT_INITIALIZED, NULL);
@@ -5295,9 +5348,13 @@ static void AnswerNotReady(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
 }
 
 static void PendingRemove(MBIM_CORE *C, uint32_t I) {
-  C->PendingCount--;
-  memmove(&C->Pending[I], &C->Pending[I + 1U],
-          (C->PendingCount - I) * sizeof(C->Pending[0]));
+  const uint32_t Count = C->PendingCount;
+  if (I >= Count) return;
+  const uint32_t Last = Count - 1U;
+  if (I < Last)
+    memmove(&C->Pending[I], &C->Pending[I + 1U], (Last - I) * sizeof(C->Pending[0]));
+  memset(&C->Pending[Last], 0, sizeof(C->Pending[Last]));
+  C->PendingCount = Last;
 }
 
 /* DEVICE_CAPS names the device by its IMEI: hold it while the modem starts. */
@@ -5629,6 +5686,7 @@ static void HandleSubscribeList(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
   InfoBegin(C, &W, false);
   BuildSubscribeList(C, &W);
   SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+  RetrySubscriberNotice(C);
 }
 
 /* AccessString, UserName, Password, Compression and AuthProtocol at Off in the
@@ -6035,9 +6093,7 @@ static void HandleBasicConnect(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
        A partial response may contain an IMSI but no card information yet. */
     if (C->SubscriberAt || (C->Op.Routine == RtSubscriber &&
                             C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED)) {
-      InfoBegin(C, &W, false);
-      BuildSubscriber(C, &W, C->ReadyState);
-      SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+      ReportSubscriber(C, Cmd, C->ReadyState);
       return;
     }
     Queue(C, Cmd, RtSubscriber);
@@ -6791,6 +6847,7 @@ static void RunSelectData(MBIM_CORE *C) {
              (!C->SwRadioOn || LineState(C) != SIM_READY)) {
     FinishSwitch(R, MBIM_STATUS_SUCCESS, false);
   } else if (Step == SwitchSettings) {
+    C->DataSetupPending = false;
     FinishSwitch(R, MBIM_STATUS_SUCCESS, false);
   } else StartSwitchStep(R, Step + 1);
 }
@@ -7156,6 +7213,8 @@ MBIM_CORE_RESULT MbimCoreSubmitFragment(MBIM_CORE *Core, const void *Data,
         Core->Mct = Mct < Core->Config.MaxControlTransfer
                         ? Mct
                         : Core->Config.MaxControlTransfer;
+        /* The previous client's indications cannot satisfy a new OPEN. */
+        ResetIndicated(Core);
         Core->Opened = true;
         Core->SubscribeAll = true;
         memset(Core->SubscribeServiceAll, 0, sizeof(Core->SubscribeServiceAll));
@@ -7253,6 +7312,7 @@ MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer,
     memmove(Core->Out, Core->Out + Used, Core->OutUsed - Used);
     Core->OutUsed -= Used;
     Core->OutFragment = 0;
+    RetrySubscriberNotice(Core);
   }
   *More = Core->OutUsed != 0;
   return MbimCoreOk;
@@ -7378,6 +7438,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     }
     Core->InitPending = false;
     Core->InitDone = false;
+    Core->DataSetupPending = false;
     Core->DesiredRadioOn = Core->AcceptedRadioOn;
     Core->UseClcc = false;
     Core->ModemReadyUrc = false;
@@ -7391,9 +7452,9 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     ClearSimCache(Core);
     ForgetNetwork(Core);
     AllSessionsDown(Core);
-    if (ReadyStateNow(Core) != Core->IndicatedReadyState) {
-      IndicateSubscriber(Core);
-    }
+    Core->ReadyState = ReadyStateNow(Core);
+    if (Core->ReadyState != Core->IndicatedReadyState)
+      ReportSubscriber(Core, NULL, Core->ReadyState);
     IndicateNetworkChanges(Core);
   }
   Pump(Core);
