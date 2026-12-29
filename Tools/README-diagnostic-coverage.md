@@ -71,6 +71,14 @@ The SDK and static CRT come from `prepare-toolchain.py`.
 python3 -B Tools/build-checks.py --output-dir "$HOME/out/t70-tpm" --emulated
 ```
 
+Open `T70DeviceCheck.exe` and select 새로 고침 for a summary of device
+problem codes and driver versions. The window shows SD removal policy and
+latency, CPU parking and load, board and chip temperatures, and D3D11 and
+Direct2D device creation. Temperature reads require an administrator token
+when the thermal driver's device ACL restricts access. 결과 복사 copies the
+displayed report. The optional `--report PATH` writes a new UTF-8 text file
+and returns exit code 2 if the file already exists.
+
 Run `Check-T70.cmd` from the output folder on the local Windows desktop.
 It runs all four programs and records their exit codes, selected GPU settings
 and the disk roles in `T70Checks.txt`. The script exits with 1 if any check

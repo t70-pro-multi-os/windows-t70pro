@@ -19,6 +19,7 @@ TARGETS = {
 }
 CHECKS = {
     'T70TpmCheck.c': ('cfgmgr32', 'advapi32', 'tbs'),
+    'T70DeviceCheck.cpp': ('cfgmgr32', 'advapi32', 'user32', 'gdi32', 'shell32', 'pdh', 'd3d11', 'd2d1'),
     'T70CameraPreference.c': ('setupapi', 'cfgmgr32'),
     'T70GraphicsCheck.cpp': ('user32', 'gdi32', 'dwmapi', 'ddraw', 'dxguid', 'd3d9', 'd3d11', 'd3d12', 'd3dcompiler', 'dxgi',
                              'd2d1', 'ole32', 'wtsapi32'),
@@ -54,8 +55,10 @@ def build(out, sources, arch):
                             '/clang:-ivfsoverlay', '/clang:' + str(overlay), *('/imsvc' + str(d) for d in includes),
                             ('/Tp' if src.suffix == '.cpp' else '/Tc') + str(src), '/Fo' + str(obj)],
                            cwd=work, env=dict(os.environ, TMPDIR=tmp), check=True)
-            subprocess.run(['lld-link', '/machine:' + arch, '/subsystem:console,10.0', '/nodefaultlib',
-                            '/entry:wmainCRTStartup', '/opt:ref', '/dynamicbase', '/nxcompat', '/Brepro',
+            gui = name == 'T70DeviceCheck.cpp'
+            subsystem, entry = ('windows', 'wWinMainCRTStartup') if gui else ('console', 'wmainCRTStartup')
+            subprocess.run(['lld-link', '/machine:' + arch, '/subsystem:' + subsystem + ',10.0', '/nodefaultlib',
+                            '/entry:' + entry, '/opt:ref', '/dynamicbase', '/nxcompat', '/Brepro',
                             '/manifest:no', '/out:' + str(exe), obj, libs['kernel32.lib'],
                             *(libs[lib + '.lib'] for lib in LIBS[name]), crt / 'libcmt.lib',
                             crt / 'libvcruntime.lib', libroot / 'ucrt' / arch / 'libucrt.lib'], cwd=work, check=True)
