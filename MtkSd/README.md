@@ -195,6 +195,50 @@ Notes the slot makes itself carry these values:
 | `0x5357MFDD` | window length | delays tuned: mode M, falling edge F, delay DD; status 0: none worked |
 | `0x535800CC` | power cycle | card set up again: CC 0 works, `0xfe` no supply, `0xff` card gone, else the command that failed |
 | `0x53490001` | claims | interrupts claimed with MSDC1 unreadable |
+| `0x5359TTTT` or `0x535ATTTT` | two intervals | the IRQ handler or a DPC status poll first recorded write completion, respectively |
+
+### Reading a slow write
+
+Run `python3 Windows/Tools/records/decode-woaslot.py WOA-devices.txt` on a
+saved `MtkSlot` value. It also accepts the `MtkSlot:` line from the full
+diagnostic collector. A successful, unretried CMD24 or CMD25 whose
+`StartTransfer` lasted at least one second has a timing entry immediately
+before its ordinary slow-request entry. The pair occupies two of the 32
+slots in the same 528-byte record. The v4 `MtkSdIo` snapshot stays at
+232 bytes. Its slow count starts at the block command, so a slow setup or
+a failed or retried transfer may count without a timing pair.
+
+The first timestamp is the earliest recorded observation of
+`MSDC_INT.XFER_COMPL` in milliseconds since boot. The second is when the
+slot took the request for completion, before calling SDPORT. Their
+difference uses 32-bit wraparound and has millisecond resolution. The
+first entry also gives three intervals.
+
+| Field | Interval |
+| --- | --- |
+| Status bits 14–0 | DMA start to first observation |
+| Status bits 30–16 | First observation to the DPC seeing the bit, zero for a poll |
+| Value bits 14–0 | DPC observation through DMA STOP and the engine becoming idle |
+
+Status bit 31 marks a timing entry. In each interval, bit 14 selects whole
+milliseconds for durations of 16 ms or more. Otherwise bits 13–0 give
+whole microseconds. Times are rounded down. An interrupt that wakes the
+DPC for automatic CMD12 alone does not count as a DMA observation. A
+poll can see completion before an interrupt is delivered. A long first
+interval therefore cannot distinguish card latency from delayed host
+observation. A long second interval places the delay between the ISR
+and servicing the bit. The third includes any scheduling delay during
+STOP. Automatic CMD12 and DAT0 can still delay slot completion after STOP.
+
+The pair uses the existing slow-note publication. Once 64 of the 128
+`MtkSlot` saves have been used, up to four repeated successful slow writes
+share a save. Up to three recent pairs can remain only in RAM until the
+next batch, new peak or other slot note. New peaks and errors still request
+an immediate save. At the cap the driver stops sampling these timings.
+The independent `MtkSdIo` totals and alert policy continue unchanged.
+Run `python3 Windows/MtkSd/test-write-timing.py` to check both record readers.
+
+### Transfer snapshots
 
 `MtkSdIo` holds transfer totals and, from version 3, timing records for
 diagnosing a freeze. Successful I/O keeps updating the in-memory totals and

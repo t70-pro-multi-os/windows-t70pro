@@ -19,9 +19,9 @@
 
 #define SIM_SOURCE_HZ 192000000U /* MSDCPLL_D2, what SCOP(1) selects */
 #define SIM_LBA 0x1000U
-#define SIM_BLOCKS 160U
+#define SIM_BLOCKS 512U
 #define SIM_MEMORY 0x81000000U
-#define SIM_MEMORY_BYTES 0x28000U
+#define SIM_MEMORY_BYTES (SIM_BLOCKS * 512U)
 #define SIM_NEVER MAXULONGLONG
 #define SIM_BITS(First, Last) ((~0ULL >> (63U - (Last))) & (~0ULL << (First)))
 
@@ -1161,6 +1161,8 @@ CardRecords(void)
     CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 1 &&
           LastSdIo.ReadCommands == R->ReadCommands &&
           LastSdIo.MaxUs >= 1000000U && LastSdIo.MaxIndex == 25U);
+    const SD_NOTE *Observed = &LastSlotRecord.Notes[(LastSlotRecord.Count - 2U) % SD_NOTE_SLOTS];
+    CHECK(Observed->Value == SD_NOTE_WRITE_IRQ && LastNote()->Ms - Observed->Ms >= 1050U);
     CHECK(LastSdIo.SlowWrites == 1 && LastSdIo.MaxWriteBlocks == 8 &&
           LastSdIo.MaxWriteBusyUs >= 1050000U && LastSdIo.MaxWriteBusyUs < 1052000U);
     CHECK(LastSdIo.MaxWriteStopUs == 0 && LastSdIo.MaxWriteUs >= LastSdIo.MaxWriteBusyUs &&
@@ -1191,6 +1193,66 @@ CardRecords(void)
     SimDisk(48000000U, SdModeHigh);
     CHECK(LastSdIo.Version == 4U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,
                                               4U * sizeof(R->Gap)));
+}
+
+/* First observation on a large SG write, then a burst of slow writes.
+ * These are simulated delays, not a measurement of card performance. */
+static void
+CardWriteTiming(void)
+{
+    SimInsert(0x0f);
+    CHECK(SimStart(TRUE));
+    SimDisk(192000000U, SdModeSdr104);
+    Now += 30000000ULL;
+    // Seed the ring at its last position so the first pair straddles the boundary.
+    Slot->Record.Count = 2 * SD_NOTE_SLOTS - 1;
+    Slot->Record.Writes = 32;
+    const LONG Count = Slot->Record.Count;
+    const ULONG Saved = RecordWrites, Published = SdIoWrites;
+    for (ULONG I = 0; I < 12; ++I) {
+        const USHORT Blocks = I == 0 ? 504 : 8;
+        Fault.DataUs = I == 0 ? 1911616U : 1010000U;
+        CHECK(SimIo(TRUE, 0, Blocks, I == 0 ? 0 : 1) == STATUS_SUCCESS && !Port.Expired);
+        CHECK(Slot->WriteByIrq && Slot->WriteObserved == Slot->WriteStarted + Fault.DataUs * 10ULL &&
+              Slot->WriteService == Slot->WriteObserved && Slot->WriteDmaEnd == Slot->WriteService);
+        CHECK(SdIoWrites == Published + I + 1 && RecordWrites == Saved + I + 1 &&
+              LastSlotRecord.Count == Count + 2 * (LONG)(I + 1) && LastSdIo.SlowWrites == I + 1);
+        CHECK(LastSdIo.Version == 4 && LastSdIo.MaxWriteBlocks == 504 && LastSdIo.MaxWriteDmaUs == 1911616U);
+        Now += 110000000ULL;
+    }
+    for (ULONG I = 0; I < 12; ++I) {
+        const SD_NOTE *Timing = &LastSlotRecord.Notes[(Count + 2U * I) % SD_NOTE_SLOTS];
+        const SD_NOTE *Slow = &LastSlotRecord.Notes[(Count + 2U * I + 1) % SD_NOTE_SLOTS];
+        CHECK(Timing->Value == SD_NOTE_WRITE_IRQ && Timing->Status == (0x80004000U | (I == 0 ? 1911U : 1010U)) &&
+              Timing->Ms == Slow->Ms && Slow->Value == (SD_NOTE_SLOW | 25U));
+    }
+    // Simulate an older session. Repeated successes must not consume
+    // the rest of the 128 saves before the 115th to 127th slow write.
+    Slot->Record.Writes = SD_RECORD_WRITES / 2U;
+    for (ULONG I = 13; I <= 127; ++I) {
+        Fault.DataUs = I == 127 ? 2010000U : 1010000U;
+        CHECK(SimIo(TRUE, 0, 1, 0) == STATUS_SUCCESS && !Port.Expired);
+        CHECK(SdIoWrites == Published + I && LastSdIo.SlowWrites == I);
+        CHECK(RecordWrites == Saved + 12 + (I - 12) / 4 + (I == 127));
+        Now += 110000000ULL;
+    }
+    CHECK(LastSlotRecord.Writes < SD_RECORD_WRITES && LastSlotRecord.Count == Count + 254 &&
+          LastSdIo.MaxWriteDmaUs == 2010000U && !Slot->BufferedSlowWrites);
+    // An unrelated note also makes the buffered pair visible immediately.
+    Fault.DataUs = 1010000U;
+    const ULONG BeforeNote = RecordWrites;
+    CHECK(SimIo(TRUE, 0, 1, 0) == STATUS_SUCCESS && RecordWrites == BeforeNote && Slot->BufferedSlowWrites == 1);
+    SdNote(Slot, STATUS_IO_TIMEOUT, SD_NOTE_LATE | 13U);
+    CHECK(RecordWrites == BeforeNote + 1 && !Slot->BufferedSlowWrites &&
+          LastSlotRecord.Count == Count + 257 && LastNote()->Value == (SD_NOTE_LATE | 13U));
+    Now += 110000000ULL;
+    const ULONG BeforeCap = RecordWrites, Queries = IrqTimeQueries;
+    // The existing MtkSlot cap suppresses timing work. It must not
+    // suppress the separate v4 slow-write total and coalesced snapshot.
+    Slot->Record.Writes = SD_RECORD_WRITES;
+    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && !Slot->WriteObserved && !Slot->WriteIrq);
+    CHECK(RecordWrites == BeforeCap && SdIoWrites == Published + 129 && LastSdIo.SlowWrites == 129 &&
+          IrqTimeQueries == Queries);
 }
 
 /* SDCD can read low while the card works (cd-debounce-delay-ms 0): it is only
@@ -1519,6 +1581,7 @@ CardTests(void)
     CardSetupErrors();
     CardTiming();
     CardRecords();
+    CardWriteTiming();
     CardPulled();
     CardRevival();
     CardSleep();

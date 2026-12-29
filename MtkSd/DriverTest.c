@@ -132,6 +132,7 @@ static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, BadAddress, ShortMa
  * ResetsLost core resets. */
 static BOOLEAN StopStuck;
 static ULONG AutoStopDuringDmaStop;
+static ULONG DelayOnAutoStopAckUs;
 static ULONGLONG StopAt;
 static ULONG ResetsLost;
 static ULONG ResetsStuck; /* so many core resets do not end */
@@ -484,7 +485,16 @@ DequeueDpc(PRKDPC Dpc)
 static void FlushDpcs(void) { CHECK(Irql == PASSIVE_LEVEL && !Queued && !Timer && !Locked); }
 /* MSDN: KeQueryInterruptTime counts whole clock ticks. */
 static ULONGLONG QueryTime(void) { return Now - Now % TEST_TICK_100NS; }
-static ULONGLONG QueryTimePrecise(PULONG64 Counter) { *Counter = Now; return Now; }
+static ULONG IrqTimeQueries;
+static ULONGLONG
+QueryTimePrecise(PULONG64 Counter)
+{
+    if (Irql == (KIRQL)4) {
+        ++IrqTimeQueries;
+    }
+    *Counter = Now;
+    return Now;
+}
 
 static PDEVICE_OBJECT
 GetPdo(PDEVICE_OBJECT Device)
@@ -879,6 +889,10 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
     CHECK(Base == Registers && (Offset & 3U) == 0 && Offset < MSDC1_REGISTER_BYTES && Hclk);
     ++MmioWrites;
     if (Offset == MSDC_INT) {
+        if ((Data & MSDC_AUTO_STOP_OK) && DelayOnAutoStopAckUs) {
+            Now += DelayOnAutoStopAckUs * 10ULL;
+            DelayOnAutoStopAckUs = 0;
+        }
         Registers[Offset / 4] &= ~Data;
         return;
     }
@@ -2241,6 +2255,7 @@ WriteErrors(void)
     ULONG CommandsBefore = Commands;
     Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_CRC | MTK_SD_DMA_IRQ_COMPLETE;
     CHECK(RunRecovery(8) == 4);
+    CHECK(Slot->IoRecovered && Slot->WriteIrq == 0 && !Slot->WriteObserved);
     CHECK(Completions == Before && Slot->Recovery == SdRecoveryIdle && Slot->RecoveryTries == 1 &&
           StatusQueries == 2 && StopsSent == 1 && Commands == CommandsBefore + 4 &&
           (Registers[TEST_COMMAND / 4] & 0x3fU) == 24U && Slot->Dma.Phase == MtkSdDmaArmed &&
@@ -2250,9 +2265,12 @@ WriteErrors(void)
     Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CHECK(Completions == Before && !PendingWriteBytes && Slot->Dma.Phase == MtkSdDmaRunning);
+    const LONG Notes = Slot->Record.Count;
     Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
-    Tick(1);
+    Tick(1001);
     CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(Slot->Record.Count == Notes + 1 && LastNote()->Value == (SD_NOTE_SLOW | 24U) &&
+          !Slot->WriteObserved && !Slot->WriteIrq);
     CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Request.Command.BlockCount == 0);
     CardModel = FALSE;
     CardState = SD_STATE_TRAN;
@@ -2594,6 +2612,129 @@ ReleaseStop(void)
     ResetsLost = 0;
     Registers[TEST_DMA_CONTROL / 4] &= ~2U;
     Registers[MSDC_DMA_CFG / 4] &= ~1U;
+}
+
+/* Exercise the live ISR and timer independently. The mock worker runs
+ * synchronously, so an extra publication would cost a second registry write. */
+static void
+LongWriteObservations(void)
+{
+    ULONG Events, Errors;
+    BOOLEAN Changed, Sdio, Tuning;
+    const SD_NOTE *Note;
+    ULONG Before, Saved, Published;
+    LONG Count;
+    LONG64 Arm;
+    ULONGLONG First;
+
+    CHECK(WriteInterval(0) == 0 && WriteInterval(159999) == 15999 &&
+          WriteInterval(160000) == (0x4000U | 16U) &&
+          WriteInterval(SD_PORT_DATA_100NS - 1U) == (0x4000U | 9999U));
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Registers[SDC_ACMD_RESP / 4] = 0;
+    Now += 30000000ULL;
+    PrepareWrite(8, TRUE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    Arm = Slot->WriteIrq;
+    CHECK(Arm < 0 && Slot->Record.Writes < SD_RECORD_WRITES);
+    Count = Slot->Record.Count;
+    Saved = RecordWrites;
+    Published = SdIoWrites;
+    Before = Completions;
+    Now += 480;
+    First = Now;
+    const ULONG Reads = MmioReads, WritesBefore = MmioWrites, Queries = IrqTimeQueries, Workers = WorkQueues;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && Queued);
+    Irql = PASSIVE_LEVEL;
+    CHECK(Slot->WriteIrq == (LONG64)First && (Registers[MSDC_INT / 4] & MTK_SD_DMA_IRQ_COMPLETE));
+    CHECK(MmioReads == Reads + 3 && MmioWrites == WritesBefore + 1 && IrqTimeQueries == Queries + 1);
+
+    // Simulate a repeated level assertion before service. It cannot
+    // replace the timestamp or cost another precise clock query.
+    Registers[MSDC_INTEN / 4] = MTK_SD_DMA_IRQ_MASK;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && Queued);
+    Irql = PASSIVE_LEVEL;
+    CHECK(Slot->WriteIrq == (LONG64)First && IrqTimeQueries == Queries + 1);
+
+    // The watchdog also expires. A delayed DPC must retain the first IRQ
+    // time through automatic CMD12 processing and the pending STOP.
+    StopStuck = TRUE;
+    DelayOnAutoStopAckUs = 77;
+    Tick(1050);
+    CHECK(Completions == Before && Slot->WriteObserved == First && Slot->WriteByIrq &&
+          Slot->WriteService == First + 10500000ULL && Slot->WriteIrq == 0 && !DelayOnAutoStopAckUs &&
+          Slot->Dma.Phase == MtkSdDmaDraining && StopAt == Slot->WriteService + 770ULL);
+    Tick(1);
+    CHECK(Completions == Before && Slot->WriteService == First + 10500000ULL);
+    ReleaseStop();
+    Tick(2);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(RecordWrites == Saved + 1 && SdIoWrites == Published + 1 && WorkQueues == Workers + 1 &&
+          LastSdIo.Version == 4 && LastSdIo.MaxWriteDmaUs == 1053125U &&
+          LastSlotRecord.Count == Count + 2 && LastSlotRecord.Writes == Slot->Record.Writes);
+    Note = &LastSlotRecord.Notes[(ULONG)Count % SD_NOTE_SLOTS];
+    CHECK(Note->Status == (48U | (0xc000U | 1050U) << 16) && Note->Value == (SD_NOTE_WRITE_IRQ | 3077U) &&
+          Note->Ms == (ULONG)(First / 10000ULL));
+    CHECK(LastNote()->Value == (SD_NOTE_SLOW | 25U) && LastNote()->Status == 1053U &&
+          LastNote()->Ms == (ULONG)((First + 10530770ULL) / 10000ULL) && LastNote()->Line == Note->Line);
+
+    // No auto-stop read, no IRQ. The DMA engine sees completion on the
+    // fallback pass. Simulate an old ISR trying to publish into this arm.
+    PrepareWrite(1, FALSE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    CHECK(Slot->WriteIrq < 0 && Slot->WriteIrq != Arm);
+    CHECK(InterlockedCompareExchange64(&Slot->WriteIrq, (LONG64)First, Arm) != Arm);
+    Count = Slot->Record.Count;
+    Saved = RecordWrites;
+    Published = SdIoWrites;
+    Before = Completions;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(1061); // A new peak inside the two-second v4 coalescing window.
+    CheckCompletion(Before, STATUS_SUCCESS);
+    Note = &LastSlotRecord.Notes[(ULONG)Count % SD_NOTE_SLOTS];
+    CHECK(Slot->WriteObserved == Slot->IdleSince && Slot->WriteService == Slot->IdleSince && !Slot->WriteByIrq &&
+          Slot->WriteIrq == 0 && Note->Status == (0x80004000U | 1061U) && Note->Value == SD_NOTE_WRITE_POLL &&
+          Note->Ms == LastNote()->Ms && LastNote()->Value == (SD_NOTE_SLOW | 24U));
+    CHECK(RecordWrites == Saved + 1 && LastSlotRecord.Count == Count + 2 && SdIoWrites == Published);
+
+    // An all-ones status must not supply an IRQ timestamp. The pending
+    // DPC polls the valid status later, before the STOP write.
+    PrepareWrite(1, FALSE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    Arm = Slot->WriteIrq;
+    Before = Completions;
+    Registers[MSDC_INT / 4] = MAXULONG;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && Queued);
+    Irql = PASSIVE_LEVEL;
+    CHECK(Arm < 0 && Slot->WriteIrq == Arm);
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(3);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(!Slot->WriteByIrq && Slot->WriteObserved == Slot->IdleSince && !Slot->WriteIrq);
+
+    // An auto-stop IRQ without XFER_COMPL must not date the payload.
+    // A fast write still produces no notes or registry writes.
+    PrepareWrite(8, TRUE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    Before = Completions;
+    Saved = RecordWrites;
+    Count = Slot->Record.Count;
+    Arm = Slot->WriteIrq;
+    DeliverStatus(MSDC_AUTO_STOP_OK);
+    CHECK(Arm < 0 && Slot->WriteIrq == Arm && !Slot->WriteObserved && IrqTimeQueries == Queries + 1);
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(!Slot->WriteByIrq && Slot->WriteObserved == Slot->IdleSince && !Slot->WriteIrq &&
+          RecordWrites == Saved && Slot->Record.Count == Count && SdIoWrites == Published);
 }
 
 static void
@@ -3547,6 +3688,7 @@ TestMain(void)
     InterruptWake();
     ReadErrors();
     WriteAndStop();
+    LongWriteObservations();
     LargeTransfers();
     WriteErrors();
     RecoveryRetry();
