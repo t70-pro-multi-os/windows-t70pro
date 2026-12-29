@@ -57,6 +57,7 @@ typedef struct {
   UCHAR LastState;
   ULONG LastLimits;
   VOID (*RequestPoll)(PVOID Context);
+  VOID (*AdvanceTimer)(PVOID Context);
   PVOID RequestContext;
 } MTK_BATTERY_CHARGER;
 

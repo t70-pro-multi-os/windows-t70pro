@@ -70,7 +70,8 @@ typedef struct {
   volatile LONG BatteryDue;
   volatile LONG ChargerDue;
   volatile LONG SampleGood;      /* the last sample was committed */
-  volatile LONG PollTicks;
+  WDFSPINLOCK PollLock;
+  ULONGLONG SampleDue, TimerDue;
   volatile LONG TripReady;
   EX_RUNDOWN_REF TripRundown;    /* open from prepare to release hardware */
   BOOLEAN StateValid;
@@ -651,7 +652,33 @@ BatteryDiagPeriodic (MTK_BATTERY_DEVICE *Device, ULONGLONG Now)
   }
 }
 
-/* Caller holds SampleLock. Records the failure and changes nothing else. */
+#define BATTERY_TICK (MTK_BATTERY_TIMER_TICK_MS * 10000ULL)
+#define BATTERY_PERIOD (MTK_BATTERY_POLL_TICKS * BATTERY_TICK)
+
+/* Keep fast polls on the original grid without moving the gauge deadline.
+ * Serialize starts with deactivation, including a stale queued callback. */
+static VOID BatteryScheduleLocked(MTK_BATTERY_DEVICE *D, ULONGLONG Now)
+{
+  ULONGLONG Due = D->SampleDue;
+  if (Due > Now && (!InterlockedCompareExchange(&D->SampleGood, 0, 0) ||
+                    InterlockedCompareExchange(&D->Charger.Fast, 0, 0) > 0)) {
+    Due = Now + (Due - Now - 1) % BATTERY_TICK + 1;
+  }
+  if (!D->TimerDue || Due < D->TimerDue) {
+    D->TimerDue = Due;
+    WdfTimerStart(D->PollTimer, Due > Now ? -(LONGLONG)(Due - Now) : -1);
+  }
+}
+
+static VOID BatteryAdvanceTimer(PVOID Context)
+{
+  MTK_BATTERY_DEVICE *D = Context;
+  WdfSpinLockAcquire(D->PollLock);
+  if (D->Active) BatteryScheduleLocked(D, KeQueryInterruptTime());
+  WdfSpinLockRelease(D->PollLock);
+}
+
+/* Caller holds SampleLock. Preserve committed state and advance retry. */
 static VOID
 BatterySampleFailed (MTK_BATTERY_DEVICE *Device, ULONG Stage, ULONG Status, ULONGLONG Now)
 {
@@ -666,6 +693,7 @@ BatterySampleFailed (MTK_BATTERY_DEVICE *Device, ULONG Stage, ULONG Status, ULON
   Device->LastFailureMs = Ms;
   Device->Diag.SamplesFailed++;
   InterlockedExchange(&Device->SampleGood, 0);
+  BatteryAdvanceTimer(Device);
   if (Device->ConsecutiveFailures++ == 0) {
     BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, FALSE);
   } else {
@@ -972,19 +1000,23 @@ BatteryPollTimer (
 {
   WDFDEVICE Device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
-  LONG Ticks = InterlockedCompareExchange(&Context->PollTicks, 0, 0) + 1L;
-
-  /* The next tick after a sample that failed. */
-  if (Ticks >= MTK_BATTERY_POLL_TICKS ||
-      InterlockedCompareExchange(&Context->SampleGood, 0, 0) == 0) {
-    InterlockedExchange(&Context->PollTicks, 0);
-    BatteryQueueWork(Context, TRUE);
-  } else {
-    InterlockedExchange(&Context->PollTicks, Ticks);
-    if (BatteryChargerWantsFastPoll(&Context->Charger)) {
-      BatteryQueueWork(Context, FALSE);
+  BOOLEAN Sample = FALSE, Fast = FALSE;
+  WdfSpinLockAcquire(Context->PollLock);
+  if (Context->Active) {
+    ULONGLONG Now = KeQueryInterruptTime();
+    if (Now >= Context->TimerDue) {
+      if (Now >= Context->SampleDue || !InterlockedCompareExchange(&Context->SampleGood, 0, 0)) {
+        Sample = TRUE;
+        Context->SampleDue = Now + BATTERY_PERIOD;
+      } else {
+        Fast = BatteryChargerWantsFastPoll(&Context->Charger);
+      }
     }
+    Context->TimerDue = 0;
+    BatteryScheduleLocked(Context, Now);
   }
+  WdfSpinLockRelease(Context->PollLock);
+  if (Sample || Fast) BatteryQueueWork(Context, Sample);
 }
 
 /* The committed battery for the charger, with the last measured temperature.
@@ -1096,8 +1128,11 @@ BatteryD0Entry (
 {
     T70_TRACE_POWER(PreviousState);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
-  InterlockedExchange(&Context->PollTicks, 0);
+  WdfSpinLockAcquire(Context->PollLock);
+  Context->TimerDue = 0;
+  Context->SampleDue = KeQueryInterruptTime() + BATTERY_PERIOD;
   InterlockedExchange(&Context->Active, 1);
+  WdfSpinLockRelease(Context->PollLock);
   BatteryChargerStart(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
   Context->StoredSocDue = TRUE;
@@ -1105,7 +1140,7 @@ BatteryD0Entry (
   Context->TraceFlags |= MTK_BATTERY_TRACE_D0_ENTRY;
   BatteryDiagCommit(Context, MtkBatteryDiagD0Entry, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
-  WdfTimerStart(Context->PollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BATTERY_TIMER_TICK_MS));
+  BatteryAdvanceTimer(Context);
   BatteryQueueSample(Context);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -1119,7 +1154,9 @@ BatteryD0Exit (
     T70_TRACE_POWER(TargetState);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
 
+  WdfSpinLockAcquire(Context->PollLock);
   InterlockedExchange(&Context->Active, 0);
+  WdfSpinLockRelease(Context->PollLock);
   WdfTimerStop(Context->PollTimer, TRUE);
   WdfWorkItemFlush(Context->SampleWorkItem);
   NTSTATUS StopStatus = BatteryChargerStop(&Context->Charger);
@@ -1340,6 +1377,8 @@ BatteryDeviceAdd (
   if (!NT_SUCCESS(Status)) {
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
+  Status = WdfSpinLockCreate(&LockAttributes, &Context->PollLock);
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   BatteryLoadGauge(Context);
 
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, BatterySampleWorkItem);
@@ -1351,8 +1390,7 @@ BatteryDeviceAdd (
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
-  WDF_TIMER_CONFIG_INIT_PERIODIC(
-    &TimerConfig, BatteryPollTimer, MTK_BATTERY_TIMER_TICK_MS);
+  WDF_TIMER_CONFIG_INIT(&TimerConfig, BatteryPollTimer);
   TimerConfig.TolerableDelay = TolerableDelayUnlimited;
   WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
   TimerAttributes.ParentObject = Device;
@@ -1363,6 +1401,7 @@ BatteryDeviceAdd (
   }
 
   /* The charger interface for MtkUsb (query interface and device interface). */
+  Context->Charger.AdvanceTimer = BatteryAdvanceTimer;
   Status = BatteryChargerCreate(Device, &Context->Charger, BatteryChargerRequestPoll, Context);
   if (!NT_SUCCESS(Status)) {
     return (NTSTATUS)T70_TRACE_RESULT(Status);

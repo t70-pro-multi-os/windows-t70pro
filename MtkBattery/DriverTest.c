@@ -163,6 +163,9 @@ static VOID TestLockRelease(PWDF_DRIVER_GLOBALS Globals, WDFWAITLOCK Lock) {
 static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEAN Wait) {
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Timer == TEST_TIMER && Wait && !HeldState && !HeldSample && Device.Active == 0);
+  /* A queued expiration and charger callback race the synchronous stop. */
+  BatteryPollTimer(TEST_TIMER);
+  BatteryAdvanceTimer(&Device);
   TimerStops++; return TRUE;
 }
 static VOID TestWorkEnqueue(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
@@ -456,7 +459,11 @@ BOOLEAN TestChargerPoll(MTK_BATTERY_CHARGER *C, const MTK_BATTERY_STATE *Battery
   }
   ChargerPolls++; *State = ChargerReport; *SystemMv = ChargerSystemMv; return ChargerChanged;
 }
-BOOLEAN TestChargerWantsFastPoll(MTK_BATTERY_CHARGER *C) { UNREFERENCED_PARAMETER(C); return FALSE; }
+BOOLEAN TestChargerWantsFastPoll(MTK_BATTERY_CHARGER *C) {
+  if (!C->Fast) return FALSE;
+  --C->Fast;
+  return TRUE;
+}
 VOID TestChargerDiag(MTK_BATTERY_CHARGER *C, MTK_BATTERY_DIAG *R) {
   IO_LOCKS(); CHECK(C == &Device.Charger); R->ChargerState = 0xC0DE;
 }
@@ -516,10 +523,23 @@ MALI_RESULT MtkSpmBatteryTripRelease(uint32_t Token) {
   return MaliOk;
 }
 
+static unsigned PollHeld, TimerStarts;
+static LONGLONG LastDelay;
+static VOID TestSpinAcquire(PWDF_DRIVER_GLOBALS Globals, WDFSPINLOCK Lock) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Lock == Device.PollLock && !PollHeld);
+  PollHeld = 1;
+}
+static VOID TestSpinRelease(PWDF_DRIVER_GLOBALS Globals, WDFSPINLOCK Lock) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Lock == Device.PollLock && PollHeld);
+  PollHeld = 0;
+}
 static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGLONG Due) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER && Due == WDF_REL_TIMEOUT_IN_MS(MTK_BATTERY_TIMER_TICK_MS));
-  CHECK(Device.Active && !HeldState && !HeldSample);
+  CHECK(Timer == TEST_TIMER && Due < 0 && PollHeld && Device.Active);
+  LastDelay = Due;
+  TimerStarts++;
   return TRUE;
 }
 
@@ -774,19 +794,41 @@ static void TestSavedCharge(void) {
 
 /* Every 10 s, and at the next 2 s tick until a sample succeeds. */
 static void TestPollPeriod(void) {
-  unsigned Tick;
   ResetDevice();
-  for (Tick = 0; Tick < 3; ++Tick) {
-    Device.WorkQueued = Device.BatteryDue = 0;
-    BatteryPollTimer(TEST_TIMER);
-    CHECK(Device.WorkQueued && Device.BatteryDue);
-  }
   Device.SampleGood = 1;
-  for (Tick = 1; Tick <= 10; ++Tick) {
-    Device.WorkQueued = Device.BatteryDue = 0;
-    BatteryPollTimer(TEST_TIMER);
-    CHECK((Device.BatteryDue != 0) == (Tick % 5 == 0) && Device.WorkQueued == Device.BatteryDue);
-  }
+  Device.SampleDue = TestTime + BATTERY_PERIOD;
+  TimerStarts = 0;
+  BatteryAdvanceTimer(&Device);
+  CHECK(TimerStarts == 1 && LastDelay == WDF_REL_TIMEOUT_IN_SEC(10));
+  TestTime += BATTERY_PERIOD;
+  BatteryPollTimer(TEST_TIMER);
+  CHECK(Device.BatteryDue && TimerStarts == 2 && LastDelay == WDF_REL_TIMEOUT_IN_SEC(10));
+  Device.WorkQueued = Device.BatteryDue = 0;
+  TestTime += BATTERY_TICK / 2;
+  Device.Charger.Fast = 1;
+  BatteryAdvanceTimer(&Device);
+  BatteryAdvanceTimer(&Device);
+  CHECK(TimerStarts == 3 && LastDelay == WDF_REL_TIMEOUT_IN_SEC(1));
+  TestTime += BATTERY_TICK / 2;
+  BatteryPollTimer(TEST_TIMER);
+  CHECK(Device.WorkQueued && !Device.BatteryDue && LastDelay == WDF_REL_TIMEOUT_IN_SEC(8));
+  Device.WorkQueued = 0;
+  Device.SampleGood = 0;
+  BatteryAdvanceTimer(&Device);
+  CHECK(LastDelay == WDF_REL_TIMEOUT_IN_SEC(2));
+  TestTime += BATTERY_TICK;
+  BatteryPollTimer(TEST_TIMER);
+  CHECK(Device.BatteryDue && LastDelay == WDF_REL_TIMEOUT_IN_SEC(2));
+  Device.SampleGood = 1;
+  Device.WorkQueued = Device.BatteryDue = 0;
+  TestTime += BATTERY_TICK;
+  BatteryPollTimer(TEST_TIMER);
+  CHECK(!Device.WorkQueued && LastDelay == WDF_REL_TIMEOUT_IN_SEC(8));
+  Device.Active = 0;
+  TimerStarts = 0;
+  BatteryAdvanceTimer(&Device);
+  BatteryPollTimer(TEST_TIMER);
+  CHECK(!TimerStarts && !Device.WorkQueued && !PollHeld);
 }
 
 /* The wake owner's interface reference outlives the locks. */
@@ -843,6 +885,8 @@ int TestMain(void) {
   WdfTable[WdfWaitLockAcquireTableIndex] = (WDFFUNC)TestLockAcquire;
   WdfTable[WdfWaitLockReleaseTableIndex] = (WDFFUNC)TestLockRelease;
   WdfTable[WdfTimerStopTableIndex] = (WDFFUNC)TestTimerStop;
+  WdfTable[WdfSpinLockAcquireTableIndex] = (WDFFUNC)TestSpinAcquire;
+  WdfTable[WdfSpinLockReleaseTableIndex] = (WDFFUNC)TestSpinRelease;
   WdfTable[WdfTimerStartTableIndex] = (WDFFUNC)TestTimerStart;
   WdfTable[WdfTimerGetParentObjectTableIndex] = (WDFFUNC)TestTimerParent;
   WdfTable[WdfWorkItemEnqueueTableIndex] = (WDFFUNC)TestWorkEnqueue;

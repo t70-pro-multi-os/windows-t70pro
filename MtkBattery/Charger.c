@@ -24,6 +24,12 @@
 #define CHG_PIN_SAMPLE_MASK 0xFF000000UL
 #define CHG_PIN_SAMPLE 0x01000000UL
 
+static VOID ChgFast(MTK_BATTERY_CHARGER *C)
+{
+  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  if (C->AdvanceTimer) C->AdvanceTimer(C->RequestContext);
+}
+
 static ULONGLONG ChgNowMs(void) { return KeQueryInterruptTime() / 10000ULL; }
 
 static VOID
@@ -562,7 +568,7 @@ ChgReconcileSourceLocked (MTK_BATTERY_CHARGER *C, UCHAR Reg03, UCHAR Reg0B)
   if (Result != MtkSc8989xOtgSuccess) return ChgOtgStatus(Result);
 
   ChgSetVbusState(C, MtkChargerVbusAdopted, MtkChargerVbusReasonNone, STATUS_SUCCESS);
-  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  ChgFast(C);
   return STATUS_SUCCESS;
 }
 
@@ -698,7 +704,7 @@ ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
   C->StopPending = FALSE;
   C->ClientAskedBoost = FALSE;
   RtlZeroMemory(&C->Client, sizeof(C->Client));
-  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  ChgFast(C);
   WdfWaitLockRelease(C->Lock);
   return Status;
 }
@@ -765,7 +771,7 @@ ChgKeepReport (MTK_BATTERY_CHARGER *C, ULONGLONG Token, const MTK_CHARGER_INPUT 
   WdfSpinLockRelease(C->InputLock);
   if (NT_SUCCESS(Status)) {
     InterlockedIncrement(&C->ReportsKept);
-    InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+    ChgFast(C);
     if (C->RequestPoll != NULL) {
       C->RequestPoll(C->RequestContext);
     }
@@ -844,7 +850,7 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
   }
   WdfWaitLockRelease(C->Lock);
   if (NT_SUCCESS(Status)) {
-    InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+    ChgFast(C);
     if (C->RequestPoll != NULL) {
       C->RequestPoll(C->RequestContext);
     }
@@ -976,7 +982,7 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
       }
     }
   }
-  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  ChgFast(C);
   WdfWaitLockRelease(C->Lock);
   return Status;
 }
@@ -1278,7 +1284,7 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
   C->Core.VsysMv = 0;
   C->Core.VsysWaiting = 1;
   C->Core.VsysWaitStartMs = ChgNowMs();
-  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  ChgFast(C);
   WdfWaitLockRelease(C->Lock);
 }
 
@@ -1428,7 +1434,7 @@ BatteryChargerPoll (
   C->LastState = C->Core.State;
   C->LastLimits = C->Core.Target.Limits;
   if (C->Core.VbusPresent != WasPresent) {
-    InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+    ChgFast(C);
   }
   /* A report kept during this cycle; its RequestPoll runs the next one. */
   ChgApplyPendingLocked(C);
