@@ -131,6 +131,7 @@ static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, BadAddress, ShortMa
 /* STOP, last written at StopAt, does not end the DMA, nor do the next
  * ResetsLost core resets. */
 static BOOLEAN StopStuck;
+static ULONG AutoStopDuringDmaStop;
 static ULONGLONG StopAt;
 static ULONG ResetsLost;
 static ULONG ResetsStuck; /* so many core resets do not end */
@@ -943,6 +944,8 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
         Data &= ~1U;
     } else if (Offset == TEST_DMA_CONTROL && (Data & 2U)) {
         ++Stops;
+        Registers[MSDC_INT / 4] |= AutoStopDuringDmaStop;
+        AutoStopDuringDmaStop = 0;
         if (StopStuck) {
             StopAt = Now;
         } else {
@@ -1825,7 +1828,7 @@ ReadAndStop(void)
           Slot->IoRecord.Rounds == IoBefore.Rounds + 128 && Slot->IoRecord.Errors == IoBefore.Errors &&
           Slot->IoRecord.WriteCommands == IoBefore.WriteCommands && Slot->IoRecord.Passes > IoBefore.Passes &&
           Slot->IoRecord.ReadUs == IoBefore.ReadUs + 4000U && Slot->IoRecord.MaxIndex == 18);
-    CHECK(SdIoWrites == IoWritesBefore && LastSdIo.Version == 3 &&
+    CHECK(SdIoWrites == IoWritesBefore && LastSdIo.Version == 4 &&
           LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
           LastSdIo.BusWidth == Slot->BusWidth && LastSdIo.RecordWrites == Slot->IoRecord.RecordWrites);
     CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
@@ -2084,9 +2087,10 @@ WriteAndStop(void)
         Tick(1);
         CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaIdle);
         if (Multi) {
+            CHECK(Registers[MSDC_INTEN / 4] == MSDC_AUTO_STOP_MASK && LastDue == -SD_POLL_100NS);
             Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK;
             Tick(1);
-            CHECK(Completions == Before);
+            CHECK(Completions == Before && !Registers[MSDC_INTEN / 4] && Timer);
         }
         Registers[MSDC_PS / 4] = MSDC_DAT0;
         Tick(1);
@@ -2479,6 +2483,108 @@ BeginSgRead(void)
 {
     BeginSgCommand();
     CHECK(Issue() == STATUS_PENDING);
+}
+
+/* Deliver a level interrupt with the real watchdog still armed. The DPC
+ * must rearm or cancel it. Do not advance a simulated timer here. */
+static void
+DeliverStatus(ULONG Status)
+{
+    ULONG Events, Errors;
+    BOOLEAN Changed, Sdio, Tuning;
+    CHECK((Registers[MSDC_INTEN / 4] & Status) && !Queued);
+    Registers[MSDC_INT / 4] |= Status;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && Queued);
+    Irql = DISPATCH_LEVEL;
+    Queued = FALSE;
+    TimerDpc(&Slot->Dpc, TimerContext, NULL, NULL);
+    Irql = PASSIVE_LEVEL;
+}
+
+static void
+SplitAutoStop(void)
+{
+    const ULONG Split = Slot->IoRecord.SplitStops;
+    ULONG Before;
+    LONG Wakes;
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Registers[SDC_ACMD_RESP / 4] = 0;
+    for (unsigned Case = 0; Case < 3; ++Case) {
+        BeginSgRead();
+        Before = Completions;
+        Wakes = Slot->PollWakes;
+        DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+        CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaIdle && Slot->DmaDone);
+        CHECK(Registers[MSDC_INTEN / 4] == MSDC_AUTO_STOP_MASK && Timer && LastDue == -SD_POLL_100NS);
+        if (Case == 1) {
+            // If delivery is lost the same response is consumed after 1 ms.
+            Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK;
+            Tick(1);
+        } else {
+            // Response arrives 80 us after DMA. No poll or busy loop.
+            Now += 800ULL;
+            Registers[SDC_ACMD_RESP / 4] = Case == 2 ? 1U << 19 : 0;
+            DeliverStatus(MSDC_AUTO_STOP_OK);
+        }
+        CHECK(Slot->PollWakes == Wakes + (Case == 1));
+        CheckCompletion(Before, Case == 2 ? STATUS_DEVICE_DATA_ERROR : STATUS_SUCCESS);
+        CHECK(!Timer && !Queued && !Registers[MSDC_INTEN / 4]);
+    }
+    CHECK(Slot->IoRecord.SplitStops == Split + 3);
+    Registers[SDC_ACMD_RESP / 4] = 0;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    // A response latched while the controller accepts DMA STOP is consumed
+    // during the same pass, before enabling another interrupt.
+    BeginSgRead();
+    Before = Completions;
+    Wakes = Slot->PollWakes;
+    AutoStopDuringDmaStop = MSDC_AUTO_STOP_OK;
+    DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(!AutoStopDuringDmaStop && !(Registers[MSDC_INT / 4] & MSDC_AUTO_STOP_MASK));
+    CHECK(!Timer && !Queued && Slot->PollWakes == Wakes && Slot->IoRecord.SplitStops == Split + 3);
+
+    // In the reverse order, keep only DMA enabled until the payload arrives.
+    BeginSgRead();
+    Before = Completions;
+    DeliverStatus(MSDC_AUTO_STOP_OK);
+    CHECK(Completions == Before && Registers[MSDC_INTEN / 4] == MTK_SD_DMA_IRQ_MASK);
+    DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(!Timer && !Queued && Slot->IoRecord.SplitStops == Split + 3);
+
+    // The same split may occur before SDPORT has submitted StartTransfer.
+    BeginSgCommand();
+    Before = Completions;
+    DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+    CHECK(Registers[MSDC_INTEN / 4] == MSDC_AUTO_STOP_MASK);
+    CHECK(Issue() == STATUS_PENDING && LastDue == -SD_POLL_100NS);
+    DeliverStatus(MSDC_AUTO_STOP_OK);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(!Timer && !Queued && Slot->IoRecord.SplitStops == Split + 4);
+
+    // Do not complete a write until the card has released DAT0. Distinguish
+    // the response delay from time spent programming in the same request.
+    PrepareWrite(8, TRUE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    Before = Completions;
+    Wakes = Slot->PollWakes;
+    Registers[MSDC_PS / 4] = 0;
+    Now += 2000;
+    DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+    Now += 800;
+    DeliverStatus(MSDC_AUTO_STOP_OK);
+    CHECK(Completions == Before && !Registers[MSDC_INTEN / 4] && Timer &&
+          LastDue == -SD_POLL_100NS && Slot->PollWakes == Wakes);
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Tick(1800);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(Slot->IoRecord.MaxWriteBlocks == 8 && Slot->IoRecord.MaxWriteDmaUs == 200 &&
+          Slot->IoRecord.MaxWriteStopUs == 80 && Slot->IoRecord.MaxWriteBusyUs == 1800000);
+    CHECK(!Slot->ProgramPending && !Timer && !Queued);
 }
 
 static void
@@ -2952,7 +3058,7 @@ TimeoutAndRemoval(void)
 
     /* The next Initialize publishes a fresh controller with zero transfers.
      * Inspect the active slot's power-transition record before that reset. */
-    CHECK(SdIoWrites > 0 && LastSdIo.Version == 3 && LastSdIo.ReadCommands > 0);
+    CHECK(SdIoWrites > 0 && LastSdIo.Version == 4 && LastSdIo.ReadCommands > 0);
     CHECK(LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
 
     /* Removal with a STOP that only the core reset ends still releases
@@ -3445,6 +3551,7 @@ TestMain(void)
     WriteErrors();
     RecoveryRetry();
     RecoveryExhausted();
+    SplitAutoStop();
     SgDrainOrdering();
     StartTransferAfterLoss();
     ResetEndsDma();

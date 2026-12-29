@@ -231,18 +231,39 @@ static void Thermal()
 
 static void Storage()
 {
-    DWORD io[50] = {}, bytes = sizeof(io);
-    Line(L"\r\nSD 최근 시작/오류 저장 스냅샷 (누적 전송 계수)\r\n");
+    DWORD io[58] = {}, bytes = sizeof(io);
+    Line(L"\r\nSD 저장 스냅샷 (누적 전송 계수)\r\n");
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\MtkSd",
                     L"MtkSdIo", RRF_RT_REG_BINARY, nullptr, io, &bytes) == ERROR_SUCCESS &&
-        bytes >= 56 && io[0] >= 1 && io[0] <= 3) {
-        Line(L"스냅샷 저장 시점  부팅 후 %.1f초\r\n", io[2]/1000.0);
-        Line(L"협상  %.1f MHz / %lu비트  ·  블록 전송 실패 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
-        Line(L"최장 블록 전송  %.1f ms (CMD%lu)\r\n", io[10]/1000.0, io[11]);
-        if (io[0] == 3 && bytes >= 140 && io[20])
-            Line(L"최장 SD 요청  %lu ms (CMD%lu, 요청 당시 부팅 후 %.1f초)  ·  최장 버스 작업 %lu ms\r\n",
+        ((io[0] == 1 && bytes >= 72) || (io[0] == 2 && bytes >= 80) ||
+         (io[0] == 3 && bytes >= 200) || (io[0] == 4 && bytes >= 232))) {
+        Line(L"저장 시점  부팅 후 %.1f초\r\n", io[2]/1000.0);
+        Line(L"카드 전송 설정  %.1f MHz / %lu비트  ·  전송 실패 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
+        Line(L"가장 긴 블록 전송  %.1f ms (CMD%lu)\r\n", io[10]/1000.0, io[11]);
+        const DWORD readTimeIndex = io[0] == 1 ? 14 : 16;
+        const DWORD writeTimeIndex = io[0] == 1 ? 16 : 18;
+        const ULONGLONG readUs = static_cast<ULONGLONG>(io[readTimeIndex]) |
+                                 (static_cast<ULONGLONG>(io[readTimeIndex + 1]) << 32);
+        const ULONGLONG writeUs = static_cast<ULONGLONG>(io[writeTimeIndex]) |
+                                  (static_cast<ULONGLONG>(io[writeTimeIndex + 1]) << 32);
+        if (io[3])
+            Line(L"누적 평균 읽기  %.2f ms/회\r\n", static_cast<double>(readUs) / io[3] / 1000.0);
+        if (io[4])
+            Line(L"누적 평균 쓰기  %.2f ms/회\r\n", static_cast<double>(writeUs) / io[4] / 1000.0);
+        if (io[0] >= 3 && io[20])
+            Line(L"가장 긴 SD 요청  %lu ms (CMD%lu, 부팅 후 %.1f초에 완료)  ·  가장 긴 버스 작업 %lu ms\r\n",
                  io[20], io[21], io[22]/1000.0, io[26]);
-    } else Line(L"MtkSd 스냅샷 없음\r\n");
+        if (io[0] == 4) {
+            Line(L"1초 이상 걸린 쓰기  %lu회\r\n", io[50]);
+            if (io[51]) {
+                Line(L"재시도 없이 완료된 가장 긴 쓰기  %.2f ms (%lu블록)\r\n",
+                     io[51]/1000.0, io[52]);
+                Line(L"  준비 %.2f ms · DMA 전송 %.2f ms · 자동 정지 대기 %.2f ms · 카드 쓰기 완료 대기 %.2f ms\r\n",
+                     io[53]/1000.0, io[54]/1000.0, io[55]/1000.0, io[56]/1000.0);
+            }
+            Line(L"DMA 후 자동 정지 응답 대기 횟수  %lu회\r\n", io[57]);
+        }
+    } else Line(L"MtkSd 저장 스냅샷 없음 또는 형식이 맞지 않음\r\n");
 }
 static void CpuParking()
 {

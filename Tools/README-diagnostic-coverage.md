@@ -85,7 +85,12 @@ Compare the largest 250 ms interval average with the one-second average
 and the DWM, CPU, DPC, interrupt, available RAM and page-read columns
 on the same row. A peak represents an interval average. A star indicates
 a missing sample. An idle interval is reported separately from a failed
-counter read. The SD driver record is a saved snapshot.
+counter read. The SD driver record is a saved snapshot. From MtkSd
+0.2.15.18, it includes the number of writes taking at least one second and
+the longest successful write completed without recovery. Its setup, DMA,
+automatic stop and DAT0 busy times refer to that single transfer. They
+include host scheduling time and do not establish a fault in the card.
+See [SD timing](../MtkSd/README.md) for the record layout.
 
 With MtkUsb 0.3.14.23 or later the check also reads host counters at
 both ends of the measurement. Worker time includes waits. A missing

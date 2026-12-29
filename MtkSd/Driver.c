@@ -330,8 +330,20 @@ typedef struct {
     ULONG Mode;             /* CardMode, bits 15:8 the fastest mode still allowed */
     ULONG Sampling;         /* delay, bit 8 falling edge, bit 9 tuned */
     ULONGLONG TunePass[2];  /* delays the last sweep read at, rising and falling */
+    /* v4. All MaxWrite fields describe the same successful, unretried
+     * request. These are host observations, including scheduling delays. */
+    ULONG SlowWrites;
+    ULONG MaxWriteUs;
+    ULONG MaxWriteBlocks;
+    ULONG MaxWriteSetupUs;
+    ULONG MaxWriteDmaUs;
+    ULONG MaxWriteStopUs;
+    ULONG MaxWriteBusyUs;
+    ULONG SplitStops;       /* DMA finished before automatic CMD12 */
 } SD_IO_RECORD;
-C_ASSERT(sizeof(SD_IO_RECORD) == 200);
+C_ASSERT(FIELD_OFFSET(SD_IO_RECORD, SlowWrites) == 200);
+C_ASSERT(sizeof(SD_IO_RECORD) == 232);
+C_ASSERT(sizeof(SD_IO_RECORD) <= sizeof(SD_RECORD));
 typedef struct {
     ULONG Count;
     struct { ULONG Line, Status, Value; } Note[2];
@@ -463,6 +475,8 @@ typedef struct {
     volatile LONG IoWrittenGeneration;
     ULONGLONG IoAlert;
     ULONGLONG IoStart;
+    ULONGLONG WriteStarted, WriteDmaEnd, WriteBusyStart;
+    BOOLEAN IoRecovered, WaitedForAutoStop;
     ULONG IoBlocks;
     UCHAR IoIndex;
     BOOLEAN IoWrite;
@@ -770,7 +784,7 @@ RecordWorker(PDEVICE_OBJECT Device, PVOID Context)
         KIRQL Irql = SlotLock(Slot);
         IoGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
         if (IoGeneration != InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0)) {
-            Slot->IoRecord.Version = 3;
+            Slot->IoRecord.Version = 4;
             Slot->IoRecord.RecordWrites++;
             Slot->IoRecord.Interrupts = (ULONG)Slot->Interrupts;
             Slot->IoRecord.PollWakes = (ULONG)Slot->PollWakes;
@@ -1260,6 +1274,21 @@ ResetDataState(MTK_SD_SLOT *Slot)
     Slot->PayloadReady = FALSE;
 }
 
+/* Retire only stale automatic stop status before arming a data transfer.
+ * Most commands have no stale bits and need no write to the W1C register. */
+static BOOLEAN
+ClearAutoStop(MTK_SD_SLOT *Slot)
+{
+    const ULONG Events = ReadRegister(Slot, MSDC_INT);
+    if (Events == MAXULONG) {
+        return FALSE;
+    }
+    if (Events & MSDC_AUTO_STOP_MASK) {
+        WriteRegister(Slot, MSDC_INT, Events & MSDC_AUTO_STOP_MASK);
+    }
+    return TRUE;
+}
+
 /* The descriptor chain lives in the slot's common buffer, or in dump mode in
  * the descriptor buffer dumpsdport passes with the command. */
 static MTK_SD_DMA_RESULT
@@ -1269,7 +1298,6 @@ ArmDataSg(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Input, ULONG Length, BOOLEAN 
     PUCHAR Table = Slot->CommonBuffer;
     ULONGLONG TableAddress = (ULONGLONG)Slot->LogicalAddress.QuadPart;
     size_t TableBytes = SD_BUFFER_OFFSET;
-    ULONG Events;
     ULONG Count;
 
     if (Slot->CrashdumpMode) {
@@ -1281,11 +1309,9 @@ ArmDataSg(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Input, ULONG Length, BOOLEAN 
         Sg->NumberOfElements > MTK_SD_DMA_MAX_DESCRIPTORS) {
         return MtkSdDmaInvalid;
     }
-    Events = ReadRegister(Slot, MSDC_INT);
-    if (Events == MAXULONG) {
+    if (!ClearAutoStop(Slot)) {
         return MtkSdDmaUnavailable;
     }
-    WriteRegister(Slot, MSDC_INT, Events & MSDC_AUTO_STOP_MASK);
     Count = Sg->NumberOfElements;
     for (ULONG Index = 0; Index < Count; ++Index) {
         Slot->SgSegments[Index].Address = (uint64_t)Sg->Elements[Index].Address.QuadPart;
@@ -1338,13 +1364,9 @@ ArmFifo(MTK_SD_SLOT *Slot, ULONG Length, BOOLEAN Write)
 static MTK_SD_DMA_RESULT
 ArmData(MTK_SD_SLOT *Slot, ULONG Length, BOOLEAN AutoStop)
 {
-    ULONG Events;
-
-    Events = ReadRegister(Slot, MSDC_INT);
-    if (Events == MAXULONG) {
+    if (!ClearAutoStop(Slot)) {
         return MtkSdDmaUnavailable;
     }
-    WriteRegister(Slot, MSDC_INT, Events & MSDC_AUTO_STOP_MASK);
     Slot->SgSegments[0] = (MTK_SD_DMA_SEGMENT){(ULONGLONG)Slot->LogicalAddress.QuadPart + SD_BUFFER_OFFSET, Length};
     MTK_SD_DMA_RESULT Result = MtkSdArmDma(
         &Slot->Dma, &Slot->Io, Slot->CommonBuffer, SD_BUFFER_OFFSET,
@@ -1365,13 +1387,9 @@ static MTK_SD_DMA_RESULT
 RearmData(MTK_SD_SLOT *Slot)
 {
     MTK_SD_DMA_RESULT Result;
-    ULONG Events;
-
-    Events = ReadRegister(Slot, MSDC_INT);
-    if (Events == MAXULONG) {
+    if (!ClearAutoStop(Slot)) {
         return MtkSdDmaUnavailable;
     }
-    WriteRegister(Slot, MSDC_INT, Events & MSDC_AUTO_STOP_MASK);
     Result = MtkSdArmDma(&Slot->Dma, &Slot->Io, Slot->CommonBuffer, SD_BUFFER_OFFSET,
                          (ULONGLONG)Slot->LogicalAddress.QuadPart, Slot->SgSegments,
                          Slot->SgCount, Slot->DataBytes);
@@ -1433,6 +1451,32 @@ ServiceFifo(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
     Slot->DmaDone = TRUE;
 }
 
+/* CMD12 completes independently of the data DMA. Leave the other W1C
+ * bits for the DMA and command engines. */
+static void
+ServiceAutoStop(MTK_SD_SLOT *Slot)
+{
+    ULONG Events = ReadRegister(Slot, MSDC_INT);
+    if (Events == MAXULONG) {
+        Slot->DataStatus = STATUS_IO_DEVICE_ERROR;
+        return;
+    }
+    Events &= MSDC_AUTO_STOP_MASK;
+    if (!Events) {
+        return;
+    }
+    WriteRegister(Slot, MSDC_INT, Events);
+    if (Events & MSDC_AUTO_STOP_TIMEOUT) {
+        Slot->DataStatus = STATUS_IO_TIMEOUT;
+    } else if (Events & MSDC_AUTO_STOP_CRC) {
+        Slot->DataStatus = STATUS_CRC_ERROR;
+    } else if (ReadRegister(Slot, SDC_ACMD_RESP) & SD_R1_CMD_ERRORS_EXCL_OOR) {
+        Slot->DataStatus = STATUS_DEVICE_DATA_ERROR;
+    } else {
+        Slot->AutoStopDone = TRUE;
+    }
+}
+
 static void
 ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
 {
@@ -1442,24 +1486,8 @@ ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
         return;
     }
     if (Stop == MtkSdDmaKeepRunning && Slot->DataStatus == STATUS_PENDING &&
-        Slot->AutoStop) {
-        ULONG Events = ReadRegister(Slot, MSDC_INT);
-        if (Events == MAXULONG) {
-            Slot->DataStatus = STATUS_IO_DEVICE_ERROR;
-        } else {
-            WriteRegister(Slot, MSDC_INT, Events & MSDC_AUTO_STOP_MASK);
-            if ((Events & MSDC_AUTO_STOP_TIMEOUT) != 0) {
-                Slot->DataStatus = STATUS_IO_TIMEOUT;
-            } else if ((Events & MSDC_AUTO_STOP_CRC) != 0) {
-                Slot->DataStatus = STATUS_CRC_ERROR;
-            } else if ((Events & MSDC_AUTO_STOP_OK) != 0) {
-                if ((ReadRegister(Slot, SDC_ACMD_RESP) & SD_R1_CMD_ERRORS_EXCL_OOR) != 0) {
-                    Slot->DataStatus = STATUS_DEVICE_DATA_ERROR;
-                } else {
-                    Slot->AutoStopDone = TRUE;
-                }
-            }
-        }
+        Slot->AutoStop && !Slot->AutoStopDone) {
+        ServiceAutoStop(Slot);
     }
     if (!Slot->DmaDone && Slot->Fifo) {
         ServiceFifo(Slot, Stop);
@@ -1469,6 +1497,20 @@ ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
             Slot->DmaDone = TRUE;
             if (Result != MtkSdDmaComplete && Slot->DataStatus == STATUS_PENDING) {
                 Slot->DataStatus = DataStatus(Result);
+            } else if (Stop == MtkSdDmaKeepRunning && Slot->DataStatus == STATUS_PENDING) {
+                if (Slot->IoActive && Slot->IoWrite && !Slot->CrashdumpMode) {
+                    Slot->WriteDmaEnd = SlotTime();
+                }
+                if (Slot->AutoStop && !Slot->AutoStopDone) {
+                    // The response can arrive during the DMA STOP handshake.
+                    // Check once, then let the interrupt signal its arrival.
+                    ServiceAutoStop(Slot);
+                    if (!Slot->AutoStopDone && Slot->DataStatus == STATUS_PENDING &&
+                        Slot->IoActive && !Slot->CrashdumpMode) {
+                        Slot->WaitedForAutoStop = TRUE;
+                        Slot->IoRecord.SplitStops++;
+                    }
+                }
             }
         }
     }
@@ -1489,6 +1531,9 @@ ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
                 }
                 Slot->DataStatus = STATUS_SUCCESS;
             } else {
+                if (Slot->IoActive && Slot->IoWrite && !Slot->WriteBusyStart && !Slot->CrashdumpMode) {
+                    Slot->WriteBusyStart = SlotTime();
+                }
                 Slot->Deadline = Slot->RequestEnd; // only programming is left
             }
         }
@@ -1564,7 +1609,8 @@ StartWrite(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command)
     }
     Slot->PayloadReady = TRUE;
     Slot->ProgramPending = TRUE;
-    Slot->Deadline = Until(Slot, SlotTime(), SD_REQUEST_TIMEOUT_100NS); // msdc_start_data
+    Slot->WriteStarted = SlotTime();
+    Slot->Deadline = Until(Slot, Slot->WriteStarted, SD_REQUEST_TIMEOUT_100NS); // msdc_start_data
     if (Slot->Fifo) {
         Slot->FifoStarted = TRUE; // ServiceFifo feeds TXDATA from Bounce.
         return;
@@ -1600,9 +1646,14 @@ WakeSources(const MTK_SD_SLOT *Slot)
         Sources |= MTK_SD_DMA_IRQ_MASK;
     }
     if (Slot->Command.Phase == MtkSdCommandIdle && Slot->DataBytes != 0 &&
-        Slot->DataStatus == STATUS_PENDING && Slot->Dma.Phase == MtkSdDmaRunning) {
-        Sources |= MTK_SD_DMA_IRQ_MASK;
-        if (Slot->AutoStop && !Slot->AutoStopDone) {
+        Slot->DataStatus == STATUS_PENDING) {
+        const BOOLEAN Running = Slot->Dma.Phase == MtkSdDmaRunning;
+        if (Running) {
+            Sources |= MTK_SD_DMA_IRQ_MASK;
+        }
+        // The DMA engine can already be idle when the card sends its
+        // automatic stop response. Keep its success and error IRQs live.
+        if ((Running || Slot->DmaDone) && Slot->AutoStop && !Slot->AutoStopDone) {
             Sources |= MSDC_AUTO_STOP_MASK;
         }
     }
@@ -1634,7 +1685,9 @@ MaskWake(MTK_SD_SLOT *Slot)
 static void
 Schedule(MTK_SD_SLOT *Slot, ULONG Sources)
 {
-    const LONGLONG Due = Sources != 0 ? SD_FALLBACK_100NS : SD_POLL_100NS;
+    // Keep the previous 1 ms safety bound if the only remaining event
+    // is automatic CMD12. A missed IRQ must not turn into a 10 ms wait.
+    const LONGLONG Due = (Sources & ~MSDC_AUTO_STOP_MASK) ? SD_FALLBACK_100NS : SD_POLL_100NS;
     LARGE_INTEGER Relative;
 
     if (Slot->CrashdumpMode) {
@@ -1656,8 +1709,9 @@ CancelPoll(MTK_SD_SLOT *Slot)
     }
     if (Slot->PollTimer != NULL) {
         (void)ExCancelTimer(Slot->PollTimer, NULL);
+    } else {
+        KeCancelTimer(&Slot->Timer);
     }
-    KeCancelTimer(&Slot->Timer);
 }
 
 static VOID
@@ -1810,6 +1864,21 @@ RecordTransferLocked(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS 
     Us = Now >= Slot->IoStart ? (Now - Slot->IoStart) / 10ULL : 0;
     if (Slot->IoWrite) {
         R->WriteCommands++; R->WriteBlocks += Slot->IoBlocks; R->WriteUs += Us;
+        if (Us >= SD_SLOW_REQUEST_MS * 1000ULL) {
+            R->SlowWrites++;
+        }
+        if (Status == STATUS_SUCCESS && !Slot->IoRecovered && Us > R->MaxWriteUs &&
+            Slot->WriteStarted >= Slot->IoStart && Slot->WriteDmaEnd >= Slot->WriteStarted &&
+            Now >= Slot->WriteDmaEnd && Us <= MAXULONG) {
+            const ULONGLONG Busy = Slot->WriteBusyStart ? Slot->WriteBusyStart : Now;
+            R->MaxWriteUs = (ULONG)Us;
+            R->MaxWriteBlocks = Slot->IoBlocks;
+            R->MaxWriteSetupUs = (ULONG)((Slot->WriteStarted - Slot->IoStart) / 10ULL);
+            R->MaxWriteDmaUs = (ULONG)((Slot->WriteDmaEnd - Slot->WriteStarted) / 10ULL);
+            R->MaxWriteStopUs = Slot->WaitedForAutoStop && Busy >= Slot->WriteDmaEnd ?
+                                (ULONG)((Busy - Slot->WriteDmaEnd) / 10ULL) : 0;
+            R->MaxWriteBusyUs = Now >= Busy ? (ULONG)((Now - Busy) / 10ULL) : 0;
+        }
     } else {
         R->ReadCommands++; R->ReadBlocks += Slot->IoBlocks; R->ReadUs += Us;
     }
@@ -2037,6 +2106,7 @@ BeginRecovery(MTK_SD_SLOT *Slot, NTSTATUS Status, BOOLEAN Resend, ULONGLONG Now)
     Slot->RecoveryTuned = FALSE;
     Slot->ResendInternal = FALSE;
     Slot->DataStatus = STATUS_PENDING;
+    Slot->IoRecovered = TRUE;
     Slot->IoRecord.Recoveries++;
     if (!Resend) {
         Slot->RecoveryTries = SD_DATA_RETRIES;
@@ -2715,6 +2785,10 @@ Arm:
         (Slot->DataBytes != 0 && (Slot->DataStatus == STATUS_PENDING ||
                                   Slot->Dma.Phase != MtkSdDmaIdle))) {
         Schedule(Slot, Sources);
+    } else if (!Slot->Reset.Step) {
+        // The ISR may have beaten the one-shot watchdog. Disarm it while
+        // the slot lock still excludes the next SDPORT request.
+        CancelPoll(Slot);
     }
 Exit:
     *Result = Status;
@@ -2921,6 +2995,8 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
         }
         Slot->IoActive = TRUE;
         Slot->IoStart = SlotTime();
+        Slot->IoRecovered = Slot->WaitedForAutoStop = FALSE;
+        Slot->WriteStarted = Slot->WriteDmaEnd = Slot->WriteBusyStart = 0;
         Slot->IoBlocks = Length / 512U;
         Slot->IoIndex = (UCHAR)Input->Index;
         Slot->IoWrite = BlockWrite;

@@ -1161,6 +1161,10 @@ CardRecords(void)
     CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 1 &&
           LastSdIo.ReadCommands == R->ReadCommands &&
           LastSdIo.MaxUs >= 1000000U && LastSdIo.MaxIndex == 25U);
+    CHECK(LastSdIo.SlowWrites == 1 && LastSdIo.MaxWriteBlocks == 8 &&
+          LastSdIo.MaxWriteBusyUs >= 1050000U && LastSdIo.MaxWriteBusyUs < 1052000U);
+    CHECK(LastSdIo.MaxWriteStopUs == 0 && LastSdIo.MaxWriteUs >= LastSdIo.MaxWriteBusyUs &&
+          LastSdIo.MaxWriteUs >= LastSdIo.MaxWriteSetupUs + LastSdIo.MaxWriteDmaUs + LastSdIo.MaxWriteBusyUs);
     QueueIoSnapshot(Slot, SdIoAlert);
     CHECK(SdIoWrites == Published + 1);
     Now += 30000000ULL;
@@ -1185,7 +1189,7 @@ CardRecords(void)
     CHECK(SdIoWrites == BusWrites);
     CHECK(PortPowerOn());
     SimDisk(48000000U, SdModeHigh);
-    CHECK(LastSdIo.Version == 3U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,
+    CHECK(LastSdIo.Version == 4U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,
                                               4U * sizeof(R->Gap)));
 }
 

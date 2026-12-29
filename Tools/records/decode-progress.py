@@ -122,30 +122,59 @@ def io(b, last):
 
 
 def sd_io(b, last):
-    # MtkSd SD_IO_RECORD v1: Version, RecordWrites, Ms, ReadCommands,
-    # WriteCommands, ReadBlocks, WriteBlocks (512 bytes), Errors, Rounds,
-    # Passes, MaxUs, MaxIndex, ClockKhz, BusWidth, ReadUs, WriteUs.
-    # v2 (MtkSd 0.2.11.0) adds Interrupts and PollWakes after BusWidth.
+    # v1: 72-byte prefix; v2 adds interrupt and poll counters (80 bytes).
+    # v3 keeps that prefix and extends it to 200 bytes; v4 appends 8 ULONGs.
+    ver = struct.unpack_from('<I', b, 0)[0] if len(b) >= 4 else 0
+    sizes = {1: 72, 2: 80, 3: 200, 4: 232}
+    required = sizes.get(ver)
+    if required is None:
+        return ['MtkSdIo unsupported version {}'.format(ver)], last
+    if len(b) < required:
+        return ['MtkSdIo version {} truncated ({} of {} bytes)'.format(ver, len(b), required)], last
     irqs = polls = None
-    if struct.unpack_from('<I', b, 0)[0] >= 2:
-        (ver, writes, ms, rc, wc, rb, wb, err, rounds, passes, maxus, maxidx, khz, width,
-         irqs, polls, rus, wus) = struct.unpack_from('<16I2Q', b, 0)
-    else:
+    if ver == 1:
         (ver, writes, ms, rc, wc, rb, wb, err, rounds, passes, maxus, maxidx, khz, width,
          rus, wus) = struct.unpack_from('<14I2Q', b, 0)
-    out = [f'MtkSdIo at {ms} ms (write {writes}): card {khz} kHz, {width}-bit; reads {rc} '
-           f'({rb * 512 / 1048576:.1f} MiB, {rus / 1e6:.2f} s), writes {wc} ({wb * 512 / 1048576:.1f} MiB, '
-           f'{wus / 1e6:.2f} s), errors {err}, block hand-overs {rounds}, slot passes {passes}, '
-           f'longest {maxus} us (CMD{maxidx})'
-           + (f', interrupts {irqs}, poll wakes {polls}' if irqs is not None else '')]
-    if last and ms > last[0]:
+    else:
+        (ver, writes, ms, rc, wc, rb, wb, err, rounds, passes, maxus, maxidx, khz, width,
+         irqs, polls, rus, wus) = struct.unpack_from('<16I2Q', b, 0)
+    out = ['MtkSdIo saved snapshot at {} ms (write {}): card {} kHz, {}-bit; reads {} '
+           '({:.1f} MiB, {:.2f} s), writes {} ({:.1f} MiB, {:.2f} s), errors {}, '
+           'block hand-overs {}, slot passes {}, longest {:.2f} ms (opcode {}){}'.format(
+               ms, writes, khz, width, rc, rb * 512 / 1048576, rus / 1e6, wc,
+               wb * 512 / 1048576, wus / 1e6, err, rounds, passes, maxus / 1000, maxidx,
+               ', interrupts {}, poll wakes {}'.format(irqs, polls) if irqs is not None else '')]
+    averages = []
+    if rc:
+        averages.append('read {:.2f} ms/command'.format(rus / rc / 1000))
+    if wc:
+        averages.append('write {:.2f} ms/command'.format(wus / wc / 1000))
+    if averages:
+        out.append('    saved cumulative averages: ' + ', '.join(averages))
+    if ver >= 3:
+        extra = struct.unpack_from('<30I', b, 80)
+        if extra[0]:
+            out.append('    longest SD request {} ms (command {}, completed at {} ms since boot); '
+                       'longest bus operation {} ms'.format(extra[0], extra[1], extra[2], extra[6]))
+    if ver == 4:
+        slow, write_us, write_blocks, setup_us, dma_us, stop_us, busy_us, split_stops = struct.unpack_from('<8I', b, 200)
+        out.append('    writes taking at least 1 s: {}'.format(slow))
+        if write_us:
+            out.append('    longest successful unretried write: {:.2f} ms ({} blocks); '
+                       'same-write stages: setup {:.2f} ms, data transfer {:.2f} ms, '
+                       'extra auto-stop wait {:.2f} ms, observed card-busy wait {:.2f} ms'.format(
+                           write_us / 1000, write_blocks, setup_us / 1000, dma_us / 1000,
+                           stop_us / 1000, busy_us / 1000))
+        out.append('    delayed auto-stop completions after transfer (reads/writes): {}'.format(split_stops))
+    if last and ms > last[0] and rb + wb >= last[1] and rus + wus >= last[2]:
         dt = (ms - last[0]) / 1000
         dbytes = (rb + wb - last[1]) * 512
         dbusy = (rus + wus - last[2]) / 1e6
-        out.append(f'    since previous: {dt:.1f} s, {dbytes / 1048576:.1f} MiB ({dbytes / 1048576 / dt:.1f} MiB/s wall)'
-                   + (f', busy {dbusy:.2f} s ({dbytes / 1048576 / dbusy:.1f} MiB/s busy)' if dbusy > 0 else ''))
+        out.append('    since previous saved snapshot: {:.1f} s, {:.1f} MiB ({:.1f} MiB/s wall)'.format(
+            dt, dbytes / 1048576, dbytes / 1048576 / dt) +
+                   (', busy {:.2f} s ({:.1f} MiB/s busy)'.format(
+                       dbusy, dbytes / 1048576 / dbusy) if dbusy > 0 else ''))
     return out, (ms, rb + wb, rus + wus)
-
 
 seen = sd_seen = 0
 io_last = sd_io_last = None

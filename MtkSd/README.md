@@ -203,7 +203,9 @@ width, later changes to clock, width, mode or sampling, actual power transitions
 and transport recovery events publish a snapshot. Failures and transfers
 lasting at least one second publish immediately, with repeated alerts coalesced
 for up to two seconds. Crash dump operation does not write diagnostics.
-Its 200 bytes are 32-bit words except where noted.
+Version 4 keeps the 200-byte layout of version 3 and adds 32 bytes to
+the same snapshot. It adds no periodic writes. All fields are 32-bit
+words except where noted.
 
 | Offset | Content |
 | --- | --- |
@@ -216,9 +218,19 @@ Its 200 bytes are 32-bit words except where noted.
 | 140 | recoveries, commands sent again, tunings, cards set up again, requests left to SDPORT's timer, requests a bus operation ended, low `SDCD` samples, power-offs, power-ons |
 | 176 | mode (bits 7:0) and the fastest still allowed (15:8); delay, bit 8 falling edge, bit 9 tuned |
 | 184 | delays the last tuning read at, rising and falling edge, 64-bit each |
+| 200 | writes lasting at least 1 s, longest successful write in microseconds, its 512-byte block count |
+| 212 | microseconds of setup, DMA through engine stop, additional automatic CMD12 wait and observed DAT0 busy for that write |
+| 228 | transfers still waiting for automatic CMD12 after DMA stopped, both reads and writes |
 
-A long request is the card's time. A long bus operation is firmware's when an
-ACPI method or a rail switch is about as long. A long gap lies above the slot.
+The longest write breakdown excludes retries. A host observation includes
+time spent waiting for the DPC to run. The DMA interval may include card
+programming before the final block. A separate explicit CMD12 is outside
+the write. Roundoff and final completion work can leave the phase sum
+slightly below the total.
+
+A long request spans both device and host processing. Compare its timing
+with the write phases above. For a slow bus operation, compare the ACPI
+and rail switch times. A gap with no request lies above the slot.
 Failed transfers count only block transfers, not stop or status commands or
 requests that failed before a block transfer started. Zero does not prove the
 entire storage stack returned success.
@@ -271,8 +283,11 @@ DPC re-arms what the next phase needs. An idle slot keeps `MSDC_INTEN` zero.
 A source this driver never arms can only be one firmware left enabled; the
 callback masks and clears it as stock `msdc_irq` does. Phases with no
 interrupt (R1b and write busy on DAT0, DMA stop) poll every millisecond on a
-high-resolution timer; an interrupt-driven phase keeps a 10 ms poll in case an
-interrupt is lost.
+high-resolution timer. A command or active DMA has a 10 ms fallback.
+When DMA finishes first the DPC samples the automatic CMD12 status once
+more, then arms only the stop response and error interrupts with a 1 ms
+fallback. A response arriving before DMA leaves the DMA interrupts armed.
+The slot cancels the remaining watchdog when there is no more work.
 The callback touches MSDC1 only while `SCOP(0)` holds the bus clock open.
 Whatever the slot's state (not ready, busy, suspended, removing) an enabled
 source is masked and the interrupt claimed; the callback declines only while

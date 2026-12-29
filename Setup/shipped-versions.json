@@ -388,6 +388,9 @@
   },
   "12/29/2026,0.2.15.17": {
    "MtkSd.sys": "1a02f2cb5a8b9c146caf8313503e2bb15c8678b3aa2f4a488e6449ca3fea6186"
+  },
+  "12/29/2026,0.2.15.18": {
+   "MtkSd.sys": "dde788dc846f24f0e7071522aee9ee4daa117f76997a54dcd0b62039c80dcfe5"
   }
  },
  "MtkSensors": {
