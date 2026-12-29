@@ -64,13 +64,11 @@ static float Absolute(float Value)
     return Value < 0.0f ? -Value : Value;
 }
 
-/* Newton iterations; no CRT dependency in the driver. */
+/* Clang emits an ARM64 FSQRT with -fno-math-errno. Keep the original
+ * handling of a tiny negative radicand from a rounded rotation vector. */
 static float Root(float Value)
 {
-    if (!(Value > 0.0f)) return 0.0f;
-    float Guess = Value > 1.0f ? Value : 1.0f;
-    for (unsigned Step = 0; Step < 40; ++Step) Guess = 0.5f * (Guess + Value / Guess);
-    return Guess;
+    return Value > 0.0f ? __builtin_sqrtf(Value) : 0.0f;
 }
 
 /* acos(x) in degrees for x in [0, 1], as 2 asin(sqrt((1 - x) / 2)) with a
@@ -224,15 +222,25 @@ int MtkReportSetThresholds(MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
     return 1;
 }
 
-static int IntervalElapsed(const MTK_REPORT_STATE *State, uint64_t TimeNs)
+int MtkReportIntervalDue(const MTK_REPORT_STATE *State, uint64_t TimeNs)
 {
+    if (!State) return 0;
+    if (!State->HaveLast) return 1;
     const uint64_t Interval = (uint64_t)State->IntervalMs * 1000000ULL;
     if (TimeNs <= State->LastTimeNs) return 0;
-    return TimeNs - State->LastTimeNs + Interval / 8U >= Interval;
+    return TimeNs - State->LastTimeNs >= Interval - Interval / 8U;
 }
 
 int MtkReportDue(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
                  const float Values[MTK_REPORT_VALUES], uint64_t TimeNs)
+{
+    if (Sensor != MtkWinProximity && Sensor != MtkWinSimpleOrientation &&
+        !MtkReportIntervalDue(State, TimeNs)) return 0;
+    return MtkReportChanged(State, Sensor, Values);
+}
+
+int MtkReportChanged(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
+                     const float Values[MTK_REPORT_VALUES])
 {
     if (!State || !Values || !MtkWinSensorLimits(Sensor)) return 0;
     if (!State->HaveLast) return 1;
@@ -242,7 +250,7 @@ int MtkReportDue(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
     case MtkWinSimpleOrientation:
         return Values[0] != State->Last[0];
     case MtkWinPedometer: {
-        if (!IntervalElapsed(State, TimeNs) || !Finite(Values[0]) || Values[0] < 0.0f) return 0;
+        if (!Finite(Values[0]) || Values[0] < 0.0f) return 0;
         const float Grown = Values[0] - (float)State->LastCount;
         if (Grown < 0.0f) return 1; /* counter reset */
         return State->Threshold[0] == 0.0f ? Grown > 0.0f : Grown >= State->Threshold[0];
@@ -250,18 +258,15 @@ int MtkReportDue(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
     case MtkWinOrientation:
     case MtkWinRelativeOrientation:
     case MtkWinGeomagneticOrientation:
-        if (!IntervalElapsed(State, TimeNs)) return 0;
         if (State->Threshold[0] == 0.0f) return 1;
         return MtkQuaternionAngle(Values, State->Last) >= State->Threshold[0];
     case MtkWinAmbientLight: {
-        if (!IntervalElapsed(State, TimeNs)) return 0;
         const float Change = Absolute(Values[0] - State->Last[0]);
         if (State->Threshold[0] == 0.0f && State->Threshold[1] == 0.0f) return 1;
         return Change >= State->Threshold[0] * Absolute(State->Last[0]) &&
                Change >= State->Threshold[1];
     }
     default: {
-        if (!IntervalElapsed(State, TimeNs)) return 0;
         int Streaming = 1;
         for (unsigned Index = 0; Index < 3; ++Index) {
             if (State->Threshold[Index] != 0.0f) Streaming = 0;

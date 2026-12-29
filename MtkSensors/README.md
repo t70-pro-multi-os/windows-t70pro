@@ -239,6 +239,24 @@ The pedometer drops negative counts, negative timestamps and samples older
 than the last processed step record in the same session. These records leave
 the step duration untouched. A new stream can start on a new SCP time base.
 
+## Reporting work in 0.2.4.25
+
+For paced reports the driver checks the timestamp before scaling the input
+or converting a rotation vector. The existing one-eighth interval tolerance
+and change thresholds still apply. The ARM64 build uses hardware square root
+for normalization and angle checks. Raw proximity and screen quadrants still
+report changes immediately. The pedometer processes step resets and elapsed
+time even between reports. Trigger sensors retain consecutive equal events.
+
+Repeated start and wake requests can return under the device lock when the
+requested state, hardware enable and idle reference already agree. A pending
+restart, timing update or stop takes the normal path. New requests still
+wait for D0 outside the lock. Fixed scalar list sizes are computed once
+with SensorsUtils, so a size-only request does not read live thresholds.
+After hibernation a successful clock sync before LIST also covers the
+following unmask. Ordinary S0 resume and a failed first sync still send
+a clock update after unmasking.
+
 ## Diagnostics
 
 `MtkSensorsDiag` (REG_BINARY, `Diagnostics.h`) records the stage reached,

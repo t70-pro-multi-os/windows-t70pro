@@ -127,6 +127,12 @@ uint64_t MtkReportBatchLatencyNs(MTK_WIN_SENSOR Sensor, uint32_t IntervalMs,
 int MtkReportSetThresholds(MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
                            const float Threshold[3]);
 
+/* Continuous data can reject an early sample before converting it.
+ * MtkReportChanged handles just the value/threshold part of the decision. */
+int MtkReportIntervalDue(const MTK_REPORT_STATE *State, uint64_t TimeNs);
+int MtkReportChanged(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
+                     const float Values[MTK_REPORT_VALUES]);
+
 /*
  * Decide whether a converted sample must be reported. The first sample after
  * a reset always is. After that the report interval must have elapsed

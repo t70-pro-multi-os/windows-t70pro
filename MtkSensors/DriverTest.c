@@ -41,7 +41,17 @@ static VOID TestDebugString(LPCSTR Text) { (void)Text; ++DebugLines; }
 #define OutputDebugStringA TestDebugString
 static CONFIGRET WINAPI TestAwakeInterfaces(LPGUID Guid, DEVINSTID_W Instance, PZZWSTR Buffer, ULONG Count, ULONG Flags);
 #define CM_Get_Device_Interface_ListW TestAwakeInterfaces
+#include "ScpHub.h"
+static unsigned ScaleCalls, ScaleWords, StopIdleCalls;
+static int CountScale(const MTK_HUB_LIST *List, const MTK_HUB_ITEM *Item, float *Out, unsigned Count)
+{
+    ++ScaleCalls;
+    ScaleWords += Count;
+    return MtkHubScale(List, Item, Out, Count);
+}
+#define MtkHubScale CountScale
 #include "Driver.c"
+#undef MtkHubScale
 #undef CM_Get_Device_Interface_ListW
 #undef OutputDebugStringA
 
@@ -692,6 +702,7 @@ static NTSTATUS MockStopIdle(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, BOOLEAN Wait, 
 {
     (void)Gl; (void)Tag; (void)Line; (void)File;
     CHECK(D == DEV && IdleAssigned);
+    ++StopIdleCalls;
     if (Wait) {
         CHECK(!Depth);
         if (!DeviceContext.InD0 && !NT_SUCCESS(EnterD0(DEV, WdfPowerDeviceD3)))
@@ -1089,7 +1100,18 @@ static void PropertyTest(void)
     K->AllocatedSizeInBytes = SNS_KEYS_BYTES(2);
     CHECK(SnsGetFields(Object(MtkWinMagnetometer), K, &Size) == STATUS_INSUFFICIENT_RESOURCES && Size == SNS_KEYS_BYTES(5));
     L->AllocatedSizeInBytes = sizeof(Buffer);
-    CHECK(SnsGetFieldProperties(Object(MtkWinAccelerometer), &PKEY_SensorData_AccelerationY_Gs, L, &Size) == STATUS_SUCCESS && L->Count == 3);
+    ULONG ProbeSize;
+    for (unsigned I = 0; I < DeviceContext.SensorSlots; ++I) {
+        SNS_SENSOR *S = &DeviceContext.Sensors[I];
+        if (!S->Created) continue;
+        CHECK(SnsGetThresholds(S->Object, NULL, &ProbeSize) == STATUS_SUCCESS);
+        L->AllocatedSizeInBytes = sizeof(Buffer);
+        CHECK(SnsGetThresholds(S->Object, L, &Size) == STATUS_SUCCESS && Size == ProbeSize);
+    }
+    CHECK(SnsGetFieldProperties(Object(MtkWinAccelerometer), &PKEY_SensorData_Timestamp, NULL, &ProbeSize) == STATUS_NOT_SUPPORTED);
+    CHECK(SnsGetFieldProperties(Object(MtkWinAccelerometer), &PKEY_SensorData_AccelerationY_Gs, NULL, &ProbeSize) == STATUS_SUCCESS);
+    L->AllocatedSizeInBytes = sizeof(Buffer);
+    CHECK(SnsGetFieldProperties(Object(MtkWinAccelerometer), &PKEY_SensorData_AccelerationY_Gs, L, &Size) == STATUS_SUCCESS && L->Count == 3 && Size == ProbeSize);
     CHECK(Near(L->List[1].Value.fltVal, -4.0f) && Near(L->List[2].Value.fltVal, 4.0f) && L->List[0].Value.fltVal > 0.0f);
     CHECK(SnsGetFieldProperties(Object(MtkWinGyrometer), &PKEY_SensorData_AngularVelocityZ_DegreesPerSecond, L, &Size) == STATUS_SUCCESS &&
           Near(L->List[2].Value.fltVal, 2000.0f));
@@ -1988,8 +2010,75 @@ static void SyncAfter10s(void)
     SnsSyncTimer(SYNC_TIMER);
 }
 
-/* Simulate an SCP worker waiting for the receive pin to be released
- * before sending a control reply. The ISR cannot run while we hold Lock. */
+/* Exercise the production conversion path at the slowest useful hub
+ * period with a longer client interval. Count work, not just outputs. */
+static void EarlyIntervalTest(void)
+{
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SNS_SENSOR *S = &DeviceContext.Sensors[MtkWinOrientation];
+    MTK_HUB_ITEM Item = {0};
+    Item.Type = MtkHubRotationVector;
+    Item.Action = MtkHubActionData;
+    S->Report.IntervalMs = 1000;
+    S->Report.Threshold[0] = 0;
+    const uint64_t Period = MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs);
+    CHECK(Period == 200000000ULL);
+    ScaleCalls = ScaleWords = 0;
+    unsigned ReportsDue = 0;
+    for (unsigned I = 0; I < 1000; ++I) {
+        Item.Timestamp = (I + 1) * Period;
+        Item.Value[2] = (LONG)((I * 113777u) % 1600000u) - 800000;
+        BOOLEAN Due = SnsConvert(&DeviceContext, S, &Item, 1);
+        CHECK(Due == (I % 5U == 0));
+        ReportsDue += Due;
+    }
+    CHECK(ReportsDue == 200 && ScaleCalls == 200 && ScaleWords == 600);
+    MtkReportRestart(&S->Report);
+    Item.Timestamp = 1;
+    CHECK(SnsConvert(&DeviceContext, S, &Item, 1) && ScaleCalls == 201);
+    /* Raw on-change input stays immediate, with no float divisions. */
+    S = &DeviceContext.Sensors[MtkWinSimpleOrientation];
+    Item.Type = MtkHubDeviceOrientation;
+    Item.Value[0] = 1;
+    CHECK(SnsConvert(&DeviceContext, S, &Item, 1));
+    Item.Value[0] = 2;
+    CHECK(SnsConvert(&DeviceContext, S, &Item, 2) && ScaleCalls == 201);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+static void DuplicateRequestTest(void)
+{
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SENSOROBJECT Step = Object(MtkWinStepDetector);
+    SENSOROBJECT Acc = Object(MtkWinAccelerometer);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS && SnsEnableWake(Step) == STATUS_SUCCESS);
+    unsigned Ref = StopIdleCalls, Writes = DiagWrites, Controls = Scp.Controls;
+    for (unsigned I = 0; I < 32; ++I) {
+        CHECK(SnsStart(Acc) == STATUS_SUCCESS && SnsEnableWake(Step) == STATUS_SUCCESS);
+        CHECK(SnsStop(Step) == STATUS_SUCCESS);
+    }
+    CHECK(StopIdleCalls == Ref && DiagWrites == Writes && Scp.Controls == Controls && IdleReferences == 1);
+    CHECK(SnsStop(Acc) == STATUS_SUCCESS && SnsDisableWake(Step) == STATUS_SUCCESS);
+    Ref = StopIdleCalls; Writes = DiagWrites; Controls = Scp.Controls;
+    CHECK(SnsStop(Acc) == STATUS_SUCCESS && SnsDisableWake(Step) == STATUS_SUCCESS);
+    CHECK(StopIdleCalls == Ref && DiagWrites == Writes && Scp.Controls == Controls && !IdleReferences);
+
+    /* A retry after the SCP lost a subscription must still send ENABLE. */
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS);
+    Scp.RefuseType = MtkHubAccelerometer;
+    Scp.RefuseCommand = MtkHubEnable;
+    Scp.RefuseStatus = -1;
+    ReadyAgain();
+    CHECK(!Scp.Enabled[MtkHubAccelerometer]);
+    Scp.RefuseCommand = -1;
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS && Scp.Enabled[MtkHubAccelerometer] && IdleReferences == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !IdleReferences);
+}
+
+/* The ISR cannot run while the control waiter holds Lock. */
 static void ControlWithDataTest(void)
 {
     Running();
@@ -2142,7 +2231,7 @@ static void HibernateTest(void)
         Hibernate(Case != 0);
         if (Case == 1) ReadyAgain();
         if (Case == 2) Hibernate(FALSE);
-        CHECK(Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) && SyncDue && DeviceContext.HubUp);
+        CHECK(Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) == 1 && SyncDue && DeviceContext.HubUp);
         CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.Enabled[MtkHubLight] && Diag()->StageStatus == STATUS_SUCCESS);
         Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, 1000, 0, 0);
         Notify((LONG)Scp.DataWrite);
@@ -2502,6 +2591,8 @@ int TestMain(void)
     RestartEnableRefusedTest();
     DelayedStartupTest();
     HibernateTest();
+    EarlyIntervalTest();
+    DuplicateRequestTest();
     ControlWithDataTest();
     SharedMailboxStressTest();
     StopIsolationTest();

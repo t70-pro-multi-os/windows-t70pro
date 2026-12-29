@@ -252,8 +252,34 @@ static void BatchLatency(void)
     CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 5000, UINT32_MAX, 861) == MS(172000));
 }
 
+static void ReportGating(void)
+{
+    const MTK_WIN_SENSOR types[] = {MtkWinOrientation, MtkWinRelativeOrientation, MtkWinGeomagneticOrientation,
+        MtkWinAccelerometer, MtkWinMagnetometer, MtkWinGyrometer, MtkWinAmbientLight, MtkWinRawAccel};
+    for (unsigned k = 0; k < sizeof(types) / sizeof(types[0]); ++k) {
+        MTK_REPORT_STATE state;
+        MtkReportInit(&state, types[k]);
+        state.IntervalMs = 1000;
+        CHECK(MtkReportIntervalDue(&state, 0));
+        float v[4] = {0, 0, 0, 1};
+        MtkReportCommit(&state, types[k], v, MS(10));
+        CHECK(!MtkReportIntervalDue(&state, MS(10)));
+        CHECK(!MtkReportIntervalDue(&state, MS(885)-1));
+        CHECK(MtkReportIntervalDue(&state, MS(885)));
+        MtkReportRestart(&state);
+        CHECK(MtkReportIntervalDue(&state, 1));
+    }
+    float out[4];
+    for (unsigned i = 0; i <= 1000; ++i) {
+        const float q[4] = {0,0,(float)i / 1000,0};
+        CHECK(MtkWinConvertQuaternion(q, 0, out));
+        CHECK(NEAR(out[2]*out[2]+out[3]*out[3],1.0f));
+    }
+}
+
 int main(void)
 {
+    ReportGating();
     Frames();
     Vectors();
     Light();

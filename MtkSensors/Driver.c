@@ -161,6 +161,7 @@ struct _SNS_DEVICE {
     BOOLEAN ListPending;
     BOOLEAN ListSeen;
     BOOLEAN Masked;
+    BOOLEAN ClockRestored; /* successful pre-LIST sync while notifications are masked */
     BOOLEAN RestartPending; /* the SCP restarted and is not set up again yet */
     BOOLEAN HibernateExit;  /* set in D0Exit for S4/Fast Startup resume */
     uint32_t ListWrite;
@@ -171,6 +172,8 @@ struct _SNS_DEVICE {
     BOOLEAN CalDirty[MTK_HUB_TYPE_LIMIT];
     /* The first slots keep the stock ordering. Additional hub types each
      * get one slot, keyed by their wire ID for the lifetime of this device. */
+    ULONG ScalarBytes[SNS_MAX_THRESHOLDS + 1U];
+    ULONG StepThresholdBytes;
     unsigned SensorSlots;
     unsigned NextStop;
     SNS_SENSOR Sensors[SNS_MAX_SENSORS];
@@ -710,7 +713,6 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
     float Scaled[6] = { 0 }, Values[MTK_REPORT_VALUES] = { 0 };
     SENSOR_VALUE_PAIR *Pairs = S->Data.List.List;
     uint64_t TimeNs = Item->Timestamp > 0 ? (uint64_t)Item->Timestamp : 0;
-    uint32_t Accuracy = MtkWinMagnetometerAccuracy(Item->Accuracy);
     BOOLEAN Reset = FALSE;
     uint32_t Steps = 0;
 
@@ -718,9 +720,10 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         /* Keep the hub coordinate frame and all six components including bias.
          * Deliver every trigger, even when consecutive payloads are identical. */
         unsigned Count = SnsKinds[S->Kind].DataCount - 1U;
+        const BOOLEAN Paced = Count > 1 && S->Kind != MtkWinSar && S->Kind != MtkWinHubCustom;
+        if (Paced && !MtkReportIntervalDue(&S->Report, TimeNs)) return FALSE;
         if (!MtkHubScale(&D->List, Item, Scaled, Count)) return FALSE;
-        if (Count > 1 && S->Kind != MtkWinSar && S->Kind != MtkWinHubCustom &&
-            !MtkReportDue(&S->Report, S->Kind, Scaled, TimeNs)) return FALSE;
+        if (Paced && !MtkReportChanged(&S->Report, S->Kind, Scaled)) return FALSE;
         MtkReportCommit(&S->Report, S->Kind, Scaled, TimeNs);
         for (unsigned Index = 0; Index < Count; ++Index) SnsSetFloat(&Pairs[1 + Index], Scaled[Index]);
         Pairs[0].Value.vt = VT_FILETIME;
@@ -728,7 +731,15 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         Pairs[0].Value.filetime.dwHighDateTime = (DWORD)((ULONGLONG)FileTime >> 32);
         return TRUE;
     }
-    if (!MtkHubScale(&D->List, Item, Scaled, 4)) return FALSE;
+    /* Preserve every step transition, even if its report will be delayed.
+     * On-change sensors use the raw word and have no time gate. */
+    if (S->Kind == MtkWinPedometer || S->Kind == MtkWinProximity || S->Kind == MtkWinSimpleOrientation) {
+        if (!MtkHubListHas(&D->List, Item->Type)) return FALSE;
+    } else {
+        if (!MtkReportIntervalDue(&S->Report, TimeNs)) return FALSE;
+        unsigned Count = SnsKinds[S->Kind].DataCount == 2 ? 1 : 3;
+        if (!MtkHubScale(&D->List, Item, Scaled, Count)) return FALSE;
+    }
     switch (S->Kind) {
     case MtkWinAccelerometer: case MtkWinGyrometer: case MtkWinMagnetometer:
     case MtkWinGravityVector: case MtkWinLinearAccelerometer:
@@ -785,7 +796,7 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         S->StepLast = Steps;
         S->StepTimeNs = TimeNs;
         if (!Reset && !MtkReportDue(&S->Report, S->Kind, Values, TimeNs)) return FALSE;
-    } else if (!MtkReportDue(&S->Report, S->Kind, Values, TimeNs)) {
+    } else if (!MtkReportChanged(&S->Report, S->Kind, Values)) {
         return FALSE;
     }
     MtkReportCommit(&S->Report, S->Kind, Values, TimeNs);
@@ -813,7 +824,7 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
     case MtkWinOrientation: case MtkWinRelativeOrientation: case MtkWinGeomagneticOrientation:
         for (unsigned Index = 0; Index < 4; ++Index) SnsSetFloat(&Pairs[1 + Index], Values[Index]);
         if (S->Kind != MtkWinRelativeOrientation) {
-            SnsSetUlong(&Pairs[5], Accuracy);
+            SnsSetUlong(&Pairs[5], MtkWinMagnetometerAccuracy(Item->Accuracy));
             /* SensorsCx requires this field at initialization and fills it
              * with the location-derived magnetic declination on each report. */
             SnsSetFloat(&Pairs[6], 0.0f);
@@ -821,7 +832,7 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         break;
     default:
         for (unsigned Index = 0; Index < 3; ++Index) SnsSetFloat(&Pairs[1 + Index], Values[Index]);
-        if (S->Kind == MtkWinMagnetometer) SnsSetUlong(&Pairs[4], Accuracy);
+        if (S->Kind == MtkWinMagnetometer) SnsSetUlong(&Pairs[4], MtkWinMagnetometerAccuracy(Item->Accuracy));
         break;
     }
     return TRUE;
@@ -1462,6 +1473,15 @@ static VOID SnsResetCatalog(SNS_DEVICE *D)
     D->LateListChecks = 2;
 }
 
+/* Keep the stock pre-LIST order on every new SCP. A failed clock
+ * transfer still needs the normal retry following UNMASK. */
+static VOID SnsSyncCatalogClock(SNS_DEVICE *D)
+{
+    NTSTATUS Status = SnsTimeSync(D);
+    D->ClockRestored = D->Masked && NT_SUCCESS(Status);
+    SnsStage(D, MtkSnsStageTimeSync, Status);
+}
+
 /* After READY: shared memory, time base, list, calibration. */
 static NTSTATUS SnsBringUp(SNS_DEVICE *D)
 {
@@ -1477,7 +1497,7 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
 
     /* Stock sensor hub initialization proceeds to LIST after a
      * failed time-sync request (sensorhub driver and timesync.c). */
-    SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
+    SnsSyncCatalogClock(D);
 
     SnsResetCatalog(D);
     Status = SnsReadList(D, SNS_LIST_ATTEMPTS);
@@ -1503,7 +1523,8 @@ static NTSTATUS SnsResume(SNS_DEVICE *D)
         --D->UnmaskAttempts;
         Status = SnsControl(D, 0, MtkHubUnmaskNotify, NULL, 0);
         if (NT_SUCCESS(Status)) D->UnmaskAttempts = 0;
-        if (D->Masked) (VOID)SnsTimeSync(D); /* initial bring-up already synced */
+        if (D->Masked && !D->ClockRestored) (VOID)SnsTimeSync(D);
+        D->ClockRestored = FALSE;
         D->Masked = FALSE;
     }
     for (unsigned Kind = 0; Kind < D->SensorSlots; ++Kind) {
@@ -1544,7 +1565,7 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     D->RestartPending = FALSE;
     Status = SnsShareMemory(D);
     if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageShare, Status); return Status; }
-    SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
+    SnsSyncCatalogClock(D);
     SnsResetCatalog(D);
     NTSTATUS ListStatus = SnsReadList(D, 1);
     if (D->RestartPending) return STATUS_DEVICE_NOT_READY;
@@ -1765,6 +1786,21 @@ static BOOLEAN SnsCanConfigure(SNS_DEVICE *D)
     return D->HubUp && D->InD0 && !D->Masked && !D->RestartPending;
 }
 
+/* Only bypass a repeated request if there is no work left to reconcile.
+ * New requests still take the D0 reference outside the device lock and
+ * recheck the state afterwards. */
+static BOOLEAN SnsAlreadyApplied(SNS_SENSOR *S, BOOLEAN Wake, BOOLEAN Request)
+{
+    SNS_DEVICE *D = S->Device;
+    WdfWaitLockAcquire(D->Lock, NULL);
+    BOOLEAN Applied = SnsCanConfigure(D) && !D->UnmaskAttempts &&
+        !S->TimingDirty && !S->StopPending && (Wake ? S->WakeRequested : S->Started) == Request &&
+        S->Enabled == SnsWanted(S) &&
+        S->IdleReference == (D->IdleConfigured && S->Started && !S->WakeRequested);
+    WdfWaitLockRelease(D->Lock);
+    return Applied;
+}
+
 NTSTATUS SnsStart(SENSOROBJECT Object)
 {
     SNS_SENSOR *S = SnsFromObject(Object);
@@ -1772,6 +1808,7 @@ NTSTATUS SnsStart(SENSOROBJECT Object)
     NTSTATUS Status;
     BOOLEAN Reference;
     if (!S) return STATUS_INVALID_PARAMETER;
+    if (SnsAlreadyApplied(S, FALSE, TRUE)) return STATUS_SUCCESS;
     D = S->Device;
     Status = SnsReferenceD0(D, &Reference);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1805,6 +1842,10 @@ NTSTATUS SnsStop(SENSOROBJECT Object)
     if (!S) return STATUS_INVALID_PARAMETER;
     D = S->Device;
     WdfWaitLockAcquire(D->Lock, NULL);
+    if (!S->Started && !S->IdleReference && (!S->Enabled || S->WakeRequested)) {
+        WdfWaitLockRelease(D->Lock);
+        return STATUS_SUCCESS;
+    }
     Reference = S->IdleReference;
     S->IdleReference = FALSE;
     S->Started = FALSE;
@@ -1825,6 +1866,7 @@ NTSTATUS SnsEnableWake(SENSOROBJECT Object)
     if (!S) return STATUS_INVALID_PARAMETER;
     if (!SnsWakeCapable(S)) return STATUS_NOT_SUPPORTED;
     SNS_DEVICE *D = S->Device;
+    if (SnsAlreadyApplied(S, TRUE, TRUE)) return STATUS_SUCCESS;
     BOOLEAN Reference, StreamReference = FALSE;
     NTSTATUS Status = SnsReferenceD0(D, &Reference);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1857,6 +1899,7 @@ NTSTATUS SnsDisableWake(SENSOROBJECT Object)
     if (!S) return STATUS_INVALID_PARAMETER;
     if (!SnsWakeCapable(S)) return STATUS_NOT_SUPPORTED;
     SNS_DEVICE *D = S->Device;
+    if (SnsAlreadyApplied(S, TRUE, FALSE)) return STATUS_SUCCESS;
     BOOLEAN Reference;
     NTSTATUS Status = SnsReferenceD0(D, &Reference);
     if (!NT_SUCCESS(Status)) return Status;
@@ -1929,6 +1972,10 @@ NTSTATUS SnsGetFieldProperties(SENSOROBJECT Object, const PROPERTYKEY *Field, PS
     for (unsigned Index = 1; Index < K->DataCount; ++Index)
         if (SnsKeyEqual(Field, K->Data[Index]) && !SnsKeyEqual(Field, &PKEY_SensorData_MagnetometerAccuracy)) Known = TRUE;
     if (!Known) return STATUS_NOT_SUPPORTED;
+    if (!Properties) {
+        *Size = S->Device->ScalarBytes[3];
+        return STATUS_SUCCESS;
+    }
     SENSOR_COLLECTION_LIST_INIT(&List.List, sizeof(List));
     SnsSetKey(&List.List.List[0], &PKEY_SensorDataField_Resolution); SnsSetFloat(&List.List.List[0], Zts ? 0.000005f : K->Resolution);
     SnsSetKey(&List.List.List[1], &PKEY_SensorDataField_RangeMinimum);
@@ -2011,9 +2058,13 @@ NTSTATUS SnsGetThresholds(SENSOROBJECT Object, PSENSOR_COLLECTION_LIST Threshold
     SNS_THRESHOLD_LIST List;
     const SNS_KIND *K;
     unsigned Count;
-    if (!S) return STATUS_INVALID_PARAMETER;
+    if (!S || !Size) return STATUS_INVALID_PARAMETER;
     K = &SnsKinds[S->Kind];
     Count = MtkWinThresholdCount(S->Kind);
+    if (!Thresholds) {
+        *Size = S->Kind == MtkWinPedometer ? S->Device->StepThresholdBytes : S->Device->ScalarBytes[Count];
+        return STATUS_SUCCESS;
+    }
     SENSOR_COLLECTION_LIST_INIT(&List.List, sizeof(List));
     WdfWaitLockAcquire(S->Device->Lock, NULL);
     for (unsigned Index = 0; Index < Count; ++Index) {
@@ -2468,6 +2519,7 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     SnsStopService(D);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.D0Exits++;
+    D->ClockRestored = FALSE;
     D->HibernateExit = (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
     if (D->HubUp) {
         if (Target != WdfPowerDeviceD3 || !D->WakeArmed) {
@@ -2485,6 +2537,26 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     SnsPowerStage(D, MtkSnsStageDx, Status);
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+}
+
+/* The threshold and field-property layouts contain inline scalars only.
+ * Ask SensorsUtils for each shape once, before registering any callbacks. */
+static VOID SnsInitScalarSizes(SNS_DEVICE *D)
+{
+    SNS_THRESHOLD_LIST L;
+    SENSOR_COLLECTION_LIST_INIT(&L.List, sizeof(L));
+    L.List.Count = 0;
+    D->ScalarBytes[0] = CollectionsListGetMarshalledSize(&L.List);
+    for (unsigned I = 0; I < SNS_MAX_THRESHOLDS; ++I) {
+        SnsSetKey(&L.List.List[I], SnsKinds[MtkWinAccelerometer].Thresholds[I]);
+        SnsSetFloat(&L.List.List[I], 0.0f);
+        L.List.Count++;
+        D->ScalarBytes[I + 1] = CollectionsListGetMarshalledSize(&L.List);
+    }
+    L.List.Count = 1;
+    SnsSetKey(&L.List.List[0], &PKEY_SensorData_PedometerStepCount);
+    SnsSetUlong(&L.List.List[0], 0);
+    D->StepThresholdBytes = CollectionsListGetMarshalledSize(&L.List);
 }
 
 NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
@@ -2519,6 +2591,7 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     D = SnsDeviceContext(Device);
     SnsZero(D, sizeof(*D));
     D->Device = Device;
+    SnsInitScalarSizes(D);
     D->SensorSlots = MtkWinSensorCount;
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
