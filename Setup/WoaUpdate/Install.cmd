@@ -64,16 +64,15 @@ function Get-T70GpuVersion([string]$Inf) {
 
 # Windows shows the GPU once the driver of its power runs: GPU0 depends on SPM0
 # (_DEP), which MtkSpm serves. Nothing comes back where it is not shown yet.
-function Get-T70GpuState {
-    $instance = 'ACPI\HANA678E\0'
-    if (-not (Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object InstanceId -eq $instance)) { return }
+function Get-T70GpuState([string[]]$PresentIds, [string]$Instance, [string]$ExpectedService) {
+    if ($Instance -notin $PresentIds) { return }
     $properties = @{}
     foreach ($p in Get-PnpDeviceProperty -InstanceId $instance -KeyName 'DEVPKEY_Device_Service','DEVPKEY_Device_DriverVersion' -ErrorAction Stop) {
         $properties[$p.KeyName] = $p.Data
     }
     $service = [string]$properties['DEVPKEY_Device_Service']
     $version = $properties['DEVPKEY_Device_DriverVersion']
-    if ($service -eq 'maliwddm' -and -not $version) { throw '현재 그래픽 버전을 확인하지 못했습니다.' }
+    if ($service -eq $ExpectedService -and -not $version) { throw "현재 $ExpectedService 버전을 확인하지 못했습니다." }
     return @{Service=$service; Version=$version}
 }
 
@@ -83,8 +82,16 @@ function Test-T70GpuPackage($Drivers) {
     if (-not $display.Count -and -not $video.Count) { return $false }
     if ($display.Count -ne 1 -or $video.Count -ne 1) { throw '그래픽과 비디오 드라이버 한 쌍이 필요합니다.' }
     $target = Get-T70GpuVersion $display[0].FullName
-    if ($target -ne (Get-T70GpuVersion $video[0].FullName)) { throw '그래픽과 비디오 버전이 다릅니다.' }
-    $current = Get-T70GpuState
+    $targetVideo = Get-T70GpuVersion $video[0].FullName
+    # VCU 117 was tested with display 114 on the T70 Pro (MT6789-VIDEO.md).
+    $validatedPair = $target -eq [version]'1.0.114.0' -and $targetVideo -eq [version]'1.0.117.0'
+    if ($target -ne $targetVideo -and -not $validatedPair) { throw '검증되지 않은 그래픽과 비디오 드라이버 조합입니다.' }
+    $presentIds = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Select-Object -ExpandProperty InstanceId)
+    $currentVideo = Get-T70GpuState $presentIds 'ACPI\HANA67C8\0' 'mtkvcu'
+    if ($currentVideo -and $currentVideo.Service -eq 'mtkvcu' -and [version]$currentVideo.Version -gt $targetVideo) {
+        throw '설치된 영상 디코더 드라이버가 더 최신입니다.'
+    }
+    $current = Get-T70GpuState $presentIds 'ACPI\HANA678E\0' 'maliwddm'
     if (-not $current) {
         if (@($Drivers | Where-Object Name -eq 'MtkSpm.inf').Count) { return $true }
         throw '그래픽 장치가 아직 보이지 않습니다. 그래픽 전원 드라이버(MtkSpm)가 든 전체 세트를 먼저 설치하십시오.'

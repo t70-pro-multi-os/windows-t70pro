@@ -95,6 +95,11 @@ function Get-PnpDevice { param([switch]$PresentOnly,$ErrorAction)
     if (-not $PresentOnly) { throw 'devices that are gone must not count' }
     foreach ($i in $script:shown) { [pscustomobject]@{InstanceId=$i} } }
 function Get-PnpDeviceProperty { param($InstanceId,$KeyName,$ErrorAction)
+    if ($InstanceId -eq 'ACPI\HANA67C8\0') {
+        @{KeyName='DEVPKEY_Device_Service';Data='mtkvcu'}
+        @{KeyName='DEVPKEY_Device_DriverVersion';Data=$script:videoVersion}
+        return
+    }
     @{KeyName='DEVPKEY_Device_Service';Data=$script:service}
     @{KeyName='DEVPKEY_Device_DriverVersion';Data=$script:version} }
 
@@ -132,7 +137,19 @@ try {
     $shown = @('ACPI\HANA679A\0','ACPI\HANA678E\0')
     $version = '1.0.105.0'
     Refused { Test-T70GpuPackage $whole }
-    $version = '1.0.104.0'
+    $version = '1.0.114.0'
+    $videoVersion = '1.0.117.0'
+    $shown += 'ACPI\HANA67C8\0'
+    [IO.File]::WriteAllText($display,'DriverVer=12/28/2026,1.0.114.0')
+    [IO.File]::WriteAllText($video,'DriverVer=12/28/2026,1.0.117.0')
+    Check (Test-T70GpuPackage $whole) 'hardware-validated display 114 and VCU 117'
+    $videoVersion = '1.0.118.0'
+    Refused { Test-T70GpuPackage $whole }
+    $videoVersion = '1.0.117.0'
+    [IO.File]::WriteAllText($video,'DriverVer=12/28/2026,1.0.114.0')
+    Refused { Test-T70GpuPackage $whole }
+    [IO.File]::WriteAllText($video,'DriverVer=12/28/2026,1.0.116.0')
+    Refused { Test-T70GpuPackage $whole }
     $mock.Values = @{Mt6789Probation=3;Mt6789ProbationBoots=2;Mt6789ProbationBuild=103;Mt6789GuardOverride=1}
     [T70InstallApi]::Result = 5
     Refused { Invoke-T70Stage 'test' $true }

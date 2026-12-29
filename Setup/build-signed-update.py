@@ -18,9 +18,10 @@ repository, the USB stick and the tablet. <out> is ~/out/<name> on the builder.
 The GNSS package takes libmnl.so and MNL_Config.xml from the stock vendor image
 (--stock-vendor, checked by SHA-256 in stage-gnss-package.py).
 Use --gpu-drivers with a directory containing the two T70 packages (maliwddm and
-mtkvcu) of one wddm-mali-g52 build: of its CI, or of its tools/build-mt6789-arm64.py,
-whose source.json then goes into Set.txt and the report. With --graphics-only the
-set is these two packages alone, for a Windows that has the other drivers.
+mtkvcu) from wddm-mali-g52. Use one build or the hardware-tested display 114 and
+VCU 117 pair. The display's source.json goes into Set.txt and the report.
+With --graphics-only the set is these two packages alone, for a Windows that
+has the other drivers.
 Use --sd-protection for an existing SD installation. It builds just the UFS
 and TPM NV drivers without needing any stock firmware files.
 Use --with-systimer to include the always-on timer HAL extension. It needs
@@ -241,7 +242,7 @@ def check_shipped(record, packages):
 
 
 def gpu_packages(root):
-    packages, revisions = {}, set()
+    packages, revisions = {}, {}
     for name, hid in GPU_IDS.items():
         source = root / name
         inf = source / f"{name}.inf"
@@ -252,10 +253,13 @@ def gpu_packages(root):
         version = driver_version(inf)
         if ids != {hid} or not version:
             die(f"{inf}: expected the T70 ACPI {hid} binding and a DriverVer")
-        revisions.add(version)
+        revisions[name] = version
         packages[name] = (source, None)
-    if len(revisions) != 1:
-        die("maliwddm and mtkvcu must have matching DriverVer values")
+    display, video = revisions["maliwddm"], revisions["mtkvcu"]
+    # These versions were tested together on the T70 Pro (MT6789-VIDEO.md).
+    validated_pair = (display, video) == ("12/28/2026,1.0.114.0", "12/28/2026,1.0.117.0")
+    if display != video and not validated_pair:
+        die("maliwddm and mtkvcu need matching DriverVer values or a hardware-tested pair")
     return packages
 
 
@@ -413,7 +417,7 @@ def main():
                         default=REPO.parents[1] / "work/halium-16/vendor/teclast/t70pro/images/vendor.img",
                         help="stock vendor_a erofs image with the GNSS engine files")
     parser.add_argument("--gpu-drivers", type=Path,
-                        help="directory containing the T70 maliwddm and mtkvcu packages of one build")
+                        help="directory containing compatible T70 maliwddm and mtkvcu packages")
     parser.add_argument("--sd-protection", action="store_true",
                         help="only MtkUfs and EmuTpmNv for Windows already installed on the SD card")
     parser.add_argument("--graphics-only", action="store_true",
