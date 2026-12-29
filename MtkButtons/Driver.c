@@ -1336,7 +1336,7 @@ Failed:
   return FALSE;
 }
 
-static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
+static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now, BOOLEAN *Published) {
   MTK_HEADSET_SAMPLE Sample = {0};
   uint32_t Sequence;
   uint8_t PowerFlags=0;
@@ -1359,7 +1359,17 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
   if (Sequence == D->PortBackoffSequence && !ButtonsDue(Now, D->PortBackoffUntil)) return;
   D->PortBackoffSequence = 0;
   if (D->AccdetDormant) {
-    if (D->Pins.Check(D->Pins.Header.Context, D->PinsToken) != STATUS_SUCCESS) (void)ButtonsIsolate(D);
+    /* The matching port snapshot above precedes the pin check. Finish
+     * the same bracket as the route query without checking the pins twice. */
+    if (D->Pins.Check(D->Pins.Header.Context, D->PinsToken) != STATUS_SUCCESS) {
+      (void)ButtonsIsolate(D);
+    } else {
+      uint32_t After = ButtonsAudioSequence(D, &PowerFlags);
+      ButtonsHeadsetRoutePublish(D, D->InD0 && D->Active && After &&
+          ButtonsRouteSnapshotMatches(D, After, PowerFlags)
+          ? MTK_HEADSET_ROUTE_OUTPUT : 0);
+    }
+    *Published = TRUE;
     return;
   }
   /* Avoid contending with the battery on older firmware, a disabled
@@ -1446,11 +1456,13 @@ VOID ButtonsWork(WDFWORKITEM Work) {
          InterlockedExchange(&D->SamplePending, 0) != 0) {
     uint32_t Now = ButtonsNowMs();
     ++D->Diag.WorkRuns;
+    BOOLEAN Published = FALSE;
     ButtonsSampleKpd(D);
     ButtonsSamplePmic(D, Now);
     if (!InterlockedCompareExchange(&D->DisplayOff, 0, 0))
-      ButtonsPollHeadset(D, ButtonsNowMs());
-    ButtonsHeadsetRouteRefreshLocked(D);
+      ButtonsPollHeadset(D, ButtonsNowMs(), &Published);
+    if (Published) ButtonsHeadsetRouteNotifyLocked(D);
+    else ButtonsHeadsetRouteRefreshLocked(D);
     ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     (void)ButtonsOpenTarget(D, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);

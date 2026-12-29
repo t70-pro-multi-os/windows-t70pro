@@ -996,7 +996,10 @@ static VOID NTAPI TestHeadsetRouteChanged(
 }
 static VOID PortRef(PVOID C) { CHECK(C==&PortState); ++PortRefs; }
 static VOID PortDeref(PVOID C) { CHECK(C==&PortState && PortRefs==1); --PortRefs; }
+static unsigned RouteQueries, RouteChecks;
+static BOOLEAN DetachOnCheck;
 static NTSTATUS NTAPI PortQuery(PVOID C, MTK_TYPEC_ACCESSORY_STATE *S) {
+  ++RouteQueries;
   CHECK(C==&PortState && PortRefs && PortOpen && S->Size==sizeof(*S));
   *S=PortState;
   return STATUS_SUCCESS;
@@ -1015,6 +1018,11 @@ static NTSTATUS NTAPI PinsSelect(PVOID C, ULONGLONG T, BOOLEAN Swap) {
   return STATUS_SUCCESS;
 }
 static NTSTATUS NTAPI PinsCheck(PVOID C, ULONGLONG T) {
+  ++RouteChecks;
+  if (DetachOnCheck) {
+    PortState.Kind = MtkTypecAccessoryNone;
+    ++PortState.Sequence;
+  }
   CHECK(C==&PinsActive && PinsRefs && T==11 && mLockHeld);
   return PinsActive?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
 }
@@ -1857,6 +1865,9 @@ static void TestPortColdAccdet(void) {
   CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT);
   OutputSequence=Route.Sequence;
   Run(6100);
+  RouteQueries = RouteChecks = 0;
+  Tick();
+  CHECK(RouteQueries == 2 && RouteChecks == 1);
   CHECK(!AccdetRunning && PinsActive && mDevice.AccdetDormant && ConfigStops==1 && !mWrites);
   Route=ReadHeadsetRoute();
   CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT && Route.Sequence==OutputSequence);
@@ -1866,7 +1877,10 @@ static void TestPortColdAccdet(void) {
   CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT && Route.Sequence==OutputSequence);
   Run(100);
   CHECK(ConfigStarts==1);
-  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence;
+  DetachOnCheck = TRUE;
+  Tick();
+  DetachOnCheck = FALSE;
+  CHECK(!mDevice.HeadsetRouteFlags && PinsActive);
   Route=ReadHeadsetRoute();
   CHECK(Route.Flags==0 && Route.Sequence>OutputSequence);
   Tick();
