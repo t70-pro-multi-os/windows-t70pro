@@ -19,7 +19,7 @@ TARGETS = {
 }
 CHECKS = {
     'T70TpmCheck.c': ('cfgmgr32', 'advapi32', 'tbs'),
-    'T70DeviceCheck.cpp': ('cfgmgr32', 'advapi32', 'user32', 'gdi32', 'shell32', 'pdh', 'd3d11', 'd2d1'),
+    'T70DeviceCheck.cpp': ('cfgmgr32', 'advapi32', 'user32', 'gdi32', 'shell32', 'pdh', 'd3d11', 'd2d1', 'dwmapi'),
     'T70CameraPreference.c': ('setupapi', 'cfgmgr32'),
     'T70GraphicsCheck.cpp': ('user32', 'gdi32', 'dwmapi', 'ddraw', 'dxguid', 'd3d9', 'd3d11', 'd3d12', 'd3dcompiler', 'dxgi',
                              'd2d1', 'ole32', 'wtsapi32'),

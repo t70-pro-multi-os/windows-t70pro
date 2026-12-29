@@ -7,6 +7,7 @@
 #include <devpkey.h>
 #include <d3d11.h>
 #include <d2d1_1.h>
+#include <dwmapi.h>
 #include <Pdh.h>
 #include <shellapi.h>
 #include <strsafe.h>
@@ -20,9 +21,10 @@ struct Device {
 };
 
 static wchar_t report[16384];
-static HWND view, refresh, copy;
+static HWND view, refresh, lag, copy;
 static constexpr UINT Done = WM_APP + 1;
-static constexpr int RefreshId = 100, CopyId = 101;
+static constexpr int RefreshId = 100, CopyId = 101, LagId = 102;
+static constexpr unsigned LagSeconds = 15;
 
 static void Line(const wchar_t *format, ...)
 {
@@ -118,6 +120,11 @@ static void Graphics()
     Line(L"\r\n그래픽\r\n");
     if (DWORDValue(key, L"SegmentMb", &n)) Line(L"Mali 메모리 상한  %lu MiB\r\n", n);
     if (DWORDValue(key, L"TdrCount", &n)) Line(L"GPU 복구 횟수  %lu\r\n", n);
+    if (DWORDValue(key, L"ScanOutAtStart", &n))
+        Line(L"부팅 시 화면 경로  모드 %lu · 확인 코드 %lu\r\n", n & 255, n >> 8);
+    DWORD copied, direct;
+    if (DWORDValue(key, L"T_FlipCopies", &copied) && DWORDValue(key, L"T_FlipsScanned", &direct))
+        Line(L"화면 경로 최근 기록  복사 %lu · 직접 출력 %lu\r\n", copied, direct);
     ID3D11Device *gpu = nullptr;
     D3D_FEATURE_LEVEL level = {};
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -141,6 +148,42 @@ static void Graphics()
     gpu->Release();
 }
 
+static bool ReadCounter(PDH_HCOUNTER counter, double &number)
+{
+    PDH_FMT_COUNTERVALUE value = {};
+    if (!counter || PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                                                 nullptr, &value) != ERROR_SUCCESS || value.CStatus > 1)
+        return false;
+    number = value.doubleValue;
+    return true;
+}
+
+static bool AcpiTemperatures()
+{
+    PDH_HQUERY query = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return false;
+    const wchar_t *paths[] = {
+        L"\\Thermal Zone Information(\\_TZ.SKN0)\\Temperature",
+        L"\\Thermal Zone Information(\\_TZ.SOC0)\\Temperature",
+    };
+    const wchar_t *labels[] = {L"기판 온도", L"칩 최고 온도"};
+    PDH_HCOUNTER handles[ARRAYSIZE(paths)] = {};
+    for (unsigned i = 0; i < ARRAYSIZE(paths); ++i)
+        PdhAddEnglishCounterW(query, paths[i], 0, &handles[i]);
+    bool any = false;
+    if (PdhCollectQueryData(query) == ERROR_SUCCESS) {
+        for (unsigned i = 0; i < ARRAYSIZE(paths); ++i) {
+            double kelvin;
+            if (ReadCounter(handles[i], kelvin) && kelvin >= 233 && kelvin < 399) {
+                Line(L"%s  %.0f °C (Windows ACPI)\r\n", labels[i], kelvin - 273.15);
+                any = true;
+            }
+        }
+    }
+    PdhCloseQuery(query);
+    return any;
+}
+
 static void Thermal()
 {
     static const GUID ntc = {0xc5e8b4ee, 0xea13, 0x456d, {0xb2,0xd7,0x7e,0x31,0x4f,0x0b,0x3e,0x56}};
@@ -157,15 +200,17 @@ static void Thermal()
     }
     if (CM_Get_Device_Interface_ListW(&id, nullptr, path, ARRAYSIZE(path),
                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || !path[0]) {
-        Line(L"온도 센서 인터페이스 미발견\r\n");
+        if (!AcpiTemperatures()) Line(L"온도 센서 인터페이스 미발견\r\n");
         return;
     }
     HANDLE device = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 nullptr, OPEN_EXISTING, 0, nullptr);
     if (device == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
-        if (error == ERROR_ACCESS_DENIED) Line(L"온도 조회에는 관리자 권한이 필요합니다.\r\n");
-        else Line(L"온도 센서 열기 실패  오류 %lu\r\n", error);
+        if (!AcpiTemperatures()) {
+            if (error == ERROR_ACCESS_DENIED) Line(L"온도 조회에는 관리자 권한이 필요합니다.\r\n");
+            else Line(L"온도 센서 열기 실패  오류 %lu\r\n", error);
+        }
         return;
     }
     for (DWORD i = 0; i < 2; ++i) {
@@ -189,8 +234,11 @@ static void Storage()
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\MtkSd",
                     L"MtkSdIo", RRF_RT_REG_BINARY, nullptr, io, &bytes) == ERROR_SUCCESS &&
         bytes >= 56 && io[0] >= 1 && io[0] <= 3) {
-        Line(L"협상  %.1f MHz / %lu비트  ·  오류 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
+        Line(L"협상  %.1f MHz / %lu비트  ·  블록 전송 실패 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
         Line(L"최장 블록 전송  %.1f ms (CMD%lu)\r\n", io[10]/1000.0, io[11]);
+        if (io[0] == 3 && bytes >= 140 && io[20])
+            Line(L"최장 SD 요청  %lu ms (CMD%lu, 부팅 후 %.1f초)  ·  최장 버스 작업 %lu ms\r\n",
+                 io[20], io[21], io[22]/1000.0, io[26]);
     } else Line(L"MtkSd 기록 없음\r\n");
 }
 
@@ -219,14 +267,17 @@ static void CpuParking()
     HeapFree(GetProcessHeap(), 0, buffer);
 }
 
-static void Performance()
+static void Performance(bool trackLag)
 {
-    wchar_t system[MAX_PATH] = {}, read[100], write[100], queue[100];
+    enum { Cpu, Dpc, Mhz, C2, C3, ReadMs, WriteMs, Queue, ReadRate, WriteRate, PageReads };
+    wchar_t system[MAX_PATH] = {}, read[100], write[100], queue[100], reads[100], writes[100];
     if (!GetWindowsDirectoryW(system, ARRAYSIZE(system)) || system[1] != L':') wcscpy_s(system, L"C:");
     const wchar_t drive = system[0];
     StringCchPrintfW(read, ARRAYSIZE(read), L"\\LogicalDisk(%c:)\\Avg. Disk sec/Read", drive);
     StringCchPrintfW(write, ARRAYSIZE(write), L"\\LogicalDisk(%c:)\\Avg. Disk sec/Write", drive);
     StringCchPrintfW(queue, ARRAYSIZE(queue), L"\\LogicalDisk(%c:)\\Avg. Disk Queue Length", drive);
+    StringCchPrintfW(reads, ARRAYSIZE(reads), L"\\LogicalDisk(%c:)\\Disk Reads/sec", drive);
+    StringCchPrintfW(writes, ARRAYSIZE(writes), L"\\LogicalDisk(%c:)\\Disk Writes/sec", drive);
     struct Counter { const wchar_t *path; const wchar_t *name; double scale; PDH_HCOUNTER handle; };
     Counter rows[] = {
         {L"\\Processor(_Total)\\% Processor Time", L"CPU 사용률 (%)", 1, nullptr},
@@ -237,29 +288,74 @@ static void Performance()
         {read, L"Windows 볼륨 읽기 대기 (ms)", 1000, nullptr},
         {write, L"Windows 볼륨 쓰기 대기 (ms)", 1000, nullptr},
         {queue, L"Windows 볼륨 대기열 (건)", 1, nullptr},
+        {reads, nullptr, 1, nullptr},
+        {writes, nullptr, 1, nullptr},
+        {L"\\Memory\\Page Reads/sec", nullptr, 1, nullptr},
     };
-    Line(L"\r\n2초 성능 샘플  ·  논리 프로세서 %lu개\r\n", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    Line(L"\r\n%u초 %s  ·  논리 프로세서 %lu개\r\n", trackLag ? LagSeconds : 2u,
+         trackLag ? L"잔랙 측정" : L"성능 샘플", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
     CpuParking();
-    PDH_HQUERY query;
-    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) {
+    PDH_HQUERY query = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
         Line(L"성능 카운터가 응답하지 않습니다.\r\n");
+    if (query) {
+        for (auto &row : rows) PdhAddEnglishCounterW(query, row.path, 0, &row.handle);
+        PdhCollectQueryData(query);
+    }
+    if (!trackLag) {
+        if (!query) return;
+        Sleep(2000);
+        const bool collected = PdhCollectQueryData(query) == ERROR_SUCCESS;
+        for (unsigned i = Cpu; i <= Queue; ++i) {
+            double value;
+            if (collected && ReadCounter(rows[i].handle, value)) Line(L"%s  %.2f\r\n", rows[i].name, value * rows[i].scale);
+            else Line(L"%s  값 없음\r\n", rows[i].name);
+        }
+        PdhCloseQuery(query);
         return;
     }
-    for (auto &row : rows) PdhAddEnglishCounterW(query, row.path, 0, &row.handle);
-    PdhCollectQueryData(query);
-    Sleep(2000);
-    const PDH_STATUS collected = PdhCollectQueryData(query);
-    for (const auto &row : rows) {
-        PDH_FMT_COUNTERVALUE value = {};
-        if (collected == ERROR_SUCCESS && row.handle &&
-            PdhGetFormattedCounterValue(row.handle, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, nullptr, &value) == ERROR_SUCCESS &&
-            value.CStatus <= 1) Line(L"%s  %.2f\r\n", row.name, value.doubleValue * row.scale);
-        else Line(L"%s  값 없음\r\n", row.name);
+
+    DWM_TIMING_INFO previous = {};
+    previous.cbSize = sizeof(previous);
+    bool haveDwm = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &previous));
+    if (haveDwm && previous.rateRefresh.uiDenominator)
+        Line(L"DWM 보고 주사율  %.2f Hz\r\n",
+             static_cast<double>(previous.rateRefresh.uiNumerator) / previous.rateRefresh.uiDenominator);
+    Line(L"경과  CPU%% / DPC%% / MHz  ·  읽기 ms / 쓰기 ms / 대기열 / 페이지 읽기·초  ·  DWM 합성 / 지연 / 드롭 / 누락\r\n");
+    const unsigned columns[] = {Cpu, Dpc, Mhz, ReadMs, WriteMs, Queue, PageReads};
+    const ULONGLONG start = GetTickCount64();
+    for (unsigned sample = 0; sample < LagSeconds; ++sample) {
+        Sleep(1000);
+        const bool collected = query && PdhCollectQueryData(query) == ERROR_SUCCESS;
+        Line(L"%5.1fs", (GetTickCount64() - start) / 1000.0);
+        for (unsigned column : columns) {
+            double value;
+            double rate;
+            bool hasIo = true;
+            if (column == ReadMs || column == WriteMs)
+                hasIo = ReadCounter(rows[column == ReadMs ? ReadRate : WriteRate].handle, rate) && rate > 0;
+            Line(column == Cpu || column == ReadMs ? L"  ·  " : L" / ");
+            if (collected && hasIo && ReadCounter(rows[column].handle, value))
+                Line(L"%.1f", value * rows[column].scale);
+            else Line(L"—");
+        }
+        DWM_TIMING_INFO now = {};
+        now.cbSize = sizeof(now);
+        const bool dwmNow = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &now));
+        if (haveDwm && dwmNow && now.cFrame >= previous.cFrame &&
+            now.cFramesLate >= previous.cFramesLate && now.cFramesDropped >= previous.cFramesDropped &&
+            now.cFramesMissed >= previous.cFramesMissed) {
+            Line(L"  ·  %llu / %llu / %llu / %llu\r\n", now.cFrame - previous.cFrame,
+                 now.cFramesLate - previous.cFramesLate, now.cFramesDropped - previous.cFramesDropped,
+                 now.cFramesMissed - previous.cFramesMissed);
+        } else Line(L"  ·  DWM 값 없음\r\n");
+        previous = now;
+        haveDwm = dwmNow;
     }
-    PdhCloseQuery(query);
+    if (query) PdhCloseQuery(query);
 }
 
-static void Collect()
+static void Collect(bool trackLag)
 {
     report[0] = 0;
     SYSTEMTIME time;
@@ -271,26 +367,30 @@ static void Collect()
     Thermal();
     Graphics();
     Storage();
-    Performance();
+    Performance(trackLag);
 }
 
+template<bool TrackLag>
 static DWORD WINAPI Worker(void *argument)
 {
-    Collect();
+    Collect(TrackLag);
     PostMessageW(static_cast<HWND>(argument), Done, 0, 0);
     return 0;
 }
 
-static void Begin(HWND parent)
+static void Begin(HWND parent, bool trackLag)
 {
     EnableWindow(refresh, FALSE);
+    EnableWindow(lag, FALSE);
     EnableWindow(copy, FALSE);
-    SetWindowTextW(view, L"장치와 성능 카운터를 읽는 중입니다…");
-    HANDLE thread = CreateThread(nullptr, 0, Worker, parent, 0, nullptr);
+    SetWindowTextW(view, trackLag ? L"15초 동안 측정합니다. 끊기는 동작을 평소처럼 해 주세요." :
+                                    L"장치와 성능 카운터를 읽는 중입니다…");
+    HANDLE thread = CreateThread(nullptr, 0, trackLag ? Worker<true> : Worker<false>, parent, 0, nullptr);
     if (thread) CloseHandle(thread);
     else {
         SetWindowTextW(view, L"점검 작업을 시작하지 못했습니다.");
         EnableWindow(refresh, TRUE);
+        EnableWindow(lag, TRUE);
     }
 }
 
@@ -317,13 +417,15 @@ static LRESULT CALLBACK Window(HWND parent, UINT message, WPARAM w, LPARAM l)
             0, 0, 0, 0, parent, nullptr, nullptr, nullptr);
         refresh = CreateWindowW(L"BUTTON", L"새로 고침", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0, 0, 0, 0, parent, reinterpret_cast<HMENU>(RefreshId), nullptr, nullptr);
+        lag = CreateWindowW(L"BUTTON", L"잔랙 15초 측정", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 0, 0, parent, reinterpret_cast<HMENU>(LagId), nullptr, nullptr);
         copy = CreateWindowW(L"BUTTON", L"결과 복사", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0, 0, 0, 0, parent, reinterpret_cast<HMENU>(CopyId), nullptr, nullptr);
-        if (!view || !refresh || !copy) return -1;
+        if (!view || !refresh || !lag || !copy) return -1;
         const auto font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
-        const HWND controls[] = {view, refresh, copy};
+        const HWND controls[] = {view, refresh, lag, copy};
         for (HWND control : controls) SendMessageW(control, WM_SETFONT, font, TRUE);
-        SetWindowTextW(view, L"새로 고침을 누르면 장치 상태와 2초 성능 샘플을 읽습니다.");
+        SetWindowTextW(view, L"새로 고침은 장치와 2초 성능을 조회합니다. 잔랙 15초 측정은 화면과 시스템 응답을 같이 기록합니다.");
         EnableWindow(copy, FALSE);
         return 0;
     }
@@ -332,17 +434,20 @@ static LRESULT CALLBACK Window(HWND parent, UINT message, WPARAM w, LPARAM l)
         UINT dpi = GetDpiForWindow(parent);
         int inset = MulDiv(12, dpi, 96), button = MulDiv(112, dpi, 96), row = MulDiv(32, dpi, 96);
         MoveWindow(refresh, inset, inset, button, row, TRUE);
-        MoveWindow(copy, inset*2 + button, inset, button, row, TRUE);
+        MoveWindow(lag, inset*2 + button, inset, button, row, TRUE);
+        MoveWindow(copy, inset*3 + button*2, inset, button, row, TRUE);
         MoveWindow(view, inset, row+2*inset, width-2*inset, height-row-3*inset, TRUE);
         return 0;
     }
     case WM_COMMAND:
-        if (LOWORD(w) == RefreshId && IsWindowEnabled(refresh)) Begin(parent);
+        if (LOWORD(w) == RefreshId && IsWindowEnabled(refresh)) Begin(parent, false);
+        if (LOWORD(w) == LagId && IsWindowEnabled(lag)) Begin(parent, true);
         if (LOWORD(w) == CopyId && IsWindowEnabled(copy)) CopyReport(parent);
         return 0;
     case Done:
         SetWindowTextW(view, report);
         EnableWindow(refresh, TRUE);
+        EnableWindow(lag, TRUE);
         EnableWindow(copy, TRUE);
         return 0;
     case WM_DESTROY:
@@ -353,9 +458,9 @@ static LRESULT CALLBACK Window(HWND parent, UINT message, WPARAM w, LPARAM l)
     }
 }
 
-static int SaveReport(const wchar_t *path)
+static int SaveReport(const wchar_t *path, bool trackLag)
 {
-    Collect();
+    Collect(trackLag);
     char text[49152];
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, report, -1,
                                     text, sizeof(text), nullptr, nullptr);
@@ -375,7 +480,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!args) return 1;
     if (count != 1) {
-        int code = count == 3 && wcscmp(args[1], L"--report") == 0 ? SaveReport(args[2]) : 2;
+        const bool trackLag = wcscmp(args[1], L"--stutter-report") == 0;
+        const int code = count == 3 && (trackLag || wcscmp(args[1], L"--report") == 0)
+            ? SaveReport(args[2], trackLag) : 2;
         LocalFree(args);
         return code;
     }
