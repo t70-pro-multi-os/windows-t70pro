@@ -2,6 +2,48 @@
 # Parse a synthetic T7RG snapshot. No hardware, registry or event channel access.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Collect-T70Display.ps1')
+# Stand still for a whole capture interval. Waiting for an orientation
+# change must not stop the graphics or sensor counter sampler.
+if ($null -eq ('T70TestDirection' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+public sealed class T70TestDirection {
+    public static T70TestDirection Instance = new T70TestDirection();
+    public static T70TestDirection GetDefault() { return Instance; }
+    public event EventHandler<T70DirectionArgs> OrientationChanged;
+    public int Subscribers { get { return OrientationChanged == null ? 0 : OrientationChanged.GetInvocationList().Length; } }
+    public int Reads;
+    public string GetCurrentOrientation() { Reads++; throw new InvalidOperationException(); }
+    public void Publish(string direction) {
+        if (OrientationChanged != null) OrientationChanged(this, new T70DirectionArgs { Orientation = direction });
+    }
+}
+public sealed class T70DirectionArgs : EventArgs {
+    public string Orientation { get; set; }
+}
+'@
+}
+$source = [T70TestDirection]::Instance
+$watch = Start-T70OrientationWatch ([T70TestDirection])
+try {
+    if ($source.Subscribers -ne 1) { throw 'Expected one orientation subscription.' }
+    foreach ($tick in 1..16) {
+        if ((Get-T70SimpleOrientation $watch) -ne 'pending') { throw 'A missing event was reported as a reading.' }
+    }
+    $source.Publish('Rotated90DegreesCounterclockwise')
+    if ((Get-T70SimpleOrientation $watch) -ne 'Rotated90DegreesCounterclockwise') { throw 'First direction was missed.' }
+    $source.Publish('Faceup')
+    $source.Publish('NotRotated')
+    if ((Get-T70SimpleOrientation $watch) -ne 'NotRotated' -or $watch.Latest.Count -ne 1) { throw 'Latest orientation was not retained.' }
+} finally { Stop-T70OrientationWatch $watch }
+if ($source.Subscribers -or $source.Reads) { throw 'Leaked subscription or blocking direction call.' }
+[T70TestDirection]::Instance = $null
+try {
+    $missing = Start-T70OrientationWatch ([T70TestDirection])
+    if ((Get-T70SimpleOrientation $missing) -ne 'not-present') { throw 'Missing sensor was not identified.' }
+    Stop-T70OrientationWatch $missing
+} finally { [T70TestDirection]::Instance = $source }
+
 $b = [byte[]]::new(16384)
 function Put16($Offset, $N) { [BitConverter]::GetBytes([uint16]$N).CopyTo($b, $Offset) }
 function Put32($Offset, $N) { [BitConverter]::GetBytes([uint32]$N).CopyTo($b, $Offset) }
@@ -154,6 +196,9 @@ Put-SensorDiag16 $diagV6 0x06 0x120
 Put-SensorDiag32 $diagV6 0x1C ((1 -shl 1) -bor (1 -shl 27))
 Put-SensorDiag32 $diagV6 0x20 ((1 -shl 0) -bor (1 -shl 4))
 Put-SensorDiag32 $diagV6 0x24 (1 -shl 4)
+Put-SensorDiag32 $diagV6 0x38 498
+Put-SensorDiag32 $diagV6 0x64 1024
+Put-SensorDiag32 $diagV6 0x9C 2298625
 Put-SensorDiag32 $diagV6 0xE0 9
 Put-SensorDiag32 $diagV6 0xE4 8
 Put-SensorDiag32 $diagV6 0xE8 ((1 -shl 5) -bor (1 -shl 8))
@@ -172,6 +217,7 @@ Put-SensorDiag32 $diagV6 0x118 ([Convert]::ToUInt32('80070079',16))
 Put-SensorDiag32 $diagV6 0x11C 55
 $wireDiag = ConvertFrom-T70SensorDiag $diagV6
 if ($wireDiag.Version -ne 6 -or $wireDiag.Bytes -ne 0x120 -or
+    $wireDiag.Acks -ne 498 -or $wireDiag.LastCommand -ne 1024 -or $wireDiag.TickMs -ne 2298625 -or
     $wireDiag.ListRequests -ne 9 -or $wireDiag.ListReplies -ne 8 -or
     ($wireDiag.ListedWireTypes -join ',') -ne '1,27,32,36,68' -or
     ($wireDiag.ZeroGainWireTypes -join ',') -ne '5,8,55,68' -or

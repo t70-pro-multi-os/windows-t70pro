@@ -13,7 +13,11 @@ the device only when that record is complete.
 ## Display rotation diagnostics
 
 Run the current `Collect-T70Display.cmd` from the update directory or
-`Windows/Tools` and turn the tablet during the sample. The report combines
+`Windows/Tools` and turn the tablet during the sample. The collector
+subscribes to OrientationChanged once and samples the latest event alongside
+the graphics counters. A direction of `pending` means no event has arrived
+in this window. The collector can still sample graphics and hub counters
+while the direction is pending. The report combines
 Windows [auto-rotation state](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ne-winuser-ar_state),
 the integrated simple orientation sensor, HANA67A0 PnP state, SCP list and
 stream bits, and the GPU's rotation counters. It leaves rotation settings
@@ -257,6 +261,9 @@ LastCommand records the latest control, which can change after a timeout.
 Compare changes in Acks, AckTimeouts, AwakeTransactions, DataNotifies,
 Reports, StartedMask and EnabledMask across fresh TickMs snapshots.
 The 0.2.4.24 mailbox fix keeps the v6 layout and adds no logging timer.
+The display report includes the saved tick, successful replies and latest
+control type and command. Two snapshots with the same tick and write
+count may refer to the very same saved record.
 
 For a missing light sensor, compare wire type 5 in ListMask, CreatedByType,
 RegistrationFailed and ReportedByType. Confirm Windows enumeration with

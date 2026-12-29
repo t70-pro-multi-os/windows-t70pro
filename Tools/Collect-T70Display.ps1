@@ -250,16 +250,44 @@ public static class T70DisplayAutoRotationNative {
     return [pscustomobject]@{Available=$false; State=$null; Flags='unavailable'}
 }
 
-function Get-T70SimpleOrientation {
+# GetCurrentOrientation can block for seconds on a stationary tablet.
+# WinRT returns a registration token that Register-ObjectEvent cannot
+# remove. Keep the newest event per sender using a managed delegate.
+# A WinRT callback thread has no PowerShell runspace.
+function Start-T70OrientationWatch([type]$SensorType) {
     try {
-        Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
-        $null = [Windows.Devices.Sensors.SimpleOrientationSensor,Windows,ContentType=WindowsRuntime]
-        $sensor = [Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault()
-        if ($null -eq $sensor) { return 'not-present' }
-        return [string]$sensor.GetCurrentOrientation()
-    } catch {
-        return 'unavailable'
-    }
+        if ($null -eq $SensorType) {
+            Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+            $SensorType = [Windows.Devices.Sensors.SimpleOrientationSensor,Windows.Devices.Sensors,ContentType=WindowsRuntime]
+        }
+        $sensor = $SensorType::GetDefault()
+        if ($null -eq $sensor) { return [pscustomobject]@{Status='not-present'} }
+        $eventInfo = $SensorType.GetEvent('OrientationChanged')
+        $latest = [System.Collections.Concurrent.ConcurrentDictionary[object,object]]::new()
+        $handler = [Delegate]::CreateDelegate($eventInfo.EventHandlerType,$latest,$latest.GetType().GetMethod('set_Item'))
+        $watch = [pscustomobject]@{
+            Status='pending'; Sensor=$sensor; Latest=$latest
+            Remove=$eventInfo.GetRemoveMethod(); Token=$handler
+        }
+        $token = $eventInfo.GetAddMethod().Invoke($sensor,@($handler))
+        # Ordinary .NET events use the handler itself for removal.
+        if ($null -ne $token) { $watch.Token=$token }
+        return $watch
+    } catch { return [pscustomobject]@{Status='unavailable'} }
+}
+
+function Get-T70SimpleOrientation($Watch) {
+    if (!$Watch) { return 'unavailable' }
+    if (!$Watch.Latest -or !$Watch.Latest.Count) { return $Watch.Status }
+    try { return [string]@($Watch.Latest.Values)[0].Orientation }
+    catch { return 'unavailable' }
+}
+
+function Stop-T70OrientationWatch($Watch) {
+    if (!$Watch -or !$Watch.Sensor) { return }
+    try { $null=$Watch.Remove.Invoke($Watch.Sensor,@($Watch.Token)) }
+    catch { Write-Warning 'Could not unsubscribe from orientation events.' }
+    $Watch.Sensor=$null
 }
 
 function Get-T70SensorPnpState {
@@ -430,6 +458,7 @@ function ConvertFrom-T70SensorDiag([byte[]]$Bytes) {
         SimpleOrientationCreated=(($created -band $orientationBit) -ne 0)
         SimpleOrientationStarted=(($started -band $orientationBit) -ne 0)
         SimpleOrientationEnabled=(($enabled -band $orientationBit) -ne 0)
+        TickMs=(& $u32 0x9C); Acks=(& $u32 0x38); LastCommand=(& $u32 0x64)
         Interrupts=(& $u32 0x34); AckTimeouts=(& $u32 0x3C); Refused=(& $u32 0x40)
         DataNotifies=(& $u32 0x48); RingCorrupt=(& $u32 0x54); Reports=(& $u32 0x5C)
         ReadyWaitMs=(& $u32 0x68); D0Entries=(& $u32 0x6C); D0Exits=(& $u32 0x70)
@@ -477,7 +506,7 @@ function Get-T70SensorDiag {
     }
 }
 
-function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$Lines,[string]$Label) {
+function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$Lines,[string]$Label,$Watch) {
     try {
         $state = Get-T70AutoRotationState
         if ($state.Available) {
@@ -487,7 +516,7 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
         }
     } catch { $Lines.Add(('AutoRotation {0} GetAutoRotationState=unavailable' -f $Label)) }
     try {
-        $Lines.Add(('SimpleOrientationSensor {0} orientation={1}' -f $Label,(Get-T70SimpleOrientation)))
+        $Lines.Add(('SimpleOrientationSensor {0} orientation={1}' -f $Label,(Get-T70SimpleOrientation $Watch)))
     } catch { $Lines.Add(('SimpleOrientationSensor {0} orientation=unavailable' -f $Label)) }
     try {
         $pnp = Get-T70SensorPnpState
@@ -505,6 +534,8 @@ function Add-T70AutoRotationSnapshot([System.Collections.Generic.List[string]]$L
                 $diag.FailedStage,$diag.FailedStageCode,$diag.FailedStatus,$diag.SimpleOrientationCreated,
                 $diag.SimpleOrientationStarted,$diag.SimpleOrientationEnabled,$diag.ListCount,$diag.Reports,
                 $diag.DataNotifies,$diag.AckTimeouts,$diag.Refused,$diag.RingCorrupt,$diag.D0Entries,$diag.D0Exits,$diag.AccelListed,$diag.OrientationListed))
+            $Lines.Add(('SCP control {0} snapshotTickMs={1} acks={2} ackTimeouts={3} lastType={4} lastCommand={5}' -f
+                $Label,$diag.TickMs,$diag.Acks,$diag.AckTimeouts,($diag.LastCommand -shr 8),($diag.LastCommand -band 255)))
             if ($diag.Version -ge 3) {
                 $Lines.Add(('SCP awake {0} transactions={1} acquire=0x{2:X8} release=0x{3:X8} errors={4}' -f
                     $Label,$diag.AwakeTransactions,$diag.AwakeAcquireStatus,$diag.AwakeReleaseStatus,$diag.AwakeErrors))
@@ -597,6 +628,7 @@ function Invoke-T70DisplayCollection {
     $badRing=$false
     $samples=New-Object 'System.Collections.Generic.List[object]'
     $readRing=$false
+    $orientationWatch=$null
     try {
         $parameters=$registry.OpenSubKey('SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters',$false)
         if ($parameters) { $mali=$parameters.OpenSubKey('maliwddm',$false) }
@@ -605,25 +637,17 @@ function Invoke-T70DisplayCollection {
             $binding.Present,$binding.Status,$binding.Problem,$binding.Service,$binding.Version))
         if ($binding.Service -cne 'maliwddm') { $lines.Add('Current display service is not maliwddm.') }
         $lines.Add((Get-T70HubStatus))
-        Add-T70AutoRotationSnapshot $lines 'before'
-        $lastOrientation=$null
-        $orientationSensor=$null
-        try {
-            $orientationSensor=[Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault()
-            if ($orientationSensor) { $lastOrientation=[string]$orientationSensor.GetCurrentOrientation() }
-        } catch { $orientationSensor=$null }
+        $orientationWatch=Start-T70OrientationWatch
+        Add-T70AutoRotationSnapshot $lines 'before' $orientationWatch
+        $lastOrientation=Get-T70SimpleOrientation $orientationWatch
 
         Write-Host "Sampling display events for $Seconds seconds. Keep using the screen."
         $clock.Restart()
         do {
-            if ($orientationSensor) {
-                try {
-                    $orientation=[string]$orientationSensor.GetCurrentOrientation()
-                    if ($orientation -ne $lastOrientation) {
-                        $lines.Add(('Orientation UTC {0} {1}' -f [DateTime]::UtcNow.ToString('o'),$orientation))
-                        $lastOrientation=$orientation
-                    }
-                } catch { $orientationSensor=$null; $lines.Add('Orientation sampling unavailable.') }
+            $orientation=Get-T70SimpleOrientation $orientationWatch
+            if ($orientation -ne $lastOrientation) {
+                $lines.Add(('Orientation UTC {0} {1}' -f [DateTime]::UtcNow.ToString('o'),$orientation))
+                $lastOrientation=$orientation
             }
             if ($mali) {
                 $current=Get-T70DisplayCounters $mali
@@ -668,11 +692,12 @@ function Invoke-T70DisplayCollection {
         } while ($true)
         if ($readRing) { $lines.Add('During sample: ' + (Get-T70DisplaySummary $samples)) }
         else { $lines.Add('No readable T7RG session.') }
-        Add-T70AutoRotationSnapshot $lines 'after'
+        Add-T70AutoRotationSnapshot $lines 'after' $orientationWatch
         $endUtc=[DateTime]::UtcNow
         $lines.Add('Window UTC end ' + $endUtc.ToString('o'))
         $lines.Add(('Observed seconds {0:N1}' -f $clock.Elapsed.TotalSeconds))
     } finally {
+        Stop-T70OrientationWatch $orientationWatch
         if ($mali) { $mali.Close() }
         if ($parameters) { $parameters.Close() }
         $registry.Close()
