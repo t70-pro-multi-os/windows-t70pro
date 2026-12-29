@@ -83,7 +83,7 @@ static const MTK_ISP_COLOUR Identity = {256, 256, 256, {1024, 0, 0, 0, 1024, 0, 
 
 static MTK_ISP_GEOMETRY Geometry(uint32_t W, uint32_t H, uint32_t Ow, uint32_t Oh, MTK_ISP_PIXEL_FORMAT F)
 {
-    MTK_ISP_GEOMETRY G = {0, 0, W, H, Ow, Oh, F, 0, 64, 1023};
+    MTK_ISP_GEOMETRY G = {0, 0, W, H, Ow, Oh, MtkIspRotationNone, F, 0, 64, 1023};
     return G;
 }
 
@@ -99,7 +99,8 @@ static void Allocate(FRAME *F, MTK_ISP_PIXEL_FORMAT Format, uint32_t W, uint32_t
 {
     uint32_t P0, P1;
     CHECK(MtkIspOutputBytes(Format, W, H, &P0, &P1) == MtkIspOk);
-    uint32_t S0 = (Format == MtkIspNv12 ? W : 2u * W) + Pad, S1 = W + Pad;
+    uint32_t S0 = (Format == MtkIspNv12 ? W : 2u * W) + Pad;
+    uint32_t S1 = W + Pad + (Format == MtkIspNv12 ? 4u : 0u);
     size_t B0 = (size_t)S0 * H, B1 = Format == MtkIspNv12 ? (size_t)S1 * H / 2u : 0;
     F->Size = B0 + B1 + 3u * GUARD;
     F->Buffer = malloc(F->Size);
@@ -225,6 +226,158 @@ static void BandsMatchWholeFrame(void)
     free(Data);
 }
 
+static void CheckPadding(const FRAME *F, MTK_ISP_PIXEL_FORMAT Format, uint32_t W, uint32_t H)
+{
+    uint32_t RowBytes = Format == MtkIspNv12 ? W : 2u * W;
+    for (uint32_t Y = 0; Y < H; ++Y)
+        for (uint32_t X = RowBytes; X < F->Out.Stride0; ++X)
+            CHECK(F->Out.Plane0[(size_t)Y * F->Out.Stride0 + X] == 0xA5);
+    if (Format == MtkIspNv12)
+        for (uint32_t Y = 0; Y < H / 2u; ++Y)
+            for (uint32_t X = W; X < F->Out.Stride1; ++X)
+                CHECK(F->Out.Plane1[(size_t)Y * F->Out.Stride1 + X] == 0xA5);
+}
+
+typedef struct {
+    SCENE Scene;
+    const void *Context;
+    uint32_t Width, Height;
+    MTK_ISP_ROTATION Rotation;
+} TRANSFORMED_SCENE;
+
+static void Transformed(uint32_t X, uint32_t Y, uint32_t Rgb[3], const void *Context)
+{
+    const TRANSFORMED_SCENE *T = Context;
+    uint32_t SourceX, SourceY;
+    if (T->Rotation == MtkIspRotationClockwise90) {
+        SourceX = Y;
+        SourceY = T->Height - 1u - X;
+    } else {
+        SourceX = T->Width - 1u - Y;
+        SourceY = X;
+    }
+    T->Scene(SourceX, SourceY, Rgb, T->Context);
+}
+
+static uint32_t BayerColour(MTK_ISP_BAYER Order, uint32_t X, uint32_t Y)
+{
+    static const uint8_t Map[4][4] = {
+        {0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}
+    };
+    return Map[Order][(X & 1u) | ((Y & 1u) << 1)];
+}
+
+static MTK_ISP_BAYER TransformedBayer(MTK_ISP_BAYER Order, uint32_t W, uint32_t H,
+    MTK_ISP_ROTATION Rotation)
+{
+    for (uint32_t Candidate = 0; Candidate < 4u; ++Candidate) {
+        int Match = 1;
+        for (uint32_t Y = 0; Y < 2u && Match; ++Y) {
+            for (uint32_t X = 0; X < 2u; ++X) {
+                uint32_t SourceX = Rotation == MtkIspRotationClockwise90 ? Y : W - 1u - Y;
+                uint32_t SourceY = Rotation == MtkIspRotationClockwise90 ? H - 1u - X : X;
+                if (BayerColour((MTK_ISP_BAYER)Candidate, X, Y) != BayerColour(Order, SourceX, SourceY)) {
+                    Match = 0;
+                    break;
+                }
+            }
+        }
+        if (Match) return (MTK_ISP_BAYER)Candidate;
+    }
+    CHECK(0);
+    return MtkIspBayerRggb;
+}
+
+static void RotatedOutputMatchesDirectRender(void)
+{
+    const MTK_ISP_BAYER Order = MtkIspBayerRggb;
+    MTK_ISP_RAW_FRAME Raw, TurnedRaw;
+    uint8_t *Data = MakeRaw(MtkIspRawMipi10, Order, 64, 48, 7, 64, Ramp, NULL, &Raw);
+    for (uint32_t Rotation = MtkIspRotationClockwise90;
+         Rotation <= MtkIspRotationCounterClockwise90; ++Rotation) {
+        TRANSFORMED_SCENE View = {Ramp, NULL, Raw.Width, Raw.Height, (MTK_ISP_ROTATION)Rotation};
+        uint8_t *TurnedData = MakeRaw(MtkIspRawMipi10, TransformedBayer(Order, Raw.Width, Raw.Height,
+            (MTK_ISP_ROTATION)Rotation), Raw.Height, Raw.Width, 11, 64, Transformed, &View, &TurnedRaw);
+        for (uint32_t Binned = 0; Binned < 2u; ++Binned) {
+            uint32_t RenderWidth = Binned ? 8u : 64u;
+            uint32_t RenderHeight = Binned ? 6u : 48u;
+            uint32_t W = RenderHeight, H = RenderWidth;
+            for (uint32_t Format = MtkIspNv12; Format <= MtkIspYuy2; ++Format) {
+                MTK_ISP_GEOMETRY Rotated = Geometry(Raw.Width, Raw.Height, W, H,
+                    (MTK_ISP_PIXEL_FORMAT)Format);
+                Rotated.Rotation = (MTK_ISP_ROTATION)Rotation;
+                MTK_ISP_GEOMETRY Direct = Geometry(TurnedRaw.Width, TurnedRaw.Height, W, H,
+                    (MTK_ISP_PIXEL_FORMAT)Format);
+                Rotated.Bt709 = Direct.Bt709 = 1;
+                CHECK(MtkIspPlan(&Plan, &Rotated, &Identity, Raw.Width, Raw.Height) == MtkIspOk);
+                MTK_ISP_PLAN DirectPlan;
+                CHECK(MtkIspPlan(&DirectPlan, &Direct, &Identity, TurnedRaw.Width, TurnedRaw.Height) == MtkIspOk);
+                CHECK(Plan.Binned == Binned && DirectPlan.Binned == Binned);
+                FRAME A, B;
+                Allocate(&A, (MTK_ISP_PIXEL_FORMAT)Format, W, H, 7);
+                Allocate(&B, (MTK_ISP_PIXEL_FORMAT)Format, W, H, 7);
+                CHECK(MtkIspConvert(&Plan, &Raw, &A.Out, 0, H, &Scratch) == MtkIspOk);
+                CHECK(MtkIspConvert(&DirectPlan, &TurnedRaw, &B.Out, 0, H, &Scratch) == MtkIspOk);
+                uint32_t Low = 255u, High = 0u;
+                uint32_t BytesPerPixelRow = Format == MtkIspNv12 ? W : 2u * W;
+                for (uint32_t Y = 0; Y < H; ++Y) {
+                    if (Format == MtkIspNv12) {
+                        for (uint32_t X = 0; X < W; ++X)
+                            CHECK(A.Out.Plane0[(size_t)Y * A.Out.Stride0 + X] ==
+                                  B.Out.Plane0[(size_t)Y * B.Out.Stride0 + X]);
+                        if (Y < H / 2u)
+                            for (uint32_t X = 0; X < W; ++X) {
+                                uint8_t Actual = A.Out.Plane1[(size_t)Y * A.Out.Stride1 + X];
+                                uint8_t Expected = B.Out.Plane1[(size_t)Y * B.Out.Stride1 + X];
+                                CHECK(Actual == Expected);
+                            }
+                    } else {
+                        for (uint32_t X = 0; X < W; ++X) {
+                            size_t Offset = (size_t)Y * A.Out.Stride0 + 2u * X;
+                            CHECK(A.Out.Plane0[Offset] == B.Out.Plane0[(size_t)Y * B.Out.Stride0 + 2u * X]);
+                            CHECK(A.Out.Plane0[Offset + 1u] ==
+                                  B.Out.Plane0[(size_t)Y * B.Out.Stride0 + 2u * X + 1u]);
+                            uint32_t Luma = A.Out.Plane0[Offset];
+                            if (Luma < Low) Low = Luma;
+                            if (Luma > High) High = Luma;
+                        }
+                    }
+                }
+                if (Format == MtkIspNv12) {
+                    for (uint32_t Y = 0; Y < H; ++Y)
+                        for (uint32_t X = 0; X < W; ++X) {
+                            uint32_t Luma = A.Out.Plane0[(size_t)Y * A.Out.Stride0 + X];
+                            if (Luma < Low) Low = Luma;
+                            if (Luma > High) High = Luma;
+                        }
+                }
+                CHECK(High > Low + 8u);
+                CheckPadding(&A, (MTK_ISP_PIXEL_FORMAT)Format, W, H);
+                CheckPadding(&B, (MTK_ISP_PIXEL_FORMAT)Format, W, H);
+                Guards(&A);
+                Guards(&B);
+
+                MTK_ISP_OUTPUT Bad = A.Out;
+                size_t Needed0 = (size_t)Bad.Stride0 * (H - 1u) + BytesPerPixelRow;
+                memset(A.Buffer, 0xA5, A.Size);
+                Bad.Bytes0 = (uint32_t)(Needed0 - 1u);
+                CHECK(MtkIspConvert(&Plan, &Raw, &Bad, 0, H, &Scratch) == MtkIspInvalid);
+                for (size_t I = 0; I < A.Size; ++I) CHECK(A.Buffer[I] == 0xA5);
+                if (Format == MtkIspNv12) {
+                    Bad = A.Out;
+                    Bad.Bytes1 = (uint32_t)((size_t)Bad.Stride1 * (H / 2u - 1u) + W - 1u);
+                    CHECK(MtkIspConvert(&Plan, &Raw, &Bad, 0, H, &Scratch) == MtkIspInvalid);
+                    for (size_t I = 0; I < A.Size; ++I) CHECK(A.Buffer[I] == 0xA5);
+                }
+                free(A.Buffer);
+                free(B.Buffer);
+            }
+        }
+        free(TurnedData);
+    }
+    free(Data);
+}
+
 static void RejectsBadRequests(void)
 {
     MTK_ISP_RAW_FRAME Raw;
@@ -265,7 +418,8 @@ static void RejectsBadRequests(void)
     R = Raw; R.Width = 62; CHECK(MtkIspConvert(&Plan, &R, &F.Out, 0, 24, &Scratch) == MtkIspInvalid);
     R = Raw; R.Data = NULL; CHECK(MtkIspConvert(&Plan, &R, &F.Out, 0, 24, &Scratch) == MtkIspInvalid);
     MTK_ISP_OUTPUT O = F.Out;
-    O.Bytes1--; CHECK(MtkIspConvert(&Plan, &Raw, &O, 0, 24, &Scratch) == MtkIspInvalid);
+    O.Bytes1 = O.Stride1 * (24u / 2u - 1u) + 32u - 1u;
+    CHECK(MtkIspConvert(&Plan, &Raw, &O, 0, 24, &Scratch) == MtkIspInvalid);
     O = F.Out; O.Stride0 = 31; CHECK(MtkIspConvert(&Plan, &Raw, &O, 0, 24, &Scratch) == MtkIspInvalid);
     O = F.Out; O.Plane1 = NULL; CHECK(MtkIspConvert(&Plan, &Raw, &O, 0, 24, &Scratch) == MtkIspInvalid);
     CHECK(MtkIspConvert(&Plan, &Raw, &F.Out, 1, 2, &Scratch) == MtkIspInvalid);
@@ -530,6 +684,7 @@ int main(void)
     FlatFieldAllLayouts();
     LayoutInvariance();
     BandsMatchWholeFrame();
+    RotatedOutputMatchesDirectRender();
     RejectsBadRequests();
     GammaWithinOneLevel();
     WhiteMapsToWhite();

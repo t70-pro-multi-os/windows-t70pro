@@ -154,6 +154,7 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Bytes, ULONG Protect)
     CHECK(Irql == PASSIVE_LEVEL && Protect == (PAGE_READWRITE | PAGE_NOCACHE));
     if ((uint64_t)Pa.QuadPart == 0x1A094000u) {
         R = MtkCamCamsv;
+        M.Camsv = MtkCamsv4;
         Expected = 0x1000u;
     } else {
         for (R = 0; R < MtkCamRegions; ++R)
@@ -648,7 +649,9 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
             }
             return STATUS_SUCCESS;
         }
-        if (!(O->Index == 0 && RearSensor && RearPowered())) return STATUS_IO_TIMEOUT;
+        /* Target 0 is 0x36 (OV13B10), target 1 is 0x10 (OV13855). */
+        if (!(O->Index == (Regs[1][0x300B] == 0xD8 ? 1 : 0) && RearSensor && RearPowered()))
+            return STATUS_IO_TIMEOUT;
         W = L->Transfers[0].Buffer.Simple.Buffer; Wn = L->Transfers[0].Buffer.Simple.BufferCb;
         CHECK(Wn >= 2);
         Reg = (uint32_t)W[0] << 8 | W[1];
@@ -1739,7 +1742,9 @@ static void TestLargeCamsvResources(void)
 {
     for (unsigned Valid = 0; Valid < 2; ++Valid) {
         Fresh();
-        Resources(HUB_BASE_GPIO, 0, 0);
+        AuxResources();
+        Regs[1][0x300B] = 0xD8; Regs[1][0x300C] = 0x55;
+        M.SensorWc = 2640;
         for (unsigned I = 0; I < Res.Count; ++I) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR R = &Res.D[I];
             if (R->Type == CmResourceTypeMemory && R->u.Memory.Start.QuadPart == 0x1A092000) {
@@ -1753,6 +1758,33 @@ static void TestLargeCamsvResources(void)
             CHECK(Status == STATUS_SUCCESS);
             CHECK(Ctx->Camsv == MtkCamsv4 && Ctx->Hub.Soc.Io.Camsv == MtkCamsv4);
             CHECK(Record()->InterruptVector == 393 && MappedBytes[MtkCamCamsv] == 0x1000);
+            MTK_CAMERA_SENSOR_INFO Info;
+            MTK_CAMERA_FRAME Frame;
+            PMTK_CAMERA_CLIENT Rear = NULL;
+            CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_SUCCESS && Info.SensorId == OV13855_SENSOR_ID);
+            CHECK(Info.Width == 1280 && Info.Height == 1568 && Info.Stride == 1600 && Info.Bytes == 1600u * 1568u);
+            CHECK(Ctx->BufferBytes == ((Info.Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u));
+            CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+            CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+            DroppedOutput = 2;
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !CamDomainOn());
+            CHECK(Record()->StartFailures == 2 && RegisterWrites == 1 && !Record()->Published);
+            CHECK(Register(0x1A094138u) == 0x06A001A0u && Register(0x1A094430u) == 1599u);
+            CHECK(Register(0x1A094438u) == 0x08070640u && Register(0x1A09443Cu) == 0x80000500u);
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
+            CHECK(Regs[1][0x3808] == 8 && Regs[1][0x3809] == 0x40 && Regs[1][0x0100] == 1);
+            CHECK(Record()->Capture == 0x00010701u && Record()->Slots[0].Size == 0x06200840u);
+            unsigned Before = Writes;
+            for (unsigned N = 0; N < 30; ++N) {
+                CHECK(SimulateFrame());
+                CHECK(Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS && Frame.Bytes == Info.Bytes);
+                CHECK(Frame.Sequence == N + 2u);
+                Itf.ReleaseFrame(Rear, Frame.Index);
+            }
+            CHECK(Writes == Before && !Flushes && !M.Hang);
+            CHECK(Itf.Stop(Rear) == STATUS_SUCCESS && Record()->Published == 31 && !Record()->Errors);
+            Itf.Close(Rear);
+            CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
             CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS);
         } else {
             CHECK(Status == STATUS_DEVICE_CONFIGURATION_ERROR);

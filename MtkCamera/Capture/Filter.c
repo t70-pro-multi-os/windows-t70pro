@@ -91,12 +91,12 @@ static void CaptureFillRange(KSDATARANGE *Range, ULONG FormatSize, ULONG SampleS
 }
 
 static void CaptureFillCaps(KS_VIDEO_STREAM_CONFIG_CAPS *Caps, const GUID *Specifier, const MTK_CAPTURE_SIZE *Size,
-    ULONG Bytes, ULONGLONG Interval)
+    ULONG Bytes, ULONGLONG Interval, BOOLEAN Rotated)
 {
     Caps->guid = *Specifier;
     Caps->VideoStandard = KS_AnalogVideo_None;
-    Caps->InputSize.cx = (LONG)Size->CropWidth;
-    Caps->InputSize.cy = (LONG)Size->CropHeight;
+    Caps->InputSize.cx = (LONG)(Rotated ? Size->CropHeight : Size->CropWidth);
+    Caps->InputSize.cy = (LONG)(Rotated ? Size->CropWidth : Size->CropHeight);
     Caps->MinCroppingSize.cx = Caps->MaxCroppingSize.cx = (LONG)Size->Width;
     Caps->MinCroppingSize.cy = Caps->MaxCroppingSize.cy = (LONG)Size->Height;
     Caps->MinOutputSize.cx = Caps->MaxOutputSize.cx = (LONG)Size->Width;
@@ -132,7 +132,8 @@ void CaptureBuildDescriptors(CAPTURE_DEVICE *Dev)
             CaptureFillRange(&V->DataRange, sizeof(*V), Bytes, P->Subtype, &CaptureVideoInfo);
             V->bFixedSizeSamples = TRUE;
             V->bTemporalCompression = FALSE;
-            CaptureFillCaps(&V->ConfigCaps, &CaptureVideoInfo, S, Bytes, Interval);
+            CaptureFillCaps(&V->ConfigCaps, &CaptureVideoInfo, S, Bytes, Interval,
+                            Dev->Sensor.Rotation != MtkIspRotationNone);
             V->VideoInfoHeader.dwBitRate = CaptureBitRate(Bytes, Interval);
             V->VideoInfoHeader.AvgTimePerFrame = (REFERENCE_TIME)Interval;
             CaptureFillBitmap(&V->VideoInfoHeader.bmiHeader, S, P);
@@ -141,13 +142,12 @@ void CaptureBuildDescriptors(CAPTURE_DEVICE *Dev)
             CaptureFillRange(&V2->DataRange, sizeof(*V2), Bytes, P->Subtype, &CaptureVideoInfo2);
             V2->bFixedSizeSamples = TRUE;
             V2->bTemporalCompression = FALSE;
-            CaptureFillCaps(&V2->ConfigCaps, &CaptureVideoInfo2, S, Bytes, Interval);
+            CaptureFillCaps(&V2->ConfigCaps, &CaptureVideoInfo2, S, Bytes, Interval,
+                            Dev->Sensor.Rotation != MtkIspRotationNone);
             V2->VideoInfoHeader.dwBitRate = CaptureBitRate(Bytes, Interval);
             V2->VideoInfoHeader.AvgTimePerFrame = (REFERENCE_TIME)Interval;
-            V2->VideoInfoHeader.dwPictAspectRatioX = Dev->Sensor.Portrait
-                ? (S->Wide ? 9u : 3u) : (S->Wide ? 16u : 4u);
-            V2->VideoInfoHeader.dwPictAspectRatioY = Dev->Sensor.Portrait
-                ? (S->Wide ? 16u : 4u) : (S->Wide ? 9u : 3u);
+            V2->VideoInfoHeader.dwPictAspectRatioX = S->Wide ? 16u : 4u;
+            V2->VideoInfoHeader.dwPictAspectRatioY = S->Wide ? 9u : 3u;
             CaptureFillBitmap(&V2->VideoInfoHeader.bmiHeader, S, P);
         }
     }

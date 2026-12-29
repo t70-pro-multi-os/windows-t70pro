@@ -420,7 +420,7 @@ static void ExpectSize(const MTK_CAPTURE_SIZE *S, uint32_t W, uint32_t H, uint32
     CHECK(S->CropX == (((RawW - CropW) / 2u) & ~1u) && S->CropY == (((RawH - CropH) / 2u) & ~1u));
     CHECK(!(S->CropX & 1u) && !(S->CropY & 1u) && !(S->CropWidth & 1u) && !(S->CropHeight & 1u));
     CHECK(S->CropX + S->CropWidth <= RawW && S->CropY + S->CropHeight <= RawH);
-    CHECK(W <= CropW && H <= CropH);
+    CHECK((W <= CropW && H <= CropH) || (H <= CropW && W <= CropH));
 }
 
 static void TestSizes(void)
@@ -450,20 +450,32 @@ static void TestSizes(void)
     ExpectSize(&Sizes[2], 1280, 720, 1632, 918, 1632, 1224);
     ExpectSize(&Sizes[3], 640, 480, 1632, 1224, 1632, 1224);
     ExpectSize(&Sizes[4], 640, 360, 1632, 918, 1632, 1224);
-    /* Frame Server takes portrait media types for the rotated sensors. */
-    S.Portrait = 1u;
+    /* The ISP publishes the corrected landscape sizes for rotated sensors. */
+    S.Rotation = MtkIspRotationCounterClockwise90;
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 4);
-    ExpectSize(&Sizes[0], 912, 1216, 912, 1216, 1632, 1224);
-    ExpectSize(&Sizes[1], 480, 640, 918, 1224, 1632, 1224);
-    ExpectSize(&Sizes[2], 360, 640, 688, 1224, 1632, 1224);
-    ExpectSize(&Sizes[3], 684, 1216, 684, 1216, 1632, 1224);
+    ExpectSize(&Sizes[0], 1216, 912, 912, 1216, 1632, 1224);
+    ExpectSize(&Sizes[1], 640, 480, 918, 1224, 1632, 1224);
+    ExpectSize(&Sizes[2], 640, 360, 688, 1224, 1632, 1224);
+    ExpectSize(&Sizes[3], 1216, 684, 684, 1216, 1632, 1224);
     CHECK(!Sizes[0].Wide && Sizes[3].Wide);
-    S = MakeSensor(2112, 1568, 1, 600);
-    S.Portrait = 1u;
+    S.Rotation = MtkIspRotationClockwise90;
+    CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 4);
+    CHECK(Sizes[0].Width == 1216u && Sizes[0].Height == 912u);
+    /* OV13855 enters Capture after CAMSV's 416-pixel centered horizontal grab. */
+    const uint32_t CamSvSensorX = 416u;
+    S = MakeSensor(1280, 1568, 1, 600);
+    S.Rotation = MtkIspRotationClockwise90;
+    CHECK(S.Stride == 1600u && S.Bytes == 1600u * 1568u);
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 5);
-    ExpectSize(&Sizes[0], 1176, 1568, 1176, 1568, 2112, 1568);
-    ExpectSize(&Sizes[1], 960, 1280, 1176, 1568, 2112, 1568);
-    ExpectSize(&Sizes[2], 720, 1280, 882, 1568, 2112, 1568);
+    ExpectSize(&Sizes[0], 1568, 1176, 1176, 1568, 1280, 1568);
+    ExpectSize(&Sizes[1], 1280, 960, 1176, 1568, 1280, 1568);
+    ExpectSize(&Sizes[2], 1280, 720, 882, 1568, 1280, 1568);
+    CHECK(CamSvSensorX + Sizes[0].CropX == 468u);
+    CHECK(CamSvSensorX + Sizes[1].CropX == 468u);
+    CHECK(CamSvSensorX + Sizes[2].CropX == 614u);
+    CHECK(Sizes[3].CropWidth == 1176u && Sizes[3].CropHeight == 1568u);
+    CHECK(Sizes[4].Width == 640u && Sizes[4].Height == 360u && Sizes[4].Wide &&
+          Sizes[4].CropWidth == 882u && Sizes[4].CropHeight == 1568u);
     /* GC030A: the hub supplies VGA in CAMSV's packed RAW10 layout. */
     S = MakeSensor(640, 480, 0, 0);
     S.Layout = MtkIspRawPacked10;
@@ -476,6 +488,9 @@ static void TestSizes(void)
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 0);
     /* Capacity is honoured. */
     S = MakeSensor(2104, 1560, 1, 600);
+    S.Rotation = (MTK_ISP_ROTATION)3;
+    CHECK(MtkCaptureSensorCheck(&S) == MtkCaptureInvalid);
+    S.Rotation = MtkIspRotationNone;
     CHECK(MtkCaptureSizes(&S, Sizes, 2) == 2);
     /* Malformed modes. */
     S.Stride = 10;
@@ -505,6 +520,10 @@ static void TestLayout(void)
     /* biWidth wider than the image gives the stride; rows stay 4-byte aligned. */
     CHECK(MtkCaptureLayout(MtkIspNv12, 1280, 720, 1344, &L) == MtkCaptureOk);
     CHECK(L.Stride == 1344 && L.Plane1Offset == 1344u * 720u && L.Bytes == 1344u * 1080u);
+    CHECK(MtkCaptureLayout(MtkIspNv12, 1216, 912, 0, &L) == MtkCaptureOk &&
+          L.Stride == 1216 && L.Plane1Offset == 1216u * 912u);
+    CHECK(MtkCaptureLayout(MtkIspYuy2, 640, 360, 0, &L) == MtkCaptureOk &&
+          L.Stride == 1280 && L.Bytes == 1280u * 360u);
     CHECK(MtkCaptureLayout(MtkIspNv12, 2090, 1568, 0, &L) == MtkCaptureOk);
     CHECK(L.Stride == 2092);
     CHECK(MtkCaptureLayout(MtkIspYuy2, 1282, 720, 0, &L) == MtkCaptureOk && L.Stride == 2564);

@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.6 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.9 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after a supported sensor and its frame buffers are ready.
@@ -54,6 +54,31 @@ words from the firmware's CAMS.CTRM method before starting the PHY.
 The method returns only the camera trim words from LK devinfo. Missing
 or invalid calibration keeps the vendor defaults. Hub diagnostic event
 14 reports the ACPI result and which CSI ports have a trim.
+
+### Rear preview and orientation
+
+On the G3D1 tablet, OV13855 still timed out on a first frame with hub
+0.1.3.8, IRQ 393 and the larger FIFO selected. Both the SENINF and camera
+mux measured 2112×1568. The programmed IMGO line was 2640 bytes and the
+IMGO error interrupt had been gated. The snapshot alone does not identify
+the internal hardware condition behind that fault.
+
+Hub 0.1.3.9 retains the stock 2112×1568 sensor mode. CAMSV grabs columns
+[416, 1696) before RAW10 packing. The 1280×1568 output has a 1600-byte
+pitch. The maximal 1176×1568 and 882×1568 crops start at sensor X=468 and
+614 as before. The raw image shrinks from 4,139,520 to 2,508,800 bytes,
+and each buffer still reserves its own 64-byte header. Other modules keep
+their sensor widths. The stock reference for the grab is MT6789
+`libimageio_plat_drv.so`, SHA-256
+`e28ed6e947005f31222a3faa4417d98494ba6084f22ddc264846f6056c6c56c2`,
+`NORMALSV_TG_CTRL::_config` at 0x109f0c and `DMAO_NORMALSV_B::_config`
+at 0x10ccd0. The narrower window is a Windows choice.
+
+Capture 0.1.0.7 rotates at YUV conversion, using the same two RGB lines
+for both preview and stills. The advertised sizes and pitches describe
+the corrected output. Keep the firmware with zero rotation in both
+`_PLD` fields and install both camera packages. The capture INF overwrites
+old Frame Server offsets with zero. See [Windows camera orientation](https://learn.microsoft.com/windows-hardware/drivers/stream/camera-device-orientation).
 
 ### CAMSV interrupt and frame recovery
 
@@ -127,8 +152,8 @@ streams at a time.
 endpoints to Windows Camera. It opens
 its slot on the hub, converts each raw frame with the ISP core, runs auto
 exposure and auto white balance, and drives the rear flash as torch and as
-photo flash. The panel and rotation of each camera come from its ACPI
-`_PLD`.
+photo flash. ACPI `_PLD` identifies the panel. The capture driver corrects
+the installation angle of the two main cameras.
 
 ## Portable cores
 
@@ -189,6 +214,6 @@ IMGO size, stride, FIFO controls, and frame-header enable/address.
 ## Not done
 
 GC6153 stream format, auxiliary module population and rotation, user-selectable
-focus controls, CSI termination trim, OTP calibration, lens shading,
+focus controls, OTP calibration, lens shading,
 full-resolution still modes, and the MediaTek hardware ISP and JPEG paths
 require further work.

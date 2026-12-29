@@ -142,6 +142,16 @@ static uint32_t Channel(MTK_ISP_BAYER Order, uint32_t X, uint32_t Y)
     return Map[Order][(X & 1u) | ((Y & 1u) << 1)];
 }
 
+static uint32_t RenderWidth(const MTK_ISP_GEOMETRY *G)
+{
+    return G->Rotation == MtkIspRotationNone ? G->OutputWidth : G->OutputHeight;
+}
+
+static uint32_t RenderHeight(const MTK_ISP_GEOMETRY *G)
+{
+    return G->Rotation == MtkIspRotationNone ? G->OutputHeight : G->OutputWidth;
+}
+
 static void BuildGamma(uint8_t *Gamma)
 {
     uint32_t Knot = 0;
@@ -200,6 +210,7 @@ MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
         G->CropY > RawHeight || G->CropHeight > RawHeight - G->CropY ||
         !G->OutputWidth || !G->OutputHeight || ((G->OutputWidth | G->OutputHeight) & 1u) ||
         G->OutputWidth > MTK_ISP_MAX_OUTPUT_WIDTH || G->OutputHeight > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        (uint32_t)G->Rotation > (uint32_t)MtkIspRotationCounterClockwise90 ||
         (G->Format != MtkIspNv12 && G->Format != MtkIspYuy2) || G->Bt709 > 1u ||
         G->WhiteLevel > 1023u || G->BlackLevel >= G->WhiteLevel ||
         (uint32_t)G->WhiteLevel - G->BlackLevel < 64u)
@@ -208,7 +219,8 @@ MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
     Plan->SourceColumns = 0;
     Plan->Geometry = *G;
     uint32_t Quads = G->CropWidth / 2u, QuadRows = G->CropHeight / 2u;
-    Plan->Binned = Quads >= G->OutputWidth && QuadRows >= G->OutputHeight;
+    uint32_t OutputWidth = RenderWidth(G), OutputHeight = RenderHeight(G);
+    Plan->Binned = Quads >= OutputWidth && QuadRows >= OutputHeight;
     Plan->SourceColumns = Plan->Binned ? Quads : G->CropWidth;
     Plan->SourceRows = Plan->Binned ? QuadRows : G->CropHeight;
     if (BuildMatrix(Plan, Colour) != MtkIspOk) {
@@ -216,16 +228,16 @@ MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
         return MtkIspInvalid;
     }
     BuildGamma(Plan->Gamma);
-    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+    for (uint32_t X = 0; X < OutputWidth; ++X) {
         if (Plan->Binned) {
-            uint32_t Start = (uint32_t)((uint64_t)X * Quads / G->OutputWidth);
-            uint32_t End = (uint32_t)((uint64_t)(X + 1u) * Quads / G->OutputWidth);
+            uint32_t Start = (uint32_t)((uint64_t)X * Quads / OutputWidth);
+            uint32_t End = (uint32_t)((uint64_t)(X + 1u) * Quads / OutputWidth);
             Plan->ColumnStart[X] = (uint16_t)Start;
             Plan->ColumnCount[X] = (uint16_t)(End - Start);
         } else {
             /* Centre of the output pixel in source pixels. */
             Plan->ColumnStart[X] = (uint16_t)(((uint64_t)(2u * X + 1u) * G->CropWidth) /
-                                              (2u * G->OutputWidth));
+                                              (2u * OutputWidth));
             Plan->ColumnCount[X] = 1;
         }
     }
@@ -276,8 +288,9 @@ static void BinnedRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, ui
 {
     const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
     uint32_t Quads = Plan->SourceColumns;
-    uint32_t Y0 = (uint32_t)((uint64_t)OutputRow * Plan->SourceRows / G->OutputHeight);
-    uint32_t Y1 = (uint32_t)((uint64_t)(OutputRow + 1u) * Plan->SourceRows / G->OutputHeight);
+    uint32_t OutputWidth = RenderWidth(G), OutputHeight = RenderHeight(G);
+    uint32_t Y0 = (uint32_t)((uint64_t)OutputRow * Plan->SourceRows / OutputHeight);
+    uint32_t Y1 = (uint32_t)((uint64_t)(OutputRow + 1u) * Plan->SourceRows / OutputHeight);
     uint32_t Level = G->BlackLevel;
     /* Top-left colour of the crop; X/Y offsets are even so the phase holds. */
     MTK_ISP_BAYER Order = Raw->Order;
@@ -303,7 +316,7 @@ static void BinnedRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, ui
         }
     }
     uint32_t Rows = Y1 - Y0;
-    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+    for (uint32_t X = 0; X < OutputWidth; ++X) {
         uint32_t Start = Plan->ColumnStart[X], Count = Plan->ColumnCount[X];
         uint32_t R = 0, Gs = 0, B = 0;
         for (uint32_t Q = Start; Q < Start + Count; ++Q) {
@@ -322,14 +335,15 @@ static void DemosaicRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, 
 {
     const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
     uint32_t W = G->CropWidth, H = G->CropHeight, Level = G->BlackLevel;
-    uint32_t Sy = (uint32_t)(((uint64_t)(2u * OutputRow + 1u) * H) / (2u * G->OutputHeight));
+    uint32_t OutputWidth = RenderWidth(G), OutputHeight = RenderHeight(G);
+    uint32_t Sy = (uint32_t)(((uint64_t)(2u * OutputRow + 1u) * H) / (2u * OutputHeight));
     /* Reflect across the edge: keeps the Bayer phase of the missing row. */
     uint32_t Up = Sy ? Sy - 1u : Sy + 1u, Down = Sy + 1u < H ? Sy + 1u : Sy - 1u;
     UnpackRow(Raw, G->CropX, G->CropY + Up, W, S->Line[0]);
     UnpackRow(Raw, G->CropX, G->CropY + Sy, W, S->Line[1]);
     UnpackRow(Raw, G->CropX, G->CropY + Down, W, S->Line[2]);
     const uint16_t *A = S->Line[0], *C = S->Line[1], *D = S->Line[2];
-    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+    for (uint32_t X = 0; X < OutputWidth; ++X) {
         uint32_t Sx = Plan->ColumnStart[X];
         uint32_t L = Sx ? Sx - 1u : Sx + 1u, Rt = Sx + 1u < W ? Sx + 1u : Sx - 1u;
         uint32_t Centre = Black(C[Sx], Level);
@@ -369,6 +383,65 @@ static void Chroma(const YUV_COEFFICIENTS *K, int32_t R, int32_t G, int32_t B, u
     *Cr = ClampByte(128 + ((K->Cr[0] * R + K->Cr[1] * G + K->Cr[2] * B + 512) >> 10));
 }
 
+/* Rotate the rendered RGB scanlines directly into the final YUV layout.
+ * One destination column pair uses two rendered source rows. Each RGB row
+ * is built once, then its pixels are written across the requested row band. */
+static void ConvertRotated(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
+    const MTK_ISP_OUTPUT *Output, uint32_t FirstRow, uint32_t Rows, MTK_ISP_SCRATCH *Scratch,
+    const YUV_COEFFICIENTS *K)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t W = G->OutputWidth, H = G->OutputHeight;
+    uint32_t RenderWidth = H, RenderHeight = W;
+    if (!Rows) return;
+    for (uint32_t X = 0; X < W; X += 2u) {
+        uint32_t SourceRow0, SourceRow1;
+        if (G->Rotation == MtkIspRotationClockwise90) {
+            SourceRow0 = RenderHeight - 1u - X;
+            SourceRow1 = SourceRow0 - 1u;
+        } else {
+            SourceRow0 = X;
+            SourceRow1 = X + 1u;
+        }
+        uint8_t *First = Scratch->Rgb[0], *Second = Scratch->Rgb[1];
+        OutputRow(Plan, Raw, SourceRow0, Scratch, First);
+        OutputRow(Plan, Raw, SourceRow1, Scratch, Second);
+        for (uint32_t Y = FirstRow; Y < FirstRow + Rows; Y += 2u) {
+            uint8_t *L0 = Output->Plane0 + (size_t)Output->Stride0 * Y;
+            uint8_t *L1 = L0 + Output->Stride0;
+            if (G->Format == MtkIspNv12) {
+                uint8_t *Uv = Output->Plane1 + (size_t)Output->Stride1 * (Y / 2u);
+                uint32_t Column0 = G->Rotation == MtkIspRotationClockwise90
+                    ? Y : RenderWidth - 1u - Y;
+                uint32_t Column1 = G->Rotation == MtkIspRotationClockwise90
+                    ? Y + 1u : RenderWidth - 2u - Y;
+                const uint8_t *A = First + 3u * Column0;
+                const uint8_t *B = Second + 3u * Column0;
+                const uint8_t *C = First + 3u * Column1;
+                const uint8_t *D = Second + 3u * Column1;
+                L0[X] = Luma(K, A);
+                L0[X + 1u] = Luma(K, B);
+                L1[X] = Luma(K, C);
+                L1[X + 1u] = Luma(K, D);
+                Chroma(K, A[0] + B[0] + C[0] + D[0], A[1] + B[1] + C[1] + D[1],
+                       A[2] + B[2] + C[2] + D[2], &Uv[X], &Uv[X + 1u]);
+            } else {
+                for (uint32_t Half = 0; Half < 2u; ++Half) {
+                    uint32_t Column = G->Rotation == MtkIspRotationClockwise90
+                        ? Y + Half : RenderWidth - 1u - (Y + Half);
+                    const uint8_t *A = First + 3u * Column;
+                    const uint8_t *B = Second + 3u * Column;
+                    uint8_t *Line = Half ? L1 : L0;
+                    Line[2u * X] = Luma(K, A);
+                    Line[2u * X + 2u] = Luma(K, B);
+                    Chroma(K, 2 * (A[0] + B[0]), 2 * (A[1] + B[1]), 2 * (A[2] + B[2]),
+                           &Line[2u * X + 1u], &Line[2u * X + 3u]);
+                }
+            }
+        }
+    }
+}
+
 MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
     const MTK_ISP_OUTPUT *Output, uint32_t FirstRow, uint32_t Rows, MTK_ISP_SCRATCH *Scratch)
 {
@@ -387,6 +460,10 @@ MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *
         return MtkIspInvalid;
     }
     const YUV_COEFFICIENTS *K = G->Bt709 ? &Bt709 : &Bt601;
+    if (G->Rotation != MtkIspRotationNone) {
+        ConvertRotated(Plan, Raw, Output, FirstRow, Rows, Scratch, K);
+        return MtkIspOk;
+    }
     for (uint32_t Y = FirstRow; Y < FirstRow + Rows; Y += 2u) {
         uint8_t *Top = Scratch->Rgb[0], *Bottom = Scratch->Rgb[1];
         OutputRow(Plan, Raw, Y, Scratch, Top);

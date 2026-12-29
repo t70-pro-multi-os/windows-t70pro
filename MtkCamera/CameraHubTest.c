@@ -193,13 +193,16 @@ static void Dma(void)
     uint32_t Pitch = *Cr(MtkCamCamsv, 0x438) & 0xFFFFu, R, C; int B;
     if (!M.Latched) return;
     B = BufferOf(M.Latched);
+    uint32_t Grab = *Cr(MtkCamCamsv, 0x138), Start = Grab & 0xFFFFu, End = Grab >> 16;
+    CHECK(Start < End && !(Start & 3u) && End * 10u <= M.SensorWc * 8u);
+    CHECK(Xs == (((End - Start) * 10u / 8u + 7u) & ~7u));
     E.DmaExtent = (uint64_t)(Ys - 1u) * Pitch + Xs;
     CHECK(B >= 0 && Xs <= Pitch && E.DmaExtent <= Hub.BufferBytes);
     CHECK(M.LatchedHeader == M.Latched + Pitch * Ys);
     CHECK((uint64_t)Pitch * Ys + MTK_CAM_FRAME_HEADER_BYTES <= Hub.BufferBytes);
     memset(Mem[B] + Pitch * Ys, 0x5a, MTK_CAM_FRAME_HEADER_BYTES);
     for (R = 0; R < Ys; R++)
-        for (C = 0; C < Xs; C++) Mem[B][(uint64_t)R * Pitch + C] = Pattern(E.Frame, R, C);
+        for (C = 0; C < Xs; C++) Mem[B][(uint64_t)R * Pitch + C] = Pattern(E.Frame, R, Start * 10u / 8u + C);
 }
 static void Done(void) { Dma(); CamsvDone(); }
 /* One frame: SOF interrupt, DMA, DONE interrupt. */
@@ -274,9 +277,10 @@ static int AllOff(void)
 static void CheckFrame(uint32_t Index, uint64_t Frame)
 {
     const uint8_t *P = Mem[Index]; uint32_t Stride = Hub.Stream.Stride, Last = Hub.Stream.Height - 1u;
-    CHECK(P[0] == Pattern(Frame, 0, 0) && P[17] == Pattern(Frame, 0, 17));
-    CHECK(P[(uint64_t)Stride * Last + 5] == Pattern(Frame, Last, 5));
-    CHECK(P[(uint64_t)Stride * 100 + 33] == Pattern(Frame, 100, 33));
+    const uint32_t Left = Hub.Stream.GrabX * 10u / 8u;
+    CHECK(P[0] == Pattern(Frame, 0, Left) && P[17] == Pattern(Frame, 0, Left + 17));
+    CHECK(P[(uint64_t)Stride * Last + 5] == Pattern(Frame, Last, Left + 5));
+    CHECK(P[(uint64_t)Stride * 100 + 33] == Pattern(Frame, 100, Left + 33));
 }
 /* The client takes the frame that is ready, checks it and gives it back. */
 static uint64_t Take(unsigned Slot)
@@ -338,7 +342,7 @@ static void TestProbe(void)
     Fit(1, MtkSensorCandidate(1, 1), 0x36);
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
     CHECK(strcmp(Hub.Sensor[0].Desc->Name, "ov13855") == 0 && strcmp(Hub.Sensor[1].Desc->Name, "ov08d10") == 0);
-    CHECK(MtkCamHubMode(&Hub, 0, &W, &H, &S, &B) == MtkHubOk && W == 2112 && S == 2640 && B <= BUFFER_BYTES);
+    CHECK(MtkCamHubMode(&Hub, 0, &W, &H, &S, &B) == MtkHubOk && W == 1280 && H == 1568 && S == 1600 && B == 1600u * H);
     CHECK(AllOff());
 
     /* An empty slot. */
@@ -356,11 +360,12 @@ static void TestProbe(void)
 /* Sensor IDs, addresses, 5 buffers and unmatched aux ID from the tablet.
  * Exercise the real pair through capture, including a switch with a frame
  * still held by the outgoing client. */
-static void TestTabletSwitch(void)
+static void TestTabletSwitch(MTK_CAMSV Camsv)
 {
     MTK_HUB_IO Io = HubIo();
     uint32_t Pa[5], Index, Bytes, Held;
     Board();
+    Io.Soc.Camsv = M.Camsv = Camsv;
     Fit(0, MtkSensorCandidate(0, 1), 0x10);
     Fit(1, MtkSensorCandidate(1, 1), 0x36);
     Fit(2, MtkSensorCandidate(2, 0), 0x40);
@@ -372,20 +377,32 @@ static void TestTabletSwitch(void)
     CHECK(Hub.Present[1] && Hub.Sensor[1].Desc->Id == OV08D10_SENSOR_ID);
     CHECK(!Hub.Present[2] && Hub.Sensor[2].ProbedIds[0] == 0xBA40);
     for (unsigned I = 0; I < 5; I++) Pa[I] = PHYS0 + I * PHYS_STEP;
-    CHECK(MtkCamHubSetBuffers(&Hub, 5, 4141056, Mem, Pa) == MtkHubOk);
+    const uint32_t Need = 1600u * 1568u + MTK_CAM_FRAME_HEADER_BYTES;
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, Need, Mem, Pa) == MtkHubOk);
+    Hub.RouteTries = Hub.CaptureTries = 255;
     for (unsigned I = 0; I < 4; I++) {
         M.CountAtEnd = I & 1; M.QueueAtStart = I >> 1;
         CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk);
         CHECK(Hub.Route[1].Lanes == 2 && Hub.Route[1].Port == 0 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 1, &Held, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
         CHECK(Bytes == 2048u * 1224u);
+        CHECK(*Cr(MtkCamCamsv, 0x138) == 1632u << 16 && Hub.Stream.GrabX == 0);
+        CHECK(Hub.RouteTries == 256u + 2u * I && Hub.CaptureTries == Hub.RouteTries);
         CheckFrame(Held, 1);
         CHECK(MtkCamHubStart(&Hub, 0) == MtkHubBusy);
         CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && MtkCamHubHeld(&Hub) == 1);
         CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
         CHECK(Hub.Route[0].Lanes == 4 && Hub.Route[0].Port == 1 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 0, &Index, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
-        CHECK(Index != Held && Bytes == 2640u * 1568u);
+        CHECK(Index != Held && Bytes == 1600u * 1568u && Bytes == E.DmaExtent);
+        /* Input remains full width, only CAMSV's grab and IMGO shrink. */
+        CHECK(M.SensorWc == 2640 && Hub.Stream.Width == 1280 && Hub.Stream.GrabX == 416);
+        CHECK(*Cr(MtkCamCamsv, 0x138) == (1696u << 16 | 416u));
+        CHECK(*Cr(MtkCamCamsv, 0x13c) == 1568u << 16);
+        CHECK(*Cr(MtkCamCamsv, 0x430) == 1599u && *Cr(MtkCamCamsv, 0x434) == 1567u);
+        CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08070640u && *Cr(MtkCamCamsv, 0x448) == 0);
+        CHECK(M.LatchedHeader == M.Latched + Bytes && Mem[Index][Bytes] == 0x5a);
+        CHECK(Mem[Index][0] == Pattern(1, 0, 520) && Mem[Index][1599] == Pattern(1, 0, 2119));
         CheckFrame(Index, 1);
         CHECK(MtkCamHubRelease(&Hub, 1, Held) == MtkHubOk);
         CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
@@ -747,7 +764,8 @@ int main(void)
     for (unsigned I = 0; I < BUFFERS; I++) CHECK((Mem[I] = malloc(BUFFER_BYTES)) != NULL);
     TestInitialize();
     TestProbe();
-    TestTabletSwitch();
+    TestTabletSwitch(MtkCamsv2);
+    TestTabletSwitch(MtkCamsv4);
     for (int I = 0; I < 4; I++) TestStream(I & 1, I >> 1);
     TestHeld();
     TestEvents();

@@ -2,22 +2,24 @@
 
 `MtkCamera.sys` is the AVStream capture driver for `ACPI\HANA67A9` (CAM0,
 rear), `ACPI\HANA67AA` (CAM1, front), and `ACPI\HANA67B1` (CAM2, rear
-auxiliary). Firmware reports the panel with a zero rotation in `_PLD`.
-The rear and front interfaces declare their uncorrected 270° and 90° clockwise
-orientation via `FSSensorOrientation`. Windows Frame Server counter-rotates
-these frames before delivering them to applications.
+auxiliary). Firmware reports the panel with a zero rotation in `_PLD`. The rear and
+front streams are corrected clockwise and counterclockwise by 90°,
+respectively, inside the software ISP as it writes NV12 or YUY2. The INF writes
+`FSSensorOrientation` as a DWORD zero on all three global interfaces, so
+Frame Server does not rotate the already corrected output. Rotation uses two
+existing RGB scanlines and writes directly to the destination planes.
 The camera hub provides RAW10 frames and owns the sensors, capture path and
 flash. `../CameraIsp.c` processes those frames in software.
 
 | File | Role |
 | --- | --- |
 | `CaptureCore.h`, `CaptureCore.c` | Portable core: output sizes, layouts, pacing, timestamps, AE/AWB loop, still and flash state machine, hub client lifetime. No kernel dependencies. |
-| `CaptureCoreTest.c` | Host test of the core against an emulated hub (ASan/UBSan). |
+| `CaptureCoreTest.c` | Host test of sizes, layouts and the core against an emulated hub (ASan/UBSan). |
 | `Capture.h` | Private declarations shared by the KS glue. |
 | `Driver.c` | Device: hub discovery and attach, PnP notifications, frame worker thread, hub side of the core's ops. |
 | `Filter.c` | KS objects: descriptors, format parsing and intersection, properties, pin queues. |
 | `MtkCamera.inf` | Camera-class package for the three hardware IDs. |
-| `build.py` | Host test, kernel compile and link, image and INF checks, package output. |
+| `build.py` | Capture and ISP host tests, kernel compile and link, image and INF checks, package output. |
 
 ## Build
 
@@ -25,9 +27,10 @@ flash. `../CameraIsp.c` processes those frames in software.
 python3 Windows/MtkCamera/Capture/build.py [--output-dir NEW_DIR]
 ```
 
-The script runs the core's host test, compiles `Driver.c`, `Filter.c`,
-`CaptureCore.c` and `../CameraIsp.c` with clang in cl mode (`/W4 /WX`,
-ARM64, `/kernel`) through `../wdk.py`, links a WDM image against `ks.lib`
+The script runs the capture core and ISP host tests (both with
+ASan/UBSan), compiles `Driver.c`, `Filter.c`, `CaptureCore.c` and
+`../CameraIsp.c` with clang in cl mode (`/W4 /WX`, ARM64, `/kernel`)
+through `../wdk.py`, links a WDM image against `ks.lib`
 and `ksguid.lib` with `GsDriverEntry`, checks the PE flags and that the
 image imports the AVStream, PnP and thread routines it relies on and nothing
 from KMDF, and checks the INF against the package. With `--output-dir` the
@@ -39,34 +42,34 @@ is unsigned; it is installed with test signing like the other drivers here.
 
 Formats come from the slot's streaming mode as the hub reports it
 (`MTK_CAMERA_SENSOR_INFO`), so the filter factory is created only after the
-first successful hub query. Sizes, in order:
+first successful hub query. The rear and front outputs are landscape after
+the ISP applies their mounting correction; the auxiliary endpoint remains
+unrotated. The rear OV13855 reaches Capture as a 1280x1568 CAMSV grab at
+sensor X=416, with a 1600-byte RAW10 pitch. The 1176x1568 standard crop then
+starts at sensor X=468, and the 882x1568 widescreen crop at sensor X=614.
+Sizes are listed in corrected output coordinates:
 
-* the largest centred 4:3 window, a multiple of 8 wide, read 1:1 (2080x1560
-  from a 2104x1560 mode, 1632x1224 from 1632x1224, and 640x480 from the
-  GC030A mode);
-* 1920x1080 when the centred 16:9 window holds it (rear only);
-* 1280x960, 1280x720, 640x480, 640x360 scaled down from the centred 4:3 or
-  16:9 window.
+* the largest centred 4:3 window, read 1:1 after exchanging the render axes
+  for a rotated stream (the 1632x1224 front mode publishes 1216x912);
+* 1920x1080 when the centred 16:9 crop can supply it;
+* 1280x960, 1280x720, 640x480 and 640x360 when their correctly oriented crop
+  can supply them without upscaling;
+* a largest native widescreen size when a rotated sensor cannot supply the
+  standard 720p output.
 
-For the rotated rear and front sensors, the driver publishes their
-uncorrected portrait sizes and strides before Frame Server rotation. It
-includes a native widescreen crop when the sensor cannot fill the standard
-720p size. The auxiliary endpoint uses the landscape sizes directly.
+The ISP maps each corrected output pixel directly to the Bayer crop and
+writes into the caller's NV12 or YUY2 buffer. NV12 chroma is formed from the
+correct destination 2x2 block. YUY2 chroma is formed from each pair of
+corrected horizontal output pixels. No intermediate frame or stretch is used.
 
-Nothing is ever scaled up. Each size is offered as NV12 and YUY2, first as
-`KS_DATARANGE_VIDEO` (`KS_VIDEOINFOHEADER`), then as `KS_DATARANGE_VIDEO2`
+Each size is offered as NV12 and YUY2, first as `KS_DATARANGE_VIDEO`
+(`KS_VIDEOINFOHEADER`), then as `KS_DATARANGE_VIDEO2`
 (`KS_VIDEOINFOHEADER2`, progressive, picture aspect 4:3 or 16:9), the way
-`usbvideo.sys` lists both. `biSizeImage` is the DWORD-aligned layout: for
-NV12 the luma plane is `stride * height` and the interleaved CbCr plane
-`stride * height / 2` right after it; YUY2 rows are `2 * width` rounded up to
-4 bytes ([Recommended 8-bit YUV formats][yuv]). A connection format may
-set `rcTarget` at the origin and a wider `biWidth`; then `biWidth` is the
-row pitch and the stride padding is left untouched.
-
-The nominal rate is the sensor's (30 fps). `ConfigCaps` allow down to a
-quarter of it, and `KSPROPERTY_VIDEOCONTROL_FRAME_RATES` reports the sensor
-rate, half and quarter. A slower pin rate drops frames evenly rather than
-in bursts.
+`usbvideo.sys` lists both. `biWidth`, `biHeight`, picture aspect,
+`biSizeImage`, sample size, pitch and buffer layout describe the corrected
+output. A connection format may set `rcTarget` at the origin and a wider
+`biWidth`; then `biWidth` is the row pitch and the stride padding is left
+untouched.
 
 ## Pins and streaming
 
@@ -204,7 +207,10 @@ MIPI10 BGGR frames of flat, ramp and split scenes whose level follows the
 programmed exposure two frames late, with an LED that lights frames fully
 from the third after it turns on and honours its timeout. It checks:
 
-* the size lists of the rear and front modes, crops and malformed modes;
+* corrected landscape size lists for both rotation directions, crop bounds,
+  the unchanged auxiliary sizes and malformed modes;
+* NV12 and YUY2 rotation against directly rendered asymmetric frames,
+  including chroma, padded pitches, buffer bounds and both Bayer scaling paths;
 * layouts and strides, interval limits, QPC conversion, clock mapping,
   pacing;
 * conversion byte for byte against a direct ISP conversion with stride

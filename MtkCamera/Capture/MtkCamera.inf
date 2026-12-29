@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider=%Provider%
-DriverVer=12/28/2026,0.1.0.6
+DriverVer=12/29/2026,0.1.0.7
 CatalogFile=MtkCamera.cat
 PnpLockdown=1
 [Manufacturer]
@@ -54,14 +54,15 @@ AddReg=AuxRear.Interface.AddReg
 [Rear.Interface.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%Rear.FriendlyName%
-HKR,,FSSensorOrientation,0x00010001,270
+HKR,,FSSensorOrientation,0x00010001,0
 [Front.Interface.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%Front.FriendlyName%
-HKR,,FSSensorOrientation,0x00010001,90
+HKR,,FSSensorOrientation,0x00010001,0
 [AuxRear.Interface.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%AuxRear.FriendlyName%
+HKR,,FSSensorOrientation,0x00010001,0
 [Rear.NT.Services]
 AddService=MtkCamera,0x00000002,Service
 [Front.NT.Services]

@@ -20,7 +20,8 @@ MTK_CAPTURE_STATUS MtkCaptureSensorCheck(const MTK_CAPTURE_SENSOR *Sensor)
     if (S->Width < 64u || S->Height < 48u || (S->Width | S->Height) & 1u ||
         S->Width > MTK_ISP_MAX_SOURCE_WIDTH || S->Height > MTK_ISP_MAX_SOURCE_HEIGHT)
         return MtkCaptureInvalid;
-    if ((uint32_t)S->Layout > (uint32_t)MtkIspRaw16 || (uint32_t)S->Order > (uint32_t)MtkIspBayerBggr)
+    if ((uint32_t)S->Layout > (uint32_t)MtkIspRaw16 || (uint32_t)S->Order > (uint32_t)MtkIspBayerBggr ||
+        (uint32_t)S->Rotation > (uint32_t)MtkIspRotationCounterClockwise90)
         return MtkCaptureInvalid;
     uint32_t Row = MtkIspRawRowBytes(S->Layout, S->Width);
     if (!Row || S->Stride < Row || (uint64_t)S->Stride * (S->Height - 1u) + Row > S->Bytes)
@@ -57,9 +58,11 @@ static MTK_CAPTURE_SIZE AspectCrop(const MTK_CAPTURE_SENSOR *S, uint32_t AspectW
 }
 
 static void AddSize(MTK_CAPTURE_SIZE *Sizes, uint32_t Capacity, uint32_t *Count,
-    const MTK_CAPTURE_SIZE *Crop, uint32_t Width, uint32_t Height)
+    const MTK_CAPTURE_SIZE *Crop, uint32_t Width, uint32_t Height, int Rotated)
 {
-    if (!Width || !Height || Width > Crop->CropWidth || Height > Crop->CropHeight) return;
+    uint32_t RenderWidth = Rotated ? Height : Width;
+    uint32_t RenderHeight = Rotated ? Width : Height;
+    if (!Width || !Height || RenderWidth > Crop->CropWidth || RenderHeight > Crop->CropHeight) return;
     for (uint32_t I = 0; I < *Count; ++I)
         if (Sizes[I].Width == Width && Sizes[I].Height == Height) return;
     if (*Count >= Capacity) return;
@@ -72,46 +75,48 @@ static void AddSize(MTK_CAPTURE_SIZE *Sizes, uint32_t Capacity, uint32_t *Count,
 uint32_t MtkCaptureSizes(const MTK_CAPTURE_SENSOR *Sensor, MTK_CAPTURE_SIZE *Sizes, uint32_t Capacity)
 {
     if (!Sizes || MtkCaptureSensorCheck(Sensor) != MtkCaptureOk) return 0;
-    const int Portrait = Sensor->Portrait != 0u;
-    const uint32_t StandardWidth = Portrait ? 3u : 4u;
-    const uint32_t StandardHeight = Portrait ? 4u : 3u;
-    const uint32_t WideWidth = Portrait ? 9u : 16u;
-    const uint32_t WideHeight = Portrait ? 16u : 9u;
+    const int Rotated = Sensor->Rotation != MtkIspRotationNone;
+    const uint32_t StandardWidth = Rotated ? 3u : 4u;
+    const uint32_t StandardHeight = Rotated ? 4u : 3u;
+    const uint32_t WideWidth = Rotated ? 9u : 16u;
+    const uint32_t WideHeight = Rotated ? 16u : 9u;
     MTK_CAPTURE_SIZE Standard = AspectCrop(Sensor, StandardWidth, StandardHeight, 0);
     MTK_CAPTURE_SIZE Wide = AspectCrop(Sensor, WideWidth, WideHeight, 1);
     /* The widest exact standard aspect crop with an 8-pixel width alignment.
      * Each axis is a whole number of aspect units, so this is read 1:1. */
     uint32_t Units = Standard.CropWidth / StandardWidth;
     if (Standard.CropHeight / StandardHeight < Units) Units = Standard.CropHeight / StandardHeight;
-    Units &= Portrait ? ~7u : ~1u;
+    Units &= Rotated ? ~7u : ~1u;
     MTK_CAPTURE_SIZE Full = Standard;
-    Full.Width = Full.CropWidth = Units * StandardWidth;
-    Full.Height = Full.CropHeight = Units * StandardHeight;
+    Full.CropWidth = Units * StandardWidth;
+    Full.CropHeight = Units * StandardHeight;
+    Full.Width = Rotated ? Full.CropHeight : Full.CropWidth;
+    Full.Height = Rotated ? Full.CropWidth : Full.CropHeight;
     Full.CropX = Even((Sensor->Width - Full.CropWidth) / 2u);
     Full.CropY = Even((Sensor->Height - Full.CropHeight) / 2u);
     uint32_t Count = 0;
-    AddSize(Sizes, Capacity, &Count, &Full, Full.Width, Full.Height);
+    AddSize(Sizes, Capacity, &Count, &Full, Full.Width, Full.Height, Rotated);
 
     static const struct { uint32_t Width, Height, Wide; } Output[] = {
         {1920u, 1080u, 1u}, {1280u, 960u, 0u}, {1280u, 720u, 1u},
         {640u, 480u, 0u}, {640u, 360u, 1u}
     };
-    for (uint32_t I = 0; I < sizeof(Output) / sizeof(*Output); ++I) {
-        uint32_t Width = Portrait ? Output[I].Height : Output[I].Width;
-        uint32_t Height = Portrait ? Output[I].Width : Output[I].Height;
-        AddSize(Sizes, Capacity, &Count, Output[I].Wide ? &Wide : &Standard, Width, Height);
-    }
-    if (Portrait && Wide.CropHeight < 1280u) {
+    for (uint32_t I = 0; I < sizeof(Output) / sizeof(*Output); ++I)
+        AddSize(Sizes, Capacity, &Count, Output[I].Wide ? &Wide : &Standard,
+                Output[I].Width, Output[I].Height, Rotated);
+    if (Rotated && Wide.CropHeight < 1280u) {
         /* Publish the largest native widescreen mode when the binned sensor
          * cannot supply the standard 720p format without upscaling. */
         Units = Even(Wide.CropWidth / WideWidth);
         if (Even(Wide.CropHeight / WideHeight) < Units) Units = Even(Wide.CropHeight / WideHeight);
         MTK_CAPTURE_SIZE NativeWide = Wide;
-        NativeWide.Width = NativeWide.CropWidth = Units * WideWidth;
-        NativeWide.Height = NativeWide.CropHeight = Units * WideHeight;
+        NativeWide.CropWidth = Units * WideWidth;
+        NativeWide.CropHeight = Units * WideHeight;
+        NativeWide.Width = Rotated ? NativeWide.CropHeight : NativeWide.CropWidth;
+        NativeWide.Height = Rotated ? NativeWide.CropWidth : NativeWide.CropHeight;
         NativeWide.CropX = Even((Sensor->Width - NativeWide.CropWidth) / 2u);
         NativeWide.CropY = Even((Sensor->Height - NativeWide.CropHeight) / 2u);
-        AddSize(Sizes, Capacity, &Count, &NativeWide, NativeWide.Width, NativeWide.Height);
+        AddSize(Sizes, Capacity, &Count, &NativeWide, NativeWide.Width, NativeWide.Height, Rotated);
     }
     return Count;
 }
@@ -263,6 +268,7 @@ MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin,
     G.CropHeight = Size->CropHeight;
     G.OutputWidth = Width;
     G.OutputHeight = Height;
+    G.Rotation = Engine->Sensor.Rotation;
     G.Format = Format;
     /* Media Foundation's default for YUV without a matrix: BT.709 from 720 lines. */
     G.Bt709 = Height >= 720u ? 1u : 0u;

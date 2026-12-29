@@ -49,6 +49,12 @@ typedef enum {
     MtkIspYuy2 = 1
 } MTK_ISP_PIXEL_FORMAT;
 
+typedef enum {
+    MtkIspRotationNone = 0,
+    MtkIspRotationClockwise90 = 1,
+    MtkIspRotationCounterClockwise90 = 2
+} MTK_ISP_ROTATION;
+
 typedef struct {
     const uint8_t *Data;
     uint32_t Bytes;          /* mapped length of Data */
@@ -70,6 +76,7 @@ typedef struct {
     /* Source crop inside the raw frame, in pixels; X/Y/Width/Height even. */
     uint32_t CropX, CropY, CropWidth, CropHeight;
     uint32_t OutputWidth, OutputHeight;  /* both even */
+    MTK_ISP_ROTATION Rotation;           /* applied during conversion without a frame-sized temporary */
     MTK_ISP_PIXEL_FORMAT Format;
     uint8_t Bt709;           /* else BT.601; both limited (16..235) range */
     uint16_t BlackLevel;     /* 10-bit pedestal */

@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 /* MT6789 (isp6s) raw capture path without the vendor HAL:
- *   sensor -> CSI D-PHY port -> SENINFn -> SENINF mux n -> camera mux 5
- *   -> CAMSV2 -> IMGO DMA into a physically contiguous buffer below 4 GiB,
+ *   sensor -> CSI D-PHY port -> SENINFn -> SENINF mux n -> camera mux 5/7
+ *   -> CAMSV2/4 -> IMGO DMA into a physically contiguous buffer below 4 GiB,
  *   larb13 port in physical bypass.
  *
  * Portable core: every register access goes through MTK_CAM_SOC_IO, so the
@@ -99,10 +99,11 @@ typedef struct {
 
 typedef struct {
     MTK_CAM_ROUTE Route;
-    uint32_t Width, Height;  /* active pixels of the raw stream */
+    uint32_t Width, Height;  /* active pixels delivered by the timing generator */
     uint32_t Stride;         /* bytes per line in memory, multiple of 16 */
     uint32_t LaneMbps;       /* per-lane data rate, decides HS trail */
     uint8_t DataType;        /* CSI-2 data type, 0x2B for RAW10 */
+    uint32_t GrabX;          /* first input pixel, before RAW10 packing */
 } MTK_CAM_STREAM;
 
 /* CAMSV writes a frame header beside every image (DMAO_NORMALSV_B::_enable,

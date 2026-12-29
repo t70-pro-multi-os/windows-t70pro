@@ -71,10 +71,10 @@ typedef struct {
     uint16_t AwbGainR, AwbGainB;     /* Q8, D65 */
     uint32_t HasFlash;
     uint32_t FlashMaxMs;
-    uint32_t Portrait;              /* uncorrected format for Frame Server */
+    MTK_ISP_ROTATION Rotation;      /* correction applied by the software ISP */
 } MTK_CAPTURE_SENSOR;
 
-/* One uncorrected output size and the centred raw crop that feeds it. */
+/* One corrected output size and the centred raw crop that feeds it. */
 typedef struct {
     uint32_t Width, Height;
     uint32_t CropX, CropY, CropWidth, CropHeight;

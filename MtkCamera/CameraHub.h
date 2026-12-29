@@ -32,14 +32,14 @@ static const GUID GUID_MTK_CAMERA_HUB_INTERFACE_V1 =
 #define MTK_CAMERA_HUB_INTERFACE_VERSION 1u
 
 #define MTK_CAMERA_SLOTS 3u
-#define MTK_CAMERA_SLOT_REAR 0u   /* stock cam0 MAIN, rear, mounted at 90 degrees */
-#define MTK_CAMERA_SLOT_FRONT 1u  /* stock cam1 SUB, front, mounted at 270 degrees */
+#define MTK_CAMERA_SLOT_REAR 0u   /* stock cam0 MAIN, rear, correct by 90 degrees clockwise */
+#define MTK_CAMERA_SLOT_FRONT 1u  /* stock cam1 SUB, front, correct by 90 degrees counterclockwise */
 #define MTK_CAMERA_SLOT_AUX_REAR 2u /* stock cam2 MAIN2, rear auxiliary */
 
 typedef struct {
     ULONG SensorId;              /* stock SENSOR_ID constant */
     CHAR Name[16];               /* e.g. "ov13b10" */
-    ULONG Width, Height;         /* raw frame of the streaming (preview) mode */
+    ULONG Width, Height;         /* raw frame after the CAMSV grab */
     ULONG Stride, Bytes;         /* DMA layout of one raw frame */
     MTK_ISP_RAW_LAYOUT Layout;   /* MtkIspRawPacked10 */
     MTK_ISP_BAYER Order;         /* of pixel (0,0) */

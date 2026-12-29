@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Emulated register model of the SPM/INFRACFG/TOPCKGEN lease pages and the
- * camera blocks for the host tests, with the frame engine of CAMSV2. The
+ * camera blocks for the host tests, with the CAMSV frame engine. The
  * model flags any camera-block access while the CAM domain is not fully on.
  * Include once per test, after defining CHECK. */
 #ifndef MTK_CAMERA_SOC_MODEL_H
@@ -24,7 +24,8 @@ static struct {
     int SensorPort; uint32_t SensorDt, SensorWc;   /* port with a streaming sensor or -1 */
     unsigned TgBusyUs;        /* TG stays busy this long after VF off */
     int DmaBusy;              /* SW_CTL never reports the DMA idle */
-    /* CAMSV2: TG frame counter, FBC buffer count, and the buffer address the
+    MTK_CAMSV Camsv;           /* independently selected by the simulated board */
+    /* TG frame counter, FBC buffer count, and the buffer address the
      * running frame was given at its start (0: the frame is dropped) with the
      * address of its frame header (0: the header is off) */
     uint8_t TgFrame; unsigned Queued, Drops; uint32_t Latched, LatchedHeader;
@@ -147,14 +148,16 @@ static inline void CamsvDone(void)
     *Cr(MtkCamCamsv, 0x1C) |= 1u << 11;
     if (M.Latched) { M.Queued--; *Cr(MtkCamCamsv, 0x1C) |= 1u << 12; }
 }
-/* Frames flow: packets on the port, its SENINF mux and camera mux 5 on, and
- * CAMSV2 with TG, packer, IMGO, double buffering, clocks and view finder on. */
+/* Frames flow: packets on the port, its SENINF mux and selected camera mux on, and
+ * CAMSV with TG, packer, IMGO, double buffering, clocks and view finder on. */
 static inline int CamsvRuns(void)
 {
     unsigned Sen = (unsigned)M.SensorPort * 2u;
+    unsigned Mux = M.Camsv == MtkCamsv4 ? 7u : 5u;
     return Link() && (*Cr(MtkCamSeninf, 0x010 + 4 * (Sen / 4)) >> 8 * (Sen % 4) & 0xF) == Sen &&
-        (*Cr(MtkCamSeninf, Sen * 0x1000 + 0xD00) & 7) == 1 && (*Cr(MtkCamSeninf, 0x404) >> 8 & 0xF) == Sen &&
-        (*Cr(MtkCamSeninf, 0x410) >> 5 & 1) && (*Cr(MtkCamCamsv, 0x10) & 0x40000015u) == 0x40000015u &&
+        (*Cr(MtkCamSeninf, Sen * 0x1000 + 0xD00) & 7) == 1 && (*Cr(MtkCamSeninf, 0x404) >> (8u * (Mux % 4u)) & 0xF) == Sen &&
+        *Cr(MtkCamSeninf, 0x420 + 4 * Mux) == (M.SensorDt << 16 | 3u) &&
+        (*Cr(MtkCamSeninf, 0x410) >> Mux & 1) && (*Cr(MtkCamCamsv, 0x10) & 0x40000015u) == 0x40000015u &&
         (*Cr(MtkCamCamsv, 0x30) & 0x8005u) == 0x8005u && (*Cr(MtkCamCamsv, 0x130) & 1) && (*Cr(MtkCamCamsv, 0x134) & 1);
 }
 static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)

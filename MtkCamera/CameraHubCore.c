@@ -195,7 +195,14 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
         return MtkHubNoSensor;
     if (!D->Width || !D->Height || (D->Width * 10u) % 8u) return MtkHubInvalid;
     *Width = D->Width; *Height = D->Height;
-    *Stride = (D->Width * 10u / 8u + 15u) & ~15u;
+    /* On the OV13855 the portrait crops used before rotation span at
+     * most 1176 of the 2112 columns (1568 * 3/4). Full-width transfers
+     * faulted on both CAMSV2 and CAMSV4. Grab a centred 1280-wide window
+     * before packing, preserving the Bayer phase and all visible pixels.
+     * The 1600-byte rows consist entirely of whole 64-byte cache lines. */
+    if (Slot == MTK_SENSOR_SLOT_REAR && D->Id == OV13855_SENSOR_ID && D->Width == 2112u && D->Height == 1568u)
+        *Width = 1280u;
+    *Stride = (*Width * 10u / 8u + 15u) & ~15u;
     if ((uint64_t)*Stride * D->Height > UINT32_MAX) return MtkHubInvalid;
     *Bytes = *Stride * D->Height;
     return MtkHubOk;
@@ -252,6 +259,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     H->Io.Unlock(H->Io.Context);
     if (Free < 3) return MtkHubBusy;
     S = &H->Sensor[Slot];
+    T.GrabX = (S->Desc->Width - T.Width) / 2u;
     T.Route.Port = SlotConfig[Slot].Port; T.Route.Lanes = S->Desc->Lanes;
     T.LaneMbps = S->Desc->LaneMbps; T.DataType = S->Desc->CsiDataType;
     H->Stream = T; H->Route[Slot] = T.Route;

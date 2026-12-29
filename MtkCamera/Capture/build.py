@@ -25,6 +25,8 @@ import wdk  # noqa: E402
 INF = CAPTURE / "MtkCamera.inf"
 DRIVER_SOURCES = [CAPTURE / "Driver.c", CAPTURE / "Filter.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
 TEST_SOURCES = [CAPTURE / "CaptureCoreTest.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
+ISP_TEST_SOURCES = [wdk.CAMERA / "CameraIspTest.c", wdk.CAMERA / "CameraIsp.c",
+                    wdk.CAMERA / "CameraSensor.c", wdk.CAMERA / "Sensors/MtkSensorTables.c"]
 HARDWARE_IDS = {
     "Rear": r"ACPI\HANA67A9",
     "Front": r"ACPI\HANA67AA",
@@ -57,7 +59,7 @@ def check_inf():
     strings = {key: value.strip('"') for key, value in inf["Strings"].items()}
     ok = (version["Class"] == "Camera"
           and version["ClassGuid"].lower() == "{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}"
-          and version["DriverVer"] == "12/28/2026,0.1.0.6"
+          and version["DriverVer"] == "12/29/2026,0.1.0.7"
           and version["CatalogFile"] == "MtkCamera.cat"
           and set(inf["SourceDisksFiles"]) == {"MtkCamera.sys"}
           and inf["DestinationDirs"]["DriverCopy"] == "13"
@@ -78,9 +80,7 @@ def check_inf():
         ok = ok and set(section) == wanted
         reg = text.split(f"[{slot}.Interface.AddReg]\n", 1)[1].split("\n[", 1)[0].splitlines()
         wanted_reg = {"HKR,,CLSID,,%Proxy.CLSID%", f"HKR,,FriendlyName,,%{slot}.FriendlyName%"}
-        angle = {"Rear": 270, "Front": 90}.get(slot)
-        if angle is not None:
-            wanted_reg.add(f"HKR,,FSSensorOrientation,0x00010001,{angle}")
+        wanted_reg.add("HKR,,FSSensorOrientation,0x00010001,0")
         ok = ok and set(reg) == wanted_reg
     if not ok:
         raise SystemExit("MtkCamera.inf does not match the package")
@@ -95,8 +95,10 @@ def main():
     check_inf()
     with tempfile.TemporaryDirectory(prefix="woa-camera-capture-") as temporary:
         work = Path(temporary)
-        test = wdk.host_test(work, "capture-test", TEST_SOURCES, include=[CAPTURE])
-        print(f"capture: {test}")
+        capture_test = wdk.host_test(work, "capture-test", TEST_SOURCES, include=[CAPTURE])
+        isp_test = wdk.host_test(work, "camera-isp-test", ISP_TEST_SOURCES)
+        print(f"capture: {capture_test}")
+        print(f"camera ISP: {isp_test}")
         package = work / "MtkCamera"
         package.mkdir()
         objects = wdk.compile_kernel(work, DRIVER_SOURCES, extra=["/I" + str(CAPTURE)])
@@ -112,7 +114,7 @@ def main():
             "status": "ARM64 AVStream (WDM) linked, unsigned",
             "files_sha256": {path.name: wdk.sha256(path) for path in sorted(package.iterdir())},
             "files_bytes": {path.name: path.stat().st_size for path in sorted(package.iterdir())},
-            "host_tests": {"capture": test},
+            "host_tests": {"capture": capture_test, "camera_isp": isp_test},
         })
         (package / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"MtkCamera.sys {image.stat().st_size} bytes, sha256 {wdk.sha256(image)}")

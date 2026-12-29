@@ -436,6 +436,8 @@ MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *T)
     R = &T->Route;
     if (R->Port > 2 || (R->Lanes != 1 && R->Lanes != 2 && R->Lanes != 4)) return MtkCamInvalid;
     if (T->Width < 64 || T->Width > 8192 || T->Height < 64 || T->Height > 8192 || (T->Width & 7)) return MtkCamInvalid;
+    /* The crop must start on a full RAW10 group and end inside the supported raster. */
+    if ((T->GrabX & 3u) || T->GrabX > 8192u - T->Width) return MtkCamInvalid;
     if (T->Stride & 15u || T->Stride < LineBytes(T) || T->Stride > 0xFFF0u) return MtkCamInvalid;
     if (T->DataType != 0x2B || !T->LaneMbps || T->LaneMbps > 2500) return MtkCamInvalid;
     return MtkCamOk;
@@ -624,7 +626,9 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
     C->Streaming = 1; /* Stop must undo the TG from here */
     S = APPLY(C, MtkCamCamsv, 0, Top);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->Width << 16);
+    /* NORMALSV_TG_CTRL::_config (0x109f0c): [start, start + width).
+     * IMGO sees the result of the grab, so its own crop stays at zero. */
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->GrabX | ((T->GrabX + T->Width) << 16));
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_LIN, T->Height << 16);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_XSIZE, LineBytes(T) - 1u);
     if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_YSIZE, T->Height - 1u);
