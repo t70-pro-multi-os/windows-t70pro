@@ -617,9 +617,9 @@ static void CheckSubscriberTimeoutRecovery(void) {
 
   Tick(AT_ENGINE_DRAIN_MS);
   Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
-  Expect("AT+CIMI", "");
+  Expect("AT+CIMI", "001010000000001\r\n"); /* missing final OK */
   Tick(5000);
-  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED && !Core.Imsi[0]);
 
   Tick(AT_ENGINE_DRAIN_MS);
   Subscriber();
@@ -638,7 +638,125 @@ static void CheckSubscriberTimeoutRecovery(void) {
     Tick(5000);
     Tick(AT_ENGINE_DRAIN_MS);
   }
+  /* Three unanswered queries used to leave the line failed forever.
+     The next probe must run without a fresh URC or a Windows request. */
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  const uint64_t Due = MbimCoreNextDeadline(&Core);
+  assert(Due > Now && Due <= Now + 2000U);
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  assert(MbimCoreNextDeadline(&Core) == Due);
+  Tick((uint32_t)(Due - Now) - 1);
+  Idle();
+  Tick(1);
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  Registration();
+  SmsSetup();
+  ImsQuery();
+  Idle();
+  assert(!Core.SubscriberAt && !Core.SimBusyTries && !Core.SimTimeoutTries);
+}
+
+static void CheckSubscriberRetryLimits(void) {
+  Start();
+  Discard();
+
+  /* The final probe completes with failure, leaving no idle polling. */
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  for (unsigned I = 0; I < 6; ++I) {
+    Expect("AT+CPIN?", "");
+    Tick(5000);
+    if (I == 0) assert(Answer(MBIM_STATUS_SUCCESS));
+    Tick(AT_ENGINE_DRAIN_MS);
+    if (I >= 2 && I < 5) {
+      const uint64_t Next = MbimCoreNextDeadline(&Core);
+      assert(Next > Now && Next <= Now + 15000U);
+      Tick((uint32_t)(Next - Now));
+    }
+  }
   assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_FAILURE);
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX);
+  MbimLineDisplayPower(&Core, false);
+  Tick(60000);
+  Idle();
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CPIN?", "+CME ERROR: 10\r\n");
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  MbimLineDisplayPower(&Core, true);
+  Tick(60000);
+  Idle();
+  assert(!Core.SubscriberAt);
+
+  /* Radio off and shutdown cancel outstanding retries. */
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Start();
+  Discard();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "");
+  Tick(5000);
+  assert(Core.SubscriberAt && Answer(MBIM_STATUS_SUCCESS));
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Tick(AT_ENGINE_DRAIN_MS);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Tick(60000);
+  Idle();
+  assert(!Core.SubscriberAt);
+
+  Start();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "");
+  Tick(5000);
+  assert(Core.SubscriberAt);
+  MbimCoreSetModemState(&Core, MbimModemOff, ++Now);
+  Tick(60000);
+  Idle();
+  assert(!Core.SubscriberAt && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+}
+
+static void CheckStartupQueries(void) {
+  Initialize();
+  Modem("+EIND: 128\r\n");
+  MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  /* An outstanding sync must not make Windows wait for the whole AT setup. */
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Query(MBIM_CID_RADIO_STATE);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info + 4) == MBIM_RADIO_ON);
+  assert(Port.Writes == 1);
+  Handshake();
+  Settings();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Expect("AT+CPIN?", "");
+  Tick(5000);
+  assert(MbimCoreNextDeadline(&Core) == Core.SubscriberAt);
+  Tick(AT_ENGINE_DRAIN_MS);
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "001010000000001\r\n" OK);
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  Expect("AT+ICCID?", OK);
+  Expect("AT+CNUM", OK);
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  Registration();
+  SmsSetup();
+  ImsQuery();
+  Expect("AT+ECSQ", OK);
   Idle();
 }
 
@@ -1197,6 +1315,21 @@ static void CheckRadio(void) {
 }
 
 static void CheckRadioResume(void) {
+  Start();
+  Modem("+EGREG: 0\r\n");
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Discard();
+  MbimLineDisplayPower(&Core, false);
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CFUN?", "+CFUN: 1\r\n" OK);
+  Registration();
+  const uint8_t *Recovered = Indication(MBIM_CID_REGISTER_STATE);
+  assert(Recovered && Get32(Recovered + 4) == MBIM_REGISTER_STATE_HOME);
+  Idle();
+
   Start();
   Discard();
 
@@ -2216,6 +2349,8 @@ int main(void) {
   CheckBusySim();
   CheckSubscriberRecovery();
   CheckSubscriberTimeoutRecovery();
+  CheckSubscriberRetryLimits();
+  CheckStartupQueries();
   CheckHostImsBlock();
   CheckConnect();
   CheckAccessPoint();

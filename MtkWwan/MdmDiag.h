@@ -120,6 +120,8 @@ typedef struct {
     uint32_t DataAllocationIndex;
     uint32_t DataAllocationBytes;
     uint32_t BootLastReplyMs;
+    uint32_t DrdiLoadMs;       /* storage calls before modem release */
+    uint32_t BootFsServiceMs;  /* handling file requests while waiting for HS2 */
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

@@ -19,6 +19,13 @@ and network state and drops active data sessions. It drains any AT command in
 progress before handling new requests. The SIM event notifications trigger a
 fresh subscriber query.
 
+During initialization Windows can query readiness and radio state without
+waiting behind the AT setup. Two quick retries of a missing SIM response
+are followed by retries after 2, 5 and 15 seconds. Exhaustion stops the
+timer. A display wake can recheck that slot once. Removing the SIM or
+turning the radio off cancels the timeout retry. A wake with RF already on
+and no registration refreshes registration without cycling the radio.
+
 The ARM64 package build, ACPI resource comparison and host tests use synthetic modem traffic. Device qualification for this revision still needs cold boot, both SIM slots, registration, data, calls and SMS, and recovery after a power transition.
 
 ## Dual SIM
@@ -124,7 +131,15 @@ for the internal disk.
 sessions, the last failed AT command and how far the traffic got. They follow
 every change and get the final counts when the device stops. `MtkMdmPowerStopStep`
 is the `MTK_MD_POWER_STEP` (`MdPower.h`) that failed at the stop. `MtkMdmRadioOff`
-keeps the radio switch of Windows across restarts.
+keeps the radio switch of Windows across restarts. CMUX frame counts are
+sampled with changes in modem, transport or connection state. Frame counts
+alone do not schedule a registry write.
+
+The boot record separates firmware reads before modem release
+(`DrdiLoadMs`) from time servicing file requests during the HS2 wait
+(`BootFsServiceMs`). Both are elapsed milliseconds. The firmware reader
+uses aligned runs up to 64 KiB and falls back to 4 KiB if the disk
+rejects larger transfers.
 
 After SIM readiness and attach APN setup, the first registration refresh runs
 ahead of background SMS and IMS setup. The last three DWORDs of the MBIM
@@ -175,9 +190,10 @@ allows one new boot in the same D0 entry. A second timeout keeps the failure
 visible to MBIM. During HS2, a file or RPC reply with a busy CCIF notification
 stays in its TX ring. The driver checks for unread replies and retries just
 their notifications. `BootNotifyPending`, `BootNotifyDeferred` and
-`BootNotifyKicks` show how this went. The 30 s handshake deadline still
-applies. A concurrent D0 exit cancels recovery and joins the modem thread before
-tearing down hardware.
+`BootNotifyKicks` describe these boot replies. After boot both SIMs use a
+shared AT ring. A missed notification arms 10 ms rechecks for up to 250 ms.
+The driver sends only the notification for unread commands. A concurrent
+D0 exit cancels recovery and joins the modem thread before teardown.
 
 Runtime CCIF, CMUX and DMA faults use the same bounded in-place recovery.
 The two executor devices remain bound during recovery. This avoids

@@ -163,6 +163,28 @@ static bool CallOn(unsigned S, uint32_t Action) {
   return MbimLineCall(&Routes, &Call, ++Now);
 }
 
+static void CheckSlotTimeout(void) {
+  BootPair(true, true);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  const unsigned PeerWrites = Other.Writes;
+  const uint32_t Generation = Target(1).Generation;
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  for (unsigned I = 0; I < 3; ++I) {
+    Reply(0, "AT+CPIN?", "");
+    Tick(5000);
+    Tick(AT_ENGINE_DRAIN_MS);
+    assert(Status().Lines[1].Registered && Target(1).Generation == Generation);
+  }
+  const uint64_t RetryAt = Core.SubscriberAt;
+  assert(RetryAt > Now);
+  Event(0, "+CPIN: REMOVED\r\n");
+  Reply(0, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  Tick(60000);
+  Quiescent();
+  assert(!Core.SubscriberAt && Status().Lines[0].State == SIM_EMPTY);
+  assert(Other.Writes == PeerWrites && Status().Lines[1].Registered && Target(1).Generation == Generation);
+}
+
 static void CheckDualCalls(void) {
   BootPair(true, true);
   Event(0, "+ECSQ: 0,99,-276,1,1,1,1,4096\r\n");
@@ -978,6 +1000,7 @@ static void CheckDualProvisioned(void) {
 }
 
 int main(void) {
+  CheckSlotTimeout();
   CheckDualCalls();
   CheckDualSms();
   CheckSend();

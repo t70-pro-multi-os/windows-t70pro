@@ -181,18 +181,46 @@ static void BootNotify(void) {
   CHECK(MtkCcifHifSend(&Hif, &Ap, FsQueue, M, sizeof(M), 1) == MtkCcifHifOk);
   Message(M, sizeof(M), MTK_CCCI_RPC_TX, 0, 0, sizeof(M));
   CHECK(MtkCcifHifSend(&Hif, &Ap, RpcQueue, M, sizeof(M), 1) == MtkCcifHifOk);
-  CHECK(Hif.BootNotifyPending == ApBlock.Regs[1] && Hif.BootNotifyDeferred == 2);
-  MtkCcifHifRetryBootNotify(&Hif, &Ap);
-  CHECK(Hif.BootNotifyPending == ApBlock.Regs[1] && !Hif.BootNotifyKicks);
+  CHECK(Hif.NotifyPending == ApBlock.Regs[1] && Hif.NotifyDeferred == 2);
+  MtkCcifHifRetryNotify(&Hif, &Ap);
+  CHECK(Hif.NotifyPending == ApBlock.Regs[1] && !Hif.NotifyKicks);
 
   /* The modem consumed the RPC reply under its earlier notification. */
   Hif.Normal.View[RpcQueue].Shared->Transmit.Read = Hif.Normal.View[RpcQueue].Shared->Transmit.Write;
   ApBlock.Regs[1] = 0;
-  MtkCcifHifRetryBootNotify(&Hif, &Ap);
-  CHECK(!Hif.BootNotifyPending && Hif.BootNotifyKicks == 1);
+  MtkCcifHifRetryNotify(&Hif, &Ap);
+  CHECK(!Hif.NotifyPending && Hif.NotifyKicks == 1);
   CHECK(ApBlock.Regs[1] == (1U << FsQueue) && ApBlock.LastChannel == FsQueue);
   CHECK(Hif.Normal.View[FsQueue].Shared->Transmit.Write == 48 && Hif.TxPackets == Before + 2);
   CHECK(Hif.TxSequence[MTK_CCCI_FS_TX] == 1 && Hif.TxSequence[MTK_CCCI_RPC_TX] == 1);
+}
+
+static void SharedAtNotify(void) {
+  uint8_t Frame[32];
+  const uint32_t Queue = 5U, Mask = 1U << Queue;
+  CHECK(MtkCcifHifResetQueues(&Hif) == MtkCcifHifOk);
+  memset(&ApBlock, 0, sizeof(ApBlock));
+  Message(Frame, sizeof(Frame), MTK_CCCI_AT_TX, 0, 0, sizeof(Frame));
+  CHECK(MtkCcifHifSend(&Hif, &Ap, Queue, Frame, sizeof(Frame), 0) == MtkCcifHifOk);
+  MTK_CCCI_SHARED_RING *Ring = Hif.Normal.View[Queue].Shared;
+  Ring->Transmit.Read = Ring->Transmit.Write;
+  CHECK(MtkCcifHifSend(&Hif, &Ap, Queue, Frame, sizeof(Frame), 0) == MtkCcifHifOk);
+  CHECK(Hif.NotifyPending == Mask && Hif.NotifyDeferred == 1U);
+  const uint32_t Posted = Ring->Transmit.Write, Packets = Hif.TxPackets;
+  MtkCcifHifRetryNotify(&Hif, &Ap);
+  CHECK(Hif.NotifyPending == Mask && !Hif.NotifyKicks);
+  ApBlock.Regs[1] = 0;
+  MtkCcifHifRetryNotify(&Hif, &Ap);
+  CHECK(Hif.NotifyKicks == 1U && !Hif.NotifyPending && ApBlock.Regs[1] == Mask);
+  CHECK(Hif.TxPackets == Packets && Ring->Transmit.Write == Posted && Hif.TxSequence[MTK_CCCI_AT_TX] == 2U);
+
+  /* A single earlier interrupt may cover both slots. Do not ring an empty queue. */
+  CHECK(MtkCcifHifSend(&Hif, &Ap, Queue, Frame, sizeof(Frame), 0) == MtkCcifHifOk);
+  CHECK(Hif.NotifyPending == Mask);
+  Ring->Transmit.Read = Ring->Transmit.Write;
+  ApBlock.Regs[1] = 0;
+  MtkCcifHifRetryNotify(&Hif, &Ap);
+  CHECK(!Hif.NotifyPending && Hif.NotifyKicks == 1U && !ApBlock.Regs[1]);
 }
 
 static void ResetAndException(void) {
@@ -331,6 +359,7 @@ int main(void) {
   ReceivePath();
   ResetAndException();
   BootNotify();
+  SharedAtNotify();
   Sram();
   CoolingPath();
   printf("CcifHifTest: %u checks, %u failures\n", Checks, Failures);

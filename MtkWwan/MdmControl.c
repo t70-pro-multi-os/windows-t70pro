@@ -19,7 +19,7 @@
 #define MDM_CCCI_SYSTEM_RX 2U
 #define MDM_CCCI_SYSTEM_TX 3U
 #define MDM_CCCI_AT_RX 10U
-#define MDM_CCCI_AT_TX 12U
+#define MDM_NOTIFY_WINDOW_MS 250U
 #define MDM_CCCI_FS_RX 14U
 #define MDM_CCCI_RPC_RX 32U
 /* mtk_ccci_common.h, system channel */
@@ -285,10 +285,15 @@ static void FsDispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args, uint3
     WDFWAITLOCK Lock = C->ServingRuntime ? C->RuntimeLock : NULL;
     if (Lock)
         WdfWaitLockRelease(Lock);
-    if (!InterlockedCompareExchange(&C->Stopping, 0, 0))
+    if (!InterlockedCompareExchange(&C->Stopping, 0, 0)) {
+        const BOOLEAN Boot = C->Boot.State == MtkMdBootWaitHs2;
+        const uint64_t Start = Boot ? KeQueryInterruptTime() / 10000U : 0;
         MdmFsServe(&C->Files.Server, Op, Args, Count, Result);
-    else
+        if (Boot)
+            C->Diag.BootFsServiceMs += (uint32_t)(KeQueryInterruptTime() / 10000U - Start);
+    } else {
         (void)MdmFsAppendWord(Result, (uint32_t)MtkFsErrDevice);
+    }
     if (Lock)
         WdfWaitLockAcquire(Lock, NULL);
 }
@@ -756,7 +761,7 @@ static int NextEvent(void *Context, MTK_MD_EVENT *Event)
         Event->Id = MtkMdEventWatchdog;
         return 1;
     }
-    MtkCcifHifRetryBootNotify(&C->Hif, &C->Ap);
+    MtkCcifHifRetryNotify(&C->Hif, &C->Ap);
     MdmFsPump(&C->Fs);
     const uint32_t Pending = (uint32_t)InterlockedExchange(&C->Pending, 0);
     /* md_fsm_exp_info starts the exception flow on D2H_EXCEPTION_INIT
@@ -929,8 +934,10 @@ static NTSTATUS LoadDrdi(MDM_CONTROL *C)
     uint8_t *Image = NULL;
     if (C->Rpc.Drdi)
         return STATUS_SUCCESS;
+    const uint64_t Start = NowMs(C);
     const NTSTATUS Status = MdmDiskLoadDrdi(C->CheckHeader, C->CheckHeaderBytes, StopRequested, C,
                                            &Image, &C->Rpc.DrdiBytes);
+    C->Diag.DrdiLoadMs += (uint32_t)(NowMs(C) - Start);
     C->Rpc.Drdi = Image;
     C->Diag.DrdiLoadStatus = (uint32_t)Status;
     return MdmDiskNotReady(Status) ? STATUS_PENDING : Status;
@@ -967,6 +974,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     RtlZeroMemory(C->FaultMpu, sizeof(C->FaultMpu));
     C->FaultSequence = C->RpcReplyBytes = 0;
     C->LastBootReplyTime = 0;
+    C->NotifyRetryUntil = 0;
     C->ForceAsserted = C->TxPowerRequested = FALSE;
     C->Fs.Requests = C->Fs.Rejected = 0;
     C->Files.Server.Operations = 0;
@@ -1007,9 +1015,11 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     C->Diag.Hs1TimeDetail = C->Boot.Hs1Ms;
     C->Diag.WaitTimeDetail = C->Boot.WaitMs;
     C->Diag.BootLastReplyMs = C->Boot.LastReplyMs;
-    C->Diag.BootNotifyPending = C->Hif.BootNotifyPending;
-    C->Diag.BootNotifyDeferred = C->Hif.BootNotifyDeferred;
-    C->Diag.BootNotifyKicks = C->Hif.BootNotifyKicks;
+    C->Diag.BootNotifyPending = C->Hif.NotifyPending;
+    C->Diag.BootNotifyDeferred = C->Hif.NotifyDeferred;
+    C->Diag.BootNotifyKicks = C->Hif.NotifyKicks;
+    if (C->Hif.NotifyPending)
+        C->NotifyRetryUntil = NowMs(C) + MDM_NOTIFY_WINDOW_MS;
     C->Diag.BootState = (uint32_t)C->Boot.State;
     C->Diag.Status = (uint32_t)Status;
     if (Result == MtkMdBootOk)
@@ -1198,9 +1208,13 @@ bool MdmControlSendAt(MDM_CONTROL *C, const uint8_t *Data, size_t Length)
         return false;
     RtlZeroMemory(Packet, 16);
     MdmFsPut32(Packet + 4, (uint32_t)Length + 16U);
-    MdmFsPut32(Packet + 8, MDM_CCCI_AT_TX);
+    MdmFsPut32(Packet + 8, MTK_CCCI_AT_TX);
     RtlCopyMemory(Packet + 16, Data, Length);
     bool Sent = QueueCcif(C, MDM_AT_QUEUE, Packet, (uint32_t)Length + 16);
+    /* Both SIMs share this ring. A busy doorbell can strand the second
+     * frame if the peer has just drained the first. Only retry the signal. */
+    if (Sent && (C->Hif.NotifyPending & (1U << MDM_AT_QUEUE)))
+        C->NotifyRetryUntil = NowMs(C) + MDM_NOTIFY_WINDOW_MS;
     RtlSecureZeroMemory(Packet, Length + 16);
     return Sent;
 }

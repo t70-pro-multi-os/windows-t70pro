@@ -46,6 +46,7 @@
 /* Control-channel ids used by the handshake. */
 #define MTK_CCCI_CONTROL_RX 0U
 #define MTK_CCCI_CONTROL_TX 1U
+#define MTK_CCCI_AT_TX 12U
 #define MTK_CCCI_FS_TX 15U
 #define MTK_CCCI_RPC_TX 33U
 #define MTK_MD_INIT_CHK_ID 0x5555FFFFU
@@ -80,7 +81,7 @@ typedef struct {
   uint32_t LastGapChannel;
   uint16_t LastGapPrevious, LastGapSequence;
   uint32_t TxPackets, RxPackets, BusySkips;
-  uint32_t BootNotifyPending, BootNotifyDeferred, BootNotifyKicks;
+  uint32_t NotifyPending, NotifyDeferred, NotifyKicks;
 } MTK_CCIF_HIF;
 
 /* Received packet: the CCCI header fields and where the payload starts. */
@@ -113,12 +114,12 @@ MTK_CCIF_HIF_STATUS MtkCcifHifEnterException(MTK_CCIF_HIF *Hif);
 /* md_ccif_op_send_skb: Message starts with a CCCI header whose channel is
  * set; the sequence number and assert bit are assigned here (RPC/FS clear
  * the assert bit unless WaitingForHs2). A busy CCIF channel is not an
- * error: the packet is already in the ring. During HS2, retain a missed
- * notification so only the doorbell can be retried. */
+ * error: the packet is already in the ring. Remember missed notifications
+ * for handshake replies and the shared SIM command queue. */
 MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue,
                                    void *Message, uint32_t Bytes, int WaitingForHs2);
-/* Retry notifications for boot replies still in the TX rings. */
-void MtkCcifHifRetryBootNotify(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap);
+/* Kick only nonempty TX rings, without posting another packet. */
+void MtkCcifHifRetryNotify(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap);
 /* Thermal requests are serialized with the other queue-0 producers.
  * SentState tracks publication to the ring, not firmware acknowledgement. */
 typedef struct {

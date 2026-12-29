@@ -9,6 +9,7 @@
 #define BLOCK_BYTES 4096U /* a multiple of every sector size in use */
 #define LAYOUT_BYTES 65536U
 #define DRDI_LIMIT (4U * 1024U * 1024U)
+#define DRDI_READ_BYTES (64U * 1024U)
 
 typedef struct {
     HANDLE Disk;
@@ -146,13 +147,35 @@ static NTSTATUS ReadDrdi(PARTITION *P, DRDI *Drdi)
         return P->ReadStatus == STATUS_SUCCESS ? STATUS_REVISION_MISMATCH : P->ReadStatus;
     if (!MtkMdImageFind(&View, "md1drdi", &Offset, &Size) || !Size || Size > DRDI_LIMIT)
         return P->ReadStatus == STATUS_SUCCESS ? STATUS_INVALID_IMAGE_FORMAT : P->ReadStatus;
-    PUCHAR Data = ExAllocatePool2(POOL_FLAG_PAGED, Size, DISK_TAG);
+    /* Header walks benefit from the single-block cache. The payload is
+     * contiguous, so read whole aligned runs directly into its allocation. */
+    const ULONG Skip = (ULONG)(Offset % BLOCK_BYTES);
+    const ULONGLONG First = Offset - Skip;
+    const ULONG Span = (Skip + Size + BLOCK_BYTES - 1U) & ~(BLOCK_BYTES - 1U);
+    if (Span > P->Bytes - First)
+        return STATUS_END_OF_FILE;
+    PUCHAR Data = ExAllocatePool2(POOL_FLAG_PAGED, Span, DISK_TAG);
     if (!Data)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (ReadImage(P, Offset, Data, Size)) {
-        ExFreePool(Data);
-        return P->ReadStatus == STATUS_SUCCESS ? STATUS_IO_DEVICE_ERROR : P->ReadStatus;
+    ULONG Limit = DRDI_READ_BYTES;
+    for (ULONG Done = 0; Done < Span;) {
+        const ULONG Chunk = min(Span - Done, Limit);
+        const NTSTATUS Status = P->Stopping(P->StopContext) ? STATUS_CANCELLED :
+            ReadBlocks(P, First + Done, Data + Done, Chunk);
+        if (Chunk > BLOCK_BYTES && (Status == STATUS_INVALID_PARAMETER ||
+            Status == STATUS_INVALID_BUFFER_SIZE || Status == STATUS_NOT_SUPPORTED)) {
+            Limit = BLOCK_BYTES;
+            continue;
+        }
+        if (Status != STATUS_SUCCESS) {
+            ExFreePool(Data);
+            return Status;
+        }
+        Done += Chunk;
     }
+    if (Skip)
+        RtlMoveMemory(Data, Data + Skip, Size);
+    RtlZeroMemory(Data + Size, Span - Size);
     Drdi->Image = Data;
     Drdi->Bytes = Size;
     return STATUS_SUCCESS;

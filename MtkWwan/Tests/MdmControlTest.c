@@ -235,6 +235,7 @@ NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, MDM_DISK_STO
 {
     MUST(Check == C.CheckHeader && CheckBytes == C.CheckHeaderBytes && !C.Rpc.Drdi && !Steps);
     MUST(Stopping && Context == &C && !Stopping(Context));
+    Clock += 7U * 10000U;
     *Image = NT_SUCCESS(DrdiState) ? DrdiImage : NULL;
     *Bytes = NT_SUCCESS(DrdiState) ? sizeof(DrdiImage) : 0;
     return DrdiState;
@@ -550,6 +551,7 @@ static int Start(void)
     CHECK(MdmControlStart(&C) == STATUS_SUCCESS && !Notified && Reports == 1 && Imports == 3);
     BootFsBusy = FALSE;
     CHECK(!C.Diag.BootNotifyPending && C.Diag.BootNotifyDeferred == 1 && C.Diag.BootNotifyKicks == 1);
+    CHECK(C.Diag.DrdiLoadMs == 7);
     /* fsm_routine_start: CCIF clocks and reset, DPMAIF wakeup routing and clocks,
      * violation clear, BROM check and first power-off, rails, power-on, release. */
     CHECK(Saw("KRWNSIECOBPGH") && !Held && C.Diag.Stage == MdmDiagStageReady && !C.Diag.Status);
@@ -587,6 +589,15 @@ static int Service(void)
     CHECK(Take(0) == 16 && M[1] == 0x117 && M[3] == 0x5678);
     CHECK(Take(0) == 16 && M[1] == 0x10e && M[3] == 1 && !Take(0)); /* SWTP_NO_TX_POWER */
     CHECK(MdmControlSendAt(&C, (const uint8_t *)"AT\r", 3) && Take(5) == 19 && M[1] == 19 && (M[2] & 0xffff) == 12);
+
+    Ap[Busy] = BIT(5);
+    Doorbells = 0;
+    CHECK(MdmControlSendAt(&C, (const uint8_t *)"AT\r", 3));
+    CHECK(C.Hif.NotifyPending == BIT(5) && C.NotifyRetryUntil == Clock / 10000U + MDM_NOTIFY_WINDOW_MS);
+    CHECK(MdmControlService(&C) && !Doorbells);
+    Ap[Busy] = 0;
+    CHECK(MdmControlService(&C) && Doorbells == BIT(5) && !C.Hif.NotifyPending);
+    CHECK(Take(5) == 19 && !Take(5));
 
     /* Exercise the real queue, channel sequence and speech ACK delivery. */
     VOICE_REQUEST Request = {VOICE_VERSION, VOICE_BEGIN, 10, VOICE_WIRED, 0};

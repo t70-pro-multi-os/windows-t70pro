@@ -467,8 +467,8 @@ typedef struct {
   bool SimAbsent;
   bool TransportDown; /* the slot's CMUX pipes are being reopened */
   uint32_t SimGeneration;
-  uint32_t SimBusyTries;
-  uint64_t SubscriberAt; /* next try after +CME ERROR: 14; 0 = none */
+  uint32_t SimBusyTries, SimTimeoutTries;
+  uint64_t SubscriberAt; /* next try after SIM busy or no reply; 0 = none */
   uint32_t Cpin;
   uint32_t ReadyState;
   uint32_t IndicatedReadyState;

@@ -38,8 +38,6 @@
 #define JOB_CALL_QUERY 0x40U
 #define JOB_RADIO_RESUME 0x80U
 #define JOB_INITIAL_REGISTRATION 0x100U
-/* Each unanswered SIM probe already takes five seconds. */
-#define SUBSCRIBER_TIMEOUT_RETRIES 2U
 #define PHONE_QUEUE_MS 5000U
 #define PHONE_DIAL_POLL_MS 2000U
 #define PHONE_RING_POLL_MS 6000U
@@ -104,6 +102,7 @@ enum {
   CpinNotInserted,
   CpinFailure,
   CpinBusy,
+  CpinNoReply,
   CpinError, /* the modem does not say what is wrong with the SIM */
   CpinLockBase = 0x100
 };
@@ -1242,6 +1241,7 @@ static uint32_t ReadyStateNow(const MBIM_CORE *C) {
     return MBIM_SUBSCRIBER_READY_DEVICE_LOCKED;
   }
   if (C->Cpin == CpinError ||
+      (C->Cpin == CpinNoReply && !C->SubscriberAt) ||
       (C->Cpin == CpinBusy && C->SimBusyTries >= MBIM_CORE_SIM_BUSY_TRIES)) {
     return MBIM_SUBSCRIBER_READY_FAILURE;
   }
@@ -2514,7 +2514,7 @@ static void ClearSimCache(MBIM_CORE *C) {
   C->SmsRecordCount = 0;
   PhoneReset(C, true);
   C->SubscriberAt = 0;
-  C->SimBusyTries = 0;
+  C->SimBusyTries = C->SimTimeoutTries = 0;
   C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_HOME;
   memset(&C->LteAccess, 0, sizeof(C->LteAccess));
 }
@@ -3427,7 +3427,7 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
     if (Line[1] == 'C' && CpinFromText(Body, BodyLen) == CpinNotInserted) {
       ConfirmSimRemoval(C);
     }
-    C->SimBusyTries = 0;
+    C->SimBusyTries = C->SimTimeoutTries = 0;
     C->Jobs |= JOB_SUBSCRIBER;
   } else if (LineIs(Line, Length, "+ECSQ")) {
     ParseSignal(C, Body, BodyLen);
@@ -3669,6 +3669,10 @@ static void AttachDefaults(MBIM_CORE_ATTACH *Contexts) {
 }
 
 static void FinishSubscriber(MBIM_CORE *C) {
+  /* A lost SIM response takes five seconds to time out. Back off after
+     the two fast retries and leave the next attempt to a wake or SIM event. */
+  static const uint32_t NoReplyDelay[] = {
+      MBIM_CORE_SIM_BUSY_MS, MBIM_CORE_SIM_BUSY_MS, 2000U, 5000U, 15000U};
   uint32_t Previous = C->IndicatedReadyState;
   bool NewCard = false;
   uint32_t State;
@@ -3678,10 +3682,16 @@ static void FinishSubscriber(MBIM_CORE *C) {
     C->SimAbsent = false;
   }
   C->SubscriberAt = 0;
-  if (C->Cpin != CpinBusy) {
-    C->SimBusyTries = 0;
-  } else if (++C->SimBusyTries < MBIM_CORE_SIM_BUSY_TRIES) {
-    C->SubscriberAt = C->Now + MBIM_CORE_SIM_BUSY_MS;
+  if (C->Cpin == CpinNoReply) {
+    if (C->SwRadioOn && C->DesiredRadioOn &&
+        C->SimTimeoutTries < sizeof(NoReplyDelay) / sizeof(NoReplyDelay[0])) {
+      C->SubscriberAt = C->Now + NoReplyDelay[C->SimTimeoutTries++];
+    }
+  } else if (C->Cpin == CpinBusy) {
+    if (++C->SimBusyTries < MBIM_CORE_SIM_BUSY_TRIES)
+      C->SubscriberAt = C->Now + MBIM_CORE_SIM_BUSY_MS;
+  } else {
+    C->SimBusyTries = C->SimTimeoutTries = 0;
   }
   if (CpinLocked(C->Cpin)) { /* PIN1 blocked during a session */
     for (I = 0; I < C->Config.MaxSessions; I++) {
@@ -3742,16 +3752,16 @@ static void FinishSubscriber(MBIM_CORE *C) {
 
 static void RunSubscriber(MBIM_CORE *C) {
   MBIM_CORE_OP *Op = &C->Op;
-  const bool RetryTimeout = Op->Result == AtResultTimeout &&
-                            C->SimBusyTries < SUBSCRIBER_TIMEOUT_RETRIES;
+  const bool NoReply = Op->Result == AtResultTimeout || Op->Result == AtResultIoError;
   switch (Op->Step) {
   case 0:
+    C->SubscriberAt = 0;
     C->Cpin = CpinUnknown;
     OpIssue(C, 1, MbimAtPinQuery, NULL, 0);
     return;
   case 1:
     if (!OpOk(C)) {
-      C->Cpin = RetryTimeout ? CpinBusy : CpinFromError(Op->Result, Op->Error);
+      C->Cpin = NoReply ? CpinNoReply : CpinFromError(Op->Result, Op->Error);
     } else if (C->Cpin == CpinUnknown) {
       C->Cpin = CpinError;
     }
@@ -3767,9 +3777,11 @@ static void RunSubscriber(MBIM_CORE *C) {
     }
     return;
   case 2:
-    if (C->Imsi[0] == '\0') {
-      /* CPIN can be ready while the SIM still cannot return its IMSI. */
-      C->Cpin = OpOk(C) || RetryTimeout ? CpinBusy : CpinFromError(Op->Result, Op->Error);
+    if (!OpOk(C) || C->Imsi[0] == '\0') {
+      /* A partial line without a final OK cannot establish readiness. */
+      C->Imsi[0] = '\0';
+      C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
+      if (NoReply) C->Cpin = CpinNoReply;
       OpGoto(C, 4);
       return;
     }
@@ -3820,10 +3832,15 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     return;
   }
   if (Resume && Op->Step == RadioResumeQuery) {
-    /* Re-enable RF only after a valid modem answer confirms it is off. */
     if (!OpOk(C) || !Op->GotLine || Op->QueryInvalid ||
-        (Op->Aux != 0U && Op->Aux != 4U) ||
         !C->DesiredRadioOn || Op->Superseded) {
+      OpDone(C);
+      return;
+    }
+    /* Refresh missing registration on an already enabled radio. Only
+       confirmed modes 0 and 4 require an RF power request. */
+    if (Op->Aux != 0U && Op->Aux != 4U) {
+      if (Op->Aux == 1U && !Registered(C)) C->Jobs |= JOB_INITIAL_REGISTRATION;
       OpDone(C);
       return;
     }
@@ -3882,7 +3899,7 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     if (RadioRestored &&
         (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE ||
          C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED)) {
-      C->SimBusyTries = 0;
+      C->SimBusyTries = C->SimTimeoutTries = 0;
       C->SubscriberAt = 0;
       C->Jobs |= JOB_SUBSCRIBER;
     }
@@ -4028,7 +4045,7 @@ static void RunPin(MBIM_CORE *C, bool Set) {
   default:
     Op->FinalStatus = PinStatus(C);
     if (OpOk(C) && Operation == MBIM_PIN_OPERATION_ENTER) {
-      C->SimBusyTries = 0;
+      C->SimBusyTries = C->SimTimeoutTries = 0;
       C->Jobs |= JOB_SUBSCRIBER;
     }
     break;
@@ -5237,6 +5254,16 @@ static bool PeerChangingRadio(const MBIM_CORE *C) {
   return Routine == RtRadioSet || Routine == RtRadioResume;
 }
 
+static uint32_t RunnableJobs(const MBIM_CORE *C) {
+  uint32_t Jobs = C->Jobs;
+  if (PeerChangingRadio(C)) Jobs &= ~JOB_RADIO_RESUME;
+  /* Registration and signal probes share the same port. Do not queue
+     them in front of a scheduled SIM retry during timeout recovery. */
+  if (C->Cpin == CpinNoReply && C->SubscriberAt)
+    Jobs &= ~(JOB_REGISTRATION | JOB_INITIAL_REGISTRATION | JOB_SIGNAL);
+  return Jobs;
+}
+
 static bool StartNextOp(MBIM_CORE *C) {
   static const struct {
     uint32_t Job;
@@ -5346,13 +5373,14 @@ static bool StartNextOp(MBIM_CORE *C) {
   if (!AtReady(C)) {
     return false;
   }
-  if ((C->Jobs & JOB_RADIO_RESUME) && !C->At.Draining && !PeerChangingRadio(C)) {
+  const uint32_t Runnable = RunnableJobs(C);
+  if ((Runnable & JOB_RADIO_RESUME) && !C->At.Draining) {
     C->Jobs &= ~JOB_RADIO_RESUME;
     OpStart(C, RtRadioResume, NULL);
     return true;
   }
   for (I = 0; I < sizeof(Jobs) / sizeof(Jobs[0]); I++) {
-    if ((C->Jobs & Jobs[I].Job) != 0 &&
+    if ((Runnable & Jobs[I].Job) != 0 &&
         (!C->At.Draining || Jobs[I].Job != JOB_IMS_QUERY)) {
       C->Jobs &= ~Jobs[I].Job;
       OpStart(C, Jobs[I].Routine, NULL);
@@ -5433,6 +5461,11 @@ static bool TidInUse(const MBIM_CORE *C, uint32_t Tid) {
 
 static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   Cmd->Routine = Routine;
+  /* These queries can be answered while RtInit is still using the AT port. */
+  if ((Routine == RtSubscriber || Routine == RtRadioQuery) && !AtReady(C)) {
+    AnswerNotReady(C, Cmd);
+    return;
+  }
   Cmd->SimGeneration = C->SimGeneration;
   Cmd->DueMs = C->Now + MBIM_CORE_CAPS_WAIT_MS;
   if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS) {
@@ -5441,6 +5474,8 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   }
   if (Routine == RtRadioSet) {
     C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
+    if (!C->DesiredRadioOn && C->Cpin == CpinNoReply)
+      C->SubscriberAt = 0;
     C->Jobs &= ~JOB_RADIO_RESUME;
     if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
   }
@@ -5898,6 +5933,15 @@ static void HandleBasicConnect(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
   case MBIM_CID_SUBSCRIBER_READY_STATUS:
     if (Set) {
       break;
+    }
+    /* During a startup probe, publish only a completed subscriber state.
+       A partial response may contain an IMSI but no card information yet. */
+    if (C->SubscriberAt || (C->Op.Routine == RtSubscriber &&
+                            C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED)) {
+      InfoBegin(C, &W, false);
+      BuildSubscriber(C, &W, C->ReadyState);
+      SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+      return;
     }
     Queue(C, Cmd, RtSubscriber);
     return;
@@ -7152,6 +7196,11 @@ void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
   if (On) {
     if (C->DesiredRadioOn && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
       C->Jobs |= JOB_RADIO_RESUME;
+    /* A screen wake can supply one new opportunity after retry exhaustion.
+       Do not change the radio mask or touch an absent or locked SIM. */
+    if (C->DesiredRadioOn && C->SwRadioOn && C->Cpin == CpinNoReply &&
+        C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE && AtReady(C))
+      C->Jobs |= JOB_SUBSCRIBER;
   } else {
     C->Jobs &= ~JOB_RADIO_RESUME;
     if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
@@ -7296,7 +7345,7 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
     if (Core->ModemState == MbimModemReady && Core->InitPending && !Core->TransportDown &&
         Core->InitAt < Next)
       Next = Core->InitAt;
-    const uint32_t Jobs = PeerChangingRadio(Core) ? Core->Jobs & ~JOB_RADIO_RESUME : Core->Jobs;
+    const uint32_t Jobs = RunnableJobs(Core);
     if (AtReady(Core) &&
         (Core->TaskCount || (Jobs & ~(JOB_CALL_QUERY | JOB_IMS_QUERY | JOB_RADIO_RESUME)) ||
          (!Core->At.Draining && (Core->PhoneQueueUntil || Jobs))))

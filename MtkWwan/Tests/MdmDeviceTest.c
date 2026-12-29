@@ -886,7 +886,7 @@ void SimMuxTick(SIM_MUX *M, uint64_t Now) { MUST(Locked); }
 uint64_t SimMuxDeadline(const SIM_MUX *M) { return UINT64_MAX; }
 unsigned SimMuxSlots(const SIM_MUX *M) { return 1; }
 bool SimMuxFailed(const SIM_MUX *M) { return false; }
-void SimMuxGetDiag(const SIM_MUX *M, SIM_MUX_DIAG *Out) { RtlZeroMemory(Out, sizeof(*Out)); }
+void SimMuxGetDiag(const SIM_MUX *M, SIM_MUX_DIAG *Out) { *Out = M->Diag; }
 UNUSED(bool, SimMuxWrite, (SIM_MUX *M, unsigned S, const uint8_t *B, size_t N), false)
 UNUSED(void, SimMuxFeed, (SIM_MUX *M, const uint8_t *B, size_t N, uint64_t Now), )
 UNUSED(void, MbimLineUrc, (MBIM_CORE *C,const uint8_t *B,size_t N,uint64_t Now), )
@@ -1172,6 +1172,19 @@ static void WhileConnected(void)
     MUST(Model.RadioHeld && Model.Ready && !TimerOn && !Queued);
     if (Waits == 1) {
         const unsigned Before = DataPasses, BeforeTicks = Ticks;
+        Elsewhere(); /* Drain the initial READY snapshot before counting traffic. */
+        const unsigned Writes = RegistryWrites;
+        for (unsigned I = 0; I < 100; ++I) {
+            ++Model.Mux.Diag.RxFrames;
+            ++Model.Mux.Diag.TxFrames;
+            RecordProgress(&Model);
+            Elsewhere();
+        }
+        MUST(RegistryWrites == Writes && !DiagQueued);
+        ++Model.Mux.Diag.UaSeen;
+        RecordProgress(&Model);
+        Elsewhere();
+        MUST(RegistryWrites > Writes && Model.Diagnostics.Mux.RxFrames == 100);
         Clock += 60000ULL * 10000;
         Elsewhere();
         MUST(DataPasses == Before && Ticks == BeforeTicks);
@@ -1252,6 +1265,11 @@ static int ConnectedIdle(void)
     Model.Control.RpcReplyBytes = 16;
     CHECK(ControlDeadline(&Model, 123) == 123 + MDM_POLL_MS);
     Model.Control.RpcReplyBytes = 0;
+    Model.Control.Hif.NotifyPending = 1U << 5;
+    Model.Control.NotifyRetryUntil = 373;
+    CHECK(ControlDeadline(&Model, 123) == 123 + MDM_POLL_MS);
+    CHECK(ControlDeadline(&Model, 373) == UINT64_MAX);
+    Model.Control.Hif.NotifyPending = 0;
     Model.CoolingRetryMs = 222;
     CHECK(ControlDeadline(&Model, 123) == 222);
     Model.CoolingRetryMs = 0;

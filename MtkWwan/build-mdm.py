@@ -98,7 +98,7 @@ def main():
     net_source = PORT / "MdmNet.c"
     inputs = [*sources, net_source, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
               WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70NetTx.h",
-              *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmControlTest",
+              *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmDiskTest", "MdmControlTest",
                                                        "MdmDeviceTest", "MdmNetTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, net_inf, Path(__file__).resolve(),
@@ -150,6 +150,7 @@ def main():
                     "CcciCcifCore")
         emulate("DPMAIF I/O and power lease", "Tests/MdmDataIoTest", "DpmaifHwCore")
         emulate("shared-memory layout diagnostics", "Tests/MdSmemFailureTest", "MdSmem", "MdCcb", "LkCcciTags")
+        emulate("aligned firmware reads and cancellation", "Tests/MdmDiskTest", "MdImage")
         emulate("modem start, services, exception and stop", "Tests/MdmControlTest", "MdmVoice", "MdBoot", "MdPower",
                 "MdException", "MdRpc", "MdRuntime", "MdSmem", "MdCcb", "LkCcciTags", "CcifHif", "CcciRing",
                 "CcciCcifCore", "FsTransport", "FsServer")

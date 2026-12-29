@@ -61,6 +61,7 @@ typedef struct {
     MDM_VOICE Voice;
     uint32_t RpcReplyBytes; /* Rpc.Reply waits for room in the ring */
     uint64_t LastBootReplyTime;
+    uint64_t NotifyRetryUntil; /* limit timer wakes for an unread CCIF command */
     uint32_t StopStep;      /* the MTK_MD_POWER_STEP that failed at the stop */
     MDM_FS_TRANSPORT Fs;
     MDM_FS_STORE Files;

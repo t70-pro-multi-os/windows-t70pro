@@ -82,7 +82,7 @@ static const struct {
     DIAG_VALUE(DrdiStatus), DIAG_VALUE(DrdiLoadStatus),
     DIAG_VALUE(BootNotifyPending), DIAG_VALUE(BootNotifyDeferred), DIAG_VALUE(BootNotifyKicks),
     DIAG_VALUE(DataAllocationStage), DIAG_VALUE(DataAllocationIndex), DIAG_VALUE(DataAllocationBytes),
-    DIAG_VALUE(BootLastReplyMs),
+    DIAG_VALUE(BootLastReplyMs), DIAG_VALUE(DrdiLoadMs), DIAG_VALUE(BootFsServiceMs),
 };
 #undef DIAG_VALUE
 
@@ -316,8 +316,12 @@ static void RecordProgress(MDM_DEVICE *D)
     else SimMuxGetDiag(&D->Mux, &Mux);
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
-    if (!D->Active || !RtlEqualMemory(&Mbim, &Log->Mbim, sizeof(Mbim)) ||
-        !RtlEqualMemory(&Mux, &Log->Mux, sizeof(Mux)) ||
+    /* Progress snapshots still include frame counters. Routine AT traffic
+     * must not enqueue SYSTEM hive writes on every receive and transmit. */
+    const BOOLEAN MuxChanged = Mux.Phase != Log->Mux.Phase || Mux.FailReason != Log->Mux.FailReason ||
+        Mux.Opened != Log->Mux.Opened || Mux.Attempts != Log->Mux.Attempts ||
+        Mux.ReadySeen != Log->Mux.ReadySeen || Mux.UaSeen != Log->Mux.UaSeen;
+    if (!D->Active || MuxChanged || !RtlEqualMemory(&Mbim, &Log->Mbim, sizeof(Mbim)) ||
         D->RadioHeld != Log->RadioHeld || D->RadioHoldStatus != Log->HoldStatus ||
         Data.Reached != Log->Data.Reached || Data.Connected != Log->Data.Connected) {
         Log->RadioHeld = D->RadioHeld;
@@ -1229,7 +1233,8 @@ static uint64_t ControlDeadline(MDM_DEVICE *D, uint64_t Now)
     const MBIM_CORE *Line = D->VoiceSlot ? &D->Second : &D->Mbim;
     if (C->Voice.Step == VoiceRunning && Line->VoiceValidUntil < Due)
         Due = Line->VoiceValidUntil;
-    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify || C->Hif.BootNotifyPending;
+    BOOLEAN Retry = C->RpcReplyBytes || C->TxPowerRequested || C->VoiceNotify ||
+                    (C->Hif.NotifyPending && Now < C->NotifyRetryUntil);
     for (unsigned I = 0; !Retry && I < MTK_FS_SLOTS; ++I)
         Retry = C->Fs.Slots[I].ReplyOffset < C->Fs.Slots[I].ReplyBytes;
     if (Retry && Due > Now + MDM_POLL_MS)
