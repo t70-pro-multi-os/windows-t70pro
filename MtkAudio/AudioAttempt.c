@@ -72,8 +72,11 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   if(Pending&NOTE_RENDER)RtlCopyMemory(&N->RenderOut,&N->Render,sizeof N->RenderOut);
   KeReleaseSpinLock(&NotesLock,Q);
   if(!Pending)return;
+  BOOLEAN Flush=(Pending&NOTE_CLEANUP)!=0;
   for(ULONG Owner=0;Owner<MtkAudioAttemptOwners;Owner++){
     const ULONG P=Pending>>(4u*Owner);const NOTE_OWNER *O=&Now[Owner];
+    if(P&(NoteMarker|NoteRetry|NoteBuild))Flush=TRUE;
+    if((P&NoteRecord)&&!NT_SUCCESS(O->Status))Flush=TRUE;
     if(P&NoteBuild)(void)SetDword(N->Key,Names[Owner].Build,O->Build);
     if(P&NoteRetry)(void)(O->RetryKept?SetDword(N->Key,Names[Owner].Retry,O->Retry):DeleteValue(N->Key,Names[Owner].Retry));
     if(P&NoteMarker)(void)(O->Marker?SetDword(N->Key,Names[Owner].Marker,O->Marker):DeleteValue(N->Key,Names[Owner].Marker));
@@ -81,10 +84,8 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   }
   if(Pending&NOTE_CLEANUP)MtkAudioRecordStartCleanupKey(N->Key,Original,Cleanup);
   if(Pending&NOTE_RENDER)MtkAudioRecordRenderKey(N->Key,&N->RenderOut,sizeof N->RenderOut);
-  /* The periodic playback snapshot is readable as soon as its key
-   * changes. Let the lazy writer persist it and flush only batches that
-   * also carry recovery notes. */
-  if(Pending & ~NOTE_RENDER){
+  /* Successful records and render snapshots use the lazy writer. */
+  if(Flush){
     const NTSTATUS S=ZwFlushKey(N->Key);
     if(!NT_SUCCESS(S))DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: notes flush 0x%08lx\n",(ULONG)S);
   }

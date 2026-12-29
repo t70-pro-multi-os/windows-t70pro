@@ -196,9 +196,12 @@ Notes the slot makes itself carry these values:
 | `0x535800CC` | power cycle | card set up again: CC 0 works, `0xfe` no supply, `0xff` card gone, else the command that failed |
 | `0x53490001` | claims | interrupts claimed with MSDC1 unreadable |
 
-`MtkSdIo`, beside it, holds the transfer totals and, from version 3, what
-explains a freeze after the next start. Its 200 bytes are 32-bit words except
-where noted:
+`MtkSdIo` holds transfer totals and, from version 3, timing records for
+diagnosing a freeze. Ordinary I/O publishes a snapshot at most once a minute.
+A clock or width change updates it on the next transfer. Failures, transfers
+lasting at least one second and new bus delays of at least one second share
+a two-second publication interval.
+Its 200 bytes are 32-bit words except where noted.
 
 | Offset | Content |
 | --- | --- |

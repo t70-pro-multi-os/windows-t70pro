@@ -157,8 +157,8 @@ typedef struct {
 C_ASSERT(sizeof(UFS_NOTE)==12);
 C_ASSERT(sizeof(UFS_INIT_RECORD)==24+80+12*UFS_NOTE_SLOTS);
 /* Link state and I/O since start, kept beside MtkInit as REG_BINARY MtkIo
- * at most every UFS_IO_RECORD_MS while requests complete, so a slow stretch
- * of Setup can be split into link, device and driver time.
+ * on link setup, at most once a minute for normal requests, and at most
+ * once every two seconds for failed or very slow requests.
  *  - Link: the local UniPro attributes after Ready (UfsLinkAttributes
  *    order); LinkRead bit n is set when Link[n] was read.
  *  - Direct/Copy: block reads and writes the controller moved straight to
@@ -167,7 +167,9 @@ C_ASSERT(sizeof(UFS_INIT_RECORD)==24+80+12*UFS_NOTE_SLOTS);
  *    command. Bytes and BusyUs (StartIo to completion) cover all of them.
  *  - ByInterrupt/ByTimer: completions the interrupt found, or only the
  *    UFS_TICK_US backup timer. */
-#define UFS_IO_RECORD_MS 2000U
+#define UFS_IO_RECORD_SECONDS 60U
+#define UFS_IO_ALERT_SECONDS 2U
+#define UFS_IO_SLOW_US 1000000U
 #define UFS_LINK_ATTRIBUTES 9U
 typedef struct {
   ULONG Version, LinkRead;
@@ -219,7 +221,7 @@ typedef struct _UFS_DEVICE {
   BOOLEAN PendingDirect;
   ULONG PendingSegmentCount;
   MTK_UFS_SEGMENT PendingSegments[MTK_UFS_PRD_ENTRIES];
-  ULONGLONG IoStart, IoFlushed;
+  ULONGLONG IoStart, IoFlushed, IoAlert;
   UCHAR ServiceWork;
   BOOLEAN IoDirty;
   UFS_IO_RECORD Io;
@@ -459,12 +461,25 @@ static void UfsIoDoneLocked(UFS_DEVICE *D,UCHAR Status,ULONG Bytes) {
   if(!Block) R->Other++;
   else if(D->PendingWrite) { if(D->PendingDirect) R->DirectWrites++; else R->CopyWrites++; }
   else { if(D->PendingDirect) R->DirectReads++; else R->CopyReads++; }
-  if(SRB_STATUS(Status)!=SRB_STATUS_SUCCESS && SRB_STATUS(Status)!=SRB_STATUS_DATA_OVERRUN) R->Errors++;
+  const BOOLEAN Failed=SRB_STATUS(Status)!=SRB_STATUS_SUCCESS && SRB_STATUS(Status)!=SRB_STATUS_DATA_OVERRUN;
+  if(Failed) R->Errors++;
   if(D->PendingWrite) R->WriteBytes+=Bytes; else R->ReadBytes+=Bytes;
   if(D->ServiceWork&UFS_DPC_WORK_INTERRUPT) R->ByInterrupt++;
   else if(D->ServiceWork&UFS_DPC_WORK_TIMER) R->ByTimer++;
   R->BusyUs+=Us;
   if(Us>R->MaxUs) { R->MaxUs=(ULONG)(Us>MAXULONG?MAXULONG:Us); R->MaxOpcode=D->PendingCdb[0]; }
+  /* Reuse the completion timestamp. Only the interrupt-locked producer
+   * decides when counters require a snapshot, never an unrelated DPC. */
+  if(Now==MAXULONGLONG) return;
+  if(Failed || Us>=UFS_IO_SLOW_US) {
+    if(D->IoAlert && Now>=D->IoAlert &&
+       Now-D->IoAlert<D->PerformanceFrequency*UFS_IO_ALERT_SECONDS) return;
+    D->IoAlert=Now;
+  } else if(D->IoFlushed && Now>=D->IoFlushed &&
+            Now-D->IoFlushed<D->PerformanceFrequency*UFS_IO_RECORD_SECONDS) {
+    return;
+  }
+  D->IoFlushed=Now;
   D->IoDirty=TRUE;
 }
 static BOOLEAN UfsCompletePending(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,UCHAR Status,ULONG Bytes) {
@@ -625,19 +640,11 @@ VOID UfsRecordWork(PVOID Extension,PVOID Context,PVOID Worker) {
   }
   InterlockedExchange(&D->RecordQueued,0);
 }
-/* DISPATCH_LEVEL or lower, never with the interrupt lock held. MtkIo goes
- * out at most every UFS_IO_RECORD_MS (a registry write per request would
- * cost more than the request). */
+/* DISPATCH_LEVEL or lower, never with the interrupt lock held. Keep
+ * IoDirty set until the worker takes the snapshot, including on queue failure. */
 static void UfsRecordFlush(UFS_DEVICE *D) {
-  BOOLEAN Init=(BOOLEAN)(D->RecordDirty && D->Record.Writes<UFS_RECORD_WRITES),Io=FALSE;
-  if(D->IoDirty) {
-    ULONGLONG Now=UfsNow(D);
-    Io=(BOOLEAN)(Now!=MAXULONGLONG && D->PerformanceFrequency &&
-      (!D->IoFlushed || Now<D->IoFlushed ||
-       Now-D->IoFlushed>=D->PerformanceFrequency/1000ULL*UFS_IO_RECORD_MS));
-    if(Io) D->IoFlushed=Now;
-  }
-  if((!Init && !Io) || !D->RecordWorker) return;
+  BOOLEAN Init=(BOOLEAN)(D->RecordDirty && D->Record.Writes<UFS_RECORD_WRITES);
+  if((!Init && !D->IoDirty) || !D->RecordWorker) return;
   if(InterlockedCompareExchange(&D->RecordQueued,1,0)!=0) return;
   if(StorPortQueueWorkItem(D,UfsRecordWork,D->RecordWorker,NULL)!=STOR_STATUS_SUCCESS)
     InterlockedExchange(&D->RecordQueued,0);
@@ -1038,6 +1045,7 @@ static void UfsReadLink(UFS_DEVICE *D) {
   }
   UfsLockInterrupt(D,&Lock);
   RtlCopyMemory(D->Io.Link,Link,sizeof(D->Io.Link)); D->Io.LinkRead=Read;
+  D->IoFlushed=UfsNow(D);
   D->IoDirty=TRUE;
   UfsUnlockInterrupt(D,&Lock);
 }

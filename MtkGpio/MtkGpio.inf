@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/28/2026,0.1.7.15
+DriverVer=12/29/2026,0.1.7.16
 CatalogFile=MtkGpio.cat
 PnpLockdown=1
 [Manufacturer]

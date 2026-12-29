@@ -3,6 +3,7 @@
 """Link the unsigned ARM64 WiFiCx station driver for WLN0 and stage its package."""
 import argparse
 import configparser
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -47,9 +48,16 @@ def check_inf():
     inf.read(INF)
     files = {"MtkWlan.sys", *FIRMWARE}
     install = inf["Install.NT"]
+    # The INF owns the revision. Check the minimum radio-standby release
+    # here and leave comparison with previously shipped sets to Setup.
+    driver_date, _, version = inf["Version"]["DriverVer"].partition(",")
+    stamp = datetime.strptime(driver_date.strip(), "%m/%d/%Y")
+    parts = version.strip().split(".")
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/24/2026,0.1.0.23",
+        "DriverVer": (stamp >= datetime(2026, 12, 28) and len(parts) == 4
+                      and all(re.fullmatch(r"[0-9]{1,5}", part) and int(part) <= 65535 for part in parts)
+                      and tuple(map(int, parts)) >= (0, 1, 0, 24)),
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,

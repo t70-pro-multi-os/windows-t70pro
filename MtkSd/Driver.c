@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntifs.h>
 #define T70_TRACE_DRIVER "MtkSd"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <acpiioct.h>
 #include <sdport.h>
@@ -280,12 +281,12 @@ typedef struct {
 C_ASSERT(sizeof(SD_NOTE) == 16);
 C_ASSERT(sizeof(SD_RECORD) == 16 + 16 * SD_NOTE_SLOTS);
 /* Block transfers since start, kept beside MtkSlot as REG_BINARY MtkSdIo at
- * most every SD_IO_RECORD_MS while transfers finish, so a slow install onto
- * the card shows how much it moved and how long that took (12-02: only
- * failures were recorded). A transfer runs from its CMD17/18/24/25 to the
+ * most once a minute on the normal path. Errors and long transfers have a
+ * separate, shorter interval. A transfer runs from its CMD17/18/24/25 to the
  * last block; Rounds counts the per-block hand-overs to SDPORT (PIO), Passes
  * the slot DPC runs, ReadUs/WriteUs the summed transfer times. */
-#define SD_IO_RECORD_MS 2000U
+#define SD_IO_RECORD_MS 60000U
+#define SD_IO_ALERT_MS 2000U
 /* The longest of a kind, what it was and when it ended (ms since boot). */
 typedef struct {
     ULONG Ms;
@@ -461,6 +462,7 @@ typedef struct {
     SD_IO_RECORD IoRecord;
     volatile LONG IoDirty;
     ULONGLONG IoFlushed;
+    ULONGLONG IoAlert;
     ULONGLONG IoStart;
     ULONG IoBlocks;
     UCHAR IoIndex;
@@ -547,10 +549,11 @@ SdInitResult(ULONG Stage, ULONG Detail, NTSTATUS Status)
         SdMark(L"MtkSdInitStage", Stage);
         SdMark(L"MtkSdInitDetail", Detail);
         SdMark(L"MtkSdInitStatus", (ULONG)Status);
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID,
-                   Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-                   "MtkSd: initialize stage %lu status 0x%08lx detail %lu\n",
-                   Stage, (ULONG)Status, Detail);
+        if (!NT_SUCCESS(Status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "MtkSd: initialize stage %lu status 0x%08lx detail %lu\n",
+                       Stage, (ULONG)Status, Detail);
+        }
     }
     return Status;
 }
@@ -561,14 +564,16 @@ SdBootMs(void)
     return (ULONG)(KeQueryInterruptTime() / 10000ULL);
 }
 
-static void
+static BOOLEAN
 NoteLongest(SD_IO_LONGEST *Longest, ULONGLONG Start, ULONG What)
 {
     const ULONG Ms = (ULONG)((SlotTime() - Start) / 10000ULL);
 
     if (Ms > Longest->Ms) {
         *Longest = (SD_IO_LONGEST){Ms, What, SdBootMs()};
+        return TRUE;
     }
+    return FALSE;
 }
 
 /* DISPATCH_LEVEL or lower, outside Slot->Lock: the worker writes MtkSlot
@@ -1695,6 +1700,30 @@ EraseStatus(const MTK_SD_SLOT *Slot, NTSTATUS Status)
            STATUS_MEDIA_WRITE_PROTECTED : STATUS_DEVICE_DATA_ERROR;
 }
 
+/* Bus operations and transfer completions share the same publication
+ * deadlines. The worker writes both classes of evidence to MtkSdIo. */
+static void
+QueueIoSnapshot(MTK_SD_SLOT *Slot, ULONGLONG Now, BOOLEAN Alert)
+{
+    const SD_IO_RECORD *R = &Slot->IoRecord;
+
+    /* On a Windows boot card a normal registry write can itself generate
+     * more card I/O. Accumulate in memory between publication deadlines. */
+    if (Alert) {
+        if (Slot->IoAlert && Now >= Slot->IoAlert && Now - Slot->IoAlert < SD_IO_ALERT_MS * 10000ULL) {
+            return;
+        }
+        Slot->IoAlert = Now;
+    } else if (Slot->IoFlushed && Now >= Slot->IoFlushed &&
+               Now - Slot->IoFlushed < SD_IO_RECORD_MS * 10000ULL &&
+               Slot->CardClockHz / 1000U == R->ClockKhz && Slot->BusWidth == R->BusWidth) {
+        return;
+    }
+    Slot->IoFlushed = Now;
+    InterlockedExchange(&Slot->IoDirty, 1);
+    QueueRecord(Slot, TRUE);
+}
+
 /* DISPATCH_LEVEL or lower, outside Slot->Lock (SDPORT runs one request at a
  * time): a block transfer ends with its last block or with any failure; the
  * command's own success only starts the data. */
@@ -1730,11 +1759,7 @@ RecordTransfer(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Status
         R->MaxIndex = Slot->IoIndex;
     }
     Slot->IoActive = FALSE;
-    InterlockedExchange(&Slot->IoDirty, 1);
-    if (!Slot->IoFlushed || Now < Slot->IoFlushed || Now - Slot->IoFlushed >= SD_IO_RECORD_MS * 10000ULL) {
-        Slot->IoFlushed = Now;
-        QueueRecord(Slot, TRUE);
-    }
+    QueueIoSnapshot(Slot, Now, Status != STATUS_SUCCESS || Us >= SD_SLOW_REQUEST_MS * 1000ULL);
 }
 
 /* DISPATCH_LEVEL or lower, outside Slot->Lock, before the request completes. */
@@ -3838,8 +3863,13 @@ Exit:
     }
     Notes = TakePassNotes(Slot);
     SlotUnlock(Slot, Irql);
-    NoteLongest(&Slot->IoRecord.Bus, Start, Operation->Type);
+    /* A stalled control path can leave the slot with no more transfers. */
+    const BOOLEAN SlowBus = NoteLongest(&Slot->IoRecord.Bus, Start, Operation->Type) &&
+                            Slot->IoRecord.Bus.Ms >= SD_SLOW_REQUEST_MS;
     SlotReleaseControl(Slot);
+    if (SlowBus) {
+        QueueIoSnapshot(Slot, SlotTime(), TRUE);
+    }
     WritePassNotes(Slot, &Notes);
     SdNoteSetup(Slot, Status == STATUS_SUCCESS, Status,
                 ((ULONG)Operation->Type << 24) | (*(const ULONG *)&Operation->Parameters & 0xffffffU));
@@ -4360,4 +4390,5 @@ DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     return (NTSTATUS)T70_TRACE_RESULT(SdPortInitialize(DriverObject, RegistryPath, &Initialization));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

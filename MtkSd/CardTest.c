@@ -1138,8 +1138,23 @@ CardRecords(void)
     CHECK(SimStart(FALSE));
     SimDisk(48000000U, SdModeHigh);
     CHECK(R->Gap.Ms < 1000U && R->Request.Ms < 1000U && R->Bus.Ms < 1000U && R->Power.Ms == 0 && R->Acpi.Ms == 0);
+    const ULONG Published = SdIoWrites;
+    const ULONG Reads = R->ReadCommands;
+    for (unsigned Second = 0; Second < 10; ++Second) {
+        Now += 10000000ULL;
+        CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS);
+    }
+    CHECK(SdIoWrites == Published && R->ReadCommands == Reads + 10);
     Now += 400000000ULL;
     CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS && R->Gap.Ms >= 40000U && R->Gap.Ms < 40010U && R->Gap.What == 18U);
+    CHECK(SdIoWrites == Published);
+    Now += 100000000ULL;
+    CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 1 &&
+          LastSdIo.ReadCommands == R->ReadCommands);
+    Fault.ProgramUs = 1050000U;
+    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 2 &&
+          LastSdIo.MaxUs >= 1000000U && LastSdIo.MaxIndex == 25U);
+    Fault.ProgramUs = 0;
     PortPowerDown();
     PowerBusy = 5;
     CHECK(PortPowerOn() && R->Power.What == 1U && R->Power.Ms >= 5U && R->Bus.What == SdSetVoltage &&
@@ -1150,6 +1165,10 @@ CardRecords(void)
     MethodMs = 0;
     CHECK(R->Acpi.Ms == 2000U && (R->Acpi.What == 'POCS' || R->Acpi.What == 'DCDS') &&
           R->Bus.What == SdResetHw && R->Bus.Ms >= 4000U);
+    const ULONG BusWrites = SdIoWrites;
+    CHECK(LastSdIo.Bus.Ms == R->Bus.Ms);
+    QueueIoSnapshot(Slot, SlotTime(), TRUE);
+    CHECK(SdIoWrites == BusWrites);
     CHECK(PortPowerOn());
     SimDisk(48000000U, SdModeHigh);
     CHECK(LastSdIo.Version == 3U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,

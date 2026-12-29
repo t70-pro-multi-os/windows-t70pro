@@ -36,7 +36,8 @@ NTSTATUS TestCopy(PSENSOR_COLLECTION_LIST Target, const PSENSOR_COLLECTION_LIST 
 #define CollectionsListGetMarshalledSize TestMarshalledSize
 #define CollectionsListCopyAndMarshall TestCopy
 /* The emulated harness is deliberately import-free. */
-static VOID TestDebugString(LPCSTR Text) { (void)Text; }
+static unsigned DebugLines;
+static VOID TestDebugString(LPCSTR Text) { (void)Text; ++DebugLines; }
 #define OutputDebugStringA TestDebugString
 static CONFIGRET WINAPI TestAwakeInterfaces(LPGUID Guid, DEVINSTID_W Instance, PZZWSTR Buffer, ULONG Count, ULONG Flags);
 #define CM_Get_Device_Interface_ListW TestAwakeInterfaces
@@ -1578,7 +1579,9 @@ static void FailureTest(void)
     Fresh();
     Scp.Busy = 1U << MTK_HUB_PIN_NOTIFY_OUT;
     Start = Tick;
+    DebugLines = 0;
     CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !Scp.Readies && !Scp.Controls);
+    CHECK(DebugLines == 0);
     CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && !Unmaps);
     CHECK(Tick - Start >= SNS_BUSY_MS && Tick - Start < 100 && AwakeAcquires == 1 && AwakeReleases == 1 && !AwakeHeld);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
@@ -1601,7 +1604,9 @@ static void FailureTest(void)
     /* Firmware refuses SHARE_MEMORY. */
     Fresh();
     Scp.RefuseCommand = MtkHubShareMemory; Scp.RefuseStatus = -5;
+    DebugLines = 0;
     CHECK(Prepare() == STATUS_DEVICE_PROTOCOL_ERROR && Diag()->FailedStage == MtkSnsStageShare && SensorCount == 0);
+    CHECK(DebugLines == 1);
     /* Every acknowledgement lost. */
     Fresh();
     Scp.DropAcks = 100;

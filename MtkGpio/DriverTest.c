@@ -1939,17 +1939,20 @@ int TestMain(void) {
     CHECK(Device.Diag.Ticks==MG_DIAG_SAVE_TICKS && DiagWrites==2 && TimerStops==0);
     CHECK(R->Samples==MG_DIAG_SAVE_TICKS && R->DinTransitions==2 &&
           R->DinHighSamples==MG_DIAG_SAVE_TICKS-2 && R->PendingSamples==1);
+    CHECK(TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
+    MgDiagArm(&Device);
+    CHECK(Device.Diag.Ticks==MG_DIAG_SAVE_TICKS && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
     /* The second save interval still observes changes between writes. */
     for (Count=1;Count<MG_DIAG_SAVE_TICKS;Count++) {
       if (Count==7) Registers[0][0x200/4]&=~(1U<<9);
       FireTimer();
-      CHECK(TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && DiagWrites==2);
+      CHECK(TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30) && DiagWrites==2);
     }
     FireTimer(); Slot=LastDiag.Pins[0];
     CHECK(Device.Diag.Ticks==2*MG_DIAG_SAVE_TICKS &&
           DiagWrites==3 && LastDiag.Ticks==2*MG_DIAG_SAVE_TICKS);
     CHECK(R->Samples==2*MG_DIAG_SAVE_TICKS && R->DinTransitions==3);
-    CHECK(R->DinHighSamples==MG_DIAG_SAVE_TICKS-2+6 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
+    CHECK(R->DinHighSamples==MG_DIAG_SAVE_TICKS-2+6 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
     /* Above PASSIVE_LEVEL the write is skipped, and so is the sample. */
     CurrentIrql=DISPATCH_LEVEL; MgDiagWrite(&Device); MgDiagUpdate(&Device,TRUE,TRUE); CurrentIrql=PASSIVE_LEVEL;
     CHECK(DiagWrites==3 && Device.Diag.Pins[0].Samples==2*MG_DIAG_SAVE_TICKS);

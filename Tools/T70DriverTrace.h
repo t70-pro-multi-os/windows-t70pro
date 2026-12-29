@@ -23,6 +23,10 @@ static __inline char *T70UmdfHex(char *out, const char *end, unsigned long value
 static __inline long T70UmdfTrace(const char *driver, const char *function,
                                  const char *event, long status)
 {
+#ifdef T70_TRACE_FAILURES_ONLY
+    if (((unsigned long)status & 0x80000000UL) == 0)
+        return status;
+#endif
     char line[192], *out = line;
     const char *end = line + sizeof(line) - 2;
     out = T70UmdfAppend(out, end, "[T70/");
@@ -38,10 +42,16 @@ static __inline long T70UmdfTrace(const char *driver, const char *function,
     OutputDebugStringA(line);
     return status;
 }
+#ifdef T70_TRACE_FAILURES_ONLY
+#define T70_TRACE_ENTRY() ((void)0)
+#define T70_TRACE_POWER(state) ((void)0)
+#define T70_TRACE_DONE() ((void)0)
+#else
 #define T70_TRACE_ENTRY() ((void)T70UmdfTrace(T70_TRACE_DRIVER, __func__, "enter", 0))
 #define T70_TRACE_POWER(state) ((void)T70UmdfTrace(T70_TRACE_DRIVER, __func__, "power-enter", (long)(state)))
-#define T70_TRACE_RESULT(status) T70UmdfTrace(T70_TRACE_DRIVER, __func__, "exit", (long)(status))
 #define T70_TRACE_DONE() ((void)T70UmdfTrace(T70_TRACE_DRIVER, __func__, "done", 0))
+#endif
+#define T70_TRACE_RESULT(status) T70UmdfTrace(T70_TRACE_DRIVER, __func__, "exit", (long)(status))
 #elif (defined(_WIN32) && defined(_M_ARM64)) || defined(T70_TRACE_UNIT_TEST)
 #ifndef T70_TRACE_UNIT_TEST
 #include <wdm.h>

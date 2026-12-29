@@ -17,6 +17,7 @@
 #define WIN32_NO_STATUS
 #include <windows.h>
 #define T70_TRACE_DRIVER "MtkSensors"
+#define T70_TRACE_FAILURES_ONLY
 #define T70_TRACE_UMDF
 #include "../Tools/T70DriverTrace.h"
 #undef T70_TRACE_UMDF
@@ -2459,4 +2460,5 @@ BOOL WINAPI SnsDllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved)
     return TRUE;
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

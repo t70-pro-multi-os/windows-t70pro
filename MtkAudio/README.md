@@ -1478,13 +1478,15 @@ power callbacks likewise. So no start, stream, power or teardown path of this
 driver writes or flushes the registry. Markers, records and `MtkRenderDiag`
 are noted in memory (`MTK_AUDIO_NOTES`, callable up to DISPATCH_LEVEL with
 any lock held); one system thread per device key, holding no lock, writes
-what was noted and then calls `ZwFlushKey` once. The notes are what a later
+what was noted and flushes batches with marker/build/retry changes, failed
+stage records or cleanup status. Successful stage records and MtkRenderDiag
+snapshots rely on the registry lazy writer. The notes are what a later
 start of the same device reads, written or not, and the thread ends by itself
-after the last release once everything is on disk. Consequences for a reader:
-a value reaches the disk one flush after it was noted; a bugcheck inside that
-time leaves the earlier state (the minidump names the place), a hang leaves
-the stage it hangs in, and an attempt whose end was noted but not yet on disk
-at a reset reads as interrupted at the next start.
+after the last release once pending notes are written. Recovery-state
+changes and failed records are flushed off the stream path; successful records
+rely on the registry lazy writer. A reset before the recovery flush completes
+can leave earlier registry state, and a reset before a successful end marker
+is durable can make the next start report an interrupted attempt.
 `MtkStartBuild`/`MtkCaptureBuild`/`MtkFmCaptureBuild` hold the DriverVer of
 the driver that started last (one byte per field) and
 `MtkStartRetry`/`MtkCaptureRetry`/`MtkFmCaptureRetry` count the interrupted
@@ -1496,8 +1498,8 @@ register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
 (exhaustive record transforms, power sequences, every failure point),
 `AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
 `AudioAttemptTest` (the notes, their thread and the attempt markers on a
-registry model: no registry call from a noting caller, every write and the
-one flush on the thread with no lock held),
+registry model: no registry call from a noting caller, writes and required
+recovery/failure flushes on the thread with no lock held),
 plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.
 
 ### Detailed startup tracing

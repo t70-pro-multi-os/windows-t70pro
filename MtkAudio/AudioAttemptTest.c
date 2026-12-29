@@ -298,11 +298,15 @@ int main(void){
       Run();
       C(Rec[O].Count==Count+1&&Rec[O].Stage==StageFirst&&Rec[O].Status==STATUS_IO_DEVICE_ERROR&&
         Rec[O].Location==0x22388u&&Rec[O].Value==0x5441&&Rec[O].Time==1700000000u&&!Unflushed);
+      const unsigned BeforeSuccess=Flushes;
       RECORD(1,STATUS_IO_TIMEOUT,2,3);Now=1;RECORD(StageLater,0,7,8);Now=0;
-      Run();C(Rec[O].Count==Count+2&&Rec[O].Stage==StageLater&&!Rec[O].Status&&Rec[O].Value==8&&!Rec[O].Time); /* clock before 1970 */
+      Run();C(Rec[O].Count==Count+2&&Rec[O].Stage==StageLater&&!Rec[O].Status&&Rec[O].Value==8&&!Rec[O].Time&&
+        Flushes==BeforeSuccess&&Unflushed==1); /* successful note uses lazy write */
       for(unsigned I=O+1;I<MtkAudioAttemptOwners;I++)C(!Rec[I].Count); /* each owner's own writer */
       /* Still written when the last release follows at once. */
-      RECORD(3,STATUS_DEVICE_NOT_READY,4,5);Close();C(Rec[O].Count==Count+3&&Rec[O].Stage==3); }
+      const unsigned BeforeFailure=Flushes;
+      RECORD(3,STATUS_DEVICE_NOT_READY,4,5);Close();
+      C(Rec[O].Count==Count+3&&Rec[O].Stage==3&&Flushes==BeforeFailure+1&&!Unflushed); }
 
     /* ---- no notes (no key, no memory, no thread, not PASSIVE_LEVEL): the
      * start goes on without them, nothing is kept or leaked ---- */

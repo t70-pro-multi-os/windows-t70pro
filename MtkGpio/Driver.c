@@ -48,7 +48,7 @@ typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
  *     +0x20 Clears +0x24 Reconfigures +0x28 LastEnableStatus +0x2c HwBits
  *     +0x30 Samples +0x34 DinTransitions +0x38 DinHighSamples
  *     +0x3c PendingSamples
- * Ticks counts 2 s sampler ticks since the last successful start. Flags: bit0
+ * Ticks counts sampler callbacks since the last arm. Flags: bit0
  * core active, bit1 core suspended, bit2 power transition (no MMIO), bit3
  * timer armed, bit4 HwBits were sampled. A slot is claimed by the first enable
  * of a pin; Mode/Polarity are the KINTERRUPT_MODE/KINTERRUPT_POLARITY of the
@@ -62,12 +62,13 @@ typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
  * valid samples. The PMIC route has no pad and counts no input. These sample
  * counters cover the whole driver lifetime; a power transition skips a tick.
  * The record is written at PASSIVE_LEVEL only: after a failed controller
- * start, at the first tick after arming and then every 15th tick (30 s).
+ * start, at the first tick after arming and then every 15th tick.
  * DIRQL callbacks only update the
  * enable, mask and query counters, with interlocked operations. */
 #define MG_DIAG_VERSION 2UL
 #define MG_DIAG_SLOTS 8U
 #define MG_DIAG_PERIOD 2L
+#define MG_DIAG_STEADY_PERIOD 30L
 #define MG_DIAG_SAVE_TICKS 15L
 #define MG_DIAG_FLAG_ACTIVE 0x01UL
 #define MG_DIAG_FLAG_SUSPENDED 0x02UL
@@ -640,15 +641,17 @@ static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
 /* Writes the record without adding a sample (failed controller start). */
 static VOID MgDiagWrite(MG_DEVICE *D) { MgDiagUpdate(D,FALSE,TRUE); }
 /* Passive WDF timer, re-armed only from here; stopped only by MgDiagDisarm.
- * Each 2 s tick samples. Publish the first sample and every 30 s after
- * arming so a display or D0 transition does not start a burst of writes. */
+ * Sample startup and wake at two seconds for the first 30 s. Once
+ * settled, sample every 30 s and publish every 15 samples. Interrupt
+ * handling keeps its own per-pin counters throughout. */
 VOID MgDiagTimer(WDFTIMER Timer) {
   MG_DEVICE *D=MgGetDiagTimerContext(Timer)->Controller; LONG Ticks;
   if (!D || !InterlockedCompareExchange(&D->Diag.Run,0,0)) return;
   Ticks=InterlockedIncrement(&D->Diag.Ticks);
   MgDiagUpdate(D,TRUE,Ticks==1 || !(Ticks%MG_DIAG_SAVE_TICKS));
   if (InterlockedCompareExchange(&D->Diag.Run,2,1)==1) {
-    (VOID)WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
+    LONG Period=Ticks<MG_DIAG_SAVE_TICKS?MG_DIAG_PERIOD:MG_DIAG_STEADY_PERIOD;
+    (VOID)WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_SEC(Period));
     InterlockedExchange(&D->Diag.Run,1);
   }
 }
@@ -656,7 +659,7 @@ static VOID MgDiagArm(MG_DEVICE *D);
 static VOID MgDiagDisarm(MG_DEVICE *D,BOOLEAN Wait);
 
 #ifndef RtlWriteRegistryValue
-/* GUID_CONSOLE_DISPLAY_STATE: pause the 2 s diagnostic timer while the
+/* GUID_CONSOLE_DISPLAY_STATE: pause the diagnostic timer while the
  * display is off (Modern Standby) so GPO0 causes zero background wakeups. */
 static const GUID MgGuidConsoleDisplayState =
   {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
@@ -698,9 +701,11 @@ static VOID MgDiagPrepare(MG_DEVICE *D,WDFDEVICE Device) {
 }
 static VOID MgDiagArm(MG_DEVICE *D) {
   if (!D->Diag.Timer || InterlockedCompareExchange(&D->DisplayOff,0,0)) return;
-  InterlockedExchange(&D->Diag.Ticks,0);
-  if (!InterlockedCompareExchange(&D->Diag.Run,1,0))
+  /* A repeat display-on notification must not restart the startup window. */
+  if (!InterlockedCompareExchange(&D->Diag.Run,1,0)) {
+    InterlockedExchange(&D->Diag.Ticks,0);
     (VOID)WdfTimerStart(D->Diag.Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
+  }
 }
 /* PASSIVE_LEVEL, never from the timer callback. Only release waits for the
  * callback: it samples behind the DIRQL gate and may be waiting for the

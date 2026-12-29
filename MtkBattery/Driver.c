@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <ntddk.h>
 #define T70_TRACE_DRIVER "MtkBattery"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <batclass.h>
@@ -101,6 +102,9 @@ typedef struct {
   ULONG D0EntryPreviousState;
   ULONG D0ExitTargetState;
   ULONG DiagPending;
+  /* SampleLock protects this device's last successfully written DWORDs. */
+  ULONG PublishedTrace[15];
+  BOOLEAN TraceValid;
   uint64_t DiagTime100ns;
   uint64_t SavedDischarged;
   MTK_BATTERY_SAVED Saved;
@@ -478,11 +482,16 @@ BatteryRegistryWrite (
                         Device->D0EntryPreviousState, Device->D0ExitTargetState,
                         Device->TripProgramResult};
       _Static_assert(RTL_NUMBER_OF(mTraceNames) == RTL_NUMBER_OF(Values), "battery trace schema");
+      _Static_assert(sizeof(Device->PublishedTrace) == sizeof(Values), "battery trace cache");
       for (ULONG Index = 0; Index < RTL_NUMBER_OF(Values); ++Index) {
+        if (Device->TraceValid && Device->PublishedTrace[Index] == Values[Index]) continue;
         NTSTATUS Write = ZwSetValueKey(Key, &mTraceNames[Index], 0, REG_DWORD,
                                        &Values[Index], sizeof(Values[Index]));
-        if (!NT_SUCCESS(Write) && NT_SUCCESS(Status)) Status = Write;
+        if (NT_SUCCESS(Write)) Device->PublishedTrace[Index] = Values[Index];
+        else if (NT_SUCCESS(Status)) Status = Write;
       }
+      /* A partial write makes the next attempt republish the full set. */
+      Device->TraceValid = NT_SUCCESS(Status);
     }
     ZwClose(Key);
   }
@@ -620,18 +629,11 @@ BatteryDiagCommit (
   }
   BatteryChargerDiag(&Device->Charger, R);
   Status = BatteryRegistryWrite(Device, &mDiagValueName, REG_BINARY, R, sizeof(*R));
-  DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(Status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-             "MtkBattery: seq %lu reason %lu snapshot 0x%08lx first(%lu,0x%08lx) last(%lu,0x%08lx) trip 0x%08lx charger-stop 0x%08lx save 0x%08lx\n",
-             (ULONG)R->Sequence, Reason, (ULONG)R->SnapshotResult, Device->FirstFailureStage,
-             Device->FirstFailureStatus, Device->LastFailureStage, Device->LastFailureStatus,
-             Device->TripReleaseResult,
-             (ULONG)Device->ChargerStopStatus, (ULONG)Status);
-  if (Device->FallbackVoltageResult != MTK_BATTERY_RESULT_NOT_RUN &&
-      (Device->TraceFlags & MTK_BATTERY_TRACE_SNAPSHOT) != 0) {
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-               "MtkBattery: seq %lu fallback voltage/temperature/current 0x%08lx/0x%08lx/0x%08lx\n",
-               (ULONG)R->Sequence, Device->FallbackVoltageResult,
-               Device->FallbackTemperatureResult, Device->FallbackCurrentResult);
+  if (!NT_SUCCESS(Status) || Reason == MtkBatteryDiagFirstFailure) {
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "MtkBattery: seq %lu snapshot 0x%08lx last(%lu,0x%08lx) save 0x%08lx\n",
+               (ULONG)R->Sequence, (ULONG)R->SnapshotResult,
+               Device->LastFailureStage, Device->LastFailureStatus, (ULONG)Status);
   }
   R->WriteStatus = Status;
   Device->DiagTime100ns = Now;
@@ -1105,8 +1107,6 @@ BatteryD0Entry (
   WdfWaitLockRelease(Context->SampleLock);
   WdfTimerStart(Context->PollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BATTERY_TIMER_TICK_MS));
   BatteryQueueSample(Context);
-  DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-             "MtkBattery: D0 entry from %lu; poll armed and sample requested\n", (ULONG)PreviousState);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -1143,9 +1143,10 @@ BatteryD0Exit (
   /* Polling was stopped and all device locks have been dropped. This only
      retries a known, previously refused module release, never gauge I/O. */
   MALI_RESULT Drain = MtkSpmPmicPrmDrainKnownLock();
-  T70_TRACE_STAGE(1, Drain, TargetState);
-  DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(StopStatus) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-             "MtkBattery: D0 exit to %lu charger stop 0x%08lx\n", (ULONG)TargetState, (ULONG)StopStatus);
+  if (Drain != MaliOk) T70_TRACE_STAGE(1, STATUS_UNSUCCESSFUL, Drain);
+  if (!NT_SUCCESS(StopStatus))
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "MtkBattery: D0 exit to %lu charger stop 0x%08lx\n", (ULONG)TargetState, (ULONG)StopStatus);
   /* A failure here would make the framework fail the whole device. */
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -1265,7 +1266,7 @@ BatteryReleaseHardware (
   }
   WdfWaitLockRelease(Context->ClassLock);
   MALI_RESULT Drain = MtkSpmPmicPrmDrainKnownLock();
-  T70_TRACE_STAGE(2, Drain, 0);
+  if (Drain != MaliOk) T70_TRACE_STAGE(2, STATUS_UNSUCCESSFUL, Drain);
   return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
@@ -1796,4 +1797,5 @@ DriverEntry (
   return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

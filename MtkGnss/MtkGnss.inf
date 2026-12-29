@@ -11,7 +11,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/28/2026,0.2.0.6
+DriverVer=12/29/2026,0.2.0.7
 CatalogFile=MtkGnss.cat
 PnpLockdown=1
 [Manufacturer]

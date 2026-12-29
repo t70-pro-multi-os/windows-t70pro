@@ -29,12 +29,13 @@
  * the registry: markers, records and MtkRenderDiag are noted in memory
  * (MTK_AUDIO_NOTES, at or below DISPATCH_LEVEL, any lock held) and one
  * system thread per device key, holding no lock, writes what was noted.
- * It flushes batches with recovery notes. Routine MtkRenderDiag snapshots
- * reach the disk through the registry lazy writer. A recovery marker or
- * record reaches the disk one flush after it was noted. A bugcheck inside that time leaves the earlier state (its
- * minidump names the place); a hang leaves the stage it hangs in; and an
- * attempt whose end was noted but not yet on disk at a reset reads as
- * interrupted at the next start.
+ * It flushes batches with marker/build/retry changes, failed stage records,
+ * or cleanup status. Successful stage records and routine MtkRenderDiag
+ * snapshots use the registry lazy writer. Recovery state and failures become
+ * durable when their batch flush returns; a bugcheck before then can leave
+ * earlier registry state (the minidump names the place). A hang leaves its
+ * current marker, while a reset before a successful end marker is durable can
+ * make the next start report an interrupted attempt.
  *
  * Values beside each marker (speaker / microphone / FM):
  *   MtkStartRetry / MtkCaptureRetry / MtkFmCaptureRetry: consecutive
@@ -77,7 +78,8 @@ void MtkAudioAttemptDecide(ULONG Marker,ULONG Retry,ULONG MarkerBuild,ULONG Buil
  * of the key and starts the thread for the FDO's driver object. Null without
  * the key, the memory or the thread: every call below then does nothing.
  * Release (at or below DISPATCH_LEVEL) waits for nothing; the thread ends
- * after the last release once everything noted is written and flushed. */
+ * after the last release once pending notes are written; recovery and
+ * failure batches are flushed by that thread. */
 typedef struct MTK_AUDIO_NOTES MTK_AUDIO_NOTES;
 void MtkAudioNotesInitialize(void); /* DriverEntry */
 MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo);

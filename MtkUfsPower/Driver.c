@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
 #define T70_TRACE_DRIVER "MtkUfsPower"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <ntddscsi.h>
 #include <Library/MtkUfsPower.h>
@@ -110,8 +111,9 @@ static void MtkUfsPublish(MTK_UFS_POWER_DEVICE *Device,NTSTATUS Status) {
 }
 
 static NTSTATUS MtkUfsPowerTrace(PCSTR Phase,ULONG Detail,NTSTATUS Status) {
-  DbgPrintEx(DPFLTR_IHVDRIVER_ID,Status==STATUS_SUCCESS?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
-             "MtkUfsPower: %s detail %lu status 0x%08lx\n",Phase,Detail,(ULONG)Status);
+  if(Status!=STATUS_SUCCESS)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_ERROR_LEVEL,
+               "MtkUfsPower: %s detail %lu status 0x%08lx\n",Phase,Detail,(ULONG)Status);
   return Status;
 }
 
@@ -1066,4 +1068,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

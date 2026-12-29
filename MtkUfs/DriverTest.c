@@ -939,6 +939,24 @@ static void CheckDirectIo(void) {
   CHECK(IoWrites==1 && LastIo.Version==1 && LastIo.Writes==1 && LastIo.LinkRead==0x1ff &&
         LastIo.Link[0]==0x11 && LastIo.DirectReads==3 && LastIo.DirectWrites==1 && LastIo.CopyReads==6 &&
         LastIo.ByTimer==1 && LastIo.Errors==1 && LastIo.ReadBytes==D.Io.ReadBytes && !D.IoDirty);
+  /* Normal reads after the initial snapshot only update the in-memory
+   * counters. A failing read gets an early snapshot with all the totals. */
+  PerfClock+=3*PerfFrequency;
+  BlockRequest(0x28,100,2);
+  CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && !SavedWork && !D.IoDirty);
+  PerfClock+=UFS_IO_RECORD_SECONDS*PerfFrequency;
+  BlockRequest(0x28,100,2);
+  CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
+  CHECK(Interrupt() && SavedWork==UfsRecordWork);
+  RunWork();
+  CHECK(IoWrites==2 && LastIo.ReadBytes==D.Io.ReadBytes);
+  BlockRequest(0x28,100,2);
+  CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
+  Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && SavedWork==UfsRecordWork);
+  RunWork();
+  CHECK(IoWrites==3 && LastIo.Errors==2);
   /* A link that does not answer leaves the attributes unread, not the disk. */
   Reset(); UicSilent=TRUE; Ready();
   CHECK(!D.Io.LinkRead && D.Io.Link[0]==MAXULONG && D.Stage==UfsReady);

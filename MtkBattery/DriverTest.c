@@ -37,7 +37,8 @@ static void TestBusyTrace(MTK_PMIC_BUSY_TRACE *Trace);
 #define MtkSpmPmicPrmReadBatteryVoltageMv TestVoltage
 #define MtkSpmPmicPrmReadBatteryTemperatureDeciC TestTemperature
 #define MtkSpmPmicPrmReadBatteryCurrentStockUnits TestCurrent
-static MALI_RESULT TestDrainKnownLock(void) { return MaliOk; }
+static MALI_RESULT DrainResult = MaliOk;
+static MALI_RESULT TestDrainKnownLock(void) { return DrainResult; }
 #define MtkSpmPmicPrmDrainKnownLock TestDrainKnownLock
 #define MtkSpmPmicPrmReadBusyTrace TestBusyTrace
 #define MtkBatteryCoreSuspend TestCoreSuspend
@@ -97,6 +98,8 @@ static ULONG AcState;
 static NTSTATUS AcStatus;
 static NTSTATUS DiagWriteStatus;
 static ULONG TraceValues[RTL_NUMBER_OF(mTraceNames)];
+static unsigned TraceWrites;
+static BOOLEAN RefuseTrace;
 static MALI_RESULT SnapshotResult = MaliOk, VoltageResult = MaliOk, TemperatureResult = MaliOk;
 static MALI_RESULT CurrentResult = MaliOk;
 static unsigned TripPrograms, TripReads, TripReleases, TripReadBusy;
@@ -328,6 +331,8 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleInd
     for (Index = 0; Index < RTL_NUMBER_OF(mTraceNames); ++Index) {
       if (Name == &mTraceNames[Index]) {
         CHECK(Type == REG_DWORD && Size == sizeof(ULONG));
+        if (RefuseTrace) return STATUS_UNSUCCESSFUL;
+        TraceWrites++;
         memcpy(&TraceValues[Index], Data, sizeof(ULONG));
         break;
       }
@@ -374,15 +379,14 @@ static BOOLEAN TestHasPrefix(PCSTR Text, PCSTR Prefix) {
   return TRUE;
 }
 static ULONG DebugMessages, LifecycleTraces;
-/* Two classes only: the driver's own lines at ERROR or INFO, and the
-   T70DriverTrace.h lifecycle lines, which that header emits at TRACE. */
+/* Normal power changes are already in the device snapshot. */
 static ULONG TestDebugPrint(ULONG Component, ULONG Level, PCSTR Format, ...) {
   CHECK(Component == DPFLTR_IHVDRIVER_ID && Format != NULL);
   if (TestHasPrefix(Format, "[T70/%s] ")) {
-    CHECK(Level == DPFLTR_TRACE_LEVEL);
+    CHECK(Level == DPFLTR_ERROR_LEVEL || Level == DPFLTR_WARNING_LEVEL);
     LifecycleTraces++;
   } else {
-    CHECK((Level == DPFLTR_ERROR_LEVEL || Level == DPFLTR_INFO_LEVEL) &&
+    CHECK(Level == DPFLTR_ERROR_LEVEL &&
           TestHasPrefix(Format, "MtkBattery: "));
     DebugMessages++;
   }
@@ -1239,10 +1243,14 @@ int TestMain(void) {
   CHECK(After.StateOfCharge10000 == 10000 && !(After.Flags & MTK_BATTERY_STATE_DONE_CONFLICT));
   ResetDevice();
   StopResult = STATUS_DEVICE_HARDWARE_ERROR;
+  DrainResult = MaliBusy;
+  unsigned BeforeDrain = LifecycleTraces;
   /* Recorded, not returned: the framework would fail the whole device. */
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   CHECK(!Device.Active && !HeldState && !HeldSample && OpenKeys == 0);
   CHECK(TraceValues[7] == (ULONG)StopResult && (TraceValues[8] & MTK_BATTERY_TRACE_CHARGER_STOP));
+  CHECK(LifecycleTraces == BeforeDrain + 1);
+  DrainResult = MaliOk;
   ResetDevice();
   SnapshotResult = MaliBusy;
   unsigned PriorWrites = DiagWrites, PriorVolts = VoltageCalls;
@@ -1255,6 +1263,24 @@ int TestMain(void) {
         TraceValues[11] == MTK_BATTERY_RESULT_NOT_RUN);
   CHECK(!Poll(&After));
   CHECK(DiagWrites == PriorWrites + 1 && VoltageCalls == PriorVolts);
+  /* The binary record still advances. Unchanged DWORDs and success
+   * messages stay quiet. A failed field must be retried. */
+  WdfWaitLockAcquire(Device.SampleLock, NULL);
+  unsigned Published = TraceWrites;
+  unsigned Messages = DebugMessages;
+  BatteryDiagCommit(&Device, MtkBatteryDiagHeartbeat, TRUE);
+  CHECK(TraceWrites == Published && DebugMessages == Messages);
+  Device.TraceFlags ^= MTK_BATTERY_TRACE_SNAPSHOT;
+  BatteryDiagCommit(&Device, MtkBatteryDiagHeartbeat, TRUE);
+  CHECK(TraceWrites == Published + 1 && TraceValues[8] == Device.TraceFlags);
+  Device.TraceFlags ^= MTK_BATTERY_TRACE_SNAPSHOT;
+  RefuseTrace = TRUE;
+  BatteryDiagCommit(&Device, MtkBatteryDiagHeartbeat, TRUE);
+  CHECK(!Device.TraceValid && Device.DiagPending && TraceValues[8] != Device.TraceFlags);
+  RefuseTrace = FALSE;
+  BatteryDiagCommit(&Device, MtkBatteryDiagHeartbeat, TRUE);
+  CHECK(Device.TraceValid && !Device.DiagPending && TraceValues[8] == Device.TraceFlags);
+  WdfWaitLockRelease(Device.SampleLock);
   TestBusyTraceRecord();
   TestTripWake();
   TestSavedCharge();
