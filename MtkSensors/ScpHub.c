@@ -99,10 +99,12 @@ size_t MtkHubBuildNotify(MTK_HUB_LINK *Link, uint8_t Type, uint8_t Command,
 {
     if (!Link || !Frame || Type >= MTK_HUB_TYPE_LIMIT || Command > MtkHubNotifyLast) return 0;
     Zero(Frame, MTK_HUB_NOTIFY_BYTES);
-    /* Stock ready.c always sends sequence zero, including after an SCP restart.
-     * sensor_list.c numbers its notifications independently of control frames. */
-    const uint8_t Sequence = Command == MtkHubNotifyReady ? 0 : ++Link->NotifySequence;
-    Header(Frame, Sequence, Type, Command, Values ? 20U : 0U);
+    /* RV55_A checks both host pins against the same previous byte. READY
+     * can establish a new baseline, matching the zero sent by ScpBootDxe.
+     * Numbering LIST separately makes the SCP discard the first request. */
+    if (Command == MtkHubNotifyReady) Link->Sequence = 0;
+    else ++Link->Sequence;
+    Header(Frame, Link->Sequence, Type, Command, Values ? 20U : 0U);
     if (Values)
         for (unsigned Index = 0; Index < 5; ++Index) Put32(Frame + 8 + Index * 4, (uint32_t)Values[Index]);
     return MTK_HUB_NOTIFY_BYTES;

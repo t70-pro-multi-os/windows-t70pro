@@ -137,6 +137,8 @@ struct _SNS_DEVICE {
     BOOLEAN IdleConfigured;
     BOOLEAN WakeInterrupt;
     BOOLEAN WakeArmed;
+    BOOLEAN IdleWithWake;     /* R6: hundreds of short S0 idle cycles per hour */
+    uint32_t LastArmMask;
     WDFINTERRUPT Interrupt;
     PVOID Base[SnsRegionCount];
     SIZE_T Bytes[SnsRegionCount];
@@ -155,6 +157,7 @@ struct _SNS_DEVICE {
     WDFIOTARGET AwakeTarget;
     BOOLEAN Running;        /* READY handling restarts the hub */
     BOOLEAN ReadySeen;
+    BOOLEAN ListPending;
     BOOLEAN ListSeen;
     BOOLEAN Masked;
     BOOLEAN RestartPending; /* the SCP restarted and is not set up again yet */
@@ -544,7 +547,8 @@ static VOID SnsReleaseAwake(SNS_DEVICE *D)
 }
 
 /* The caller owns one awake vote until the response or the deadline. */
-static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes, BOOLEAN Ready)
+static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes,
+                            BOOLEAN Ready, const MTK_HUB_LINK *Next)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     const ULONG Bit = 1U << Pin;
@@ -563,6 +567,9 @@ static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
         }
         MemoryBarrier();
         if (Ready) D->Diag.ReadyTxHeader = SnsRead(D, SnsMbox, Pin * 8U);
+        /* Only a frame actually handed to the SCP consumes a sequence.
+         * Both pins and the reply callbacks are serialized by D->Lock. */
+        D->Link = *Next;
         SnsWrite(D, SnsMbox, MTK_HUB_MBOX_SET, Bit);
         if (Ready) {
             ++D->Diag.ReadyTxCount;
@@ -590,12 +597,13 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
     NTSTATUS Status = STATUS_IO_TIMEOUT;
     D->Diag.LastCommand = ((uint32_t)Type << 8) | Command;
     for (unsigned Attempt = 0; Attempt < SNS_ACK_ATTEMPTS; ++Attempt) {
-        size_t Bytes = MtkHubBuildControl(&D->Link, Type, Command, Payload, PayloadBytes, Frame);
+        MTK_HUB_LINK Next = D->Link;
+        size_t Bytes = MtkHubBuildControl(&Next, Type, Command, Payload, PayloadBytes, Frame);
         ULONGLONG Start;
         if (!Bytes) return STATUS_INVALID_PARAMETER;
         Status = SnsAcquireAwake(D, FALSE);
         if (NT_SUCCESS(Status)) {
-            Status = SnsPostHeld(D, MTK_HUB_PIN_CONTROL, Frame, Bytes, FALSE);
+            Status = SnsPostHeld(D, MTK_HUB_PIN_CONTROL, Frame, Bytes, FALSE, &Next);
             if (!NT_SUCCESS(Status)) SnsReleaseAwake(D);
         }
         if (!NT_SUCCESS(Status)) {
@@ -638,13 +646,17 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
 static NTSTATUS SnsNotify(SNS_DEVICE *D, uint8_t Command)
 {
     uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
-    if (!MtkHubBuildNotify(&D->Link, 0, Command, NULL, Frame)) return STATUS_INVALID_PARAMETER;
+    MTK_HUB_LINK Next = D->Link;
+    if (!MtkHubBuildNotify(&Next, 0, Command, NULL, Frame)) return STATUS_INVALID_PARAMETER;
     const BOOLEAN Ready = Command == MtkHubNotifyReady;
     NTSTATUS Status = SnsAcquireAwake(D, Ready);
     if (!NT_SUCCESS(Status)) return Status;
-    Status = SnsPostHeld(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame), Ready);
-    if (NT_SUCCESS(Status) && Command == MtkHubNotifyList &&
-        !SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) Status = STATUS_IO_TIMEOUT;
+    Status = SnsPostHeld(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame), Ready, &Next);
+    if (NT_SUCCESS(Status) && Command == MtkHubNotifyList) {
+        D->ListPending = TRUE;
+        if (!SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) Status = STATUS_IO_TIMEOUT;
+        D->ListPending = FALSE;
+    }
     SnsReleaseAwake(D);
     return Status;
 }
@@ -1168,6 +1180,13 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
         D->Diag.ArmedWakeMask = 0;
         break;
     case MtkHubNotifyList:
+        /* The LIST reply echoes the request sequence and type zero.
+         * Ignore a late or unrelated response without ending this wait. */
+        if (!D->ListPending || D->ListSeen || Notify->Type != 0 ||
+            Notify->Sequence != D->Link.Sequence) {
+            SnsCount(D, &D->Diag.OtherDropped);
+            break;
+        }
         D->ListWrite = (uint32_t)Notify->Value[0];
         D->ListSeen = TRUE;
         break;
@@ -1320,6 +1339,7 @@ static BOOLEAN SnsReadListReply(SNS_DEVICE *D)
     Ring->Read = 0;
     SnsRingStoreRead(D, MtkHubPayloadList);
     D->ListSeen = FALSE;
+    D->ListWrite = 0;
     ++D->Diag.ListRequests;
     if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) || D->RestartPending) return FALSE;
     /* A list reply starts at byte zero in its dedicated ring. Parse only
@@ -2081,6 +2101,28 @@ static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
     return Status;
 }
 
+static BOOLEAN SnsCalibrationPending(const SNS_DEVICE *D)
+{
+    for (unsigned Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
+        if (D->CalDirty[Type]) return TRUE;
+    return FALSE;
+}
+
+/* Preserve the first idle cycle, every failure, the recovery and changed
+ * calibration. After that, sample successful wake cycles on the return
+ * to D0 at powers of two. Suppression never changes a firmware operation. */
+static VOID SnsPowerStage(SNS_DEVICE *D, MTK_SNS_STAGE Stage, NTSTATUS Status)
+{
+    const uint32_t Exits = D->Diag.D0Exits;
+    if (D->IdleWithWake && Exits > 1 && NT_SUCCESS(Status) && NT_SUCCESS(D->Diag.StageStatus) &&
+        (Stage == MtkSnsStageDx || (Exits & (Exits - 1U))) && !SnsCalibrationPending(D)) {
+        D->Diag.Stage = (uint32_t)Stage;
+        D->Diag.StageStatus = Status;
+        return;
+    }
+    SnsStage(D, Stage, Status);
+}
+
 static BOOLEAN SnsCatalogDiscoveryPending(const SNS_DEVICE *D)
 {
     if (!D->CatalogRefreshes) return FALSE;
@@ -2198,11 +2240,7 @@ VOID SnsSyncTimer(WDFTIMER Timer)
                 }
                 SnsQueueService(D);
             }
-            if (!Quick) {
-                for (unsigned Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
-                    if (D->CalDirty[Type]) { SnsDiagWrite(D); break; }
-                }
-            }
+            if (!Quick && SnsCalibrationPending(D)) SnsDiagWrite(D);
         }
         SnsStartTimeSync(D);
     }
@@ -2260,9 +2298,12 @@ NTSTATUS SnsArmWake(WDFDEVICE Device)
         if (NT_SUCCESS(Status)) D->WakeArmed = TRUE;
         else if (D->HubUp && D->InD0 && !D->RestartPending) (VOID)SnsResume(D);
     }
+    const BOOLEAN Publish = !NT_SUCCESS(Status) || Status != D->Diag.WakeArmStatus ||
+                            WakeMask != D->LastArmMask;
     D->Diag.WakeArmStatus = Status;
     D->Diag.ArmedWakeMask = D->WakeArmed ? WakeMask : 0;
-    SnsDiagWrite(D);
+    D->LastArmMask = WakeMask;
+    if (Publish) SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     return Status;
 }
@@ -2283,7 +2324,7 @@ VOID SnsWakeTriggered(WDFDEVICE Device)
 {
     SNS_DEVICE *D = SnsDeviceContext(Device);
     WdfWaitLockAcquire(D->Lock, NULL);
-    SnsCount(D, &D->Diag.WakeSignals);
+    ++D->Diag.WakeSignals;
     WdfWaitLockRelease(D->Lock);
 }
 
@@ -2349,6 +2390,8 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         D->HibernateExit = FALSE;
         if (FromHibernate) {
             D->Running = FALSE;
+            /* A new firmware boot starts at READY sequence zero. */
+            D->Link.Sequence = 0;
             /* SnsD0Ready continues a start that was still pending. */
             if (!NT_SUCCESS(SnsInitialReady(D))) D->HubUp = FALSE;
             D->Running = D->RestartPending = D->HubUp;
@@ -2360,9 +2403,10 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
          * notification before the first UNMASK_NOTIFY transaction. */
         (VOID)SnsPoll(D);
         if (D->RestartPending) (VOID)SnsRestartHub(D);
-        else SnsStage(D, MtkSnsStageD0, SnsResume(D));
+        else SnsPowerStage(D, MtkSnsStageD0, SnsResume(D));
         SnsStartTimeSync(D);
     }
+    D->IdleWithWake = FALSE;
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -2403,7 +2447,9 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
         }
     }
     SnsCloseAwakeTarget(D);
-    SnsStage(D, MtkSnsStageDx, Status);
+    D->IdleWithWake = Target == WdfPowerDeviceD3 && D->WakeArmed && !D->HibernateExit &&
+                      NT_SUCCESS(D->Diag.StageStatus);
+    SnsPowerStage(D, MtkSnsStageDx, Status);
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }

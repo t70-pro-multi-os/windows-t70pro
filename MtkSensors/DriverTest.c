@@ -185,7 +185,10 @@ static struct {
     BOOLEAN Masked;
     ULONG DataWrite;
     LONGLONG ScpNs;
-    UCHAR Sequence;
+    UCHAR Sequence; /* asynchronous DATA notifications */
+    UCHAR HostSequence, ListSequence;
+    unsigned SequenceErrors;
+    BOOLEAN InjectStaleList;
 } Scp;
 
 static BOOLEAN Near(float A, float B) { float D = A - B; return D < 0.0005f && D > -0.0005f; }
@@ -304,7 +307,8 @@ static void QueueNotify(UCHAR Type, UCHAR Cmd, const LONG *Values)
     if (Scp.NotifyCount >= 8) return;
     F = Scp.Notify[Scp.NotifyCount++];
     memset(F, 0, MTK_HUB_NOTIFY_BYTES);
-    Header(F, Scp.Sequence++, Type, Cmd, 20);
+    Header(F, Cmd == MtkHubNotifyList ? Scp.ListSequence : Scp.Sequence++,
+           Type, Cmd, Cmd == MtkHubNotifyList ? 4 : 20);
     for (unsigned I = 0; Values && I < 5; ++I) Put(F + 8 + I * 4, (ULONG)Values[I]);
     Load();
 }
@@ -376,6 +380,14 @@ static void AnswerList(void)
     Put(Ring + 4, Bytes);
     {
         LONG Values[5] = { (LONG)Bytes, 0, 0, 0, 0 };
+        if (Scp.InjectStaleList) {
+            LONG Old[5] = { MTK_HUB_LIST_ENTRY_BYTES, 0, 0, 0, 0 };
+            Scp.InjectStaleList = FALSE;
+            --Scp.ListSequence;
+            QueueNotify(0, MtkHubNotifyList, Old);
+            ++Scp.ListSequence;
+            QueueNotify(MtkHubAccelerometer, MtkHubNotifyList, Old);
+        }
         QueueNotify(0, MtkHubNotifyList, Values);
     }
 }
@@ -430,7 +442,18 @@ static void Control(void)
 
 static void Doorbell(ULONG Bits)
 {
-    if (Bits & (1U << MTK_HUB_PIN_CONTROL)) Control();
+    /* RV55_A 0x1d338 / 0x1d516 exchange the same last-host word
+     * before checking the modulo-256 delta. READY can resynchronise. */
+    const BOOLEAN ControlPin = Bits == (1U << MTK_HUB_PIN_CONTROL);
+    const ULONG Word = MboxMem[ControlPin ? 0 : MTK_HUB_PIN_NOTIFY_OUT * 2];
+    const UCHAR Previous = Scp.HostSequence;
+    Scp.HostSequence = (UCHAR)Word;
+    if ((UCHAR)(Scp.HostSequence - Previous) != 1 &&
+        (ControlPin || (UCHAR)(Word >> 16) != MtkHubNotifyReady)) {
+        ++Scp.SequenceErrors;
+        return;
+    }
+    if (ControlPin) Control();
     if (Bits & (1U << MTK_HUB_PIN_NOTIFY_OUT)) {
         UCHAR F[MTK_HUB_NOTIFY_BYTES];
         for (unsigned W = 0; W < 7; ++W) Put(F + W * 4, MboxMem[MTK_HUB_PIN_NOTIFY_OUT * 2 + W]);
@@ -442,6 +465,7 @@ static void Doorbell(ULONG Bits)
             else if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL);
         }
         else if (F[2] == MtkHubNotifyList) {
+            Scp.ListSequence = F[0];
             if (Scp.DelayReplies) Scp.ListDue = TRUE;
             else AnswerList();
         }
@@ -951,6 +975,43 @@ static void Fresh(void)
 static NTSTATUS Prepare(void) { return SnsPrepareHardware(DEV, RAW, TRANSLATED); }
 
 // ---- Tests -------------------------------------------------------------------
+
+/* The original G3D1 startup had 18 valid types but only one usable
+ * response in seven requests. Interleave both pins for the same profile. */
+static void SharedSequenceTest(void)
+{
+    Fresh();
+    FirmwareSensorReady = TRUE;
+    Scp.LegacyList = TRUE;
+    Scp.OmitLightLists = Scp.OmitProximityLists = 100;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 18);
+    CHECK(Scp.SequenceErrors == 0 && Scp.ListSequence == 4 && DeviceContext.Diag.ListRequests == 1);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinAccelerometer)) == STATUS_SUCCESS);
+    for (unsigned I = 0; I < SNS_CATALOG_REFRESHES + 2; ++I) SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.SequenceErrors == 0 && !DeviceContext.Diag.AckTimeouts);
+    CHECK(DeviceContext.Diag.ListRequests == 6 && DeviceContext.Diag.ListReplies == 6);
+    CHECK(Scp.Enabled[MtkHubAccelerometer] && !Object(MtkWinAmbientLight) && !Object(MtkWinProximity));
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeHeld);
+    Fresh();
+    Scp.InjectStaleList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount);
+    CHECK(Scp.ListRequests == 1 && !Scp.SequenceErrors && !DeviceContext.Diag.AckTimeouts);
+    CHECK(DeviceContext.Diag.OtherDropped == 2);
+    /* Failed acquires and a busy transmit pin did not post a frame. */
+    const UCHAR Sent = Scp.HostSequence;
+    WdfWaitLockAcquire(DeviceContext.Lock, NULL);
+    Scp.Busy = 1U << MTK_HUB_PIN_NOTIFY_OUT;
+    CHECK(!SnsReadListReply(&DeviceContext) && DeviceContext.Link.Sequence == Sent);
+    Scp.Busy = 0;
+    AwakeAcquireFailure = STATUS_DEVICE_NOT_READY;
+    CHECK(!NT_SUCCESS(SnsTimeSync(&DeviceContext)) && DeviceContext.Link.Sequence == Sent);
+    AwakeAcquireFailure = STATUS_SUCCESS;
+    CHECK(SnsReadListReply(&DeviceContext) && Scp.HostSequence == (UCHAR)(Sent + 1));
+    CHECK(!Scp.SequenceErrors && !DeviceContext.ListPending && !AwakeHeld);
+    WdfWaitLockRelease(DeviceContext.Lock);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeHeld);
+}
 
 static void BringUpTest(void)
 {
@@ -2138,6 +2199,39 @@ static void WakeLifecycleTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !IdleReferences);
 }
 
+static void QuietWakeCyclesTest(void)
+{
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SENSOROBJECT Step = Object(MtkWinStepDetector);
+    CHECK(SnsEnableWake(Step) == STATUS_SUCCESS);
+    const ULONG Before = DiagWrites;
+    for (unsigned N = 1; N <= 521; ++N) {
+        CHECK(SnsArmWake(DEV) == STATUS_SUCCESS && Scp.Masked);
+        CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !SyncDue);
+        CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Scp.Masked);
+        SnsWakeTriggered(DEV);
+        SnsDisarmWake(DEV);
+        CHECK(DeviceContext.Diag.Stage == MtkSnsStageD0 && Scp.Enabled[MtkHubStepDetector]);
+    }
+    /* First arm, first exit, and ten returns at 1,2,...,512. */
+    CHECK(DiagWrites - Before == 12 && DeviceContext.Diag.WakeSignals == 521);
+    CHECK(!Scp.SequenceErrors && DeviceContext.Diag.D0Exits == 521 && !AwakeHeld);
+    /* An error on a non-sample cycle must still go to the registry. */
+    CHECK(SnsArmWake(DEV) == STATUS_SUCCESS);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    Scp.RefuseCommand = MtkHubUnmaskNotify;
+    Scp.RefuseStatus = -1;
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR && Diag()->D0Exits == 522);
+    Scp.RefuseCommand = -1;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Diag()->StageStatus == STATUS_SUCCESS && !Scp.Masked);
+    CHECK(SnsDisableWake(Step) == STATUS_SUCCESS);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
+}
+
 static void AccelerometerBatchTest(void)
 {
     SENSOROBJECT Acc;
@@ -2279,6 +2373,7 @@ int TestMain(void)
     SensorscxFunctions[SensorsCxSensorCreateTableIndex] = (PSENSORSCX_EXPORTED_INTERFACES)CxCreate;
     SensorscxFunctions[SensorsCxSensorInitializeTableIndex] = (PSENSORSCX_EXPORTED_INTERFACES)CxSensorInit;
     SensorscxFunctions[SensorsCxSensorDataReadyTableIndex] = (PSENSORSCX_EXPORTED_INTERFACES)CxDataReady;
+    SharedSequenceTest();
     BringUpTest();
     PropertyTest();
     DataTest();
@@ -2452,6 +2547,7 @@ int TestMain(void)
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount && Scp.ListRequests == 4);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     WakeLifecycleTest();
+    QuietWakeCyclesTest();
     AccelerometerBatchTest();
     CHECK(Depth == 0);
     return (int)Failure;

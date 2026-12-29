@@ -85,11 +85,22 @@ static void Notify(void)
     uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
     CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyReady, NULL, Frame) == 28);
     CHECK(Frame[0] == 0 && Frame[1] == 0 && Frame[2] == 4 && Frame[3] == 0 && Frame[4] == MtkHubCrc8(Frame, 4));
-    CHECK(Link.Sequence == 3 && Link.NotifySequence == 0 && !Link.Pending);
+    CHECK(Link.Sequence == 0 && !Link.Pending);
+    uint8_t Ctrl[MTK_HUB_CONTROL_MAX];
+    const uint8_t Startup[] = { MtkHubShareMemory, MtkHubShareMemory, MtkHubTimeSync };
+    for (unsigned I = 0; I < sizeof(Startup); ++I) {
+        CHECK(MtkHubBuildControl(&Link, 0, Startup[I], NULL, 0, Ctrl) == 8 && Ctrl[0] == I + 1);
+        MtkHubCancelPending(&Link);
+    }
+    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 4);
+    CHECK(MtkHubBuildControl(&Link, 1, MtkHubDisable, NULL, 0, Ctrl) == 8 && Ctrl[0] == 5);
+    MtkHubCancelPending(&Link);
+    Link.Sequence = 254;
+    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 255);
+    CHECK(MtkHubBuildControl(&Link, 1, MtkHubDisable, NULL, 0, Ctrl) == 8 && Ctrl[0] == 0);
+    MtkHubCancelPending(&Link);
     CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 1);
-    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyReady, NULL, Frame) == 28 && Frame[0] == 0);
-    CHECK(MtkHubBuildNotify(&Link, 0, MtkHubNotifyList, NULL, Frame) == 28 && Frame[0] == 2 && Link.Sequence == 3);
-    CHECK(MtkHubBuildNotify(&Link, 0, 10, NULL, Frame) == 0);
+    CHECK(MtkHubBuildNotify(&Link, 0, 10, NULL, Frame) == 0 && Link.Sequence == 1);
     /* Incoming DATA notify: write position, SCP time and counter. */
     uint8_t In[28] = { 9, 0, MtkHubNotifyData, 77 }; /* length byte not checked */
     Put32(In + 8, 36 * 5);

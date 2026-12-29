@@ -26,6 +26,43 @@ firmware has no T7SC. A successful firmware start still requires working
 SensorsCx enumeration and reports. Check the sensor list for hub types 1
 and 27 before interpreting the start and enable masks.
 
+## G3D1 optical pair and message order
+
+The stock V1.08 sensor firmware has one STK3x1x probe for both light
+and proximity. Its board table puts the optical device on SCP bus 2 at
+0x48 and the QMC6308 magnetometer on the same bus at 0x2c. The optical
+probe reads the ID register 0x3e before installing the two descriptors.
+Local kinds 5 and 6 map to wire types 5 and 8, each with gain 1.
+The board table describes firmware configuration. A working magnetometer
+alone cannot confirm power or a valid device ID at the optical address.
+
+Starting in 0.2.4.23 the AP uses one 8-bit sequence for control and
+notification requests. The firmware READY frame establishes sequence zero.
+After two SHARE_MEMORY frames and one TIMESYNC, the first LIST must carry
+4. A frame that never reaches the mailbox consumes no number. A posted
+request consumes its number even if the reply times out. The driver only
+uses a LIST reply during its matching wait, with the same sequence and type
+zero. Unsolicited DATA notifications have their own handling.
+
+The stock receive paths at RV55_A 0x1d338 and 0x1d516 both exchange the
+last host sequence at 0xa79dc before checking the byte difference. The
+Android module uses sensor_comm_sequence for both paths. The test below
+executes the standard RISC-V prefixes up to the vendor-specific branches.
+Its remaining checks cover static layout and instruction locations. The
+ARM64 driver harness models the branch outcomes and delayed replies.
+
+Run on the builder with the original G3D1 V1.08 image and module.
+
+```sh
+../.venv/bin/python -B Windows/MtkSensors/test-stock-wire.py "$SCP_IMG" \
+    ../analysis/stock-binaries/vendor_dlkm_a/sensorhub.ko
+```
+
+Compare ListRequests, ListReplies, ListMask and RegistrationFailed after
+the two late checks. If both optical bits remain absent across successful
+replies, inspect the early SCP optical probe before changing SensorsCx.
+Never create synthetic light or proximity devices from the static table.
+
 ## Resources (SNS0 `_CRS`, in this order)
 
 1. SCP cfgreg page (`0x10724000`, 4 KiB); `+0x94` is written for every
@@ -196,7 +233,10 @@ Starting with 0.2.4.22 normal interrupt, DATA and report totals stay in
 memory between event snapshots. A first report per type, control or power
 transitions, and error thresholds still update the record. The time sync
 worker also schedules a save when calibration has changed. The Writes
-counter counts requested snapshots. The worker may combine several into
+counter counts requested snapshots. Version 0.2.4.23 retains the first
+armed idle cycle and samples later successful returns at powers of two.
+The worker still records power failures, wake mask changes and updated
+calibration. It may combine several requests into
 one registry write. Check TickMs before interpreting saved counters.
 
 For a missing light sensor, compare wire type 5 in ListMask, CreatedByType,

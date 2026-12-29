@@ -130,8 +130,7 @@ typedef enum {
 } MTK_HUB_STATUS;
 
 typedef struct {
-    uint8_t Sequence;      /* last control sequence */
-    uint8_t NotifySequence; /* last numbered notification sequence */
+    uint8_t Sequence;      /* last AP sequence across both transmit pins */
     uint8_t Pending;
     uint8_t PendingSequence;
     uint8_t PendingType;
@@ -182,8 +181,9 @@ int MtkHubFirmwareReady(const uint8_t *Table, size_t Bytes);
 uint32_t MtkHubPayloadItemBytes(MTK_HUB_PAYLOAD Payload);
 
 /*
- * Build a control frame for IPI 29. The frame uses the current sequence,
- * which then advances (every attempt gets a new number, as stock does).
+ * Build a control frame for IPI 29. IPI 29 and 31 use a single sequence.
+ * Build each frame on a copy of the link and commit it at the doorbell
+ * when posting can fail. A posted frame consumes its number even on timeout.
  * Returns the bytes to copy, rounded up to whole 32-bit words, or 0.
  */
 size_t MtkHubBuildControl(MTK_HUB_LINK *Link, uint8_t Type, uint8_t Command,
