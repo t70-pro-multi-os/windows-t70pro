@@ -2519,6 +2519,25 @@ static void PhoneUrc(MBIM_CORE *C, const char *Line, size_t Len,
   }
 }
 
+enum { RecoveryIdle, RecoveryRadio, RecoveryPacket };
+
+static void SetRecovery(MBIM_CORE *C, uint32_t Phase) {
+  C->Stats.RecoveryPhase = Phase;
+  C->RecoveryAt = 0;
+  C->RecoveryTries = 0;
+}
+
+/* Poll for RF or registration with a finite budget. A new Windows OFF
+   cancels the pending work. Never select a network or activate data here. */
+static void RetryRecovery(MBIM_CORE *C) {
+  static const uint32_t Delays[] = {1000U, 3000U, 10000U};
+  if (!C->RecoveryAt && C->DesiredRadioOn && C->AcceptedRadioOn &&
+      C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+      !(C->Standby & MbimStandbyDisplayOff) &&
+      C->RecoveryTries < sizeof(Delays) / sizeof(Delays[0]))
+    C->RecoveryAt = C->Now + Delays[C->RecoveryTries++];
+}
+
 static void ClearSimCache(MBIM_CORE *C) {
   uint32_t I;
   SimInvalidate(C);
@@ -2526,6 +2545,7 @@ static void ClearSimCache(MBIM_CORE *C) {
   C->Iccid[0] = '\0';
   C->NumberCount = 0;
   C->Pin1Known = false;
+  SetRecovery(C, RecoveryIdle);
   C->MncLength = 0;
   C->Spn[0] = '\0';
   for (I = 0; I < 4U; I++) {
@@ -2713,6 +2733,9 @@ static void ParseRegistration(MBIM_CORE *C, uint32_t Domain, const char *Body,
     memset(&C->LteAccess, 0, sizeof(C->LteAccess)); /* LTE_ATTACH_STATUS */
   }
   R->Stat = Stat;
+  if (Domain == REG_PS && RegKind(Stat) <= 1U && C->SwRadioOn &&
+      C->DesiredRadioOn && C->Stats.RecoveryPhase == RecoveryPacket)
+    SetRecovery(C, RecoveryIdle);
   if (K > S + 3U && FieldU32(&F[S + 3U], &V)) {
     R->Act = V;
   } else if (RegKind(Stat) > 1U) {
@@ -3801,6 +3824,9 @@ static void FinishSubscriber(MBIM_CORE *C) {
     }
     ProvisionedSync(C);
     if (Previous != State || NewCard) {
+      if (C->Stats.RecoveryPhase == RecoveryRadio && C->DesiredRadioOn &&
+          !(C->Standby & MbimStandbyDisplayOff))
+        C->Jobs |= JOB_RADIO_RESUME;
       C->Jobs |= JOB_ATTACH | JOB_SMS_SETUP | JOB_INITIAL_REGISTRATION;
       if (C->SwRadioOn) {
         C->Jobs |= JOB_IMS_QUERY;
@@ -3834,8 +3860,11 @@ static void RunSubscriber(MBIM_CORE *C) {
   case 1:
     if (!OpOk(C)) {
       C->Cpin = NoReply ? CpinNoReply : CpinFromError(Op->Result, Op->Error);
-    } else if (C->Cpin == CpinUnknown) {
-      C->Cpin = CpinError;
+    } else if (!Op->GotLine || Op->QueryInvalid || C->Cpin == CpinUnknown) {
+      /* A missing or incomplete status cannot confirm this card. Only
+         retry the read. Never submit a PIN or reuse the old identity. */
+      C->Stats.IncompletePin++;
+      C->Cpin = CpinNoReply;
     }
     C->NumberCount = 0;
     C->Imsi[0] = '\0';
@@ -3930,15 +3959,21 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     return;
   }
   if (Resume && Op->Step == RadioResumeQuery) {
-    if (!OpOk(C) || !Op->GotLine || Op->QueryInvalid ||
-        !C->DesiredRadioOn || Op->Superseded) {
+    if (!C->DesiredRadioOn || Op->Superseded) {
       OpDone(C);
       return;
     }
-    /* Refresh missing registration on an already enabled radio. Only
-       confirmed modes 0 and 4 require an RF power request. */
-    if (Op->Aux != 0U && Op->Aux != 4U) {
-      if (Op->Aux == 1U && !Registered(C)) C->Jobs |= JOB_INITIAL_REGISTRATION;
+    if (!OpOk(C) || !Op->GotLine || Op->QueryInvalid ||
+        (Op->Aux != 0U && Op->Aux != 1U && Op->Aux != 4U)) {
+      if (C->Stats.RecoveryPhase == RecoveryRadio) RetryRecovery(C);
+      OpDone(C);
+      return;
+    }
+    /* Shared CFUN=1 cannot confirm this slot's packet registration. */
+    if (Op->Aux == 1U) {
+      if (C->Stats.RecoveryPhase == RecoveryRadio) SetRecovery(C, RecoveryPacket);
+      if (C->Stats.RecoveryPhase == RecoveryPacket || !Registered(C))
+        C->Jobs |= JOB_INITIAL_REGISTRATION;
       OpDone(C);
       return;
     }
@@ -3995,9 +4030,27 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
   if (Set && !Resume && Op->HasCommand) {
     if (OpOk(C)) C->AcceptedRadioOn = On;
     else if (!Op->Superseded) C->DesiredRadioOn = C->AcceptedRadioOn;
+    if (!On && !OpOk(C)) {
+      C->Stats.FailedRadioOff++;
+      /* A failed off after session teardown leaves both RF and PS
+         unconfirmed. Windows can request CONNECT before this SET ends. */
+      if (C->DesiredRadioOn && C->AcceptedRadioOn &&
+          (Op->Result == AtResultTimeout || Op->Result == AtResultIoError ||
+           (C->Standby & MbimStandbyHostRadioOff))) {
+        SetRecovery(C, RecoveryRadio);
+        ClearSubscriberNetwork(C);
+        IndicateNetworkChanges(C);
+        if (!(C->Standby & MbimStandbyDisplayOff) && !Op->Superseded &&
+            C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
+          C->Jobs |= JOB_RADIO_RESUME;
+      }
+    }
   }
   if (Set && OpOk(C)) {
     const bool RadioRestored = On && !C->SwRadioOn;
+    if (!On) SetRecovery(C, RecoveryIdle);
+    else if (RadioRestored || C->Stats.RecoveryPhase == RecoveryRadio)
+      SetRecovery(C, RecoveryPacket);
     if (TwoExec && RadioRestored && DataOwner(C)) C->DataSetupPending = true;
     if (On && C->DesiredRadioOn) RecoverSubscriber(C);
     C->SwRadioOn = On;
@@ -4271,6 +4324,7 @@ static void RunRegistrationTail(MBIM_CORE *C) {
       OpRespond(C, Op->FinalStatus, &W);
     }
     IndicateNetworkChanges(C);
+    if (C->Stats.RecoveryPhase == RecoveryPacket) RetryRecovery(C);
     OpDone(C);
     return;
   }
@@ -5394,6 +5448,35 @@ static bool PeerChangingRadio(const MBIM_CORE *C) {
   return Routine == RtRadioSet || Routine == RtRadioResume;
 }
 
+/* Reject a conflicting activation before it can move the data slot,
+   replace the APN table or hold the queue ahead of a radio probe. */
+static bool BlockActivation(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
+  uint32_t Status;
+  if ((!C->DesiredRadioOn && C->SwRadioOn) ||
+      (C->Op.Routine == RtRadioSet && C->Op.Command.P.Radio.State == MBIM_RADIO_OFF) ||
+      PeerChangingRadio(C)) {
+    Status = MBIM_STATUS_BUSY;
+  } else if (C->Stats.RecoveryPhase == RecoveryRadio) {
+    if (!C->RecoveryAt && C->Op.Routine != RtRadioResume && C->DesiredRadioOn &&
+        !(C->Standby & MbimStandbyDisplayOff)) C->Jobs |= JOB_RADIO_RESUME;
+    Status = MBIM_STATUS_BUSY;
+  } else if (C->Stats.RecoveryPhase == RecoveryPacket) {
+    if (!C->RecoveryAt && C->Op.Routine != RtRegistration && C->DesiredRadioOn)
+      C->Jobs |= JOB_INITIAL_REGISTRATION;
+    Status = MBIM_STATUS_NOT_REGISTERED;
+  } else if (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE || C->SubscriberAt) {
+    if (C->DesiredRadioOn && C->SwRadioOn && !C->SubscriberAt &&
+        C->Op.Routine != RtSubscriber) RecoverSubscriber(C);
+    Status = MBIM_STATUS_NOT_INITIALIZED;
+  } else return false;
+  MW W;
+  InfoBegin(C, &W, false);
+  BuildConnect(C, &W, Cmd->P.Connect.SessionId);
+  SendDone(C, Cmd, Status, &W);
+  C->Stats.ActivationBlocked++;
+  return true;
+}
+
 static uint32_t RunnableJobs(const MBIM_CORE *C) {
   uint32_t Jobs = C->Jobs;
   if (PeerChangingRadio(C)) Jobs &= ~JOB_RADIO_RESUME;
@@ -5467,6 +5550,11 @@ static bool StartNextOp(MBIM_CORE *C) {
     if (C->Pending[I].Routine != RtDeviceCaps) {
       if (C->Pending[I].Routine == RtRadioSet && PeerChangingRadio(C)) {
         continue;
+      }
+      if (C->Pending[I].Routine == RtConnect && AtReady(C) &&
+          BlockActivation(C, &C->Pending[I])) {
+        PendingRemove(C, I);
+        return true;
       }
       if (Dual(C) && C->Routes->Executors == SIM_COUNT && AtReady(C) &&
           C->Pending[I].Routine == RtConnect &&
@@ -5604,6 +5692,7 @@ static bool TidInUse(const MBIM_CORE *C, uint32_t Tid) {
 
 static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   Cmd->Routine = Routine;
+  if (Routine == RtConnect && AtReady(C) && BlockActivation(C, Cmd)) return;
   /* These queries can be answered while RtInit is still using the AT port. */
   if ((Routine == RtSubscriber || Routine == RtRadioQuery) && !AtReady(C)) {
     AnswerNotReady(C, Cmd);
@@ -5625,6 +5714,7 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
       if (C->Standby & MbimStandbyDisplayOff)
         C->Standby |= MbimStandbyHostRadioOff;
       C->Jobs &= ~JOB_DEFERRED_REGISTRATION;
+      C->RecoveryAt = 0;
       if (C->Cpin == CpinNoReply) C->SubscriberAt = 0;
     }
     C->Jobs &= ~JOB_RADIO_RESUME;
@@ -7362,13 +7452,17 @@ void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
       C->Standby &= ~MbimStandbyDisplayOff;
       SignalEvaluate(C);
     }
-    if (C->DesiredRadioOn && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
+    if (C->DesiredRadioOn && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+      if (C->Standby & MbimStandbySessionEnded)
+        SetRecovery(C, RecoveryRadio);
       C->Jobs |= JOB_RADIO_RESUME;
+    }
     /* A screen wake can supply one new opportunity after retry exhaustion.
        Do not change the radio mask or touch an absent or locked SIM. */
-    if (C->DesiredRadioOn && C->SwRadioOn && C->Cpin == CpinNoReply &&
-        C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE && AtReady(C))
-      C->Jobs |= JOB_SUBSCRIBER;
+    if (C->DesiredRadioOn && C->SwRadioOn && !C->SimAbsent &&
+        C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE && AtReady(C) &&
+        C->Op.Routine != RtSubscriber)
+      RecoverSubscriber(C);
   } else {
     if (!(C->Standby & MbimStandbyDisplayOff)) {
       C->Standby = MbimStandbyDisplayOff;
@@ -7379,6 +7473,7 @@ void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
           C->Standby |= MbimStandbyDataAtEntry;
       SignalEvaluate(C);
     }
+    C->RecoveryAt = 0;
     C->Jobs &= ~JOB_RADIO_RESUME;
     if (C->Op.Routine == RtRadioResume) C->Op.Superseded = true;
   }
@@ -7475,6 +7570,14 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs) {
     Core->ReasmActive = false;
     FunctionError(Core, Core->ReasmTid, MBIM_ERROR_TIMEOUT_FRAGMENT);
   }
+  if (Core->RecoveryAt && NowMs >= Core->RecoveryAt) {
+    Core->RecoveryAt = 0;
+    if (Core->DesiredRadioOn && Core->AcceptedRadioOn && AtReady(Core) &&
+        Core->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+      if (Core->Stats.RecoveryPhase == RecoveryRadio) Core->Jobs |= JOB_RADIO_RESUME;
+      if (Core->Stats.RecoveryPhase == RecoveryPacket) Core->Jobs |= JOB_INITIAL_REGISTRATION;
+    }
+  }
   if (Core->SubscriberAt != 0 && NowMs >= Core->SubscriberAt) {
     Core->SubscriberAt = 0;
     Core->Jobs |= JOB_SUBSCRIBER;
@@ -7499,6 +7602,7 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
     Next = Core->CallCheckAt;
   if (Core->ReasmActive && Core->ReasmDeadline < Next)
     Next = Core->ReasmDeadline;
+  if (Core->RecoveryAt && Core->RecoveryAt < Next) Next = Core->RecoveryAt;
   if (Core->SubscriberAt && Core->SubscriberAt < Next)
     Next = Core->SubscriberAt;
   if (Core->SignalAt && Core->SignalAt < Next)

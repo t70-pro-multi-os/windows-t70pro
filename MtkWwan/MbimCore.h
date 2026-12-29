@@ -414,6 +414,9 @@ typedef struct {
   /* Milliseconds from AT transport readiness to each first milestone. */
   uint32_t InitElapsedMs, SubscriberElapsedMs, RegistrationElapsedMs;
   uint32_t Standby[SIM_COUNT];
+  /* Append-only. No command bodies, SIM identifiers or network names. */
+  uint32_t RecoveryPhase; /* 0 normal, 1 checking RF, 2 awaiting packet registration */
+  uint32_t FailedRadioOff, ActivationBlocked, IncompletePin;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
@@ -476,6 +479,8 @@ typedef struct {
   bool SwRadioOn;
   bool DesiredRadioOn;  /* newest request, including one in flight */
   bool AcceptedRadioOn; /* last accepted Windows preference */
+  uint32_t RecoveryTries;
+  uint64_t RecoveryAt;
 
   /* SIM. */
   bool SimAbsent;

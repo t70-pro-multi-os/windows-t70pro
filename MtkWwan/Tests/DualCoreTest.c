@@ -1053,6 +1053,55 @@ static void CheckDualProvisioned(void) {
   Quiescent();
 }
 
+/* The network manager can request data again while the shared radio
+ * command is pending. Reproduce the long screen-off interval without
+ * accepting a cached registration on resume. */
+static void CheckStandbyRadioRace(bool Timeout, bool PoweredDown) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  Bearer();
+  Discard();
+  const unsigned PeerWrites = Other.Writes;
+  const uint32_t Off = MBIM_RADIO_OFF;
+  MbimLineDisplayPower(&Core, false);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Reply(0, "AT+EAPNACT=0,5,1", OK);
+  Reply(0, "AT+EFUN=2", "");
+  Tick(1459);
+  Activate(0);
+  assert(Answer(MBIM_STATUS_BUSY));
+  assert(!Core.PendingCount && !Core.Sessions[0].AidCount);
+  if (Timeout) Tick(39909);
+  else Modem("ERROR\r\n");
+  assert(Core.DesiredRadioOn && Core.AcceptedRadioOn && Port.LinkDown == 1);
+  MbimLineDisplayPower(&Core, true);
+  Tick(AT_ENGINE_DRAIN_MS);
+  Activate(0);
+  assert(Answer(MBIM_STATUS_BUSY));
+  Reply(0, "AT+CFUN?", PoweredDown ? "+CFUN: 4\r\n" OK : "+CFUN: 1\r\n" OK);
+  if (PoweredDown) Reply(0, "AT+EFUN=3", OK);
+  Activate(0);
+  assert(Answer(MBIM_STATUS_NOT_REGISTERED));
+  Network(0);
+  if (PoweredDown) Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  Quiescent();
+  Activate(0);
+  if (PoweredDown) {
+    Reply(0, "AT+EDALLOW=2,1", OK);
+    Reply(0, "AT+EDALLOW=1", OK);
+    Reply(0, "AT+ECNCFG=1,1,,0", OK);
+  }
+  AccessPoints();
+  Reply(0, "AT+EAPNACT=1,\"internet\",\"default\",0",
+        "+EIF: 203,ifup,1,10.1.2.3,1450\r\n+CGEV: ME PDN ACT 5\r\n" OK);
+  Reply(0, "AT+EIF=203, \"ifst\", \"up\", 1", OK);
+  Reply(0, "AT+EPDN=5,\"ifst\",20", "+EPDN: 5, \"new\", 7, 203, 1450, 1, \"10.1.2.3\"\r\n" OK);
+  Reply(0, "AT+CGCONTRDP=5", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 2);
+  assert(Other.Writes == PeerWrites && Status().Lines[1].State == SIM_EMPTY);
+  Quiescent();
+}
+
 /* MD1 recovered with both Windows endpoints still alive. A solicited
  * response cannot stand in for the change after a timed-out Windows query. */
 static void CheckRuntimeRecovery(void) {
@@ -1153,6 +1202,8 @@ static void CheckBootRadioMask(void) {
 }
 
 int main(void) {
+  CheckStandbyRadioRace(true, false);
+  CheckStandbyRadioRace(false, true);
   CheckRuntimeRecovery();
   CheckDataSetupAfterRefusal();
   CheckBootRadioMask();

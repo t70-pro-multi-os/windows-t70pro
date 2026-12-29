@@ -661,6 +661,43 @@ static void CheckSubscriberTimeoutRecovery(void) {
   assert(!Core.SubscriberAt && !Core.SimBusyTries && !Core.SimTimeoutTries);
 }
 
+/* A final OK without the +CPIN line cannot confirm the card. */
+static void CheckIncompletePin(void) {
+  Start();
+  Discard();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", OK);
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  assert(Core.SubscriberAt && Core.SubscriberAt > Now);
+  Tick(MBIM_CORE_SIM_BUSY_MS);
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  Registration();
+  SmsSetup();
+  ImsQuery();
+  Idle();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "+CME ERROR: 100\r\n");
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_FAILURE);
+  MbimLineDisplayPower(&Core, false);
+  Tick(60000);
+  Idle();
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Subscriber();
+  AttachDefault();
+  Registration();
+  SmsSetup();
+  ImsQuery();
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  Idle();
+}
+
 static void CheckSubscriberRetryLimits(void) {
   Start();
   Discard();
@@ -1478,6 +1515,59 @@ static void CheckStandbyLink(void) {
   MbimLineDisplayPower(&Core, false);
   MbimCoreGetSnapshot(&Core, &Snapshot);
   assert(Snapshot.Standby[0] == MbimStandbyDisplayOff);
+}
+
+/* RF can already be on while the packet network is still unavailable.
+   A CS registration cannot unblock a PS bearer. No request selects a PLMN. */
+static void CheckStandbyRegistration(void) {
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Start();
+  Discard();
+  MbimLineDisplayPower(&Core, false);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", "ERROR\r\n");
+  assert(Answer(MBIM_STATUS_FAILURE));
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CFUN?", OK);
+  assert(MbimCoreNextDeadline(&Core) == Now + 1000U);
+  Tick(1000);
+  Expect("AT+CFUN?", "+CFUN: 1\r\n" OK);
+  Expect("AT+EGREG?", "+EGREG: 3,3\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,1,\"01\",\"02\",4096,0,0\r\n" OK);
+  Operator();
+  Activate(0);
+  assert(Answer(MBIM_STATUS_NOT_REGISTERED));
+  assert(Core.Stats.ActivationBlocked == 1 && Core.Stats.FailedRadioOff == 1);
+  Tick(1000);
+  Registration();
+  assert(!Core.Stats.RecoveryPhase && !Core.RecoveryAt);
+  Bearer();
+  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
+
+  Start();
+  Discard();
+  MbimLineDisplayPower(&Core, false);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", "ERROR\r\n");
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Expect("AT+CFUN?", "ERROR\r\n");
+  for (unsigned I = 0; I < 3; ++I) {
+    const uint64_t Next = MbimCoreNextDeadline(&Core);
+    assert(Next > Now && Next <= Now + 10000U);
+    Tick((uint32_t)(Next - Now));
+    Expect("AT+CFUN?", "ERROR\r\n");
+  }
+  assert(!Core.RecoveryAt && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EFUN=0", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS) && !Core.Stats.RecoveryPhase);
+  Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Expect("AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Expect("AT+COPS?", "+COPS: 0\r\n" OK);
+  Tick(60000);
+  Idle();
 }
 
 static void CheckRadioResume(void) {
@@ -2590,6 +2680,7 @@ int main(void) {
   CheckBusySim();
   CheckSubscriberRecovery();
   CheckSubscriberTimeoutRecovery();
+  CheckIncompletePin();
   CheckSubscriberRetryLimits();
   CheckStartupQueries();
   CheckHostImsBlock();
@@ -2603,6 +2694,7 @@ int main(void) {
   CheckPacketDetach();
   CheckRadioPreference();
   CheckRadio();
+  CheckStandbyRegistration();
   CheckRadioResume();
   CheckStandbyLink();
   CheckProviders();

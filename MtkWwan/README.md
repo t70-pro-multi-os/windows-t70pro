@@ -110,6 +110,26 @@ The offline tests inject CME 5847 without assuming a carrier cause.
 Hardware validation requires a new data session and a separate screen-off
 cycle with matching Windows and modem readiness and registration.
 
+In 0.1.5.56 an activation that races radio shutdown gets BUSY before
+slot selection or APN setup. A failed screen-off request invalidates the
+cached network status. Resume checks RF first. If the modem reports RF
+on, the driver still waits for fresh packet registration before allowing
+an activation. A voice-only registration cannot satisfy this check. With
+RF confirmed off, the driver restores only the accepted Windows request.
+The driver schedules up to three additional checks after 1, 3 and 10
+seconds. A new radio-off request cancels the timer. No timer selects a
+carrier or starts a data connection.
+
+A missing or unrecognized status on a successful SIM status query uses
+the bounded SIM read retry schedule. A subsequent display wake can start
+another check on a failed line. Absent and PIN-locked cards stay untouched.
+
+Zero-based DWORDs 35 through 38 in MtkMdmMbimDiag record the recovery
+phase (0 idle, 1 waiting for RF, 2 waiting for packet registration), the
+number of failed radio-off requests, the number of activations blocked
+during recovery or radio transitions, and the number of incomplete SIM
+status answers. These counters contain no subscriber information.
+
 ## Services the modem needs while it starts
 
 Between the handshakes the modem already calls the AP. A missing or wrong
