@@ -1242,6 +1242,23 @@ static void TestResumeBeforeHub(void)
 
 int main(void)
 {
+    {
+        RIG R = Rig(0, 0, 400, 0);
+        CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);
+        RigRun(&R);
+        Settle(&R, 30);
+        Queue(R.Hub, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes, 1);
+        Queue(R.Hub, MTK_CAPTURE_PIN_STILL, 644 * 540, 1);
+        CHECK(MtkCaptureTrigger(R.E) == MtkCaptureOk);
+        Step(R.Hub, R.E);
+        CHECK(R.Hub->DoneCount[0] == 1 && R.Hub->DoneCount[1] == 1);
+        for (unsigned Y = 0; Y < 540; ++Y) {
+            uint8_t *D = R.Hub->Done[MTK_CAPTURE_PIN_STILL][0].Buffer.Data + Y * 644;
+            CHECK(!memcmp(D, R.Hub->Done[MTK_CAPTURE_PIN_VIDEO][0].Buffer.Data + Y * 640, 640));
+            CHECK(D[640] == 0xA5);
+        }
+        RigFree(&R);
+    }
     TestSizes();
     TestLayout();
     TestTime();

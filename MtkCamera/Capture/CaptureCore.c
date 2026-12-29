@@ -560,8 +560,13 @@ static STILL_PICK StillStep(MTK_CAPTURE_ENGINE *E, const MTK_CAPTURE_FRAME *F)
     return StillNone;
 }
 
+typedef struct {
+    MTK_CAPTURE_BUFFER Buffer;
+    MTK_CAPTURE_SAMPLE Sample;
+} VIDEO_RESULT;
+
 static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK_ISP_RAW_FRAME *Raw,
-    const MTK_CAPTURE_FRAME *F, uint32_t Flags)
+    const MTK_CAPTURE_FRAME *F, uint32_t Flags, VIDEO_RESULT *Video)
 {
     MTK_CAPTURE_PIN *P = &E->Pins[Pin];
     MTK_CAPTURE_BUFFER B;
@@ -576,23 +581,37 @@ static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK
     if (!B.Data || B.Bytes < L->Bytes) {
         E->Counters.ShortBuffers++;
     } else {
-        if (!P->ColourValid || P->PlanGainR != E->Awb.GainR || P->PlanGainB != E->Awb.GainB) {
-            MTK_ISP_COLOUR C = Colour(E);
-            P->ColourValid = MtkIspSetColour(&P->Plan, &C) == MtkIspOk;
-            P->PlanGainR = C.GainR;
-            P->PlanGainB = C.GainB;
-        }
-        MTK_ISP_OUTPUT O;
-        O.Plane0 = B.Data;
-        O.Stride0 = L->Stride;
-        O.Plane1 = L->Format == MtkIspNv12 ? B.Data + L->Plane1Offset : NULL;
-        O.Stride1 = L->Format == MtkIspNv12 ? L->Stride : 0u;
-        O.Bytes0 = L->Format == MtkIspNv12 ? L->Plane1Offset : L->Bytes;
-        O.Bytes1 = L->Format == MtkIspNv12 ? L->Bytes - L->Plane1Offset : 0u;
-        if (P->ColourValid && MtkIspConvert(&P->Plan, Raw, &O, 0, L->Height, &E->Scratch) == MtkIspOk)
+        /* SizeIndex fixes crop, rotation and matrix on this sensor. Both
+         * pins use this frame AWB. Never read padding or a returned clone. */
+        const MTK_CAPTURE_PIN *V = &E->Pins[MTK_CAPTURE_PIN_VIDEO];
+        uintptr_t Src = (uintptr_t)Video->Buffer.Data, Dst = (uintptr_t)B.Data;
+        if (Pin == MTK_CAPTURE_PIN_STILL && Video->Sample.Bytes &&
+            P->SizeIndex == V->SizeIndex && L->Format == V->Layout.Format &&
+            (Src < Dst ? Dst - Src >= V->Layout.Bytes : Src - Dst >= L->Bytes)) {
+            uint32_t Rows = L->Height + (L->Format == MtkIspNv12 ? L->Height / 2u : 0u);
+            uint32_t Width = L->Width * (L->Format == MtkIspNv12 ? 1u : 2u);
+            for (uint32_t Y = 0; Y < Rows; ++Y)
+                memcpy(B.Data + Y * L->Stride, Video->Buffer.Data + Y * V->Layout.Stride, Width);
             S.Bytes = L->Bytes;
-        else
-            E->Counters.ConvertErrors++;
+        } else {
+            if (!P->ColourValid || P->PlanGainR != E->Awb.GainR || P->PlanGainB != E->Awb.GainB) {
+                MTK_ISP_COLOUR C = Colour(E);
+                P->ColourValid = MtkIspSetColour(&P->Plan, &C) == MtkIspOk;
+                P->PlanGainR = C.GainR;
+                P->PlanGainB = C.GainB;
+            }
+            MTK_ISP_OUTPUT O;
+            O.Plane0 = B.Data;
+            O.Stride0 = L->Stride;
+            O.Plane1 = L->Format == MtkIspNv12 ? B.Data + L->Plane1Offset : NULL;
+            O.Stride1 = L->Format == MtkIspNv12 ? L->Stride : 0u;
+            O.Bytes0 = L->Format == MtkIspNv12 ? L->Plane1Offset : L->Bytes;
+            O.Bytes1 = L->Format == MtkIspNv12 ? L->Bytes - L->Plane1Offset : 0u;
+            if (P->ColourValid && MtkIspConvert(&P->Plan, Raw, &O, 0, L->Height, &E->Scratch) == MtkIspOk)
+                S.Bytes = L->Bytes;
+            else
+                E->Counters.ConvertErrors++;
+        }
     }
     P->Delivered++;
     int64_t Start = F->Time - (int64_t)E->Sensor.FrameInterval;
@@ -601,7 +620,12 @@ static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK
     S.PictureNumber = P->Delivered + P->Dropped;
     S.DropCount = P->Dropped;
     S.Flags = Flags;
-    E->Ops->Complete(E->Context, Pin, &B, &S);
+    if (Pin == MTK_CAPTURE_PIN_VIDEO) {
+        Video->Buffer = B;
+        Video->Sample = S;
+    } else {
+        E->Ops->Complete(E->Context, Pin, &B, &S);
+    }
     return MtkCaptureOk;
 }
 
@@ -642,11 +666,13 @@ void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
     if (Ae.Changed) SetExposure(E, Ae.Lines, Ae.Gain);
     MtkIspAwbUpdate(&E->Awb, &E->Stats);
 
+    VIDEO_RESULT Result = {0};
+    int Held = 0;
     STILL_PICK Still = StillStep(E, &F);
     if (Video->State == MtkCaptureRun && MtkCapturePacerTake(&Video->Pacer, F.Time, S->FrameInterval))
-        (void)Deliver(E, MTK_CAPTURE_PIN_VIDEO, &Raw, &F, 0);
+        Held = Deliver(E, MTK_CAPTURE_PIN_VIDEO, &Raw, &F, 0, &Result) == MtkCaptureOk;
     if (Still != StillNone &&
-        Deliver(E, MTK_CAPTURE_PIN_STILL, &Raw, &F, Still == StillLit ? MTK_CAPTURE_SAMPLE_FLASH : 0u) == MtkCaptureOk) {
+        Deliver(E, MTK_CAPTURE_PIN_STILL, &Raw, &F, Still == StillLit ? MTK_CAPTURE_SAMPLE_FLASH : 0u, &Result) == MtkCaptureOk) {
         E->Counters.Stills++;
         if (Still == StillLit) {
             E->Counters.FlashStills++;
@@ -656,5 +682,6 @@ void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
         E->StillNoFlash = 0;
         E->StillHold = 0;
     }
+    if (Held) E->Ops->Complete(E->Context, MTK_CAPTURE_PIN_VIDEO, &Result.Buffer, &Result.Sample);
     E->Ops->Release(E->Context, F.Index);
 }
