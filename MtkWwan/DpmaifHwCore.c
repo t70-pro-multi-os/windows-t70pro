@@ -554,6 +554,29 @@ MtkDpmaifV1BuildStopPlan (
 #define IO_READ(R,O,V) do { if (!Io->Read32(Io->Context,(R),(O),(V))) return MtkDpmaifHwExecIoError; } while (0)
 #define IO_WRITE(R,O,V) do { if (!Io->Write32(Io->Context,(R),(O),(V))) return MtkDpmaifHwExecIoError; } while (0)
 
+MTK_DPMAIF_HW_EXEC_STATUS
+MtkDpmaifV1AckRxDone(const MTK_DPMAIF_HW_IO *Io)
+{
+  uint32_t Pending;
+  if (!Io || !Io->Read32 || !Io->Write32) return MtkDpmaifHwExecInvalid;
+  IO_READ(R_PD, V1_DL_L2TISAR0, &Pending);
+  if (Pending & MTK_DPMAIF_V1_DL_QDONE_MASK)
+    IO_WRITE(R_PD, V1_DL_L2TISAR0, MTK_DPMAIF_V1_DL_QDONE_MASK);
+  return MtkDpmaifHwExecSuccess;
+}
+
+static MTK_DPMAIF_HW_EXEC_STATUS
+ClearIpBusy(const MTK_DPMAIF_HW_IO *Io, uint32_t *Busy)
+{
+  uint32_t Value;
+  IO_READ(R_PD, V1_AP_IP_BUSY, Busy);
+  if (*Busy) {
+    IO_READ(R_PD, V1_AP_IP_BUSY, &Value);
+    IO_WRITE(R_PD, V1_AP_IP_BUSY, Value);
+  }
+  return MtkDpmaifHwExecSuccess;
+}
+
 static MTK_DPMAIF_HW_EXEC_STATUS
 UpdateAoDlMask (
   const MTK_DPMAIF_HW_IO *Io,
@@ -590,6 +613,13 @@ MtkDpmaifV1SetInterruptMask (
     IO_WRITE(R_PD, Mask ? V1_UL_L2TISR0 : V1_UL_L2TICR0, UlBits);
   }
   if (DlBits != 0U) {
+    if (!Mask && (DlBits & MTK_DPMAIF_V1_DL_QDONE_MASK)) {
+      /* dpmaif_rxq_tasklet clears this latch again after collecting
+         packets and before re-enabling the queue. */
+      uint32_t Busy;
+      if (ClearIpBusy(Io, &Busy) != MtkDpmaifHwExecSuccess)
+        return MtkDpmaifHwExecIoError;
+    }
     IO_WRITE(R_PD, Mask ? V1_DL_L2TIMSR0 : V1_DL_L2TIMCR0, DlBits);
     if ((DlBits & V1_DL_ISR_MASK) != 0U) {
       return UpdateAoDlMask(Io, DlBits, Mask);
@@ -635,12 +665,9 @@ MtkDpmaifV1ServiceInterrupt (
   IO_READ(R_PD, V1_UL_L2TISAR0, &UlStatus);
   IO_READ(R_PD, V1_UL_L2TIMR0, &UlMask);
   /* drv1_dpmaif_clear_ip_busy: write the current value back. */
-  IO_READ(R_PD, V1_AP_IP_BUSY, &Busy);
-  if (Busy != 0U) {
-    IO_READ(R_PD, V1_AP_IP_BUSY, &Value);
-    IO_WRITE(R_PD, V1_AP_IP_BUSY, Value);
-    R.IpBusy = Busy;
-  }
+  Status = ClearIpBusy(Io, &Busy);
+  if (Status != MtkDpmaifHwExecSuccess) return Status;
+  R.IpBusy = Busy;
   if (UlStatus != 0U) {
     UlStatus &= ~UlMask;
     IO_WRITE(R_PD, V1_UL_L2TISAR0, UlStatus);

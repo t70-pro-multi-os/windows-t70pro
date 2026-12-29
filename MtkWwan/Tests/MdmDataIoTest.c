@@ -34,6 +34,10 @@ static unsigned BufferCount, FailAllocation;
 static BOOLEAN PoolAllocated;
 static uint32_t MemoryUsed;
 static uint64_t Clock;
+static unsigned LateDownlink;
+static BOOLEAN DuringUnmask;
+static void PublishDuringUnmask(void);
+static void PublishDuringCredit(void);
 
 static ULONG FakeRead(volatile ULONG *Register)
 {
@@ -57,6 +61,14 @@ static void FakeWrite(volatile ULONG *Register, ULONG Value)
         Overruns += *Register >> 31;
         if (Value & 0x80000000U)
             *(Register == Pd + PitAdd ? &PitPosted : &Posted[Value >> 16 & 1U]) += Value & 0xffffU;
+    }
+    if (DuringUnmask && Register == Pd + DlClear) {
+        DuringUnmask = FALSE;
+        PublishDuringUnmask();
+    }
+    if (LateDownlink && Register == Pd + PitAdd) {
+        --LateDownlink;
+        PublishDuringCredit();
     }
     if (Register == Pd + UlStatus || Register == Pd + DlStatus || Register == Pd + IpBusy) { *Register &= ~Value; return; }
     if (Register == Pd + UlSet || Register == Pd + DlSet) { Register[-2] |= Value; return; }
@@ -517,6 +529,69 @@ static int TestProgress(void)
     return Stop(0, 0);
 }
 
+/* Another packet arrives before the first batch's PIT credit reaches the
+ * modem. QDONE is masked. Both the late packet and a separate MTU report
+ * must survive the transition back to interrupts. */
+static void PublishDuringCredit(void)
+{
+    if (!(Pd[DlMask] & 1U)) ++Overruns;
+    PutPacket(CCMNI_3, In, 40);
+    Pd[DlStatus] |= 0x41U;
+    Pd[IpBusy] |= 1U;
+}
+
+static void PublishDuringUnmask(void)
+{
+    PutPacket(CCMNI_3, In, 40);
+}
+
+static int TestLateDownlink(void)
+{
+    CHECK(!Start());
+    MakeIp(In, 4, 40, 17, 0, 8);
+    PutPacket(CCMNI_0, In, 40);
+    Pd[DlStatus] = 1U;
+    CHECK(MdmDataInterrupt(&Data) && (Pd[DlMask] & 1U));
+    LateDownlink = TRUE;
+    CHECK(MdmDataService(&Data, &Tx) == 9U);
+    CHECK(!LateDownlink && Data.PitRead == PitWrite && PitPosted == 2047U);
+    CHECK(!Pd[IpBusy] && Pd[DlStatus] == 0x40U);
+    CHECK(!(Ao[AoDlMask] & 1U) && !(Pd[DlMask] & 1U));
+    CHECK(!Receive(0, In, 40) && !Receive(3, In, 40));
+    CHECK(!MdmDataService(&Data, &Tx) && !Data.Failed && !Overruns);
+    CHECK((Data.Reached & MdmDataLateRx) && !Data.MoreRx && !Data.PendingDl);
+
+    /* Publication between the final producer read and interrupt unmask
+     * still needs service even when the line does not fire again. */
+    PutPacket(CCMNI_0, In, 40);
+    Pd[DlStatus] = 1U;
+    CHECK(MdmDataInterrupt(&Data));
+    DuringUnmask = TRUE;
+    CHECK(MdmDataService(&Data, &Tx) == 1U);
+    CHECK(!DuringUnmask && Data.MoreRx && !Data.PendingDl);
+    CHECK(MdmDataService(&Data, &Tx) == 8U);
+    CHECK(!Data.MoreRx && Data.PitRead == PitWrite);
+    CHECK(!Receive(0, In, 40) && !Receive(3, In, 40));
+
+    /* Keep advancing the producer through an entire work budget. The
+     * first worker must yield with the line masked. The next one takes
+     * the final datagram even if no further interrupt is delivered. */
+    PutPacket(CCMNI_0, In, 40);
+    Pd[DlStatus] = 1U;
+    CHECK(MdmDataInterrupt(&Data));
+    LateDownlink = 128;
+    CHECK(MdmDataService(&Data, &Tx) == 9U);
+    CHECK(!LateDownlink && Data.MoreRx && Data.PendingDl && (Pd[DlMask] & 1U));
+    CHECK(Data.PitRead != PitWrite && !Data.Failed);
+    CHECK(MdmDataService(&Data, &Tx) == 8U);
+    CHECK(!Data.MoreRx && !Data.PendingDl && !(Pd[DlMask] & 1U));
+    CHECK(Data.PitRead == PitWrite && PitPosted == 2047U && !Overruns);
+    CHECK(!Receive(0, In, 40));
+    for (unsigned I = 0; I < 128; ++I) CHECK(!Receive(3, In, 40));
+    CHECK(!MdmDataReceive(&Data, 3, Out, sizeof(Out)) && !Data.Failed);
+    return Stop(0, 0);
+}
+
 static int TestInterrupt(void)
 {
     CHECK(!MdmDataInterrupt(&Data)); /* disarmed */
@@ -637,7 +712,7 @@ int TestMain(void)
 {
     static int (*const Tests[])(void) = {
         TestPrepareFailure, TestPrepare, TestUplink, TestQueueMapping, TestDownlink,
-        TestProgress, TestInterrupt, TestExecutor, TestLease,
+        TestProgress, TestLateDownlink, TestInterrupt, TestExecutor, TestLease,
     };
     for (unsigned I = 0; I < RTL_NUMBER_OF(Tests); ++I) {
         const int Line = Tests[I]();

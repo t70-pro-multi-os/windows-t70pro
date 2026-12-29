@@ -1556,6 +1556,8 @@ static VOID ServiceWork(WDFWORKITEM Item)
         NotifyQueues(D, Rx, Tx);
         if (D->Data.Failed)
             KeSetEvent(&D->Control.Wake, IO_NO_INCREMENT, FALSE);
+        else if (D->Data.MoreRx || D->Data.PendingDl)
+            ArmServiceTimer(D); /* bounded RX batch or an ISR raced the scan */
         else
             ScheduleUplinkCheck(D);
         return;

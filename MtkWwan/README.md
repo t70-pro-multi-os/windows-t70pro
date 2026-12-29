@@ -155,6 +155,23 @@ registration events. DWORDs 44 through 46 count premature OKs, information
 received during the wait and registration readbacks on the event path.
 No response contents are logged.
 
+## DPMAIF receive completion
+
+Starting in 0.1.5.60 the worker follows the MT6789 Android receive
+sequence in dpmaif_rxq_data_collect and dpmaif_rxq_tasklet. After it
+returns credits, it acknowledges only the masked queue-done bit and
+checks the producer again. It clears the IP-busy latch before enabling
+interrupts. One final read detects packets that arrived during unmask.
+An outstanding batch gets a bounded follow-up through the existing
+service timer. An empty queue requires no periodic check. Bit 6 in
+MtkMdmDataDiag's first DWORD records a late arrival during completion.
+
+The ARM64 model exercises a second packet on another session during
+credit return, a packet arriving at unmask, and a continuous producer
+spanning the work budget. Check network counters and Windows connection
+state separately on hardware. A connected bearer alone cannot establish
+that an application can send and receive through the selected interface.
+
 ## Services the modem needs while it starts
 
 Between the handshakes the modem already calls the AP. A missing or wrong

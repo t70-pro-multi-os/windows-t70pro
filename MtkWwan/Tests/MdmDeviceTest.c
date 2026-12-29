@@ -1228,6 +1228,15 @@ static void WhileConnected(void)
         Interrupts();
         Elsewhere();
         MUST(DataPasses == Before + 1 && Model.Ready && Modem == MbimModemReady);
+        /* A worker that yielded with RX outstanding gets one more
+         * service pass, independent of TX and display-off backoff. */
+        Model.Data.MoreRx = 1;
+        Interrupts();
+        Elsewhere();
+        MUST(TimerOn && Model.ServiceDueMs == NowMs() + MDM_POLL_MS);
+        Model.Data.MoreRx = 0;
+        Elsewhere();
+        MUST(!TimerOn && !Model.ServiceDueMs);
         /* A real outstanding UL descriptor re-arms one timer. Clearing
          * the last one lets the timer expire with no further service. */
         Model.Data.Ul[0].Write = 2;

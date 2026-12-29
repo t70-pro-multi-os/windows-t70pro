@@ -79,7 +79,8 @@ enum {
     MdmDataStalled = 4, /* it left some unread for MDM_UL_STALL; ccmni_tx_timeout also only logs it */
     MdmDataReceived = 8,
     MdmDataTxDropped = 16,
-    MdmDataRxDropped = 32
+    MdmDataRxDropped = 32,
+    MdmDataLateRx = 64 /* producer advanced while completing the RX batch */
 };
 typedef struct {
     uint32_t Reached;
@@ -116,7 +117,7 @@ typedef struct {
     MTK_DPMAIF_HW_IO Io;
     volatile ULONG *Registers[4];
     MTK_DPMAIF_V1_IRQ_STATE Interrupt;
-    volatile LONG Online, PendingUl, PendingDl, Failed;
+    volatile LONG Online, PendingUl, PendingDl, Failed, MoreRx;
     BOOLEAN Armed;
     FAST_MUTEX Service; /* one service pass or the stop at a time */
     KSPIN_LOCK Lock;

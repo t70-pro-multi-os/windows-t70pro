@@ -183,6 +183,7 @@ int MdmDataStart(MDM_DATA *D)
         D->Pool->Free[D->FreePackets] = D->FreePackets;
     InterlockedExchange(&D->PendingUl, 0);
     InterlockedExchange(&D->PendingDl, 0);
+    InterlockedExchange(&D->MoreRx, 0);
     InterlockedExchange(&D->Failed, 0);
     for (unsigned I = 0; I < 2; ++I) {
         D->BatWrite[I] = RX_ENTRIES - 1;
@@ -405,15 +406,22 @@ static ULONG FinishPacket(MDM_DATA *D)
     return Notify;
 }
 
+static BOOLEAN ReadPitProducer(MDM_DATA *D, uint32_t *Producer)
+{
+    *Producer = MAXULONG;
+    if (!DpmaifRead32(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, Producer) ||
+        (*Producer &= 0xffffU) >= PIT_ENTRIES)
+        return Fault(D, MdmDataFaultProducer, *Producer);
+    KeMemoryBarrier();
+    return TRUE;
+}
+
 /* dpmaif_rxq_start_read_from_pit. v1 ignores the message error bit, and the
  * channel of a message entry stays valid for the packets after it. */
 static BOOLEAN ServiceRx(MDM_DATA *D, ULONG *Notify, BOOLEAN *More)
 {
     uint32_t Producer;
-    if (!DpmaifRead32(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, &Producer) ||
-        (Producer &= 0xffffU) >= PIT_ENTRIES)
-        return Fault(D, MdmDataFaultProducer, Producer);
-    KeMemoryBarrier();
+    if (!ReadPitProducer(D, &Producer)) return FALSE;
     for (unsigned Budget = RX_BATCH; Budget && D->PitRead != Producer; --Budget) {
         MTK_DPMAIF_V1_PIT Pit;
         if (MtkDpmaifV1PeekPit(D->Pit.VirtualAddress, D->Pit.Length, D->PitRead, Producer,
@@ -455,27 +463,58 @@ static BOOLEAN ReleaseTx(MDM_DATA *D, BOOLEAN *Advanced)
     return TRUE;
 }
 
-/* One call handles at most one PIT table. Entries that arrive after the ISR
- * acknowledged QDONE set it again, so unmasking raises the next interrupt. */
+static BOOLEAN CheckLateRx(MDM_DATA *D, BOOLEAN *More)
+{
+    uint32_t Producer;
+    if (!ReadPitProducer(D, &Producer))
+        return FALSE;
+    *More = D->PitRead != Producer;
+    if (*More) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->Lock, &Irql);
+        D->Reached |= MdmDataLateRx;
+        KeReleaseSpinLock(&D->Lock, Irql);
+    }
+    return TRUE;
+}
+
+/* An arriving packet can share the masked interrupt with the last
+ * batch. Match dpmaif_rxq_data_collect: return credits, acknowledge
+ * QDONE only, then sample the producer again before unmasking. */
 ULONG MdmDataService(MDM_DATA *D, BOOLEAN *TxAvailable)
 {
     ULONG Notify = 0;
     BOOLEAN Good = TRUE, More = TRUE;
     *TxAvailable = FALSE;
     ExAcquireFastMutex(&D->Service);
+    /* Only take ownership of interrupts that preceded our first scan.
+     * A later ISR owns its mask until the next service pass. */
+    const ULONG Dl = (ULONG)InterlockedExchange(&D->PendingDl, 0);
     for (uint32_t Seen = 0; Good && More && Seen < PIT_ENTRIES; Seen += RX_BATCH) {
         KIRQL Irql;
         KeAcquireSpinLock(&D->Lock, &Irql);
         Good = D->Online && !D->Failed && ReleaseTx(D, TxAvailable);
         KeReleaseSpinLock(&D->Lock, Irql);
         Good = Good && ServiceRx(D, &Notify, &More) && PublishCredits(D);
+        if (Good && Dl && !More) {
+            if (MtkDpmaifV1AckRxDone(&D->Io) != MtkDpmaifHwExecSuccess) {
+                Good = Fault(D, MdmDataFaultMask, Dl);
+                break;
+            }
+            Good = CheckLateRx(D, &More);
+        }
     }
     if (Good) {
         const ULONG Ul = (ULONG)InterlockedExchange(&D->PendingUl, 0);
-        const ULONG Dl = (ULONG)InterlockedExchange(&D->PendingDl, 0);
-        if (MtkDpmaifV1SetInterruptMask(&D->Io, Ul, Dl, 0) != MtkDpmaifHwExecSuccess)
-            (void)Fault(D, MdmDataFaultMask, 0);
+        if (Dl && More) InterlockedOr(&D->PendingDl, Dl);
+        if (MtkDpmaifV1SetInterruptMask(&D->Io, Ul, More ? 0U : Dl, 0) != MtkDpmaifHwExecSuccess)
+            Good = Fault(D, MdmDataFaultMask, 0);
+        else if (Dl && !More)
+            /* A packet may have appeared between our last read and
+             * unmask. Arrange a follow-up even without a new edge. */
+            Good = CheckLateRx(D, &More);
     }
+    InterlockedExchange(&D->MoreRx, Good && More);
     ExReleaseFastMutex(&D->Service);
     return Notify;
 }

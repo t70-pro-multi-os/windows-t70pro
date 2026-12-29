@@ -185,6 +185,8 @@ MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifV1ServiceInterrupt(
  * Mask==0: drv1 unmask writes (UL_L2TICR0, DL_L2TIMCR0, AO DL mask). */
 MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifV1SetInterruptMask(
   const MTK_DPMAIF_HW_IO *Io, uint32_t UlBits, uint32_t DlBits, int Mask);
+/* Clear only the masked queue-done bit after returning RX credits. */
+MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifV1AckRxDone(const MTK_DPMAIF_HW_IO *Io);
 MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifV1MaskAll(const MTK_DPMAIF_HW_IO *Io);
 int MtkDpmaifV1ClockReady(uint32_t InfraCg3Status, uint32_t TopClkCfg13);
 int MtkDpmaifV1WakeupRoutingIsStock(uint32_t InfraDpmaifCtrl);
