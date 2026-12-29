@@ -5,6 +5,7 @@
 #include "MdmPhoneIo.h"
 #include "MbimProtocol.h"
 #define T70_TRACE_DRIVER "MtkMdm"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 
 typedef struct { unsigned Line; } MDM_IRQ;
@@ -206,14 +207,16 @@ static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, const MDM_DATA_DIAG *Tr
                            uint64_t UptimeMs, NTSTATUS Data, NTSTATUS Reset, NTSTATUS Power,
                            NTSTATUS ResetRelease, NTSTATUS PowerRelease)
 {
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
-               Trace->Step == MdmDataDiagApplyPlan ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
-               "MtkMdm: DPMAIF %s step=%lu result=%lu BAT=%lu/%lu op=%lu/%lu region=%u kind=%u offset=%03lx value=%08lx valid=%lu\n",
-               Stop ? "stop" : "start", (ULONG)Trace->Step, (ULONG)Trace->Result,
-               (ULONG)Trace->BatKind, (ULONG)Trace->BatIndex, (ULONG)Trace->Exec.Index,
-               (ULONG)Trace->PlanCount, (unsigned)Trace->Operation.Region,
-               (unsigned)Trace->Operation.Kind, (ULONG)Trace->Operation.Offset,
-               (ULONG)Trace->Exec.LastValue, (ULONG)Trace->Exec.LastValueValid);
+    if (Trace->Step != MdmDataDiagComplete && Trace->Step != MdmDataDiagNotArmed &&
+        Trace->Step != MdmDataDiagNone) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: DPMAIF %s step=%lu result=%lu BAT=%lu/%lu op=%lu/%lu region=%u kind=%u offset=%03lx value=%08lx valid=%lu\n",
+                   Stop ? "stop" : "start", (ULONG)Trace->Step, (ULONG)Trace->Result,
+                   (ULONG)Trace->BatKind, (ULONG)Trace->BatIndex, (ULONG)Trace->Exec.Index,
+                   (ULONG)Trace->PlanCount, (unsigned)Trace->Operation.Region,
+                   (unsigned)Trace->Operation.Kind, (ULONG)Trace->Operation.Offset,
+                   (ULONG)Trace->Exec.LastValue, (ULONG)Trace->Exec.LastValueValid);
+    }
     HANDLE Key;
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
@@ -1632,10 +1635,13 @@ static NTSTATUS StopEngines(MDM_DEVICE *D)
                 Data = Reset;
         }
     }
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-               "MtkMdm: cleanup data=%08lx reset=%08lx power=%08lx step=%lu reset-release=%08lx power-release=%08lx armed=%u\n",
-               (ULONG)OriginalData, (ULONG)Reset, (ULONG)Power, (ULONG)D->Control.StopStep,
-               (ULONG)ResetRelease, (ULONG)PowerRelease, (unsigned)D->Data.Armed);
+    if (!NT_SUCCESS(OriginalData) || !NT_SUCCESS(Reset) || !NT_SUCCESS(Power) ||
+        !NT_SUCCESS(ResetRelease) || !NT_SUCCESS(PowerRelease) || D->Data.Armed) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: cleanup data=%08lx reset=%08lx power=%08lx step=%lu reset-release=%08lx power-release=%08lx armed=%u\n",
+                   (ULONG)OriginalData, (ULONG)Reset, (ULONG)Power, (ULONG)D->Control.StopStep,
+                   (ULONG)ResetRelease, (ULONG)PowerRelease, (unsigned)D->Data.Armed);
+    }
     if (!D->ShutdownRequested)
         MdmRecordDpmaif(D, TRUE, &D->Data.StopDiag, NowMs(), OriginalData, Reset,
                         Power, ResetRelease, PowerRelease);
@@ -1945,4 +1951,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
     return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

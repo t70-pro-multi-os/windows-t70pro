@@ -11,6 +11,7 @@
 #include "MdmExecInterface.h"
 #include "../Tools/T70NetTx.h"
 #define T70_TRACE_DRIVER "MtkMdmNet"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 
 typedef struct {
@@ -556,4 +557,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
     return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER
