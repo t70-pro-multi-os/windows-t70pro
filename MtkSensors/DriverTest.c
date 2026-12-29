@@ -170,6 +170,7 @@ static struct {
     ULONG Busy;
     unsigned Controls, Log[160], LogCount, ListRequests, Readies;
     unsigned ReadyDelay;
+    BOOLEAN DelayReplies, AckDue, ListDue;
     ULONGLONG ReadyDue;
     UCHAR Payload[MTK_HUB_TYPE_LIMIT][16][56];
     UCHAR LastPayload[56];
@@ -192,11 +193,21 @@ static void Put(UCHAR *P, ULONG V) { P[0] = (UCHAR)V; P[1] = (UCHAR)(V >> 8); P[
 static ULONG Get(const UCHAR *P) { return (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24); }
 
 static void QueueNotify(UCHAR Type, UCHAR Cmd, const LONG *Values);
+static void AnswerList(void);
+static void QueueAck(UCHAR Seq, UCHAR Type, UCHAR Cmd, signed char Status);
 ULONGLONG TestTick(void) { return Tick; }
 VOID TestSleep(DWORD Ms)
 {
     CHECK(Ms >= 1 && Ms <= 10);
     Tick += Ms;
+    if (Scp.AckDue) {
+        Scp.AckDue = FALSE;
+        if (AwakeHeld) QueueAck(Scp.LastSeq, Scp.LastType, Scp.LastCmd, 0);
+    }
+    if (Scp.ListDue) {
+        Scp.ListDue = FALSE;
+        if (AwakeHeld) AnswerList();
+    }
     if (Scp.ReadyDue && Tick >= Scp.ReadyDue) {
         Scp.ReadyDue = 0;
         if (AwakeHeld) QueueNotify(0, MtkHubNotifyReady, NULL);
@@ -413,7 +424,8 @@ static void Control(void)
     default: break;
     }
     if (Scp.StaleOnce) { Scp.StaleOnce = FALSE; QueueAck((UCHAR)(F[0] - 1), Type, Cmd, 0); }
-    QueueAck(F[0], Type, Cmd, 0);
+    if (Scp.DelayReplies) Scp.AckDue = TRUE;
+    else QueueAck(F[0], Type, Cmd, 0);
 }
 
 static void Doorbell(ULONG Bits)
@@ -429,7 +441,10 @@ static void Doorbell(ULONG Bits)
             if (Scp.ReadyDelay) Scp.ReadyDue = Tick + Scp.ReadyDelay;
             else if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL);
         }
-        else if (F[2] == MtkHubNotifyList) AnswerList();
+        else if (F[2] == MtkHubNotifyList) {
+            if (Scp.DelayReplies) Scp.ListDue = TRUE;
+            else AnswerList();
+        }
         else CHECK(0);
     }
 }
@@ -985,7 +1000,8 @@ static void BringUpTest(void)
                                   (1U << 6) | (1U << 24) | (1U << 25) | (1U << 29) | (1U << 30)) &&
           Diag()->ListMask[1] == ((1U << 3) | (1U << 4) | (1U << 23) | (1U << 24) | (1U << 25)));
     CHECK(Diag()->DataPhys == (uint64_t)DATA_PHYS && Diag()->AuxPhys == (uint64_t)AUX_PHYS && DiagWrites >= 8);
-    CHECK(!SyncDue && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 5 && SyncDue);
+    CHECK(!SyncDue && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 6 && SyncDue);
+    CHECK(Scp.Log[5] == MtkHubUnmaskNotify && !Scp.Masked);
 }
 
 static void PropertyTest(void)
@@ -1197,7 +1213,7 @@ static void DataTest(void)
         Notify((LONG)Scp.DataWrite); Fire();
         CHECK(Reports[Acc] == Before + 40 && DataMem[0] == Scp.DataWrite);
     }
-    CHECK(Depth == 0 && BadAccess == 0 && Diag()->Reports >= 16);
+    CHECK(Depth == 0 && BadAccess == 0 && DeviceContext.Diag.Reports >= 16);
 }
 
 static void SimpleOrientationTest(void)
@@ -1321,12 +1337,19 @@ static void LateOpticalSensorsTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 
     Fresh();
-    Scp.OmitLightLists = Scp.OmitProximityLists = 1U + SNS_CATALOG_REFRESHES;
+    Scp.OmitLightLists = 1U + SNS_CATALOG_REFRESHES;
+    Scp.OmitProximityLists = 100;
     CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
-    for (unsigned Attempt = 0; Attempt <= SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
+    for (unsigned Attempt = 0; Attempt < SNS_CATALOG_REFRESHES; ++Attempt) SnsSyncTimer(SYNC_TIMER);
     CHECK(Scp.ListRequests == 1U + SNS_CATALOG_REFRESHES);
     CHECK(Object(MtkWinSimpleOrientation) && !Object(MtkWinAmbientLight) && !Object(MtkWinProximity));
     CHECK(SyncDue == WDF_REL_TIMEOUT_IN_SEC(10));
+    Orientation = Object(MtkWinSimpleOrientation);
+    CHECK(SnsStart(Orientation) == STATUS_SUCCESS);
+    for (unsigned TickIndex = 0; TickIndex < 4; ++TickIndex) SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.ListRequests == 3U + SNS_CATALOG_REFRESHES && Logged(MtkHubTimeSync) == 5);
+    CHECK(Object(MtkWinAmbientLight) && !Object(MtkWinProximity) && !Scp.Enabled[MtkHubProximity]);
+    CHECK(Object(MtkWinSimpleOrientation) == Orientation && Scp.Enabled[MtkHubDeviceOrientation]);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1556,6 +1579,67 @@ static void AwakeTransportTest(void)
     CHECK(Scp.Shares == 2 && AwakeAcquires == AwakeReleases && !AwakeHeld && !AwakeCreated);
     CHECK(Diag()->AwakeReleaseStatus == STATUS_IO_TIMEOUT && Diag()->AwakeErrors == AwakeReleases);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
+/* A PnP restart replaces the driver object, not the firmware. Reproduce the
+ * retained SCP mask seen when the previous device exited D0. */
+static void ReopenMaskedHubTest(void)
+{
+    Fresh();
+    FirmwareSensorReady = TRUE;
+    Scp.LegacyList = TRUE;
+    Scp.OmitLightLists = Scp.OmitProximityLists = 100;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SensorCount == 18 && SnsStart(Object(MtkWinAccelerometer)) == STATUS_SUCCESS);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    BOOLEAN Mask = Scp.Masked;
+    CHECK(Mask);
+    Fresh();
+    FirmwareSensorReady = TRUE;
+    Scp.Masked = Mask;
+    Scp.LegacyList = TRUE;
+    Scp.OmitLightLists = Scp.OmitProximityLists = 100;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 18);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(!Scp.Masked && Logged(MtkHubUnmaskNotify) == 1 && !AwakeHeld);
+    CHECK(SnsStart(Object(MtkWinAccelerometer)) == STATUS_SUCCESS);
+    if (!Scp.Masked) {
+        Item(1, MtkHubActionData, 3, Scp.ScpNs, 1000, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+    }
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 1 && !Object(MtkWinAmbientLight));
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !Depth && !BadAccess);
+}
+
+static void AwakeReplyWindowTest(void)
+{
+    Fresh();
+    FirmwareSensorReady = Scp.DelayReplies = TRUE;
+    Scp.Masked = TRUE;
+    Scp.DropLists = 1;
+    CHECK(Prepare() == STATUS_SUCCESS && Scp.ListRequests == 2 && !DeviceContext.Diag.AckTimeouts);
+    Scp.RefuseCommand = MtkHubUnmaskNotify;
+    Scp.RefuseStatus = -16;
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.Masked);
+    Scp.RefuseCommand = -1;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(!Scp.Masked && !DeviceContext.UnmaskAttempts && SyncDue);
+    CHECK(SnsStart(Object(MtkWinAmbientLight)) == STATUS_SUCCESS);
+    CHECK(AwakeAcquires == AwakeReleases && !AwakeHeld);
+    Item(MtkHubLight, MtkHubActionData, 3, Scp.ScpNs, 150, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    const unsigned Written = DiagWrites;
+    for (unsigned I = 0; I < 100; ++I) {
+        Scp.ScpNs += 1000000000LL;
+        Item(MtkHubLight, MtkHubActionData, 3, Scp.ScpNs, (I & 1) ? 150 : 850, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+    }
+    CHECK(Reports[Slot(MtkWinAmbientLight)] == 101 && DiagWrites == Written);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !AwakeHeld && !Depth && !BadAccess);
 }
 
 static void StartupReadyTest(void)
@@ -2203,6 +2287,8 @@ int TestMain(void)
     RobustnessTest();
     AwakeTransportTest();
     StartupReadyTest();
+    ReopenMaskedHubTest();
+    AwakeReplyWindowTest();
     FailureTest();
     AckFloodTest();
     D0UnmaskFailureTest();

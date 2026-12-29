@@ -42,10 +42,10 @@ and 27 before interpreting the start and enable masks.
 
 ## Operation
 
-MtkSensors 0.2.4.14 and later acquire an SCP A awake vote through
-MtkSpm 0.1.2.21 before sending each mailbox frame, and release it after
-the send. This follows the stock `scp_ipidev` callbacks in
-`scp_ipi_table.h`. The current firmware already gives SPM0 ownership of
+MtkSensors uses the SCP A awake interface from MtkSpm. Version 0.2.4.22
+keeps the vote until the control acknowledgement, LIST reply or READY
+reply arrives, or the bounded wait ends. A busy mailbox or a failed
+transaction also releases the vote. The current firmware gives SPM0 ownership of
 the INFRACFG_AO page. SPM0 performs the two fixed requests and releases
 a vote if the UMDF host closes the target. Starting with MtkSpm 0.1.2.22,
 the awake interface has its own file namespace in the SPM function driver.
@@ -64,10 +64,15 @@ vote results and the READY transmit and receive mailbox status.
   the first usable list. A registration failure is recorded by type and
   retried independently when other sensors can run.
 - In D0, up to three 500 ms refreshes merge late entries across the entire
-  catalog. Each SCP restart rechecks the list before restoring subscriptions.
-  Existing Windows objects retain their identifiers. A missing type receives
-  no enable or calibration command, and normal 10 s time sync resumes when
-  discovery finishes.
+  catalog. If light or proximity is absent, two existing 10 s time sync
+  ticks can each request one more list. There is no permanent polling for
+  absent components. Each SCP restart rechecks the list before restoring
+  subscriptions. Existing Windows objects retain their identifiers. Only
+  types confirmed by the current SCP receive enables or calibration.
+- Removing a device can leave notifications masked in the still-running
+  SCP. A new UMDF instance explicitly unmasks at its first D0 entry, before
+  restoring streams. The next service timer retries a failed unmask once.
+  A successful LIST and ENABLE alone cannot demonstrate sample delivery.
 - While startup is pending, D0 schedules up to two additional READY
   requests one second after the initial attempt and each failed retry.
   A late READY interrupt also continues startup. This handles late
@@ -187,6 +192,19 @@ the step duration untouched. A new stream can start on a new SCP time base.
 the first failure and counters. Version 6 adds list attempts and replies,
 types seen with zero gain, Windows objects created, samples delivered by
 type, pending registration failures and the last registration error.
+Starting with 0.2.4.22 normal interrupt, DATA and report totals stay in
+memory between event snapshots. A first report per type, control or power
+transitions, and error thresholds still update the record. The time sync
+worker also schedules a save when calibration has changed. The Writes
+counter counts requested snapshots. The worker may combine several into
+one registry write. Check TickMs before interpreting saved counters.
+
+For a missing light sensor, compare wire type 5 in ListMask, CreatedByType,
+RegistrationFailed and ReportedByType. Confirm Windows enumeration with
+LightSensor.GetDeviceSelector and DeviceInformation.FindAllAsync. A zero
+list bit means the accepted SCP replies did not advertise that type.
+A zero reported bit alone may mean no client has subscribed.
+
 Decode versions 1 through 6 with
 `Platforms/Teclast/t70proPkg/Tools/decode-sensors-diag.py`.
 
