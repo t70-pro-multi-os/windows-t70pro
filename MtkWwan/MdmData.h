@@ -147,7 +147,8 @@ ULONG MdmDataService(MDM_DATA *Data, BOOLEAN *TxAvailable); /* PASSIVE_LEVEL */
 /* The modem picks the ccmni index: set it before the session is connected. */
 void MdmDataSetInterface(MDM_DATA *Data, ULONG Session, ULONG Interface);
 void MdmDataSetSession(MDM_DATA *Data, ULONG Session, BOOLEAN Connected);
-BOOLEAN MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes);
+typedef enum { MdmTxBusy, MdmTxPosted, MdmTxDiscarded } MDM_TX_RESULT;
+MDM_TX_RESULT MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes);
 ULONG MdmDataReceive(MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity);
 void MdmDataGetSnapshot(MDM_DATA *Data, MDM_DATA_SNAPSHOT *Snapshot);
 #endif

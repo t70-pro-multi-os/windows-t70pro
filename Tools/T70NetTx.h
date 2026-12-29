@@ -33,17 +33,6 @@ static inline ULONG T70ViewTxPacket(const NET_PACKET *Packet, const NET_RING *Fr
     return Bytes;
 }
 
-/* Compatibility for callers requiring an owned copy. */
-static inline ULONG T70CopyTxPacket(const NET_PACKET *Packet, const NET_RING *Fragments,
-                                    const NET_EXTENSION *Va, UCHAR *Frame, ULONG Capacity)
-{
-    const UCHAR *View;
-    ULONG Bytes = T70ViewTxPacket(Packet, Fragments, Va, Frame, Capacity, &View);
-    if (Bytes && View != Frame)
-        RtlCopyMemory(Frame, View, Bytes);
-    return Bytes;
-}
-
 /* A blocked sender keeps both cursors unchanged. Ignored packets consume
  * just the packet slot, even when the next real packet cannot be sent. */
 static inline void T70ReturnTxPacket(NET_RING *Packets, NET_RING *Fragments, const NET_PACKET *Packet)

@@ -1019,9 +1019,10 @@ static BOOLEAN ExecSendPacket(PVOID BusCtx, ULONG ExecIndex, ULONG LocalSession,
     if (!D || ExecIndex >= SIM_COUNT || LocalSession >= MDM_EXEC_SESSIONS || !D->Active)
         return FALSE;
     ULONG DataSession = ExecIndex * MDM_EXEC_SESSIONS + LocalSession;
-    BOOLEAN Ok = MdmDataSend(&D->Data, DataSession, Packet, Bytes);
-    ArmServiceTimer(D);
-    return Ok;
+    MDM_TX_RESULT Result = MdmDataSend(&D->Data, DataSession, Packet, Bytes);
+    if (Result != MdmTxDiscarded)
+        ArmServiceTimer(D);
+    return Result != MdmTxBusy;
 }
 
 static ULONG ExecReceivePacket(PVOID BusCtx, ULONG ExecIndex, ULONG LocalSession,

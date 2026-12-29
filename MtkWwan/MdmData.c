@@ -526,16 +526,17 @@ static unsigned SelectQueue(const uint8_t *Packet, ULONG Bytes)
 }
 
 /* dpmaif_handle_skb_data and dpmaif_set_skb_data_to_smem_drb for a linear
- * packet: one message DRB and one data DRB. FALSE means the ring is full. */
-BOOLEAN MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Bytes)
+ * packet: one message DRB and one data DRB. Only MdmTxBusy retains the packet for retry. */
+MDM_TX_RESULT MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Bytes)
 {
     KIRQL Irql;
-    BOOLEAN Finished = TRUE;
+    MDM_TX_RESULT Finished = MdmTxPosted;
     KeAcquireSpinLock(&D->Lock, &Irql);
     if (!D->Online || D->Failed || Session >= MDM_MAX_SESSIONS || !D->Connected[Session] ||
         !Bytes || Bytes > MDM_IP_MTU || IpBytes(Packet, Bytes) != Bytes) {
         D->Reached |= MdmDataTxDropped;
         ++D->TxDrops;
+        Finished = MdmTxDiscarded;
         goto Exit;
     }
     /* ccmni_select_queue: a per-interface route overrides ACK priority. */
@@ -544,7 +545,7 @@ BOOLEAN MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Byt
     const unsigned Q = Route == UL_AUTOMATIC ? SelectQueue(Packet, Bytes) : Route;
     const uint32_t Mask = MDM_UL_ENTRIES - 1U, Index = D->Ul[Q].Write, Slot = D->Ul[Q].Buffer;
     if (((D->Ul[Q].Release - Index - 1U) & Mask) < 2U) {
-        Finished = FALSE;
+        Finished = MdmTxBusy;
         goto Exit;
     }
     uint8_t *Buffer = D->Uplink->Buffer[Q][Slot];

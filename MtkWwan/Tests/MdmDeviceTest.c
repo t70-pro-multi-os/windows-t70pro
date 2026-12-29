@@ -934,11 +934,13 @@ UNUSED(uint32_t, MtkMdSmemDescribe, (const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *
 /* ---- Scenarios ---------------------------------------------------------- */
 
 static unsigned Sent;
-BOOLEAN MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes)
+MDM_TX_RESULT MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes)
 {
     MUST(Data == &Model.Data && Session == 5 && Bytes == 4 && Packet[0] == 0x45);
+    if (Packet[1])
+        return MdmTxDiscarded;
     ++Sent;
-    return TRUE;
+    return MdmTxPosted;
 }
 ULONG MdmDataReceive(MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity)
 {
@@ -1617,6 +1619,9 @@ static int ChildExecutors(void)
     CHECK(ClientNotifyCount[1] == 1 && ClientLastRxMask[1] == 2U && ClientLastTx[1]);
     /* Data packet routing maps Exec 1, LocalSession 1 -> DataSession 5. */
     uint8_t Pkt[4] = {0x45, 0, 0, 4}, RxBuf[4] = {0};
+    Pkt[1] = 1;
+    CHECK(ChildPdoInterface[1].SendPacket(&Model, 1, 1, Pkt, sizeof(Pkt)) && !TimerOn);
+    Pkt[1] = 0;
     CHECK(ChildPdoInterface[1].SendPacket(&Model, 1, 1, Pkt, sizeof(Pkt)) && Sent == 1);
     CHECK(ChildPdoInterface[1].ReceivePacket(&Model, 1, 1, RxBuf, sizeof(RxBuf)) == 4 && RxBuf[0] == 0x60);
     ChildPdoInterface[1].RequestLinkSync(&Model, 1, 1);

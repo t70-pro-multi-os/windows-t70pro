@@ -97,21 +97,31 @@ static VOID ClientNotifyQueues(PVOID ClientCtx, ULONG LocalRxMask, BOOLEAN Tx)
     MDM_NET_DEVICE *N = ClientCtx;
     if (!N)
         return;
+    NETPACKETQUEUE Rx[MDM_EXEC_MAX_SESSIONS] = {0}, Send[MDM_EXEC_MAX_SESSIONS] = {0};
+    KIRQL Irql;
+    if (!Tx && !LocalRxMask)
+        return;
+    /* All sessions share uplink credits. Snapshot references once, then
+     * notify outside the lock. Preserve progress for late TX arming. */
+    KeAcquireSpinLock(&N->ObjectLock, &Irql);
     for (ULONG Local = 0; Local < MDM_EXEC_MAX_SESSIONS; ++Local) {
-        KIRQL Irql;
-        KeAcquireSpinLock(&N->ObjectLock, &Irql);
-        NETPACKETQUEUE RxQueue = (LocalRxMask & (1U << Local)) && InterlockedExchange(&N->RxArmed[Local], 0) ?
-                                 N->RxQueues[Local] : NULL;
-        if (Tx)
-            InterlockedExchange(&N->TxProgress[Local], 1);
-        NETPACKETQUEUE TxQueue = Tx && InterlockedExchange(&N->TxArmed[Local], 0) ? N->TxQueues[Local] : NULL;
-        if (RxQueue)
-            WdfObjectReference(RxQueue);
-        if (TxQueue) {
-            InterlockedExchange(&N->TxProgress[Local], 0);
-            WdfObjectReference(TxQueue);
+        if ((LocalRxMask & (1U << Local)) && InterlockedExchange(&N->RxArmed[Local], 0)) {
+            Rx[Local] = N->RxQueues[Local];
+            if (Rx[Local])
+                WdfObjectReference(Rx[Local]);
         }
-        KeReleaseSpinLock(&N->ObjectLock, Irql);
+        if (Tx && N->TxQueues[Local]) {
+            BOOLEAN Armed = InterlockedExchange(&N->TxArmed[Local], 0) != 0;
+            InterlockedExchange(&N->TxProgress[Local], !Armed);
+            if (Armed) {
+                Send[Local] = N->TxQueues[Local];
+                WdfObjectReference(Send[Local]);
+            }
+        }
+    }
+    KeReleaseSpinLock(&N->ObjectLock, Irql);
+    for (ULONG Local = 0; Local < MDM_EXEC_MAX_SESSIONS; ++Local) {
+        NETPACKETQUEUE RxQueue = Rx[Local], TxQueue = Send[Local];
         if (RxQueue) {
             NetRxQueueNotifyMoreReceivedPacketsAvailable(RxQueue);
             WdfObjectDereference(RxQueue);
@@ -195,10 +205,11 @@ static VOID NetTxAdvance(NETPACKETQUEUE Object)
     InterlockedExchange(&N->TxProgress[A->LocalSession], 0);
     while (Packets->NextIndex != Packets->EndIndex) {
         const NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
-        ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Q->VirtualAddress, Q->TxFrame, sizeof(Q->TxFrame));
+        const UCHAR *View;
+        ULONG Bytes = T70ViewTxPacket(Packet, Fragments, &Q->VirtualAddress, Q->TxFrame, sizeof(Q->TxFrame), &View);
         if (Bytes) {
             if (!N->Bound || !N->Bus.SendPacket(N->Bus.Header.Context, N->Bus.ExecIndex,
-                                                A->LocalSession, Q->TxFrame, Bytes))
+                                                A->LocalSession, View, Bytes))
                 break;
         }
         T70ReturnTxPacket(Packets, Fragments, Packet);

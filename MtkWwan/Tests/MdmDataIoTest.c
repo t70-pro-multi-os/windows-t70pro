@@ -378,7 +378,7 @@ static int TestUplink(void)
     *SharedWord(16) = 8U;
     MdmDataService(&Data, &Tx);
     CHECK(Data.Failed && *SharedWord(24) == 6U && Pd[DlMask] == MAXULONG);
-    CHECK(MdmDataSend(&Data, 0, In, 40) && Data.TxDrops == 4);
+    CHECK(MdmDataSend(&Data, 0, In, 40) == MdmTxDiscarded && Data.TxDrops == 4);
     return Stop(MdmDataFaultUplink, 1U << 16 | 8U);
 }
 
