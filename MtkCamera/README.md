@@ -220,6 +220,39 @@ and framework bind information. `Capture/build.py` does the same for the
 capture driver. With `--output-dir`, each driver's INF-listed files go to
 `<output-dir>/<Driver>/`, unsigned, with `verification.json`.
 
+### Synthetic camera-to-JPEG test
+
+The ARM64 Windows guest checks the OV08D10 software pipeline with an
+artificial BGGR scene. It uses the camera ISP source, the two Direct3D
+DLLs from the graphics ZIP and a separate WARP control. All image data
+stays in memory. No tablet, camera access or driver installation is
+needed.
+
+On the builder, use the ARM64 toolchain prepared for the graphics
+repository (see its `RECOVERY.md`). Keep test binaries under its output
+directory.
+
+    python3 -B Windows/MtkCamera/Tests/verify-photo.py build \
+        --toolchain "$HOME/work/mesa-umd/toolchain" --out "$HOME/out/mesa-umd/tests"
+
+On the Mac, use the base made by [VirtualPc](../Tests/VirtualPc/README.md).
+Set `out` to the mounted builder output directory, `base` to the original
+`base.qcow2` and `kit` to the signed graphics ZIP. The test writes only
+to a disposable overlay and verifies the two DLLs against the ZIP index.
+
+    python3 -B Windows/MtkCamera/Tests/verify-photo.py run \
+        --base "$base" --probe "$out/mesa-umd/tests/CameraPhoto.dll" --kit "$kit"
+
+The first pass leaves a known 20-row shadow ripple uncorrected. The next
+two apply the correction and upload the same 1216x684 NV12 data with
+a padded source pitch, first with no box, then with an explicit full
+destination box. The test checks every Y and UV byte before compression
+and measures brightness variation, edge colour, contrast and green
+samples after decoding the in-memory JPEG. Graphics 124 loses all 415872
+UV bytes in the boxed pass. Graphics 128 matches WARP in all three passes.
+The guest cannot verify sensor timing, optical quality or physical Mali
+rendering.
+
 ## Diagnostics
 
 The hub writes REG_BINARY `MtkCameraHubDiag` under the CAMS device's
