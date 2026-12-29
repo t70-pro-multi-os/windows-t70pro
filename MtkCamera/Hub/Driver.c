@@ -882,6 +882,8 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
       D->SequenceBase = 0;
     }
     D->StartingSlotBit = 1u << Client->Slot;
+    const ULONG RegisterBytes = MTK_CAM_SNAPSHOT_ENTRIES * sizeof(MTK_CAM_REGISTER);
+    BOOLEAN RetriedWithSnapshot = FALSE;
     for (ULONG Attempt = 0; ; ++Attempt) {
       KeClearEvent(&D->FrameEvent);
       ++D->Starts;
@@ -896,6 +898,10 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
           D->Hub.Sensor[Client->Slot].Powered || D->Hub.ClockOn[Client->Slot])
         break;
       ++D->StartFailures;
+      if (D->Hub.RegistersValid) {
+        RtlCopyMemory(&D->Hub.Registers[MTK_CAM_SNAPSHOT_ENTRIES], D->Hub.Registers, RegisterBytes);
+        RetriedWithSnapshot = TRUE;
+      }
       HubDiagEvent(D, MtkCameraHubEventCamsv, (UCHAR)Client->Slot, 1, Status, D->Hub.Soc.CaptureErrors);
     }
     D->StartingSlotBit = 0;
@@ -918,7 +924,9 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
         HubDiagEvent(D, MtkCameraHubEventCamsv, (UCHAR)Client->Slot, 0, Status, D->Hub.Soc.CaptureErrors);
       HubDiagFail(D, MtkCameraHubStageCoreBase + D->Hub.FailedStage, Status);
       if (D->Hub.RegistersValid)
-        HubSetValue(D, HubRegistersValueName, D->Hub.Registers, (ULONG)sizeof(D->Hub.Registers));
+        HubSetValue(D, HubRegistersValueName, D->Hub.Registers, RetriedWithSnapshot ? 2u * RegisterBytes : RegisterBytes);
+      else if (RetriedWithSnapshot)
+        HubSetValue(D, HubRegistersValueName, &D->Hub.Registers[MTK_CAM_SNAPSHOT_ENTRIES], RegisterBytes);
     }
     HubDiagEvent(D, MtkCameraHubEventStart, (UCHAR)Client->Slot, (UCHAR)R, Status,
                  D->Hub.Route[Client->Slot].Port | (MtkCamsvConfig[D->Camsv].Mux << 16) | (MTK_CAMERA_HUB_DIAG_LAYOUT << 24));

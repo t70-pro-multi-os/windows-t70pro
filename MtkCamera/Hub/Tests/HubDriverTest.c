@@ -74,7 +74,8 @@ static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
 static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
-static MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
+static MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
+static unsigned RegisterSets;
 static unsigned Writes, Flushes, KeyOpen, RegisterWrites;
 static uint32_t WriteStage[256], WriteReason[256];
 static int WatchLease; static uint32_t StageAtLease;
@@ -255,8 +256,10 @@ NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG Index, ULONG Type
 {
     CHECK(Irql == PASSIVE_LEVEL && Key == &RegistryKey && KeyOpen && !Index && Type == REG_BINARY);
     if (Named(Name, L"MtkCameraHubRegisters")) {
-        CHECK(Bytes == sizeof(Registers));
-        memcpy(Registers, Data, sizeof(Registers));
+        CHECK(Bytes == sizeof(Registers) || Bytes == sizeof(Registers) / 2u);
+        RegisterSets = Bytes / (sizeof(Registers) / 2u);
+        memset(Registers, 0, sizeof(Registers));
+        if (Bytes <= sizeof(Registers)) memcpy(Registers, Data, Bytes);
         ++RegisterWrites;
         return STATUS_SUCCESS;
     }
@@ -964,7 +967,7 @@ static int AllLow(void)
 
 static uint32_t Register(uint32_t Address)
 {
-    for (unsigned I = 0; I < ARRAYSIZE(Registers); I++)
+    for (unsigned I = 0; I < MTK_CAM_SNAPSHOT_ENTRIES; I++)
         if (Registers[I].Address == Address) return Registers[I].Value;
     CHECK(!"register not recorded");
     return 0;
@@ -1548,7 +1551,7 @@ static void TestNoFrames(void)
     S = Itf.Start(Rear);
     InterruptAtTimeout = 0;
     CHECK(!FrameDpc->DpcQueued && !Ctx->PendingEvents && !Ctx->PendingTime && !Ctx->FrameEvent.Signaled);
-    CHECK(S == STATUS_IO_TIMEOUT && RegisterWrites == 1 && Register(0x1A006ADC) != 0);
+    CHECK(S == STATUS_IO_TIMEOUT && RegisterWrites == 1 && RegisterSets == 1 && Register(0x1A006ADC) != 0);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && AllLow() && !CamDomainOn() && !M.Hang);
     CHECK(Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageFirstFrame);
     CHECK(Record()->Slots[0].Route >> 24 == 1 && (Record()->Capture & 0xFF) == 0);
@@ -1842,28 +1845,36 @@ static void TestLargeCamsvResources(void)
             CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
             DroppedOutput = 2;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !CamDomainOn());
-            CHECK(Record()->StartFailures == 2 && RegisterWrites == 1 && !Record()->Published);
+            CHECK(Record()->StartFailures == 2 && RegisterWrites == 1 && RegisterSets == 2 && !Record()->Published);
+            unsigned FirstMux = 0, FirstPack = 0;
+            for (unsigned I = MTK_CAM_SNAPSHOT_ENTRIES; I < ARRAYSIZE(Registers); ++I) {
+                if (Registers[I].Address == 0x1A004570u) FirstMux = Registers[I].Value & 3u;
+                if (Registers[I].Address == 0x1A09404Cu) FirstPack = Registers[I].Value & 0x7fu;
+            }
+            CHECK(FirstMux == 1 && FirstPack == 0x29 && (Register(0x1A09404Cu) & 0x7fu) == 0x49);
             CHECK(Ctx->BufferBytes == ((Info.Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u));
-            CHECK(Register(0x1A094138u) == 0x06A001A0u && Register(0x1A094430u) == 1599u);
-            CHECK(Register(0x1A094438u) == 0x08030640u && Register(0x1A09443Cu) == 0x80000500u);
-            /* Replay the actual receiver/TG mismatch on CAMSV4. Incomplete
-             * packet evidence must never move the image window. */
-            CHECK(!Ctx->Hub.RearSkipLeader && Register(0x1A09413Cu) == 0x06200000u);
+            CHECK(Register(0x1A094138u) == 0x05000000u && Register(0x1A094430u) == 1599u);
+            CHECK(Register(0x1A094438u) == 0x08070640u && Register(0x1A09443Cu) == 0x80000500u);
+            CHECK((Register(0x1A004570u) & 3u) == 2 && (Register(0x1A006D04u) & 0x10000300u) == 0x10000200u);
+            CHECK(Register(0x1A006D28u) == 0x00D30034u && Register(0x1A00443Cu) == 0x002b0003u);
+            /* Both packet-count traces must leave the full vertical grab intact. */
+            CHECK(!Ctx->Hub.RearFourPixels && Register(0x1A09413Cu) == 0x06200000u);
             *Cr(MtkCamSeninf, 0x2d30) = 0x06200840;
             *Cr(MtkCamCamsv, 0x168) = 0x08400621;
             M.PacketCounters = 0x06200621;
             DroppedOutput = 2;
-            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearSkipLeader);
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
             CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
             M.PacketCounters = 0x06210621;
             DroppedOutput = 2;
-            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearSkipLeader);
-            CHECK(Register(0x1A09413Cu) == 0x06210001u && !Record()->Published);
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
+            CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
             CHECK(!CamDomainOn() && !Ctx->PendingEvents && !Ctx->OutputFault);
             DroppedOutput = 1;
             CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
-            CHECK(Ctx->Hub.RearSkipLeader && *Cr(MtkCamCamsv, 0x13C) == 0x06210001u);
+            CHECK(Ctx->Hub.RearFourPixels && *Cr(MtkCamCamsv, 0x13C) == 0x06200000u);
             CHECK(Ctx->Hub.Stream.Height == Info.Height && Ctx->Hub.Stream.Stride == Info.Stride);
+            CHECK(!Ctx->Hub.Stream.TwoPixels && (*Cr(MtkCamSeninf, 0x570) & 3u) == 2u);
             CHECK(Regs[1][0x3808] == 8 && Regs[1][0x3809] == 0x40 && Regs[1][0x0100] == 1);
             CHECK(Record()->Capture == 0x00010701u && Record()->Slots[0].Size == 0x06200840u);
             unsigned Before = Writes;

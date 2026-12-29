@@ -76,6 +76,7 @@ static uint8_t *MakeRaw(MTK_ISP_RAW_LAYOUT Layout, MTK_ISP_BAYER Order, uint32_t
     Raw->Stride = Stride;
     Raw->Layout = Layout;
     Raw->Order = Order;
+    Raw->Bias = NULL;
     return Data;
 }
 
@@ -133,6 +134,136 @@ static uint8_t ExpectLuma(int Bt709, const double Rgb[3])
 
 static MTK_ISP_SCRATCH Scratch;
 static MTK_ISP_PLAN Plan;
+
+typedef struct {
+    uint32_t Width, Height, Low, High, Direction;
+    uint16_t GainR, GainB;
+} FRONT_NEUTRAL_EDGE;
+
+static void FrontNeutralEdge(uint32_t X, uint32_t Y, uint32_t Rgb[3], const void *Context)
+{
+    const FRONT_NEUTRAL_EDGE *E = Context;
+    int High;
+    if (E->Direction == 0u) {
+        int Edge = (int)(E->Width / 2u) + (int)(Y % 7u) - 3;
+        High = (int)X >= Edge;
+    } else if (E->Direction == 1u) {
+        int Edge = (int)(E->Height / 2u) + (int)(X % 7u) - 3;
+        High = (int)Y >= Edge;
+    } else {
+        int Edge = (int)((E->Width + E->Height) / 2u) + (int)(X % 5u) - 2;
+        High = (int)(X + Y) >= Edge;
+    }
+    uint32_t G = High ? E->High : E->Low;
+    Rgb[0] = (G * 256u + E->GainR / 2u) / E->GainR;
+    Rgb[1] = G;
+    Rgb[2] = (G * 256u + E->GainB / 2u) / E->GainB;
+}
+
+static uint8_t FrameLuma(const FRAME *F, MTK_ISP_PIXEL_FORMAT Format, uint32_t X, uint32_t Y)
+{
+    if (Format == MtkIspNv12) return F->Out.Plane0[(size_t)Y * F->Out.Stride0 + X];
+    return F->Out.Plane0[(size_t)Y * F->Out.Stride0 + (X / 2u) * 4u + (X & 1u) * 2u];
+}
+
+static uint32_t FrameMaxChromaError(const FRAME *F, MTK_ISP_PIXEL_FORMAT Format, uint32_t W, uint32_t H)
+{
+    uint32_t Maximum = 0;
+    if (Format == MtkIspNv12) {
+        for (uint32_t Y = 0; Y < H / 2u; ++Y) {
+            const uint8_t *Uv = F->Out.Plane1 + (size_t)Y * F->Out.Stride1;
+            for (uint32_t X = 0; X < W; X += 2u) {
+                uint32_t Cb = Uv[X], Cr = Uv[X + 1u];
+                uint32_t E = (Cb > 128u ? Cb - 128u : 128u - Cb) +
+                             (Cr > 128u ? Cr - 128u : 128u - Cr);
+                if (E > Maximum) Maximum = E;
+            }
+        }
+    } else {
+        for (uint32_t Y = 0; Y < H; ++Y) {
+            const uint8_t *Line = F->Out.Plane0 + (size_t)Y * F->Out.Stride0;
+            for (uint32_t X = 0; X < W; X += 2u) {
+                uint32_t Cb = Line[2u * X + 1u], Cr = Line[2u * X + 3u];
+                uint32_t E = (Cb > 128u ? Cb - 128u : 128u - Cb) +
+                             (Cr > 128u ? Cr - 128u : 128u - Cr);
+                if (E > Maximum) Maximum = E;
+            }
+        }
+    }
+    return Maximum;
+}
+
+static uint32_t FrameMaxLumaStep(const FRAME *F, MTK_ISP_PIXEL_FORMAT Format, uint32_t W, uint32_t H)
+{
+    uint32_t Maximum = 0;
+    for (uint32_t Y = 0; Y < H; ++Y) {
+        for (uint32_t X = 0; X < W; ++X) {
+            uint32_t A = FrameLuma(F, Format, X, Y);
+            if (X + 1u < W) {
+                uint32_t B = FrameLuma(F, Format, X + 1u, Y);
+                uint32_t D = A > B ? A - B : B - A;
+                if (D > Maximum) Maximum = D;
+            }
+            if (Y + 1u < H) {
+                uint32_t B = FrameLuma(F, Format, X, Y + 1u);
+                uint32_t D = A > B ? A - B : B - A;
+                if (D > Maximum) Maximum = D;
+            }
+        }
+    }
+    return Maximum;
+}
+
+static void TestFrontNeutralEdges(void)
+{
+    const MTK_SENSOR_DESC *Sensor = MtkSensorCandidate(MTK_SENSOR_SLOT_FRONT, 1u);
+    CHECK(Sensor && Sensor->Name[0] == 'o' && Sensor->D65GainR && Sensor->D65GainB);
+    MTK_ISP_COLOUR Colour = {Sensor->D65GainR, 256u, Sensor->D65GainB, {0}, 256u};
+    memcpy(Colour.Ccm, Sensor->Ccm, sizeof(Colour.Ccm));
+    static const uint32_t Levels[2][2] = {{12u, 96u}, {360u, 760u}};
+    uint32_t Chroma[2][3] = {{0}}, Luma[2][3];
+    for (uint32_t F = 0; F < 2u; ++F)
+        for (uint32_t R = 0; R < 3u; ++R)
+            Luma[F][R] = UINT32_MAX;
+    for (uint32_t Format = 0; Format < 2u; ++Format) {
+        for (uint32_t Rotation = 0; Rotation < 3u; ++Rotation) {
+            for (uint32_t Level = 0; Level < 2u; ++Level) {
+                for (uint32_t Direction = 0; Direction < 3u; ++Direction) {
+                    FRONT_NEUTRAL_EDGE Edge = {160u, 128u, Levels[Level][0], Levels[Level][1],
+                        Direction, Sensor->D65GainR, Sensor->D65GainB};
+                    MTK_ISP_RAW_FRAME Raw;
+                    uint8_t *Data = MakeRaw(MtkIspRawPacked10, (MTK_ISP_BAYER)Sensor->Bayer,
+                        Edge.Width, Edge.Height, 16u, 64u, FrontNeutralEdge, &Edge, &Raw);
+                    MTK_ISP_PIXEL_FORMAT PixelFormat = (MTK_ISP_PIXEL_FORMAT)Format;
+                    MTK_ISP_ROTATION Turn = (MTK_ISP_ROTATION)Rotation;
+                    uint32_t OutW = Turn == MtkIspRotationNone ? Edge.Width : Edge.Height;
+                    uint32_t OutH = Turn == MtkIspRotationNone ? Edge.Height : Edge.Width;
+                    MTK_ISP_GEOMETRY G = Geometry(Edge.Width, Edge.Height, OutW, OutH, PixelFormat);
+                    G.Rotation = Turn;
+                    G.Bt709 = 1u;
+                    CHECK(MtkIspPlan(&Plan, &G, &Colour, Edge.Width, Edge.Height) == MtkIspOk);
+                    FRAME F;
+                    Allocate(&F, PixelFormat, OutW, OutH, 8u);
+                    CHECK(MtkIspConvert(&Plan, &Raw, &F.Out, 0, OutH, &Scratch) == MtkIspOk);
+                    uint32_t C = FrameMaxChromaError(&F, PixelFormat, OutW, OutH);
+                    uint32_t Y = FrameMaxLumaStep(&F, PixelFormat, OutW, OutH);
+                    CHECK(Y >= 48u);
+                    if (Direction < 2u) CHECK(C <= 4u);
+                    CHECK(C <= (Format == MtkIspNv12 ? 40u : 64u));
+                    if (C > Chroma[Format][Rotation]) Chroma[Format][Rotation] = C;
+                    if (Y < Luma[Format][Rotation]) Luma[Format][Rotation] = Y;
+                    Guards(&F);
+                    free(F.Buffer);
+                    free(Data);
+                }
+            }
+        }
+    }
+    for (uint32_t Format = 0; Format < 2u; ++Format)
+        for (uint32_t Rotation = 0; Rotation < 3u; ++Rotation)
+            printf("front neutral edge fmt=%u rot=%u chroma=%u luma-step=%u\n",
+                Format, Rotation, Chroma[Format][Rotation], Luma[Format][Rotation]);
+}
 
 static void FlatFieldAllLayouts(void)
 {
@@ -681,6 +812,7 @@ static void AutoExposure(void)
 
 int main(void)
 {
+    TestFrontNeutralEdges();
     FlatFieldAllLayouts();
     LayoutInvariance();
     BandsMatchWholeFrame();

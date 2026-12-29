@@ -194,8 +194,16 @@ static void Dma(void)
     if (!M.Latched) return;
     B = BufferOf(M.Latched);
     uint32_t Grab = *Cr(MtkCamCamsv, 0x138), Start = Grab & 0xFFFFu, End = Grab >> 16;
-    CHECK(Start < End && !(Start & 3u) && End * 10u <= M.SensorWc * 8u);
-    CHECK(Xs == (((End - Start) * 10u / 8u + 7u) & ~7u));
+    CHECK(Start == 0 && Start < End);
+    unsigned Base = (unsigned)M.SensorPort * 0x2000u;
+    if (*Cr(MtkCamSeninf, Base + 0xD04u) & (1u << 28)) {
+        uint32_t Window = *Cr(MtkCamSeninf, Base + 0xD28u);
+        Start = (Window & 0xFFFu) * 8u;
+        uint32_t Right = (((Window >> 16) & 0xFFFu) + 1u) * 8u;
+        CHECK(Right == Start + End && Right * 10u <= M.SensorWc * 8u);
+    }
+    CHECK(End * 10u <= M.SensorWc * 8u);
+    CHECK(Xs == ((End * 10u / 8u + 7u) & ~7u));
     E.DmaExtent = (uint64_t)(Ys - 1u) * Pitch + Xs;
     CHECK(B >= 0 && Xs <= Pitch && E.DmaExtent <= Hub.BufferBytes);
     CHECK(M.LatchedHeader == M.Latched + Pitch * Ys);
@@ -389,6 +397,7 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK((*Cr(MtkCamSeninf, 0xD04) & 0x30F) == 0x208 && *Cr(MtkCamSeninf, 0xA00) == 3);
         CHECK((*Cr(MtkCamCamsv, 0x130) & 0x12003u) == 0x12001u && (*Cr(MtkCamCamsv, 0x04c) & 0x7f) == 0x49);
         CHECK(*Cr(MtkCamCamsv, 0x138) == 1632u << 16 && Hub.Stream.GrabX == 0);
+        CHECK(!(*Cr(MtkCamSeninf, 0x2D04) & (1u << 28)));
         CHECK(Hub.RouteTries == 256u + 2u * I && Hub.CaptureTries == Hub.RouteTries);
         CheckFrame(Held, 1);
         CHECK(MtkCamHubStart(&Hub, 0) == MtkHubBusy);
@@ -397,9 +406,11 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK(Hub.Route[0].Lanes == 4 && Hub.Route[0].Port == 1 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 0, &Index, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
         CHECK(Index != Held && Bytes == 1600u * 1568u && Bytes == E.DmaExtent);
-        /* Input remains full width, only CAMSV's grab and IMGO shrink. */
+        /* Sensor output remains full width. SENINF selects the centre. */
         CHECK(M.SensorWc == 2640 && Hub.Stream.Width == 1280 && Hub.Stream.GrabX == 416);
-        CHECK(*Cr(MtkCamCamsv, 0x138) == (1696u << 16 | 416u));
+        CHECK(*Cr(MtkCamCamsv, 0x138) == (1280u << 16));
+        CHECK((*Cr(MtkCamSeninf, 0x2D28) & 0x0FFF0FFFu) == (211u << 16 | 52u));
+        CHECK(*Cr(MtkCamSeninf, 0x2D04) & (1u << 28));
         CHECK(*Cr(MtkCamCamsv, 0x13c) == 1568u << 16);
         CHECK(*Cr(MtkCamCamsv, 0x430) == 1599u && *Cr(MtkCamCamsv, 0x434) == 1567u);
         CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08030640u && *Cr(MtkCamCamsv, 0x448) == 0);

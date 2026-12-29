@@ -627,7 +627,7 @@ static void TestConversion(uint32_t RawW, uint32_t RawH, MTK_ISP_PIXEL_FORMAT Fo
     CHECK(Plan && Scratch && Expected);
     memset(Expected, 0xA5, L->Bytes);
     CHECK(MtkIspPlan(Plan, &G, &C, S.Width, S.Height) == MtkIspOk);
-    MTK_ISP_RAW_FRAME Raw = {Hub->Frame, (uint32_t)Hub->FrameBytes, S.Width, S.Height, S.Stride, S.Layout, S.Order};
+    MTK_ISP_RAW_FRAME Raw = {Hub->Frame, (uint32_t)Hub->FrameBytes, S.Width, S.Height, S.Stride, S.Layout, S.Order, NULL};
     MTK_ISP_OUTPUT O;
     O.Plane0 = Expected;
     O.Stride0 = L->Stride;
@@ -1240,8 +1240,77 @@ static void TestResumeBeforeHub(void)
     RigFree(&R);
 }
 
+/* Same pitch, packing and post-rotation raster as the tablet. Quantify
+ * suppression on synthetic rows and reject local detail and bright scenes. */
+static void TestFrontRows(void)
+{
+    const uint32_t W = 1632, H = 1224, Stride = 2048;
+    const uint32_t OutW = 1216, OutH = 684, YBytes = OutW * OutH;
+    static const int8_t Ripple[10] = {6, 4, 0, -4, -6, -6, -4, 0, 4, 6};
+    MTK_ISP_ROW_BIAS Bias;
+    uint8_t *Input = calloc(Stride, H);
+    uint8_t *Pixels = malloc(YBytes + YBytes / 2u);
+    MTK_ISP_SCRATCH *Scratch = calloc(1, sizeof(*Scratch));
+    MTK_ISP_PLAN *Plan = calloc(1, sizeof(*Plan));
+    CHECK(Input && Pixels && Scratch && Plan);
+    MTK_ISP_RAW_FRAME Raw = {Input, Stride * H, W, H, Stride,
+                             MtkIspRawPacked10, MtkIspBayerBggr, NULL};
+    MTK_ISP_OUTPUT Output = {Pixels, OutW, Pixels + YBytes, OutW, YBytes, YBytes / 2u};
+    const MTK_ISP_COLOUR Colour = {491, 256, 350, {2416,-658,-734,-582,2300,-694,-264,-722,2010}, 256};
+    MTK_ISP_GEOMETRY G = {0};
+    G.CropX = 474; G.CropY = 4; G.CropWidth = OutH; G.CropHeight = OutW;
+    G.OutputWidth = OutW; G.OutputHeight = OutH;
+    G.Rotation = MtkIspRotationCounterClockwise90; G.Format = MtkIspNv12;
+    G.BlackLevel = 64; G.WhiteLevel = 1023;
+    CHECK(MtkIspPlan(Plan, &G, &Colour, W, H) == MtkIspOk);
+    for (unsigned Scene = 0; Scene < 5; ++Scene) {
+        memset(Input, 0, Stride * H);
+        for (uint32_t Y = 0; Y < H; ++Y) {
+            uint8_t *Row = Input + Stride * Y;
+            for (uint32_t X = 0; X < W; ++X) {
+                static const int32_t Dark[3] = {17, 32, 23};
+                int32_t V = 64 + Dark[BggrChannel(X, Y)];
+                if (Scene == 1) V += (int32_t)(Y / 24u);
+                if (Scene == 2 && X < W / 2 && Y < H / 2) V += Ripple[(Y / 2) % 10];
+                if (Scene == 3) V += 460 + Ripple[(Y / 2) % 10];
+                if (Scene == 4) V += Ripple[(Y / 2) % 10];
+                uint32_t Bit = X * 10u;
+                Row[Bit >> 3] |= (uint8_t)((uint32_t)V << (Bit & 7u));
+                Row[(Bit >> 3) + 1] = (uint8_t)((uint32_t)V >> (8 - (Bit & 7u)));
+            }
+            memset(Row + 2040, 0xcc, 8);
+        }
+        const int Active = MtkIspMeasureRowBias(&Raw, 64, &Bias);
+        CHECK(Active == (Scene == 4));
+    }
+    int Spread[2] = {0};
+    for (unsigned Correct = 0; Correct < 2; ++Correct) {
+        Raw.Bias = Correct ? &Bias : NULL;
+        CHECK(MtkIspConvert(Plan, &Raw, &Output, 0, OutH, Scratch) == MtkIspOk);
+        uint32_t Low = 255, High = 0;
+        for (uint32_t X = 8; X < OutW - 8; ++X) {
+            uint32_t Luma = Pixels[OutW * (OutH / 2) + X];
+            if (Luma < Low) Low = Luma;
+            if (Luma > High) High = Luma;
+        }
+        Spread[Correct] = (int)(High - Low);
+    }
+    CHECK(Spread[0] >= 8 && Spread[1] <= 1);
+    printf("OV08D10 synthetic luma range before %d after %d\n", Spread[0], Spread[1]);
+    CHECK(Input[2040] == 0xcc && Input[Stride * H - 1] == 0xcc);
+    Raw.Bias = NULL;
+    Raw.Bytes--;
+    CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
+    Raw.Bytes++; Raw.Stride = 2039;
+    CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
+    Raw.Stride = Stride; Raw.Width = 1280;
+    CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
+    free(Plan); free(Scratch); free(Pixels); free(Input);
+}
+
 int main(void)
 {
+    TestFrontRows();
     {
         RIG R = Rig(0, 0, 400, 0);
         CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);

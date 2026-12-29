@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.11 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.12 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -94,13 +94,22 @@ at 0x10ccd0. The narrower window is a Windows choice.
 Testing 0.1.3.9 on the tablet still gave 11 completed, 11 discarded
 and zero published OV13855 frames. The recorded mux size was 2112×1568,
 the CSI packet counts were both 1569 and the timing generator measured
-2112×1569. Hub 0.1.3.10 selects two pixels per clock for this module in
-SENINF, TG, packer and DMA. The four input lanes are unchanged.
-If an IMGO timeout coincides with exactly this size discrepancy, the
-existing one restart tests a one-row offset before packing. A successful
-offset is reused until reprobe. The measurements do not by themselves
-establish whether the extra row is leading metadata. Both cases keep
-the same buffer bounds and reject faulty frames. Validate on hardware.
+2112×1569. On hardware hub 0.1.3.10 still reported IMGO errors. Its
+two-pixel path left the mux checker in four-pixel mode, reporting 4224
+pixels instead of 2112. The one-line shift stalled the frame counter.
+
+Hub 0.1.3.12 sets the checker to the same pixel mode as the receiver and
+crops the full-width input at the SENINF mux before it reaches CAMSV.
+The sensor window is unchanged. The stock
+`libcam.halsensor.so` (SHA-256
+`dad410bb820f4c18fce2dcac190a87a8f7c6d53dcb91cebb35bc215b8a1c140d`)
+uses inclusive eight-pixel groups in setSeninfMuxCrop (0x5acc0)
+and matches the checker mode in setCamMuxChkPixelMode (0x5b510).
+For the OV13855 the mux takes groups 52 through 211. CAMSV receives
+1280 columns and starts at column zero. Both the two-pixel path and
+the existing single four-pixel retry start at row zero. A successful
+mode is reused until reprobe. Every error-bearing frame is discarded.
+Hardware validation must check actual published frames and colour.
 
 Capture 0.1.0.7 rotates at YUV conversion, using the same two RGB lines
 for both preview and stills. The advertised sizes and pitches describe
@@ -226,8 +235,11 @@ The decoder accepts the original two-slot records from HANA67AB as well.
 A start that fails with the camera powered also leaves REG_BINARY
 `MtkCameraHubRegisters` in the same key: the capture registers before power
 down as physical address/value pairs (`MtkCamSocSnapshot`). The original
-pairs stay in place; appended CAMSV entries report RAW packing, grab size,
-IMGO size, stride, FIFO controls, and frame-header enable/address.
+58 pairs stay in place. Hub 0.1.3.12 appends the mux crop, checker,
+VC/DT and two TG status registers. Each snapshot has 63 pairs. An
+unsuccessful restart preserves the initial attempt after the final
+snapshot in the same value. Check the first half for the most recent
+registers. Successful frames generate no register snapshots.
 
 ## Physical checks
 

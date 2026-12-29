@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CaptureCore.h"
+#include "../Sensors/MtkSensorTables.h"
 
 #include <string.h>
 
@@ -653,6 +654,10 @@ void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
     Raw.Stride = S->Stride;
     Raw.Layout = S->Layout;
     Raw.Order = S->Order;
+    MTK_ISP_ROW_BIAS Bias;
+    Raw.Bias = NULL;
+    if (S->SensorId == OV08D10_SENSOR_ID && MtkIspMeasureRowBias(&Raw, S->BlackLevel, &Bias))
+        Raw.Bias = &Bias;
     if (!F.Data || MtkIspStatistics(&E->StatsPlan, &Raw, MTK_CAPTURE_STATS_BUDGET, &E->Stats) != MtkIspOk) {
         E->Counters.BadFrames++;
         E->Ops->Release(E->Context, F.Index);

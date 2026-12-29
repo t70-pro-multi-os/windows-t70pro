@@ -71,6 +71,7 @@ typedef struct {
     uint16_t AwbGainR, AwbGainB;     /* Q8, D65 */
     uint32_t HasFlash;
     uint32_t FlashMaxMs;
+    uint32_t SensorId;              /* choose corrections by module, never by camera index */
     MTK_ISP_ROTATION Rotation;      /* correction applied by the software ISP */
 } MTK_CAPTURE_SENSOR;
 

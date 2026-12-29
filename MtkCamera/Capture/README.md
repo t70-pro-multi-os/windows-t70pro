@@ -44,7 +44,7 @@ Formats come from the slot's streaming mode as the hub reports it
 (`MTK_CAMERA_SENSOR_INFO`), so the filter factory is created only after the
 first successful hub query. The rear and front outputs are landscape after
 the ISP applies their mounting correction; the auxiliary endpoint remains
-unrotated. The rear OV13855 reaches Capture as a 1280x1568 CAMSV grab at
+unrotated. The rear OV13855 reaches Capture as a 1280x1568 window at
 sensor X=416, with a 1600-byte RAW10 pitch. The 1176x1568 standard crop then
 starts at sensor X=468, and the 882x1568 widescreen crop at sensor X=614.
 Sizes are listed in corrected output coordinates:
@@ -155,8 +155,30 @@ smoothly when all three source channels run out of headroom.
 
 The host tests use the OV13855 and OV08D10 tuning and include a 20-level
 exposure sweep, saturated white, actual magenta, gain changes, NV12 and
-YUY2, and both YUV matrices. The capture package version is 0.1.0.5.
-The camera hub and sensor setup are unchanged by this colour correction.
+YUY2, and both YUV matrices.
+
+### Colour at high-contrast edges
+
+The unbinned path checks a five-row neighbourhood for an intensity
+step on the same Bayer channel. When a red, green and blue measurement
+support the same side of the step after white balance, it interpolates
+from that side to avoid a false coloured fringe. At the crop boundary
+it can check the next two rings for missing samples. Unmatched colours
+keep their usual interpolation. Five cached rows are local to each
+conversion. This correction targets colour introduced by demosaicing.
+Calibrating a physical lens requires separate optical measurements.
+
+### Front shadow bands
+
+On the OV08D10 the two rotated CPU captures exhibited a repeating
+20-column component in dark areas. Capture 0.1.0.9 estimates that
+component on the corresponding sensor rows before demosaicing. It fits
+one bias for each Bayer phase using low-contrast, dark runs after removing
+the local brightness slope. Three of four quadrants must agree. It leaves
+highlights intact, never changes the DMA data and keeps no correction or
+image between frames. The test pattern at the 2048-byte pitch exercises
+both the active window and the padding. Confirm the effect on real
+scenes separately from the GPU's NV12-to-JPEG conversion.
 
 ## Hub connection and removal
 

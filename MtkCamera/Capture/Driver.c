@@ -236,6 +236,7 @@ static void CaptureStopWorker(CAPTURE_DEVICE *Dev)
 static void CaptureSensorFromHub(const MTK_CAMERA_SENSOR_INFO *Info, MTK_CAPTURE_SENSOR *Sensor)
 {
     RtlZeroMemory(Sensor, sizeof(*Sensor));
+    Sensor->SensorId = Info->SensorId;
     Sensor->Width = Info->Width;
     Sensor->Height = Info->Height;
     Sensor->Stride = Info->Stride;

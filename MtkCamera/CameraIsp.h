@@ -13,7 +13,7 @@
  * range NV12 or YUY2. When the source has at least as many 2x2 Bayer quads
  * as output pixels in both directions, every output pixel is the mean of
  * the quads it covers (no demosaic interpolation, no aliasing at the bin
- * factor). Otherwise each output pixel takes the bilinear demosaic of its
+ * factor). Otherwise each output pixel takes the edge-aware demosaic of its
  * nearest source pixel. Output rows can be converted in bands, in any order
  * and on different threads, from one shared read-only plan. */
 
@@ -55,6 +55,14 @@ typedef enum {
     MtkIspRotationCounterClockwise90 = 2
 } MTK_ISP_ROTATION;
 
+/* One signed shadow bias per two-pixel Bayer pair for the measured
+ * periodic component. Stored only for the lifetime of the input frame. */
+#define MTK_ISP_ROW_PERIOD 20u
+typedef struct {
+    uint16_t Black;
+    int8_t Offset[MTK_ISP_ROW_PERIOD][2];
+} MTK_ISP_ROW_BIAS;
+
 typedef struct {
     const uint8_t *Data;
     uint32_t Bytes;          /* mapped length of Data */
@@ -62,7 +70,10 @@ typedef struct {
     uint32_t Stride;         /* bytes per row */
     MTK_ISP_RAW_LAYOUT Layout;
     MTK_ISP_BAYER Order;     /* of pixel (0,0) of the full frame */
+    const MTK_ISP_ROW_BIAS *Bias; /* optional, same correction for still and preview */
 } MTK_ISP_RAW_FRAME;
+
+int MtkIspMeasureRowBias(const MTK_ISP_RAW_FRAME *Raw, uint32_t BlackLevel, MTK_ISP_ROW_BIAS *Bias);
 
 typedef struct {
     uint8_t *Plane0;         /* NV12 luma or YUY2 */
@@ -94,7 +105,7 @@ typedef struct {
 /* Read-only after MtkIspPlan; shared by every band. */
 typedef struct {
     MTK_ISP_GEOMETRY Geometry;
-    uint32_t Binned;             /* 1: quad box mean, 0: bilinear demosaic */
+    uint32_t Binned;             /* 1: quad box mean, 0: edge-aware demosaic */
     uint32_t SourceColumns;      /* quads (binned) or pixels across the crop */
     uint32_t SourceRows;
     uint16_t Balance[3];         /* per-channel Q8 white balance before the CCM */
@@ -107,7 +118,8 @@ typedef struct {
 
 /* Per-band working storage; never shared between concurrent bands. */
 typedef struct {
-    uint16_t Line[3][MTK_ISP_MAX_SOURCE_WIDTH];
+    uint16_t Line[5][MTK_ISP_MAX_SOURCE_WIDTH];
+    uint16_t LineId[5];
     uint32_t Sum[3][MTK_ISP_MAX_SOURCE_WIDTH / 2u];
     uint8_t Rgb[2][MTK_ISP_MAX_OUTPUT_WIDTH * 3u];
 } MTK_ISP_SCRATCH;

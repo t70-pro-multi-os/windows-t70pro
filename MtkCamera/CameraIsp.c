@@ -102,6 +102,99 @@ static uint32_t ReadSample(const MTK_ISP_RAW_FRAME *Raw, uint32_t X, uint32_t Y)
     return Value;
 }
 
+/* The front module showed a 20-row component on two different CPU
+ * captures. Estimate its additive component on dark, low-contrast spans.
+ * Split into four quadrants so detail on one object cannot train the
+ * correction for the entire frame. Fit each of the four Bayer phases
+ * independently; never treat alternating green samples as equal. */
+#define ROW_SAMPLES (MTK_ISP_ROW_PERIOD / 2u)
+_Static_assert(ROW_SAMPLES == 10u, "update the slope coefficients for a different period");
+
+static int32_t RoundRatio(int32_t Numerator, int32_t Denominator)
+{
+    return Numerator < 0 ? -((-Numerator + Denominator / 2) / Denominator) :
+                           (Numerator + Denominator / 2) / Denominator;
+}
+
+int MtkIspMeasureRowBias(const MTK_ISP_RAW_FRAME *Raw, uint32_t BlackLevel, MTK_ISP_ROW_BIAS *Bias)
+{
+    int32_t Sum[4][MTK_ISP_ROW_PERIOD][2] = {0};
+    int32_t Groups[4][2][2] = {0};
+    if (!Bias) return 0;
+    *Bias = (MTK_ISP_ROW_BIAS){0};
+    if (!Raw || !Raw->Data || Raw->Width != 1632 || Raw->Height != 1224 ||
+        (Raw->Layout != MtkIspRawPacked10 && Raw->Layout != MtkIspRawMipi10) ||
+        Raw->Stride < MtkIspRawRowBytes(Raw->Layout, Raw->Width) ||
+        (uint64_t)Raw->Stride * Raw->Height > Raw->Bytes || BlackLevel > 256u) return 0;
+    Bias->Black = (uint16_t)BlackLevel;
+    for (uint32_t Y = 0; Y + MTK_ISP_ROW_PERIOD <= Raw->Height; Y += MTK_ISP_ROW_PERIOD) {
+        for (uint32_t K = 0; K < 32u; ++K) {
+            /* Vary the columns sampled between blocks, keeping each
+             * vertical span on one colour site. */
+            uint32_t X = 16u + 50u * K + ((Y / MTK_ISP_ROW_PERIOD * 14u) & 30u);
+            uint32_t Zone = (X >= Raw->Width / 2u) + 2u * (Y >= Raw->Height / 2u);
+            for (uint32_t P = 0; P < 2u; ++P) {
+                for (uint32_t C = 0; C < 2u; ++C) {
+                    int32_t Sample[ROW_SAMPLES], Total = 0, Trend = 0, Lo = 1023, Hi = 0;
+                    for (int32_t I = 0; I < (int32_t)ROW_SAMPLES; ++I) {
+                        int32_t V = (int32_t)ReadSample(Raw, X + C, Y + P + 2u * (uint32_t)I);
+                        Sample[I] = V;
+                        Total += V;
+                        Trend += (2 * I - 9) * V;
+                        if (V < Lo) Lo = V;
+                        if (V > Hi) Hi = V;
+                    }
+                    if (Hi - Lo > 44 || Hi > (int32_t)BlackLevel + 128) continue;
+                    ++Groups[Zone][P][C];
+                    /* Remove both the mean and a linear brightness
+                     * gradient. Sum of (2*i - 9)^2 over ten sites = 330. */
+                    for (int32_t I = 0; I < (int32_t)ROW_SAMPLES; ++I)
+                        Sum[Zone][P + 2u * (uint32_t)I][C] +=
+                            330 * Sample[I] - 33 * Total - (2 * I - 9) * Trend;
+                }
+            }
+        }
+    }
+    int Active = 0;
+    for (uint32_t Y = 0; Y < MTK_ISP_ROW_PERIOD; ++Y) {
+        for (uint32_t C = 0; C < 2u; ++C) {
+            int32_t Min = 1024, Max = -1024, Mean = 0, Good = 0;
+            for (uint32_t Zone = 0; Zone < 4u; ++Zone) {
+                int32_t N = Groups[Zone][Y & 1u][C];
+                if (N < 48) continue;
+                int32_t V = RoundRatio(Sum[Zone][Y][C], 330 * N);
+                if (V < Min) Min = V;
+                if (V > Max) Max = V;
+                Mean += V;
+                Good++;
+            }
+            if (Good < 3 || Max - Min > 3 || (Min <= 0 && Max >= 0)) continue;
+            int32_t V = RoundRatio(Mean, Good);
+            if (V < -16) V = -16;
+            if (V > 16) V = 16;
+            Bias->Offset[Y][C] = (int8_t)V;
+            Active |= (V != 0);
+        }
+    }
+    return Active;
+}
+
+static uint16_t CorrectRow(uint32_t V, int32_t Offset, uint32_t BlackLevel)
+{
+    /* Preserve highlights. Fade shadow correction out over 128 codes. */
+    if (!Offset || V >= BlackLevel + 256u) return (uint16_t)V;
+    if (V > BlackLevel + 128u) Offset = Offset * (int32_t)(BlackLevel + 256u - V) / 128;
+    int32_t Corrected = (int32_t)V - Offset;
+    return (uint16_t)(Corrected < 0 ? 0 : Corrected);
+}
+
+static uint32_t ReadCorrectedSample(const MTK_ISP_RAW_FRAME *Raw, uint32_t X, uint32_t Y)
+{
+    uint32_t V = ReadSample(Raw, X, Y);
+    if (!Raw->Bias) return V;
+    return CorrectRow(V, Raw->Bias->Offset[Y % MTK_ISP_ROW_PERIOD][X & 1u], Raw->Bias->Black);
+}
+
 /* Unpack Count samples of row Y starting at column X0 into Line. */
 static void UnpackRow(const MTK_ISP_RAW_FRAME *Raw, uint32_t X0, uint32_t Y, uint32_t Count,
     uint16_t *Line)
@@ -120,6 +213,16 @@ static void UnpackRow(const MTK_ISP_RAW_FRAME *Raw, uint32_t X0, uint32_t Y, uin
             Line[I + 3u] = (uint16_t)(((uint32_t)G[3] << 2) | (Low >> 6));
             I += 4u;
         }
+    } else if (Raw->Layout == MtkIspRawPacked10) {
+        while (I < Count && ((X0 + I) & 3u)) { Line[I] = (uint16_t)ReadSample(Raw, X0 + I, Y); ++I; }
+        while (I + 4u <= Count) {
+            const uint8_t *G = Row + ((X0 + I) >> 2) * 5u;
+            Line[I] = (uint16_t)(G[0] | ((G[1] & 3u) << 8));
+            Line[I + 1u] = (uint16_t)((G[1] >> 2) | ((G[2] & 15u) << 6));
+            Line[I + 2u] = (uint16_t)((G[2] >> 4) | ((G[3] & 63u) << 4));
+            Line[I + 3u] = (uint16_t)((G[3] >> 6) | ((uint32_t)G[4] << 2));
+            I += 4u;
+        }
     } else if (Raw->Layout == MtkIspRaw16) {
         for (; I < Count; ++I) {
             const uint8_t *P = Row + (size_t)(X0 + I) * 2u;
@@ -127,6 +230,12 @@ static void UnpackRow(const MTK_ISP_RAW_FRAME *Raw, uint32_t X0, uint32_t Y, uin
         }
     }
     for (; I < Count; ++I) Line[I] = (uint16_t)ReadSample(Raw, X0 + I, Y);
+    if (Raw->Bias) {
+        const int8_t *Offset = Raw->Bias->Offset[Y % MTK_ISP_ROW_PERIOD];
+        if (Offset[0] || Offset[1])
+            for (I = 0; I < Count; ++I)
+                Line[I] = CorrectRow(Line[I], Offset[(X0 + I) & 1u], Raw->Bias->Black);
+    }
 }
 
 /* Bayer channel of a pixel: 0 R, 1 G on an R row, 2 G on a B row, 3 B. */
@@ -329,38 +438,130 @@ static void BinnedRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, ui
     }
 }
 
-/* One output row of 8-bit RGB from the bilinear demosaic. */
+/* A step in brightness can cross the four CFA sites in different
+ * places. Averaging across that step invents colour. Near a strong
+ * same-channel edge, check whether the neighbouring red, green and
+ * blue samples support the measured side of the edge after balancing.
+ * Keep the ordinary estimate wherever a channel has no such support. */
+static uint32_t Gap(uint32_t A, uint32_t B)
+{
+    return A < B ? B - A : A - B;
+}
+
+static void EdgeColour(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
+    const uint16_t *const Lines[5], uint32_t X, uint32_t Y, uint32_t Width,
+    uint32_t Rgb[3])
+{
+    const uint16_t *C = Lines[2];
+    const uint32_t Centre = C[X];
+    const uint32_t L = X < 2u ? 2u - X : X - 2u;
+    const uint32_t Rt = X + 2u >= Width ? 2u * (Width - 1u) - (X + 2u) : X + 2u;
+    const uint32_t Threshold = 12u + (Centre >> 3);
+    if (Gap(Centre, C[L]) <= Threshold && Gap(Centre, C[Rt]) <= Threshold &&
+        Gap(Centre, Lines[0][X]) <= Threshold && Gap(Centre, Lines[4][X]) <= Threshold &&
+        Gap(Centre, Lines[0][L]) <= Threshold && Gap(Centre, Lines[0][Rt]) <= Threshold &&
+        Gap(Centre, Lines[4][L]) <= Threshold && Gap(Centre, Lines[4][Rt]) <= Threshold)
+        return;
+
+    const uint32_t Ch = Channel(Raw->Order, X, Y);
+    const uint32_t Own = Ch == 0 ? 0 : Ch == 3 ? 2 : 1;
+    const uint32_t Target = Centre * Plan->Balance[Own];
+    const uint32_t Tolerance = 4u * 256u + (Target >> 5);
+    uint32_t Counts[3] = {0}, Total[3] = {0};
+    for (uint32_t J = 0; J < 5u; ++J) {
+        for (int32_t Pos = (int32_t)X - 2; Pos <= (int32_t)X + 2; ++Pos) {
+            uint32_t I = (uint32_t)(Pos < 0 ? -Pos : Pos);
+            if (I >= Width) I = 2u * (Width - 1u) - I;
+            const uint32_t Site = Channel(Raw->Order, I, Y + J);
+            const uint32_t K = Site == 0 ? 0 : Site == 3 ? 2 : 1;
+            const uint32_t V = Lines[J][I];
+            if (K != Own && Gap(V * Plan->Balance[K], Target) <= Tolerance) {
+                Counts[K]++;
+                Total[K] += V;
+            }
+        }
+    }
+    /* A two-pixel reflected border lacks independent donors on one
+     * side. Search the next two rings inside the crop for missing
+     * channels only. Never introduce a value unsupported by samples. */
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    if (X < 2u || X + 2u >= Width || Y < 2u || Y + 2u >= G->CropHeight) {
+        for (int32_t Radius = 3; Radius <= 4; ++Radius) {
+            unsigned Missing = 0;
+            for (uint32_t K = 0; K < 3; ++K)
+                if (K != Own && !Counts[K]) Missing |= 1u << K;
+            if (!Missing) break;
+            for (int32_t Dy = -Radius; Dy <= Radius; ++Dy) {
+                uint32_t V = (uint32_t)((int32_t)Y + Dy);
+                if (V >= G->CropHeight) continue;
+                for (int32_t Dx = -Radius; Dx <= Radius; ++Dx) {
+                    if (Dx != Radius && Dx != -Radius && Dy != Radius && Dy != -Radius) continue;
+                    uint32_t U = (uint32_t)((int32_t)X + Dx);
+                    if (U >= Width) continue;
+                    uint32_t Site = Channel(Raw->Order, U, V);
+                    uint32_t K = Site == 0 ? 0 : Site == 3 ? 2 : 1;
+                    if (!(Missing & (1u << K))) continue;
+                    uint32_t Value = ReadCorrectedSample(Raw, G->CropX + U, G->CropY + V);
+                    Value = Black(Value, G->BlackLevel);
+                    if (Gap(Value * Plan->Balance[K], Target) <= Tolerance) {
+                        Counts[K]++;
+                        Total[K] += Value;
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t K = 0; K < 3u; ++K)
+        if (K != Own && !Counts[K]) return;
+    for (uint32_t K = 0; K < 3u; ++K)
+        if (K != Own) Rgb[K] = (Total[K] + Counts[K] / 2u) / Counts[K];
+}
+
+/* Keep exactly the five rows used by the interpolation stencil.
+ * A tag is the crop-relative index plus one, cleared on every call.
+ * Both increasing and decreasing (clockwise) row order can reuse it. */
+static const uint16_t *LoadRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
+    MTK_ISP_SCRATCH *S, int32_t Index)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t Y = (uint32_t)(Index < 0 ? -Index : Index);
+    if (Y >= G->CropHeight) Y = 2u * (G->CropHeight - 1u) - Y;
+    const uint32_t Slot = Y % 5u;
+    uint16_t *Line = S->Line[Slot];
+    if (S->LineId[Slot] != Y + 1u) {
+        UnpackRow(Raw, G->CropX, G->CropY + Y, G->CropWidth, Line);
+        for (uint32_t X = 0; X < G->CropWidth; ++X) Line[X] = (uint16_t)Black(Line[X], G->BlackLevel);
+        S->LineId[Slot] = (uint16_t)(Y + 1u);
+    }
+    return Line;
+}
+
 static void DemosaicRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, uint32_t OutputRow,
     MTK_ISP_SCRATCH *S, uint8_t *Rgb)
 {
     const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
-    uint32_t W = G->CropWidth, H = G->CropHeight, Level = G->BlackLevel;
-    uint32_t OutputWidth = RenderWidth(G), OutputHeight = RenderHeight(G);
-    uint32_t Sy = (uint32_t)(((uint64_t)(2u * OutputRow + 1u) * H) / (2u * OutputHeight));
-    /* Reflect across the edge: keeps the Bayer phase of the missing row. */
-    uint32_t Up = Sy ? Sy - 1u : Sy + 1u, Down = Sy + 1u < H ? Sy + 1u : Sy - 1u;
-    UnpackRow(Raw, G->CropX, G->CropY + Up, W, S->Line[0]);
-    UnpackRow(Raw, G->CropX, G->CropY + Sy, W, S->Line[1]);
-    UnpackRow(Raw, G->CropX, G->CropY + Down, W, S->Line[2]);
-    const uint16_t *A = S->Line[0], *C = S->Line[1], *D = S->Line[2];
-    for (uint32_t X = 0; X < OutputWidth; ++X) {
-        uint32_t Sx = Plan->ColumnStart[X];
-        uint32_t L = Sx ? Sx - 1u : Sx + 1u, Rt = Sx + 1u < W ? Sx + 1u : Sx - 1u;
-        uint32_t Centre = Black(C[Sx], Level);
-        uint32_t Cross = (Black(A[Sx], Level) + Black(D[Sx], Level) +
-                          Black(C[L], Level) + Black(C[Rt], Level) + 2u) / 4u;
-        uint32_t Diagonal = (Black(A[L], Level) + Black(A[Rt], Level) +
-                             Black(D[L], Level) + Black(D[Rt], Level) + 2u) / 4u;
-        uint32_t Horizontal = (Black(C[L], Level) + Black(C[Rt], Level) + 1u) / 2u;
-        uint32_t Vertical = (Black(A[Sx], Level) + Black(D[Sx], Level) + 1u) / 2u;
-        uint32_t R, Gv, B;
+    const uint32_t W = G->CropWidth, Height = RenderHeight(G);
+    const uint32_t Sy = (uint32_t)(((uint64_t)(2u * OutputRow + 1u) * G->CropHeight) / (2u * Height));
+    const uint16_t *Lines[5];
+    for (uint32_t I = 0; I < 5; ++I)
+        Lines[I] = LoadRow(Plan, Raw, S, (int32_t)Sy + (int32_t)I - 2);
+    const uint16_t *A = Lines[1], *C = Lines[2], *D = Lines[3];
+    for (uint32_t X = 0; X < RenderWidth(G); ++X) {
+        const uint32_t Sx = Plan->ColumnStart[X];
+        const uint32_t L = Sx ? Sx - 1u : Sx + 1u, Rt = Sx + 1u < W ? Sx + 1u : Sx - 1u;
+        const uint32_t Centre = C[Sx];
+        const uint32_t Hsum = C[L] + C[Rt], Vsum = A[Sx] + D[Sx];
+        const uint32_t Cross = (Hsum + Vsum + 2u) / 4u;
+        const uint32_t Diagonal = (A[L] + A[Rt] + D[L] + D[Rt] + 2u) / 4u;
+        uint32_t P[3];
         switch (Channel(Raw->Order, Sx, Sy)) {
-        case 0: R = Centre; Gv = Cross; B = Diagonal; break;
-        case 3: B = Centre; Gv = Cross; R = Diagonal; break;
-        case 1: Gv = Centre; R = Horizontal; B = Vertical; break;
-        default: Gv = Centre; B = Horizontal; R = Vertical; break;
+        case 0: P[0] = Centre; P[1] = Cross; P[2] = Diagonal; break;
+        case 3: P[2] = Centre; P[1] = Cross; P[0] = Diagonal; break;
+        case 1: P[1] = Centre; P[0] = (Hsum + 1u) / 2u; P[2] = (Vsum + 1u) / 2u; break;
+        default: P[1] = Centre; P[2] = (Hsum + 1u) / 2u; P[0] = (Vsum + 1u) / 2u; break;
         }
-        Transform(Plan, R, Gv, B, Rgb + 3u * X);
+        EdgeColour(Plan, Raw, Lines, Sx, Sy, W, P);
+        Transform(Plan, P[0], P[1], P[2], Rgb + 3u * X);
     }
 }
 
@@ -460,6 +661,7 @@ MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *
         return MtkIspInvalid;
     }
     const YUV_COEFFICIENTS *K = G->Bt709 ? &Bt709 : &Bt601;
+    for (uint32_t I = 0; I < 5; ++I) Scratch->LineId[I] = 0;
     if (G->Rotation != MtkIspRotationNone) {
         ConvertRotated(Plan, Raw, Output, FirstRow, Rows, Scratch, K);
         return MtkIspOk;
@@ -528,7 +730,7 @@ MTK_ISP_STATUS MtkIspStatistics(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAM
             uint32_t X = G->CropX + 2u * Qx;
             uint32_t R = 0, Gs = 0, B = 0, Clip = 0;
             for (uint32_t K = 0; K < 4u; ++K) {
-                uint32_t Value = ReadSample(Raw, X + (K & 1u), Y + (K >> 1));
+                uint32_t Value = ReadCorrectedSample(Raw, X + (K & 1u), Y + (K >> 1));
                 if (Value >= G->WhiteLevel) Clip = 1;
                 Value = Black(Value, G->BlackLevel);
                 if (Value > Range) Value = Range;

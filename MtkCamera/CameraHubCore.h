@@ -134,7 +134,7 @@ typedef struct _MTK_HUB {
     uint8_t RouteFound[MTK_SENSOR_SLOTS];
     MTK_CAM_ROUTE Route[MTK_SENSOR_SLOTS];
     uint8_t CaptureFound;
-    uint8_t RearSkipLeader;  /* OV13855 only, reset on probe */
+    uint8_t RearFourPixels;  /* OV13855 bus mode, reset on probe */
     uint16_t RouteTries, CaptureTries; /* packed into the two halves of Diag.Tries */
     /* Ring */
     MTK_HUB_BUFFER Buffer[MTK_HUB_BUFFERS_MAX];
@@ -154,7 +154,9 @@ typedef struct _MTK_HUB {
      * SoC path powered */
     uint8_t Stage, FailedStage, FailedStatus, FailedSlot;
     uint8_t RegistersValid;
-    MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
+    /* Newest snapshot first. A failed retry can retain the first
+     * attempt in the second half without another registry write. */
+    MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);

@@ -246,7 +246,7 @@ static void TestMclk(void)
 
 static MTK_CAM_STREAM Stream4(void)
 {
-    MTK_CAM_STREAM T = {{0, 4}, 2104, 1560, 2640, 1080, 0x2B, 0, 0, 0};
+    MTK_CAM_STREAM T = {{0, 4}, 2104, 1560, 2640, 1080, 0x2B, 0, 0};
     return T;
 }
 
@@ -258,7 +258,7 @@ static void TestValidate(void)
     B = T; B.Route.Lanes = 1; CHECK(MtkCamSocValidate(&B) == MtkCamOk);
     B = T; B.Route.Port = 3; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B = T; B.TwoPixels = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
-    B = T; B.SkipLeader = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
+    B = T; B.GrabX = 4; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B = T; B.GrabX = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B.GrabX = 8192u - B.Width; CHECK(MtkCamSocValidate(&B) == MtkCamOk);
     B.GrabX += 4u; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
@@ -289,7 +289,7 @@ static const EXPECT StockPhy[] = {
 static const EXPECT StockSeninf[] = {
     {0x200, 1, 1}, {0x210, 0x11, 1}, {0xA04, 1, 0}, {0xA08, 0x7FF, 0}, {0xA10, 0x100, 0x100}, {0xAE0, 0x20000, 0x20000},
     {0xA20, ~0u, 0x002B0011}, {0xA24, ~0u, 0}, {0xA3C, ~0u, 0}, {0xA60, ~0u, 0x100}, {0xA64, ~0u, 0}, {0xA6C, ~0u, 0},
-    {0xD00, 7, 1}, {0xD04, 0x30F, 0x208}, {0xD08, 0x30000, 0}
+    {0xD00, 7, 1}, {0xD04, 0x1000030F, 0x208}, {0xD08, 0x30000, 0}
 };
 #define GARBAGE 0x5A5A5A5Au
 /* The written bits hold Value, the others what was there before. */
@@ -592,8 +592,8 @@ static void TestSnapshot(void)
 static void TestT70ImgoLayouts(void)
 {
     static const MTK_CAM_STREAM Streams[] = {
-        {{0, 2}, 1632, 1224, 2048, 720, 0x2B, 0, 0, 0},
-        {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0, 0}
+        {{0, 2}, 1632, 1224, 2048, 720, 0x2B, 0, 0},
+        {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0}
     };
     static const uint32_t LineBytesExpected[] = {2040, 2640};
     MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES];
@@ -626,7 +626,7 @@ static void TestT70ImgoLayouts(void)
 
 static void TestLargeCamsvBandwidth(void)
 {
-    const MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0, 0};
+    const MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0};
     MTK_CAM_SOC_IO Large = Io;
     MTK_CAM_SOC Soc;
     MTK_CAM_REGISTER Reg[MTK_CAM_SNAPSHOT_ENTRIES];

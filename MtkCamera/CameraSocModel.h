@@ -155,7 +155,11 @@ static inline int CamsvRuns(void)
 {
     unsigned Sen = (unsigned)M.SensorPort * 2u;
     unsigned Mux = M.Camsv == MtkCamsv4 ? 7u : 5u;
-    return Link() && (*Cr(MtkCamSeninf, 0x010 + 4 * (Sen / 4)) >> 8 * (Sen % 4) & 0xF) == Sen &&
+    if (!Link()) return 0;
+    unsigned Mode = (*Cr(MtkCamSeninf, Sen * 0x1000 + 0xD04) >> 8) & 3u;
+    if ((*Cr(MtkCamSeninf, 0x500u + Mux * 16u) & 3u) != Mode) return 0;
+    if (((*Cr(MtkCamCamsv, 0x4Cu) >> 5) & 3u) != Mode) return 0;
+    return (*Cr(MtkCamSeninf, 0x010 + 4 * (Sen / 4)) >> 8 * (Sen % 4) & 0xF) == Sen &&
         (*Cr(MtkCamSeninf, Sen * 0x1000 + 0xD00) & 7) == 1 && (*Cr(MtkCamSeninf, 0x404) >> (8u * (Mux % 4u)) & 0xF) == Sen &&
         *Cr(MtkCamSeninf, 0x420 + 4 * Mux) == (M.SensorDt << 16 | 3u) &&
         (*Cr(MtkCamSeninf, 0x410) >> Mux & 1) && (*Cr(MtkCamCamsv, 0x10) & 0x40000015u) == 0x40000015u &&
