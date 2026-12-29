@@ -12,10 +12,10 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.10 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.11 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
-calling `C2PR` after a supported sensor and its frame buffers are ready.
+calling `C2PR` after probing a supported sensor and validating its mode.
 The shipping GC6153-labeled initialization programs a 1600×1200 window and
 leaves the MIPI data type and word count unspecified. The hub records the
 GC6153 chip ID in diagnostics. A verified GC6153 streaming mode is still needed.
@@ -54,6 +54,23 @@ words from the firmware's CAMS.CTRM method before starting the PHY.
 The method returns only the camera trim words from LK devinfo. Missing
 or invalid calibration keeps the vendor defaults. Hub diagnostic event
 14 reports the ACPI result and which CSI ports have a trim.
+
+### DMA buffer lifetime
+
+Starting in 0.1.3.11, prepare, slot queries and the auxiliary presence
+notification require no contiguous frame buffers. The first stream request
+chooses the slot geometry, reserves the frame header and page-aligns each
+allocation below 4 GiB before powering the camera. Five buffers are preferred.
+Four suffice for the active, armed, ready and client-owned frames. If fewer
+than four are available, start releases partial allocations and reports the
+failure to that client. The other slots remain discoverable. Event 10 records
+the requested bytes per buffer, the slot and the number allocated.
+
+A stopped client can reuse a compatible ring. A larger mode waits for
+outstanding frames to be released, returning STATUS_DEVICE_BUSY on a
+premature start. Close and D0 exit detach an idle ring under its spin lock,
+then free the pages outside the lock. A client-held frame survives Stop.
+The DMA fence and frame cache maintenance remain in the capture path.
 
 ### Rear preview and orientation
 

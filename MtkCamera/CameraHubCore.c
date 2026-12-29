@@ -130,6 +130,30 @@ MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned Sl
     return MtkHubOk;
 }
 
+MTK_HUB_STATUS MtkCamHubClearBuffers(MTK_HUB *H)
+{
+    if (!Ready(H) || H->Active >= 0) return MtkHubInvalid;
+    H->Io.Lock(H->Io.Context);
+    if (H->Streaming) {
+        H->Io.Unlock(H->Io.Context);
+        return MtkHubBusy;
+    }
+    for (uint32_t I = 0; I < H->BufferCount; ++I) {
+        if (H->Buffer[I].State == MtkHubBufferClient) {
+            H->Io.Unlock(H->Io.Context);
+            return MtkHubBusy;
+        }
+    }
+    ResetRing(H);
+    for (uint32_t I = 0; I < H->BufferCount; ++I) {
+        H->Buffer[I].Va = 0;
+        H->Buffer[I].Physical = 0;
+    }
+    H->BufferCount = H->BufferBytes = 0;
+    H->Io.Unlock(H->Io.Context);
+    return MtkHubOk;
+}
+
 MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint32_t *Physical)
 {

@@ -165,6 +165,8 @@ static inline uint64_t MtkCamHubDmaBytes(uint32_t ImageBytes)
     return (uint64_t)ImageBytes + MTK_CAM_FRAME_HEADER_BYTES;
 }
 
+/* Detach an idle ring before the owner releases backing memory. */
+MTK_HUB_STATUS MtkCamHubClearBuffers(MTK_HUB *H);
 /* Frame buffers, BufferBytes each, physically contiguous below 4 GiB. */
 MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint32_t *Physical);

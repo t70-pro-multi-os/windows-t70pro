@@ -38,7 +38,7 @@ def check_inf():
     inf.optionxform = str
     inf.read(HUB_INF)
     if (inf["Version"]["Class"] != "System"
-            or inf["Version"]["DriverVer"] != "12/29/2026,0.1.3.10"
+            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.3.11"
             or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
             or dict(inf["Models.NTarm64.10.0...26100"]) != {
                 "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
