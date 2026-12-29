@@ -85,25 +85,46 @@ static void Copy(uint8_t *d, uint32_t dw, uint32_t dh, uint32_t dp,
         }
     }
 }
-int MtkFbPresent(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
+static void Paint(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, int fullUpdate,
+    const void *src, uint32_t sw, uint32_t sh, uint32_t sp,
+    unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,
+    const MTK_FB_RECT *rects, uint32_t nr) {
+    uint32_t i;
+    if (fullUpdate) {
+        MTK_FB_RECT full = {0,0,(int32_t)sw,(int32_t)sh};
+        Copy(dst,dw,dh,dp,src,sp,rotation,&full); return;
+    }
+    /* Dxgk's source image contains the final pixels at every move destination. */
+    for (i=0;i<nm;i++) Copy(dst,dw,dh,dp,src,sp,rotation,&moves[i].Dest);
+    for (i=0;i<nr;i++) Copy(dst,dw,dh,dp,src,sp,rotation,&rects[i]);
+    return;
+}
+int MtkFbPaintValidated(void *dst, void *shadow, int repaint, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
     unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,
     const MTK_FB_RECT *rects, uint32_t nr) {
     uint32_t i;
     uint64_t work = 0;
-    if (!MtkFbValidatePresent(dw,dh,dp,dn,sw,sh,sp,sn,rotation,moves,nm,rects,nr) ||
-        ((uintptr_t)dst & 3) || !Separate(dst,dn,src,sn)) return 0;
-    // Bound overlapping updates to one full surface worth of work.
-    for (i=0;i<nm;i++) work += (uint64_t)(moves[i].Dest.Right-moves[i].Dest.Left)*(moves[i].Dest.Bottom-moves[i].Dest.Top);
-    for (i=0;i<nr;i++) work += (uint64_t)(rects[i].Right-rects[i].Left)*(rects[i].Bottom-rects[i].Top);
-    if (work >= (uint64_t)sw*sh) {
-        MTK_FB_RECT full = {0,0,(int32_t)sw,(int32_t)sh};
-        Copy(dst,dw,dh,dp,src,sp,rotation,&full); return 1;
+    size_t shadowBytes = (size_t)dw * 4 * dh;
+    if ((!dst && !shadow) ||
+        (dst && (((uintptr_t)dst & 3) || !Separate(dst,dn,src,sn))) ||
+        (shadow && (((uintptr_t)shadow & 3) || !Separate(shadow,shadowBytes,src,sn)))) return 0;
+    if (!repaint) {
+        // Bound overlapping updates to one full surface worth of work.
+        for (i=0;i<nm;i++) work += (uint64_t)(moves[i].Dest.Right-moves[i].Dest.Left)*(moves[i].Dest.Bottom-moves[i].Dest.Top);
+        for (i=0;i<nr;i++) work += (uint64_t)(rects[i].Right-rects[i].Left)*(rects[i].Bottom-rects[i].Top);
+        repaint = work >= (uint64_t)sw*sh;
     }
-    /* Dxgk's source image contains the final pixels at every move destination. */
-    for (i=0;i<nm;i++) Copy(dst,dw,dh,dp,src,sp,rotation,&moves[i].Dest);
-    for (i=0;i<nr;i++) Copy(dst,dw,dh,dp,src,sp,rotation,&rects[i]);
+    if (shadow) Paint(shadow,dw,dh,dw*4,repaint,src,sw,sh,sp,rotation,moves,nm,rects,nr);
+    if (dst) Paint(dst,dw,dh,dp,repaint,src,sw,sh,sp,rotation,moves,nm,rects,nr);
     return 1;
+}
+int MtkFbPresent(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
+    const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
+    unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,
+    const MTK_FB_RECT *rects, uint32_t nr) {
+    return MtkFbValidatePresent(dw,dh,dp,dn,sw,sh,sp,sn,rotation,moves,nm,rects,nr) &&
+        MtkFbPaintValidated(dst,NULL,0,dw,dh,dp,dn,src,sw,sh,sp,sn,rotation,moves,nm,rects,nr);
 }
 int MtkFbWrite(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,

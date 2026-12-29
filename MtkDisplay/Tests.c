@@ -7,6 +7,15 @@ static unsigned checks;
 #define CHECK(x) do { ++checks; assert(x); } while (0)
 static unsigned char d[65536],s[65536],before[65536];
 int main(void) {
+    {
+        uint32_t a[6]={0}, b[4]={0}, src[4]={1,2,3,4};
+        MTK_FB_RECT r={0,0,1,2};
+        CHECK(MtkFbValidatePresent(2,2,12,24,2,2,8,16,1,NULL,0,&r,1));
+        CHECK(MtkFbPaintValidated(a,b,0,2,2,12,24,src,2,2,8,16,1,NULL,0,&r,1));
+        CHECK(a[3]==1 && a[4]==3 && !a[2] && !a[0] && b[2]==1 && b[3]==3 && !b[0]);
+        CHECK(!MtkFbPaintValidated(src,b,1,2,2,12,24,src,2,2,8,16,1,NULL,0,&r,1));
+        CHECK(!b[0]);
+    }
     MTK_FB_HANDOFF h={1,1,0x80000000,1400*4*2240,1400,2240,5600,1,0}, bad;
     CHECK(MtkFbValidateHandoff(&h));
     for (unsigned i=0;i<12;i++) { bad=h;

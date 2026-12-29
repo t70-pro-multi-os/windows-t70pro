@@ -22,6 +22,12 @@ int MtkFbValidateHandoff(const MTK_FB_HANDOFF *h);
 int MtkFbValidatePresent(uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     uint32_t sw, uint32_t sh, uint32_t sp, size_t sn, unsigned rotation,
     const MTK_FB_MOVE *moves, uint32_t nm, const MTK_FB_RECT *rects, uint32_t nr);
+/* Internal: same immutable snapshot and dimensions as MtkFbValidatePresent.
+   Optional shadow is tightly packed and allocated by the driver. */
+int MtkFbPaintValidated(void *dst, void *shadow, int repaint, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
+    const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
+    unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,
+    const MTK_FB_RECT *rects, uint32_t nr);
 int MtkFbPresent(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
     unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,

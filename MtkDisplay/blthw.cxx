@@ -43,20 +43,10 @@ NTSTATUS BDD_HWBLT::ExecutePresentDisplayOnly(BYTE *DstAddr,BYTE *Shadow,UINT Ds
                 PVOID source = MmGetSystemAddressForMdlSafe(mdl,NormalPagePriority | MdlMappingNoExecute);
                 status = STATUS_INSUFFICIENT_RESOURCES;
                 if (source) {
-                    MTK_FB_RECT full = {0,0,(int32_t)sw,(int32_t)sh};
-                    // Validate every submitted rectangle before replacing by a full repaint.
-                    const bool repaint = m->Flags.FullscreenPresent;
-                    auto paint = [&](BYTE *dst,UINT pitch) {
-                        return MtkFbPresent(dst,m->DispInfo.Width,m->DispInfo.Height,pitch,
-                            (SIZE_T)pitch*m->DispInfo.Height,source,sw,sh,SrcPitch,sn,rot,
-                            repaint ? NULL : moves,repaint ? 0 : NumMoves,
-                            repaint ? &full : rects,repaint ? 1 : NumDirtyRects);
-                    };
-                    // Both copies use the same validated rectangles and locked
-                    // source. Never read pixels back from a Device mapping.
-                    status = (!Shadow || paint(Shadow,m->DispInfo.Width*4)) &&
-                             (!DstAddr || paint(DstAddr,m->DispInfo.Pitch))
-                             ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+                    status = MtkFbPaintValidated(DstAddr,Shadow,m->Flags.FullscreenPresent,
+                        m->DispInfo.Width,m->DispInfo.Height,m->DispInfo.Pitch,dn,
+                        source,sw,sh,SrcPitch,sn,rot,moves,NumMoves,rects,NumDirtyRects)
+                        ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
                     KeMemoryBarrier();
                 }
             } __except(EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
