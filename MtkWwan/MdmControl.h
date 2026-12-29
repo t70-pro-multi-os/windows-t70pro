@@ -49,6 +49,8 @@ typedef struct {
     /* The modem thread waits for it: an interrupt, the arrival of a device it
      * needs, or the cancel. */
     KEVENT Wake;
+    WDFWAITLOCK RuntimeLock; /* held by the caller of MdmControlService */
+    BOOLEAN ServingRuntime;
     MDM_VIEW Shared, Cached;
     /* Interrupts: the CCIF is serviced, from the modem power-on until
      * MdmControlStop has reset it. */

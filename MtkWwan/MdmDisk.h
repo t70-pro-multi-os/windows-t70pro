@@ -7,10 +7,13 @@
 #include <stdint.h>
 #include "MdmFs.h"
 
+typedef int (*MDM_DISK_STOP)(void *Context);
+
 /* The md1drdi part of the md1img slot LK loaded, as ccci_rpcd reads it.
  * Check is LK's md1_chk tag. Free Image with ExFreePool.
  * STATUS_NO_SUCH_DEVICE: no available disk has reported that partition. */
-NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, uint8_t **Image, uint32_t *Bytes);
+NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, MDM_DISK_STOP Stopping,
+                         void *Context, uint8_t **Image, uint32_t *Bytes);
 
 /* A disk interface may exist before its partitions can be read. */
 static inline BOOLEAN MdmDiskNotReady(NTSTATUS Status)
@@ -34,7 +37,7 @@ static inline BOOLEAN MdmDiskNotReady(NTSTATUS Status)
  * from nvdata, protect1, protect2 and nvcfg: copies each drive once into the
  * store. The result has four bits per drive (Z, V, X, Y, S from bit 0): 0 =
  * copied now or earlier, else MTK_EXT4_STATUS, 0xf = partition not ready. */
-uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context), void *Context, uint32_t *Files);
+uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, MDM_DISK_STOP Stopping, void *Context, uint32_t *Files);
 /* All that Result lacks are partitions of a disk that is not there (yet). */
 static inline BOOLEAN MdmDiskMissing(uint32_t Result)
 {

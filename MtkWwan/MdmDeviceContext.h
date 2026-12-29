@@ -23,7 +23,7 @@ typedef struct {
     BOOLEAN Attached;
     BOOLEAN Active;
     ULONG InFlight;
-    KEVENT DetachedEvent;
+    KEVENT CallbacksDrained;
     MDM_EXEC_CLIENT Client;
     PVOID ClientCtx;
     volatile LONG WantRadioHold;
@@ -40,12 +40,13 @@ typedef struct {
  * PASSIVE worker accesses the registry while the modem is serving requests. */
 typedef struct {
     WDFWORKITEM Work;
-    BOOLEAN Scheduled, StartPending, ProgressPending;
+    BOOLEAN Scheduled, StartPending, StatusPending, ProgressPending;
     ULONG SavedRadioWanted, SavedSlot;
     BOOLEAN RadioHeld;
     NTSTATUS HoldStatus;
     ULONGLONG StartUptimeMs;
-    MDM_DIAG Start;
+    MDM_DIAG Status;
+    MDM_DATA_DIAG StartData;
     MBIM_CORE_SNAPSHOT Mbim;
     MDM_DATA_SNAPSHOT Data;
     SIM_MUX_DIAG Mux;
@@ -79,7 +80,8 @@ struct _MDM_DEVICE {
     MDM_DIAGNOSTICS Diagnostics;
     KSPIN_LOCK ObjectLock;
     MDM_EXEC Execs[SIM_COUNT];
-    volatile LONG Active, Ready;
+    volatile LONG Active, Ready, ShutdownRequested;
+    BOOLEAN ShutdownRegistered;
     PVOID DisplayNotify;
     volatile LONG DisplayOff, DisplayChanged;
 };

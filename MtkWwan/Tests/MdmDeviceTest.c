@@ -52,7 +52,7 @@ static BOOLEAN CancelAtLocalStop;
 static MBIM_CORE_MODEM_STATE Modem;
 static MTK_MD_BOOT_RESULT StartBootResult;
 static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
-static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
+static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void), (*OnExecDrain)(void);
 static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
 
 static unsigned Holds, Releases;
@@ -204,8 +204,11 @@ static VOID Unmap(PVOID Va, SIZE_T Bytes) { MUST(Va && Bytes); --Mapped; }
 
 static LONG SetWake(PRKEVENT Event, KPRIORITY Boost, BOOLEAN Wait)
 {
-    MUST(Event == &Model.Control.Wake && !Boost && !Wait);
-    ++Wakes;
+    MUST(!Boost && !Wait);
+    if (Event == &Model.Control.Wake)
+        ++Wakes;
+    else
+        MUST(Event == &Model.Execs[0].CallbacksDrained || Event == &Model.Execs[1].CallbacksDrained);
     return 0;
 }
 
@@ -213,6 +216,11 @@ static NTSTATUS Wait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BO
                      PLARGE_INTEGER Timeout)
 {
     (void)Reason; (void)Mode;
+    if (Object == &Model.Execs[0].CallbacksDrained) {
+        MUST(!OnThread && !Locked && !Alertable && !Timeout && !Model.Execs[0].Active && OnExecDrain);
+        if (OnExecDrain) OnExecDrain();
+        return STATUS_SUCCESS;
+    }
     MUST(OnThread && !Locked && !Alertable && Object == &Model.Control.Wake);
     if (DueAt == UINT64_MAX)
         MUST(!Timeout); /* no periodic wake in connected idle */
@@ -295,7 +303,8 @@ IMPORT(ExFreePoolWithTag, Unexpected);
  * the token of whatever thread happens to execute the callback. */
 static BOOLEAN IsAdmin, IsRestricted, IsImpersonating, PhoneRegistered;
 static unsigned Completed, PassedThrough, Accepted, Captured;
-static PFN_WDFDEVICE_WDM_IRP_PREPROCESS DispatchPhone;
+static PFN_WDFDEVICE_WDM_IRP_PREPROCESS DispatchPhone, DispatchShutdown;
+static BOOLEAN ShutdownRegistered;
 static PEPROCESS Issuer(PIRP Irp) { return (PEPROCESS)Irp->Tail.Overlay.Thread; }
 static VOID Capture(PETHREAD ThreadObject, PEPROCESS Process, PSECURITY_SUBJECT_CONTEXT Subject)
 {
@@ -331,6 +340,9 @@ static NTSTATUS AssignPreprocessor(PVOID G, PWDFDEVICE_INIT Init,
     if (Major == IRP_MJ_DEVICE_CONTROL) {
         MUST(!Minors && !Count);
         DispatchPhone = Callback;
+    } else if (Major == IRP_MJ_SHUTDOWN) {
+        MUST(!Minors && !Count);
+        DispatchShutdown = Callback;
     } else
         MUST(Major == IRP_MJ_PNP && Count == 1 && Minors[0] == IRP_MN_QUERY_DEVICE_RELATIONS);
     return STATUS_SUCCESS;
@@ -377,6 +389,19 @@ static NTSTATUS UnregisterDisplay(PVOID Notify)
     MUST(Notify == KEY);
     return STATUS_SUCCESS;
 }
+static NTSTATUS RegisterShutdown(PDEVICE_OBJECT Device)
+{
+    MUST(Device == (PDEVICE_OBJECT)DEVICE && !ShutdownRegistered);
+    ShutdownRegistered = TRUE;
+    return STATUS_SUCCESS;
+}
+static VOID UnregisterShutdown(PDEVICE_OBJECT Device)
+{
+    MUST(Device == (PDEVICE_OBJECT)DEVICE && ShutdownRegistered);
+    ShutdownRegistered = FALSE;
+}
+IMPORT(IoRegisterShutdownNotification, RegisterShutdown);
+IMPORT(IoUnregisterShutdownNotification, UnregisterShutdown);
 IMPORT(PoRegisterPowerSettingCallback, RegisterDisplay);
 IMPORT(PoUnregisterPowerSettingCallback, UnregisterDisplay);
 IMPORT(PsCreateSystemThread, CreateThread);
@@ -604,6 +629,8 @@ static VOID SetFailed(PVOID G, WDFDEVICE Device, WDF_DEVICE_FAILED_ACTION Action
 }
 static VOID Delete(PVOID G, WDFOBJECT Object) { (void)G; MUST(Lines && Object == LINE(4 - Lines)); --Lines; }
 
+static PDEVICE_OBJECT FdoOf(PVOID G, WDFDEVICE Device) { (void)G; MUST(Device == DEVICE); return (PDEVICE_OBJECT)Device; }
+
 static WDFFUNC Kmdf[WdfFunctionTableNumEntries];
 const WDFFUNC *WdfFunctions = Kmdf;
 PWDF_DRIVER_GLOBALS WdfDriverGlobals;
@@ -636,7 +663,8 @@ static void Bind(void)
         ENTRY(CmResourceListGetCount, CountOf), ENTRY(CmResourceListGetDescriptor, ResourceOf),
         ENTRY(InterruptCreate, LineCreate), ENTRY(InterruptSynchronize, LineFence),
         ENTRY(InterruptQueueDpcForIsr, LineDpc), ENTRY(InterruptGetDevice, LineDevice),
-        ENTRY(DeviceWdmGetPhysicalDevice, PdoOf), ENTRY(IoTargetWdmGetTargetPhysicalDevice, ProviderOf),
+        ENTRY(DeviceWdmGetDeviceObject, FdoOf), ENTRY(DeviceWdmGetPhysicalDevice, PdoOf),
+        ENTRY(IoTargetWdmGetTargetPhysicalDevice, ProviderOf),
         ENTRY(DeviceStopIdleActual, RefIdle), ENTRY(DeviceResumeIdleActual, UnrefIdle),
         ENTRY(DeviceAssignS0IdleSettings, AssignS0Idle),
         ENTRY(DeviceGetSystemPowerAction, PowerAction),
@@ -723,7 +751,7 @@ NTSTATUS MdmControlStop(MDM_CONTROL *C)
 {
     if (OnThread) {
         MUST(!Locked && !Model.Ready && Model.Active && !C->Stopping);
-        MUST(C->Fault == MtkMdEeHs1Timeout || C->Fault == MtkMdEeHs2Timeout);
+        MUST(Modem == MbimModemFailed);
         ++LocalStops;
         if (CancelAtLocalStop) StopBegins();
         if (NT_SUCCESS(PowerResult)) C->Boot.State = MtkMdBootGated;
@@ -758,7 +786,7 @@ NTSTATUS MdmDataStop(MDM_DATA *Data)
 {
     if (OnThread) {
         MUST(!Locked && Model.Active && !Model.Ready);
-        MUST(Model.Control.Fault == MtkMdEeHs1Timeout || Model.Control.Fault == MtkMdEeHs2Timeout);
+        MUST(Modem == MbimModemFailed);
     } else {
         MUST(!Queued && (!Thread || Ended));
     }
@@ -1259,9 +1287,11 @@ static int FailedStart(void)
     StartResult = STATUS_DEVICE_HARDWARE_ERROR;
     CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
     RunThread();
-    CHECK(Saw("XgN") && Modem == MbimModemFailed && !Model.Ready);
+    Elsewhere();
+    CHECK(Modem == MbimModemFailed && !Model.Ready && PnpFailures == 0);
+    (void)Saw("");
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageBootWaitHs2 && Recorded(L"MtkMdmExReason") == MtkMdEeException);
-    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpg"));
     /* Boot timeout recovery must keep MBBCx and both executors bound.
      * Stop the engines exactly once per failed attempt, without a new PDO. */
     const unsigned FailedBefore = PnpFailures;
@@ -1270,6 +1300,7 @@ static int FailedStart(void)
         unsigned Before = Starts, Stops = LocalStops;
         CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
         RunThread();
+        Elsewhere();
         CHECK(Starts == Before + 2 && LocalStops == Stops + 2 && PnpFailures == FailedBefore);
         CHECK(Modem == MbimModemFailed && !Model.Ready && !Model.Data.Armed);
         CHECK(Recorded(L"MtkMdmBootResult") == (ULONG)StartBootResult);
@@ -1313,7 +1344,9 @@ static int FailedStart(void)
     OnException = StopBegins;
     RunThread();
     OnException = Nothing;
-    CHECK(Saw("Xgcg") && NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    CHECK(!Model.Active && Model.Control.Stopping && !Model.Ready);
+    (void)Saw("");
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
     StartBootResult = MtkMdBootOk;
     StartResult = STATUS_SUCCESS;
     return Broken;
@@ -1327,37 +1360,84 @@ static void DataFails(void)
     Model.Data.Failed = 1;
 }
 
+static void FaultAgain(void)
+{
+    FaultAt = Services + 2;
+}
+
 static int Faults(void)
 {
     CHECK(NT_SUCCESS(Enter()));
+    const unsigned Before = Starts, Stops = LocalStops, PnpBefore = PnpFailures;
     OnWait = Nothing;
+    OnException = FaultAgain;
     Waits = Services = 0;
-    /* A delayed READY write must finish before the fault becomes visible. */
+    /* The first runtime fault can recover even with READY logging delayed.
+     * A second one stays failed and both executor PDOs remain bound. */
     FaultAt = 3;
     HoldDiagnostics = TRUE;
     RunThread();
-    CHECK(!DiagQueued);
+    CHECK(DiagQueued && Starts == Before + 2 && LocalStops == Stops + 2 && PnpFailures == PnpBefore);
     HoldDiagnostics = FALSE;
+    Elsewhere();
     FaultAt = 0;
-    CHECK(Saw("XgF") && Services == 3 && Modem == MbimModemFailed && !Model.Ready);
+    OnException = Nothing;
+    CHECK(Services == 5 && Modem == MbimModemFailed && !Model.Ready);
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageServiceFault);
     CHECK(Recorded(L"MtkMdmSubstep") == MdmDiagSubServiceControlFault);
     CHECK(Recorded(L"MtkMdmBootState") == MtkMdBootException && Recorded(L"MtkMdmExDataStep") == MAXULONGLONG);
-    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    (void)Saw("");
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpg"));
 
     CHECK(NT_SUCCESS(Enter()));
     OnWait = DataFails;
     Services = 0;
     RunThread();
-    CHECK(Saw("gF") && Services == 1 && Modem == MbimModemFailed);
+    Elsewhere();
+    CHECK(Services == 2 && Modem == MbimModemFailed && PnpFailures == PnpBefore);
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageServiceFault);
     CHECK(Recorded(L"MtkMdmSubstep") == MdmDiagSubServiceDataFailed);
     CHECK(Recorded(L"MtkMdmExDataStep") == 6 && Recorded(L"MtkMdmExDataDetail") == 0x1234);
-    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    (void)Saw("");
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpg"));
+    OnWait = Nothing;
     return Broken;
 }
 
-/* What does not stop keeps its buffers, and the device does not start again. */
+static void RequestRestart(void)
+{
+    IRP Irp = {0};
+    MUST(Model.Active && Model.Ready && Model.Data.Armed && DispatchShutdown);
+    MUST(NT_SUCCESS(DispatchShutdown(DEVICE, &Irp)) && NT_SUCCESS(Irp.IoStatus.Status));
+    MUST(!Model.Active && Model.ShutdownRequested && Model.Control.Stopping && Model.Data.Armed);
+    MUST(ChildPdoInterface[0].SubmitFragment(&Model, 0, NULL, 0) == STATUS_DEVICE_NOT_READY);
+}
+
+static int SystemShutdown(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoInit(DEVICE)) && ShutdownRegistered);
+    CHECK(NT_SUCCESS(Enter()));
+    HoldDiagnostics = TRUE;
+    const unsigned Writes = RegistryWrites, PnpBefore = PnpFailures;
+    OnWait = RequestRestart;
+    RunThread();
+    CHECK(DiagQueued && !Model.Active && Model.ShutdownRequested && Model.Thread);
+    /* The early shutdown IRP only signals. D0 exit joins the thread,
+     * stops the DMA, and leaves registry work out of system shutdown. */
+    Action = PowerActionShutdownReset;
+    CHECK(NT_SUCCESS(Exit()) && !Model.Thread && !Model.Data.Armed);
+    CHECK(RegistryWrites == Writes && PnpFailures == PnpBefore && DiagQueued);
+    HoldDiagnostics = FALSE;
+    Elsewhere();
+    CHECK(!DiagQueued && RegistryWrites == Writes);
+    Action = PowerActionNone;
+    Pnp.EvtDeviceSelfManagedIoCleanup(DEVICE);
+    CHECK(!ShutdownRegistered);
+    OnWait = Nothing;
+    (void)Saw("");
+    return Broken;
+}
+
 static int BadStops(void)
 {
     OnWait = StopBegins;
@@ -1405,6 +1485,8 @@ static VOID StubLink(PVOID Ctx, ULONG Local, BOOLEAN Up) { (void)Local; ULONG E 
 static VOID StubNotify(PVOID Ctx, ULONG RxMask, BOOLEAN Tx) { ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientNotifyCount[E]; ClientLastRxMask[E] = RxMask; ClientLastTx[E] = Tx; }
 static VOID StubHold(PVOID Ctx) { ULONG E = (ULONG)(ULONG_PTR)Ctx; ++ClientHoldSyncs[E]; }
 
+static void FinishFirstClient(void) { ReleaseExecClient(&Model, 0); }
+
 static int ChildExecutors(void)
 {
     const MDM_EXEC_CLIENT Client = {StubResp, StubLink, StubNotify, StubHold};
@@ -1441,6 +1523,15 @@ static int ChildExecutors(void)
     CHECK(ChildPdoInterface[1].ReceivePacket(&Model, 1, 1, RxBuf, sizeof(RxBuf)) == 4 && RxBuf[0] == 0x60);
     ChildPdoInterface[1].RequestLinkSync(&Model, 1, 1);
     CHECK(ClientLinks[1] == 1 && !ClientLastLinkUp[1]);
+    /* A callback that took the client before suspend must finish. All
+     * later notifications target the executor that is still active. */
+    Model.Execs[0].InFlight = 1;
+    OnExecDrain = FinishFirstClient;
+    ChildPdoInterface[0].SetActive(&Model, 0, FALSE);
+    CHECK(!Model.Execs[0].Active && !Model.Execs[0].InFlight);
+    NotifyQueues(&Model, (1U << 0) | (1U << 5), TRUE);
+    CHECK(ClientNotifyCount[0] == 1 && ClientNotifyCount[1] == 2);
+    OnExecDrain = NULL;
     for (unsigned E = 0; E < SIM_COUNT; ++E) {
         MDM_EXEC_INTERFACE *If = &ChildPdoInterface[E];
         If->SetActive(If->Header.Context, E, FALSE);
@@ -1472,6 +1563,7 @@ int TestMain(void)
     RUN(EarlyStop());
     RUN(FailedStart());
     RUN(Faults());
+    RUN(SystemShutdown());
     RUN(BadStops());
     RUN(NoThread());
     return Broken;

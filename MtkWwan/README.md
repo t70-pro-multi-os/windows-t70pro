@@ -176,15 +176,25 @@ visible to MBIM. During HS2, a file or RPC reply with a busy CCIF notification
 stays in its TX ring. The driver checks for unread replies and retries just
 their notifications. `BootNotifyPending`, `BootNotifyDeferred` and
 `BootNotifyKicks` show how this went. The 30 s handshake deadline still
-applies. A concurrent D0
-exit cancels recovery and joins this thread before touching the hardware.
+applies. A concurrent D0 exit cancels recovery and joins the modem thread before
+tearing down hardware.
 
-This avoids a [PnP removal and reload](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)
-of both executor drivers on handshake timeout. On 0.1.5.39 the last HS2
-timeout preceded a 0xCE stop in an unloaded MbbCx callback. The normal
-runtime fault path is unchanged. Install a matching MtkMdm and MtkMdmNet
-pair from the same set. The first owns the hardware, the second binds to
-each of the two child executors.
+Runtime CCIF, CMUX and DMA faults use the same bounded in-place recovery.
+The two executor devices remain bound during recovery. This avoids
+[automatic PnP removal and re-enumeration](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/reporting-device-failures)
+during a fault. A prior removal of the executor devices was followed by a
+0xCE stop in an unloaded MbbCx callback. The stop and any retry keep the DMA
+buffer ownership checks. Install the MtkMdm and MtkMdmNet packages as a
+matched pair.
+
+A Windows shutdown or restart notification closes the control and packet
+paths before file system flush. The modem thread checks for cancellation
+between storage reads. A file service request releases the AT lock while
+the file system processes it. Each executor closes new callback admission
+on D0 exit and drains the callbacks already in progress. Parent D0 exit
+joins the modem and data workers before stopping DMA and powering off the
+modem. During system shutdown the parent skips registry diagnostics and
+the wait on their writer.
 
 A stop at `Stage` 7, `Substep` 18 means that LK's tables lack a CCISM ring or
 place it outside the mapped memory. `MtkMdmSmemReason` names the region

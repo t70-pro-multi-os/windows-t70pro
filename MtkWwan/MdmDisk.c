@@ -16,6 +16,8 @@ typedef struct {
     PUCHAR Block;
     ULONGLONG Cached; /* image offset of Block, MAXULONGLONG = none */
     NTSTATUS ReadStatus;
+    MDM_DISK_STOP Stopping;
+    void *StopContext;
 } PARTITION;
 
 /* STATUS_SUCCESS ends the search. */
@@ -37,6 +39,10 @@ static int ReadImage(void *Context, uint64_t Offset, void *Buffer, uint32_t Byte
     if (Offset > P->Bytes || Bytes > P->Bytes - Offset)
         return -1;
     for (uint32_t Done = 0; Done < Bytes;) {
+        if (P->Stopping(P->StopContext)) {
+            P->ReadStatus = STATUS_CANCELLED;
+            return -1;
+        }
         const ULONGLONG Block = (Offset + Done) & ~(ULONGLONG)(BLOCK_BYTES - 1);
         const ULONG Skip = (ULONG)(Offset + Done - Block);
         const ULONG Part = min(BLOCK_BYTES - Skip, Bytes - Done);
@@ -54,8 +60,11 @@ static int ReadImage(void *Context, uint64_t Offset, void *Buffer, uint32_t Byte
 }
 
 static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUCHAR Block,
-                           PCWSTR Partition, USE_PARTITION *Use, void *Context, BOOLEAN *Found)
+                           PCWSTR Partition, USE_PARTITION *Use, void *Context, BOOLEAN *Found,
+                           MDM_DISK_STOP Stopping, void *StopContext)
 {
+    if (Stopping(StopContext))
+        return STATUS_CANCELLED;
     UNICODE_STRING Name;
     OBJECT_ATTRIBUTES Attributes;
     IO_STATUS_BLOCK Io;
@@ -66,7 +75,8 @@ static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUC
         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = ZwDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
+    Status = Stopping(StopContext) ? STATUS_CANCELLED :
+             ZwDeviceIoControlFile(Disk, NULL, NULL, NULL, &Io, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
                                    Layout, LAYOUT_BYTES);
     if (NT_SUCCESS(Status)) {
         const ULONG Count = Layout->PartitionStyle == PARTITION_STYLE_GPT ? Layout->PartitionCount : 0;
@@ -77,9 +87,12 @@ static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUC
                 wcsncmp(Entry->Gpt.Name, Partition, RTL_NUMBER_OF(Entry->Gpt.Name)))
                 continue;
             PARTITION P = {Disk, (ULONGLONG)Entry->StartingOffset.QuadPart,
-                           (ULONGLONG)Entry->PartitionLength.QuadPart, Block, MAXULONGLONG, STATUS_SUCCESS};
+                           (ULONGLONG)Entry->PartitionLength.QuadPart, Block, MAXULONGLONG, STATUS_SUCCESS,
+                           Stopping, StopContext};
             *Found = TRUE;
-            Status = Use(&P, Context);
+            Status = Stopping(StopContext) ? STATUS_CANCELLED : Use(&P, Context);
+            if (Status == STATUS_CANCELLED)
+                break;
         }
     }
     ZwClose(Disk);
@@ -87,8 +100,11 @@ static NTSTATUS SearchDisk(PCWSTR Link, DRIVE_LAYOUT_INFORMATION_EX *Layout, PUC
 }
 
 /* Only disks that report the named partition can decide its read status. */
-static NTSTATUS WithPartition(PCWSTR Partition, USE_PARTITION *Use, void *Context)
+static NTSTATUS WithPartition(PCWSTR Partition, USE_PARTITION *Use, void *Context,
+                              MDM_DISK_STOP Stopping, void *StopContext)
 {
+    if (Stopping(StopContext))
+        return STATUS_CANCELLED;
     PWSTR Links = NULL;
     NTSTATUS Status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_DISK, NULL, 0, &Links);
     if (!NT_SUCCESS(Status))
@@ -99,7 +115,11 @@ static NTSTATUS WithPartition(PCWSTR Partition, USE_PARTITION *Use, void *Contex
     for (PCWSTR Link = Links; Buffer && *Link && Status != STATUS_SUCCESS; Link += wcslen(Link) + 1) {
         BOOLEAN Found = FALSE;
         const NTSTATUS Result = SearchDisk(Link, (DRIVE_LAYOUT_INFORMATION_EX *)(Buffer + BLOCK_BYTES), Buffer,
-                                           Partition, Use, Context, &Found);
+                                           Partition, Use, Context, &Found, Stopping, StopContext);
+        if (Result == STATUS_CANCELLED) {
+            Status = Result;
+            break;
+        }
         if (Found && (!Matched || Result == STATUS_SUCCESS || MdmDiskNotReady(Result)))
             Status = Result;
         Matched |= Found;
@@ -143,14 +163,15 @@ static NTSTATUS LoadDrdi(PARTITION *P, void *Context)
     return ReadDrdi(P, Context);
 }
 
-NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, uint8_t **Image, uint32_t *Bytes)
+NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, MDM_DISK_STOP Stopping,
+                         void *Context, uint8_t **Image, uint32_t *Bytes)
 {
     DRDI Drdi = {Check, CheckBytes, NULL, 0};
-    NTSTATUS Status = WithPartition(L"md1img_a", LoadDrdi, &Drdi);
-    if (Status != STATUS_SUCCESS) {
-        const NTSTATUS Other = WithPartition(L"md1img_b", LoadDrdi, &Drdi);
+    NTSTATUS Status = WithPartition(L"md1img_a", LoadDrdi, &Drdi, Stopping, Context);
+    if (Status != STATUS_SUCCESS && Status != STATUS_CANCELLED) {
+        const NTSTATUS Other = WithPartition(L"md1img_b", LoadDrdi, &Drdi, Stopping, Context);
         /* Keep an actual read failure over an absent alternate slot. */
-        if (Other == STATUS_SUCCESS || Status == STATUS_NO_SUCH_DEVICE ||
+        if (Other == STATUS_SUCCESS || Other == STATUS_CANCELLED || Status == STATUS_NO_SUCH_DEVICE ||
             (Other != STATUS_NO_SUCH_DEVICE && MdmDiskNotReady(Other)))
             Status = Other;
     }
@@ -163,7 +184,7 @@ typedef struct {
     MDM_FS_STORE *Store;
     MTK_EXT4 *Fs;
     PARTITION *P;
-    int (*Stopping)(void *Context);
+    MDM_DISK_STOP Stopping;
     void *Context;
     const char *Folder;
     PCWSTR Drive;
@@ -213,7 +234,7 @@ static BOOLEAN Marker(MDM_FS_STORE *Store, PCWSTR Drive, BOOLEAN Create)
     return TRUE;
 }
 
-uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context), void *Context, uint32_t *Files)
+uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, MDM_DISK_STOP Stopping, void *Context, uint32_t *Files)
 {
     /* FsProtocol.h: the mount points behind the modem's drives. */
     static const struct {
@@ -224,6 +245,10 @@ uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context),
     IMPORT I = {.Store = Store, .Stopping = Stopping, .Context = Context, .Files = Files};
     uint32_t Result = 0;
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(Drives); ++Index) {
+        if (Stopping(Context)) {
+            Result |= 0xfU << (Index * 4U);
+            continue;
+        }
         if (Marker(Store, Drives[Index].Drive, FALSE))
             continue;
         if (!I.Fs)
@@ -231,7 +256,9 @@ uint32_t MdmDiskImportNvram(MDM_FS_STORE *Store, int (*Stopping)(void *Context),
         I.Drive = Drives[Index].Drive;
         I.Folder = Drives[Index].Folder;
         uint32_t Code = 0xf;
-        if (I.Fs && WithPartition(Drives[Index].Partition, ImportDrive, &I) == STATUS_SUCCESS)
+        if (I.Fs &&
+            WithPartition(Drives[Index].Partition, ImportDrive, &I, Stopping, Context) == STATUS_SUCCESS &&
+            !Stopping(Context))
             Code = I.Status || Marker(Store, I.Drive, TRUE) ? (uint32_t)I.Status : MtkExt4WriteFailed;
         Result |= Code << (Index * 4U);
     }

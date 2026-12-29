@@ -279,7 +279,18 @@ static bool FsSend(void *Context, uint8_t *Packet, uint32_t Bytes)
 static void FsDispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args, uint32_t Count,
                        MDM_FS_RESULT *Result)
 {
-    MdmFsServe(&((MDM_CONTROL *)Context)->Files.Server, Op, Args, Count, Result);
+    MDM_CONTROL *C = Context;
+    /* This thread alone owns the file server and the transport slot. Let
+     * executor and power callbacks take the AT lock during filesystem I/O. */
+    WDFWAITLOCK Lock = C->ServingRuntime ? C->RuntimeLock : NULL;
+    if (Lock)
+        WdfWaitLockRelease(Lock);
+    if (!InterlockedCompareExchange(&C->Stopping, 0, 0))
+        MdmFsServe(&C->Files.Server, Op, Args, Count, Result);
+    else
+        (void)MdmFsAppendWord(Result, (uint32_t)MtkFsErrDevice);
+    if (Lock)
+        WdfWaitLockAcquire(Lock, NULL);
 }
 
 static bool RpcRandom(uint32_t *Value)
@@ -701,7 +712,7 @@ static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
     for (BOOLEAN More = TRUE; More && !InterlockedCompareExchange(&C->Stopping, 0, 0);) {
         More = FALSE;
         for (uint32_t Queue = 0; Queue < MTK_CCIF_QUEUES; ++Queue) {
-            for (unsigned Budget = 0; Budget < 16 && !PortBlocked(C, Queue); ++Budget) {
+            for (unsigned Budget = 0; Budget < 16 && !C->Stopping && !PortBlocked(C, Queue); ++Budget) {
                 MTK_CCIF_PACKET Packet;
                 MTK_CCIF_HIF_STATUS Status = MtkCcifHifReceive(&C->Hif, Queue, C->CcifPacket,
                                                                sizeof(C->CcifPacket), &Packet);
@@ -889,6 +900,10 @@ static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(M
     PVOID Notification = NULL;
     NTSTATUS Status;
     while ((Status = IsStopping(C) ? STATUS_CANCELLED : Try(C)) == STATUS_PENDING) {
+        if (IsStopping(C)) {
+            Status = STATUS_CANCELLED;
+            break;
+        }
         if (!Notification) {
             Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
                 PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES, (PVOID)Interface,
@@ -914,7 +929,8 @@ static NTSTATUS LoadDrdi(MDM_CONTROL *C)
     uint8_t *Image = NULL;
     if (C->Rpc.Drdi)
         return STATUS_SUCCESS;
-    const NTSTATUS Status = MdmDiskLoadDrdi(C->CheckHeader, C->CheckHeaderBytes, &Image, &C->Rpc.DrdiBytes);
+    const NTSTATUS Status = MdmDiskLoadDrdi(C->CheckHeader, C->CheckHeaderBytes, StopRequested, C,
+                                           &Image, &C->Rpc.DrdiBytes);
     C->Rpc.Drdi = Image;
     C->Diag.DrdiLoadStatus = (uint32_t)Status;
     return MdmDiskNotReady(Status) ? STATUS_PENDING : Status;
@@ -968,6 +984,8 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
         Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, ImportNvram, &DiskRecheck);
     if (NT_SUCCESS(Status))
         Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, LoadDrdi, &DiskRecheck);
+    if (IsStopping(C))
+        return STATUS_CANCELLED;
     if (!NT_SUCCESS(Status))
         return Status;
     const MTK_MD_BOOT_OPS Ops = {C, StartHif, ClearViolation, StartPower, NextEvent, DropEvents,
@@ -1153,19 +1171,21 @@ BOOLEAN MdmControlService(MDM_CONTROL *C)
         if (Bell == MtkCcciCcifSuccess || Bell == MtkCcciCcifBusy) C->VoiceNotify = FALSE;
     }
     MTK_MD_EVENT Event;
+    C->ServingRuntime = TRUE;
     /* A repeated handshake message is dropped: stock takes one only while it
      * starts the modem. */
     while (C->Boot.State == MtkMdBootReady && NextEvent(C, &Event)) {
         if (Event.Id == MtkMdEventStop)
-            return TRUE;
+            break;
         if (Event.Id == MtkMdEventException || Event.Id == MtkMdEventWatchdog) {
             C->Fault = Event.Id == MtkMdEventException ? MtkMdEeException : MtkMdEeWatchdog;
             MtkMdBootSetException(&C->Boot);
         }
     }
+    C->ServingRuntime = FALSE;
     /* ccci_swtp.c repeats its answer until the modem is READY. The stock device
      * tree has no swtp node: SWTP_NO_TX_POWER. */
-    if (C->Boot.State == MtkMdBootReady && C->TxPowerRequested &&
+    if (C->Boot.State == MtkMdBootReady && !C->Stopping && C->TxPowerRequested &&
         SendMessage(C, MDM_CCCI_SYSTEM_TX, MDM_SW_TX_POWER, 1))
         C->TxPowerRequested = FALSE;
     return C->Boot.State == MtkMdBootReady;
@@ -1174,7 +1194,7 @@ BOOLEAN MdmControlService(MDM_CONTROL *C)
 bool MdmControlSendAt(MDM_CONTROL *C, const uint8_t *Data, size_t Length)
 {
     uint8_t Packet[16 + AT_ENGINE_MAX_COMMAND + AT_ENGINE_MAX_PAYLOAD];
-    if (!Data || !Length || Length > sizeof(Packet) - 16 || C->Boot.State != MtkMdBootReady)
+    if (!Data || !Length || Length > sizeof(Packet) - 16 || C->Stopping || C->Boot.State != MtkMdBootReady)
         return false;
     RtlZeroMemory(Packet, 16);
     MdmFsPut32(Packet + 4, (uint32_t)Length + 16U);

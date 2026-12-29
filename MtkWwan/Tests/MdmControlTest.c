@@ -207,6 +207,21 @@ static NTSTATUS FakeUnregister(PVOID Notification)
 #define MmUnmapIoSpace(Va, Bytes) ((void)(Va))
 #define ExAllocatePool2(Flags, Bytes, Tag) NULL
 #define ExFreePoolWithTag(Memory, Tag) ((void)(Memory))
+static BOOLEAN FileLocked;
+static unsigned FileUnlocks;
+static void TestFileUnlock(WDFWAITLOCK Lock)
+{
+    MUST(Lock == (WDFWAITLOCK)1 && FileLocked);
+    ++FileUnlocks;
+    FileLocked = FALSE;
+}
+static void TestFileLock(WDFWAITLOCK Lock)
+{
+    MUST(Lock == (WDFWAITLOCK)1 && !FileLocked);
+    FileLocked = TRUE;
+}
+#define WdfWaitLockRelease(Lock) TestFileUnlock(Lock)
+#define WdfWaitLockAcquire(Lock, Timeout) TestFileLock(Lock)
 #include "../MdmControl.c"
 
 NTSTATUS MdmFsInitialize(MDM_FS_STORE *Store, PDEVICE_OBJECT Pdo) { (void)Store; (void)Pdo; return STATUS_NOT_SUPPORTED; }
@@ -215,9 +230,11 @@ NTSTATUS MdmPlatformMap(MDM_PLATFORM *Platform) { (void)Platform; return STATUS_
 void MdmPlatformUnmap(MDM_PLATFORM *Platform) { (void)Platform; }
 uint32_t MdmPlatformGpioInput(const MDM_PLATFORM *Platform, uint32_t Pin) { (void)Platform; (void)Pin; return 0; }
 uint32_t MdmBatteryMilliVolts(void) { return 3842; }
-NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, uint8_t **Image, uint32_t *Bytes)
+NTSTATUS MdmDiskLoadDrdi(const uint8_t *Check, uint32_t CheckBytes, MDM_DISK_STOP Stopping,
+                         void *Context, uint8_t **Image, uint32_t *Bytes)
 {
     MUST(Check == C.CheckHeader && CheckBytes == C.CheckHeaderBytes && !C.Rpc.Drdi && !Steps);
+    MUST(Stopping && Context == &C && !Stopping(Context));
     *Image = NT_SUCCESS(DrdiState) ? DrdiImage : NULL;
     *Bytes = NT_SUCCESS(DrdiState) ? sizeof(DrdiImage) : 0;
     return DrdiState;
@@ -769,6 +786,15 @@ int TestMain(void)
     Firmware();
     Ap[Mask0] = 0xffff;
     Ap[Mask0 + 1] = 0x7fff0000;
+
+    uint8_t FileReply[16] = {0};
+    MDM_FS_RESULT Reply = {FileReply, 4, sizeof(FileReply), 0};
+    C.RuntimeLock = (WDFWAITLOCK)1;
+    C.ServingRuntime = FileLocked = TRUE;
+    FsDispatch(&C, UINT32_MAX, NULL, 0, &Reply);
+    CHECK(FileLocked && FileUnlocks == 1 && Reply.Count == 1);
+    C.RuntimeLock = NULL;
+    C.ServingRuntime = FALSE;
 
     RUN(Gate());
     RUN(Start());
