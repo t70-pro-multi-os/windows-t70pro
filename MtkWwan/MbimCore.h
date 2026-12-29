@@ -418,6 +418,7 @@ typedef struct {
   uint32_t RecoveryPhase; /* 0 normal, 1 checking RF, 2 awaiting packet registration */
   uint32_t FailedRadioOff, ActivationBlocked, IncompletePin;
   uint32_t PinFromEvent, PinNoLine, PinUnparsed, SimNoticesMerged, EmptySubscriber;
+  uint32_t EarlyOk, Realigned, RegistrationReadbacks;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {

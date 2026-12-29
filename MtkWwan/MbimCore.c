@@ -3467,6 +3467,21 @@ static void InterfaceEvent(MBIM_CORE *C, const char *Body, size_t Len) {
   }
 }
 
+/* With mode 3 enabled a readback starts with 3,<stat>, followed
+ * by the two location strings when present. URCs start with <stat>.
+ * A delayed readback must never turn mode 3 into a registration denial. */
+static bool RegistrationReadback(const char *Body, size_t Len) {
+  FIELD Fields[MAX_FIELDS];
+  const size_t N = AtFields(Body, Len, Fields, MAX_FIELDS);
+  uint32_t Mode, State;
+  if (N < 2 || Fields[0].Quoted || Fields[1].Quoted ||
+      !FieldU32(&Fields[0], &Mode) || Mode != 3U ||
+      !FieldU32(&Fields[1], &State) ||
+      (State > 10U && State != 103U && State != 104U)) return false;
+  return N == 2 || (N >= 4 && (Fields[2].Quoted || !Fields[2].N) &&
+                    (Fields[3].Quoted || !Fields[3].N));
+}
+
 static void CoreAtUrc(void *Context, const char *Line, size_t Length,
                       const char *Pdu, size_t PduLength) {
   MBIM_CORE *C = Context;
@@ -3479,9 +3494,24 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
   if (LineIs(Line, Length, "+EREG") || LineIs(Line, Length, "+EGREG")) {
     if (!C->SimAbsent) {
       const uint32_t Domain = LineIs(Line, Length, "+EREG") ? REG_CS : REG_PS;
+      if (RegistrationReadback(Body, BodyLen)) {
+        const uint32_t Expected = Domain == REG_CS ? MbimAtCsQuery : MbimAtPsQuery;
+        C->Stats.RegistrationReadbacks++;
+        if (C->Op.InFlight && C->Op.AtId == Expected &&
+            !C->Op.GotLine && !OpLostSim(C)) {
+          ParseRegistration(C, Domain, Body, BodyLen, true);
+          C->Op.GotLine = true;
+        }
+        return;
+      }
       const MBIM_CORE_REGISTRATION Before = C->Reg[Domain];
       ParseRegistration(C, Domain, Body, BodyLen, false);
       const MBIM_CORE_REGISTRATION *Current = &C->Reg[Domain];
+      /* A notification echo during the refresh already in progress
+         cannot require another identical set of registration queries. */
+      if (C->Op.Routine == RtRegistration && Current->Stat == Before.Stat &&
+          Current->Act == Before.Act && Current->RejectCause == Before.RejectCause)
+        return;
       /* A repeated home registration normally initiates six AT commands.
          Only defer it when both service and radio technology are unchanged.
          A real change, including roaming, still refreshes the operator now. */
@@ -3512,10 +3542,9 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
     if (Op->Routine == RtSubscriber && Op->Step == 1 &&
         Op->AtId == MbimAtPinQuery && !OpLostSim(C) &&
         !Op->GotLine && State != CpinUnknown &&
-        (Op->InFlight || (OpOk(C) && (!Op->WaitUntil || Op->WaitUntil > C->Now)))) {
+        Op->InFlight) {
       C->Cpin = State;
       Op->GotLine = true;
-      Op->WaitUntil = 0;
       C->Stats.PinFromEvent++;
       return;
     }
@@ -3899,12 +3928,6 @@ static void RunSubscriber(MBIM_CORE *C) {
     if (!OpOk(C)) {
       C->Cpin = NoReply ? CpinNoReply : CpinFromError(Op->Result, Op->Error);
     } else if (!Op->GotLine || Op->QueryInvalid || C->Cpin == CpinUnknown) {
-      /* Allow a status arriving after OK on the other pipe. The host
-         command is never repeated while the first response is pending. */
-      if (!Op->GotLine && !Op->QueryInvalid && !Op->WaitUntil) {
-        Op->WaitUntil = C->Now + AT_ENGINE_DRAIN_MS;
-        return;
-      }
       if (!Op->GotLine) C->Stats.PinNoLine++;
       else C->Stats.PinUnparsed++;
       C->Stats.IncompletePin++;
@@ -7690,6 +7713,8 @@ void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot) {
   uint32_t Class;
   uint32_t I;
   *Snapshot = Core->Stats;
+  Snapshot->EarlyOk = Core->At.Stats.EarlyOk;
+  Snapshot->Realigned = Core->At.Stats.Realigned;
   Snapshot->HostImsBlockEnabled = Core->Config.BlockHostIms;
   if (!Core->Routes) {
     Snapshot->Standby[0] = Core->Standby;

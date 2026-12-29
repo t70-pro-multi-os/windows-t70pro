@@ -1053,6 +1053,78 @@ static void CheckDualProvisioned(void) {
   Quiescent();
 }
 
+/* An old final is not a reply to the follow-up query. In particular,
+ * an EGREG readback starts with reporting mode 3, not registration denial. */
+static void CheckLateFinal(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  const unsigned OtherBefore = Other.Writes;
+  const unsigned Before = Port.Writes;
+  Query(MBIM_CID_REGISTER_STATE);
+  Reply(0, "AT+EGREG?", OK);
+  assert(!Port.LastAt[0] && Core.Op.InFlight);
+  assert(MbimCoreNextDeadline(&Core) == Now + AT_ENGINE_DRAIN_MS);
+  Modem("001011\r\n");
+  assert(Status().Lines[0].Registered);
+  Tick(40);
+  Modem("+EGREG: 3,1,\"01\",\"02\",4096,\"00\",0,0\r\n" OK);
+  Reply(0, "AT+EREG?", "+EREG: 3,1,\"01\",\"02\",4096,0,0\r\n" OK);
+  Operator();
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info + 4) == MBIM_REGISTER_STATE_HOME);
+  /* This stale readback must not feed the query back into itself. */
+  Event(0, "+EGREG: 3,1,\"01\",\"02\",4096,\"00\",0,0\r\n");
+  Event(0, "+EREG: 3,1\r\n");
+  assert(Port.Writes == Before + 6);
+  Quiescent();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Reply(0, "AT+CPIN?", OK);
+  Modem("+CPIN: READY\r\n");
+  assert(!Port.LastAt[0]);
+  Modem(OK);
+  Reply(0, "AT+CIMI", OK);
+  assert(!Port.LastAt[0]);
+  Modem("001011\r\n");
+  Tick(600);
+  assert(Core.Op.InFlight && !Port.LastAt[0]);
+  Modem(OK);
+  Reply(0, "AT+ICCID?", OK);
+  Reply(0, "AT+CNUM", OK);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  assert(Core.Stats.EmptySubscriber == 0 && Other.Writes == OtherBefore);
+  MBIM_CORE_SNAPSHOT Diag;
+  MbimCoreGetSnapshot(&Core, &Diag);
+  assert(Diag.EarlyOk == 3 && Diag.Realigned == 3 && Diag.RegistrationReadbacks == 2);
+  Quiescent();
+  /* A true denial is still delivered and cannot trigger endless reads. */
+  Event(0, "+EGREG: 3\r\n");
+  Reply(0, "AT+EGREG?", "+EGREG: 3,3\r\n" OK);
+  Reply(0, "AT+EREG?", "+EREG: 3,3\r\n" OK);
+  Reply(0, "AT+COPS?", "+COPS: 0\r\n" OK);
+  Info = Indication(MBIM_CID_REGISTER_STATE);
+  assert(Info && Get32(Info + 4) == MBIM_REGISTER_STATE_DENIED);
+  Quiescent();
+  /* The duplicate denial inside an existing query must not enqueue a
+     second refresh. A real change of registration is still processed. */
+  Query(MBIM_CID_REGISTER_STATE);
+  Event(0, "+EGREG: 3\r\n");
+  Reply(0, "AT+EGREG?", "+EGREG: 3,3\r\n" OK);
+  Reply(0, "AT+EREG?", "+EREG: 3,3\r\n" OK);
+  Reply(0, "AT+COPS?", "+COPS: 0\r\n" OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Quiescent();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Reply(0, "AT+CPIN?", OK);
+  Event(0, "+CPIN: REMOVED\r\n");
+  Tick(AT_ENGINE_DRAIN_MS);
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  Reply(0, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  Quiescent();
+}
+
 /* Data and notifications use separate CMUX pipes. Either can be
  * delivered first. A PIN indication is only usable on its physical line
  * and the response must still complete with OK and a fresh subscriber. */
@@ -1072,6 +1144,7 @@ static void CheckSplitSimStatus(void) {
       Event(0, "+CPIN: READY\r\n");
       if (!Late) Reply(0, "AT+CPIN?", OK);
     }
+    Tick(AT_ENGINE_DRAIN_MS);
     Reply(0, "AT+CIMI", "001011\r\n" OK);
     Reply(0, "AT+ICCID?", OK);
     Reply(0, "AT+CNUM", OK);
@@ -1266,6 +1339,7 @@ static void CheckBootRadioMask(void) {
 }
 
 int main(void) {
+  CheckLateFinal();
   CheckSplitSimStatus();
   CheckRepeatedSimEvents();
   CheckStandbyRadioRace(true, false);

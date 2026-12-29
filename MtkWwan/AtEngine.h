@@ -93,6 +93,8 @@ typedef struct {
   uint32_t StrayFinals;
   uint32_t DrainDropped;
   uint32_t PromptsServed;
+  uint32_t EarlyOk;
+  uint32_t Realigned;
 } AT_ENGINE_STATS;
 
 typedef struct {
@@ -110,6 +112,8 @@ typedef struct {
   uint64_t Now;
   uint64_t Deadline;
   uint64_t DrainUntil;
+  uint64_t EarlyOkUntil;
+  bool SawInfo;
   char Line[AT_ENGINE_MAX_LINE];
   size_t LineLength;
   bool LineOverflow;

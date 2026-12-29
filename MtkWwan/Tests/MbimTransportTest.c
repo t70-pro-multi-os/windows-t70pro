@@ -566,6 +566,7 @@ static void CheckSubscriberRecovery(void) {
   Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
   Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
   Expect("AT+CIMI", OK);
+  Tick(AT_ENGINE_DRAIN_MS);
   Info = Answer(MBIM_STATUS_SUCCESS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
   Idle();
@@ -1531,6 +1532,7 @@ static void CheckStandbyRegistration(void) {
   MbimLineDisplayPower(&Core, true);
   Tick(1);
   Expect("AT+CFUN?", OK);
+  Tick(AT_ENGINE_DRAIN_MS);
   assert(MbimCoreNextDeadline(&Core) == Now + 1000U);
   Tick(1000);
   Expect("AT+CFUN?", "+CFUN: 1\r\n" OK);
@@ -1660,7 +1662,9 @@ static void CheckProviders(void) {
   Query(MBIM_CID_HOME_PROVIDER);
   Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
   Expect("AT+CIMI", OK);
+  Tick(AT_ENGINE_DRAIN_MS);
   Expect("AT+CIMI", OK);
+  Tick(AT_ENGINE_DRAIN_MS);
   assert(Answer(MBIM_STATUS_READ_FAILURE));
 }
 

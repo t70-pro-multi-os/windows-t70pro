@@ -204,6 +204,8 @@ static void AtStart(AT_ENGINE *Engine) {
   }
   Command = &Engine->Queue[Engine->Head];
   Engine->Active = true;
+  Engine->SawInfo = false;
+  Engine->EarlyOkUntil = 0;
   Engine->ActiveFlags = 0;
   Engine->AwaitingPrompt = Command->PayloadLength != 0;
   Engine->PromptSkipSpace = false;
@@ -231,6 +233,8 @@ static void AtFinish(AT_ENGINE *Engine, AT_RESULT Result, uint32_t ErrorCode) {
   Engine->Head = (Engine->Head + 1U) % AT_ENGINE_QUEUE_DEPTH;
   Engine->Count--;
   Engine->Active = false;
+  Engine->EarlyOkUntil = 0;
+  Engine->SawInfo = false;
   Engine->AwaitingPrompt = false;
   Engine->PromptSkipSpace = false;
   Engine->PendingFailure = false;
@@ -301,6 +305,28 @@ static bool AtExpectsCarrierResult(const AT_ENGINE_COMMAND *Command) {
     if (!Extended[I][N] && (N + 2U == Command->TextLength || Text[N + 2U] == '=')) return true;
   }
   return false;
+}
+
+/* These reads require information before their final. For a late
+ * final from the preceding command, keep the current transaction open
+ * long enough to accept its own response. Never delay ordinary SETs. */
+static bool AtNeedsInfo(const AT_ENGINE_COMMAND *Command) {
+  const char *Text = Command->Text;
+  size_t N = Command->TextLength;
+  return AtEquals(Text, N, "AT+CPIN?") || AtEquals(Text, N, "AT+CIMI") ||
+         AtEquals(Text, N, "AT+EGREG?") || AtEquals(Text, N, "AT+EREG?") ||
+         AtEquals(Text, N, "AT+CFUN?");
+}
+
+static void AtSawInfo(AT_ENGINE *Engine, const AT_ENGINE_COMMAND *Command) {
+  if (!Engine->SawInfo && Engine->EarlyOkUntil) {
+    Engine->Stats.Realigned++;
+    /* CPIN can arrive through the notification channel after its OK.
+     * For the other reads a fresh final must follow the information. */
+    if (!AtEquals(Command->Text, Command->TextLength, "AT+CPIN?"))
+      Engine->EarlyOkUntil = 0;
+  }
+  Engine->SawInfo = true;
 }
 
 static void AtProcessLine(AT_ENGINE *Engine) {
@@ -384,12 +410,20 @@ static void AtProcessLine(AT_ENGINE *Engine) {
       return;
     }
     if (Final) {
+      if (Result == AtResultOk && !Engine->SawInfo && AtNeedsInfo(Command)) {
+        if (!Engine->EarlyOkUntil) {
+          Engine->Stats.EarlyOk++;
+          Engine->EarlyOkUntil = Engine->Now + AT_ENGINE_DRAIN_MS;
+        }
+        return;
+      }
       AtFinish(Engine, Result, ErrorCode);
       return;
     }
     if (AtHasPrefix(Line, Length, Command->Prefix, Command->PrefixLength) ||
         (Command->PrefixLength == 5U && memcmp(Command->Prefix, "+CGSN", 5) == 0 &&
          AtHasPrefix(Line, Length, "+GSN", 4))) {
+      AtSawInfo(Engine, Command);
       if (Engine->Io.Line != NULL) {
         Engine->Io.Line(Engine->Io.Context, Command->Tag, Line, Length);
       }
@@ -398,6 +432,16 @@ static void AtProcessLine(AT_ENGINE *Engine) {
     if (Line[0] == '+' || AtIsKnownUrc(Line, Length)) {
       AtDeliverUrc(Engine, Line, Length);
       return;
+    }
+    if (AtNeedsInfo(Command)) {
+      /* Only the subscriber read has a legitimate unprefixed answer.
+         Stray text from the previous command cannot satisfy another
+         query or be interpreted as a radio or registration value. */
+      if (!AtEquals(Command->Text, Command->TextLength, "AT+CIMI") ||
+          Length < 6U || Length > 15U) return;
+      for (size_t I = 0; I < Length; ++I)
+        if (Line[I] < '0' || Line[I] > '9') return;
+      AtSawInfo(Engine, Command);
     }
     if (Engine->Io.Line != NULL) {
       Engine->Io.Line(Engine->Io.Context, Command->Tag, Line, Length);
@@ -528,6 +572,9 @@ void AtEngineTick(AT_ENGINE *Engine, uint64_t NowMs) {
     }
     AtFinish(Engine, AtResultIoError, AT_ENGINE_NO_ERROR_CODE);
   }
+  if (Engine->Active && Engine->EarlyOkUntil && NowMs >= Engine->EarlyOkUntil &&
+      Engine->EarlyOkUntil <= Engine->Deadline)
+    AtFinish(Engine, AtResultOk, AT_ENGINE_NO_ERROR_CODE);
   if (Engine->Active && !Engine->PendingFailure && NowMs >= Engine->Deadline) {
     if (Engine->AwaitingPrompt) {
       char Escape = (char)AT_ESC;
@@ -552,6 +599,8 @@ void AtEngineReset(AT_ENGINE *Engine) {
   uint32_t Index;
   Engine->Resetting = true;
   Engine->Active = false;
+  Engine->EarlyOkUntil = 0;
+  Engine->SawInfo = false;
   Engine->AwaitingPrompt = false;
   Engine->PromptSkipSpace = false;
   Engine->PendingFailure = false;
@@ -586,6 +635,8 @@ uint64_t AtEngineNextDeadline(const AT_ENGINE *Engine) {
     return 0;
   }
   if (Engine->Active) {
+    if (Engine->EarlyOkUntil && Engine->EarlyOkUntil < Engine->Deadline)
+      return Engine->EarlyOkUntil;
     return Engine->Deadline;
   }
   if (Engine->Draining) {

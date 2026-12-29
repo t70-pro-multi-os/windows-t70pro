@@ -145,6 +145,16 @@ initialization while local recovery runs. An active file service can
 extend the 30-second budget up to 120 seconds, with a five-second
 inactivity limit after the original deadline.
 
+Starting in 0.1.5.58, an OK that precedes information on a SIM,
+radio or registration query starts a 500 ms wait on that command.
+The first unexpected OK establishes the deadline. Subsequent OKs cannot
+extend it. For a subscriber identity or network result that arrives late,
+a new final response must follow the data. An ordinary SET has no such
+delay. Readbacks with a leading reporting mode are kept separate from
+registration events. DWORDs 44 through 46 count premature OKs, information
+received during the wait and registration readbacks on the event path.
+No response contents are logged.
+
 ## Services the modem needs while it starts
 
 Between the handshakes the modem already calls the AP. A missing or wrong
