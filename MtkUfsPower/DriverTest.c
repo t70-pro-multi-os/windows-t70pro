@@ -1255,6 +1255,18 @@ ULONG TestMain(VOID) {
   TestMiniportDeadline();
   TestRemoveDuringWait();
   ResetModel(); TestPrmClient();
+  {
+    UFS_POWER_PAUSE Pause;
+    ULONG Before=TimersAllocated;
+    MtkUfsPauseOpen(&Pause);
+    MtkUfsPauseClose(&Pause);
+    CHECK(TimersAllocated==Before);
+    MtkUfsPauseOpen(&Pause);
+    MtkUfsPause(&Pause);
+    MtkUfsPause(&Pause);
+    CHECK(TimersAllocated==Before+1);
+    MtkUfsPauseClose(&Pause);
+  }
   ResetModel(); TimersAllocated=TimersDeleted=TimerSets=Delays=0; TestPowerTransitions();
   /* Every pause between power steps was a high-resolution 1 ms timer, each
    * allocated timer was deleted, and the tick-rounded delay was not used. */

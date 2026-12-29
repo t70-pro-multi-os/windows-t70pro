@@ -291,6 +291,7 @@ static NTSTATUS MtkUfsMiniQuery(MTK_UFS_POWER_DEVICE *Device,
  * none can be allocated. PASSIVE_LEVEL. */
 typedef struct {
   PEX_TIMER Timer;
+  BOOLEAN Attempted;
   KEVENT Done;
 } UFS_POWER_PAUSE;
 static EXT_CALLBACK MtkUfsPauseDone;
@@ -299,11 +300,16 @@ static VOID MtkUfsPauseDone(PEX_TIMER Timer,PVOID Context) {
   KeSetEvent(&((UFS_POWER_PAUSE *)Context)->Done,IO_NO_INCREMENT,FALSE);
 }
 static VOID MtkUfsPauseOpen(UFS_POWER_PAUSE *Pause) {
-  KeInitializeEvent(&Pause->Done,SynchronizationEvent,FALSE);
-  Pause->Timer=ExAllocateTimer(MtkUfsPauseDone,Pause,EX_TIMER_HIGH_RESOLUTION);
+  Pause->Timer=NULL;
+  Pause->Attempted=FALSE;
 }
 static VOID MtkUfsPause(UFS_POWER_PAUSE *Pause) {
   LARGE_INTEGER Delay;
+  if(!Pause->Attempted) {
+    Pause->Attempted=TRUE;
+    KeInitializeEvent(&Pause->Done,SynchronizationEvent,FALSE);
+    Pause->Timer=ExAllocateTimer(MtkUfsPauseDone,Pause,EX_TIMER_HIGH_RESOLUTION);
+  }
   if(Pause->Timer) {
     (void)ExSetTimer(Pause->Timer,-UFS_POWER_POLL_DELAY_100NS,0,NULL);
     (void)KeWaitForSingleObject(&Pause->Done,Executive,KernelMode,FALSE,NULL);

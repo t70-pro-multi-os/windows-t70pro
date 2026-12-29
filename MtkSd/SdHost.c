@@ -367,6 +367,13 @@ MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz,
 bool
 MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds, uint64_t Clocks)
 {
+    return MtkSdApplyTimeout(Io, CardHz, Nanoseconds, Clocks, NULL);
+}
+
+bool
+MtkSdApplyTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds,
+                  uint64_t Clocks, MTK_SD_TIMEOUT_CACHE *Cache)
+{
     const MTK_SD_DMA_IO *Host;
     uint64_t Timeout = 0;
 
@@ -375,17 +382,28 @@ MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseco
     }
     Host = Io->Registers;
     if (CardHz != 0) {
-        const uint64_t ClockNs = 1000000000ULL / CardHz;
         const uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
-
-        Timeout = (Nanoseconds + ClockNs - 1U) / ClockNs + Clocks;
-        Timeout = (Timeout + (1U << 20) - 1U) >> 20;
+        /* Cache arithmetic only. CKMOD and DTOC can change across reset or tuning. */
+        if (Cache && Cache->CardHz == CardHz && Cache->Nanoseconds == Nanoseconds && Cache->Clocks == Clocks) {
+            Timeout = Cache->Units;
+        } else {
+            const uint64_t ClockNs = 1000000000ULL / CardHz;
+            Timeout = (Nanoseconds + ClockNs - 1U) / ClockNs + Clocks;
+            Timeout = (Timeout + (1U << 20) - 1U) >> 20;
+            if (Cache) {
+                *Cache = (MTK_SD_TIMEOUT_CACHE){Nanoseconds, Clocks, Timeout, CardHz};
+            }
+        }
         if (((Config >> MSDC_CFG_CKMOD_SHIFT) & MSDC_CFG_CKMOD_MASK) >= 2U) {
             Timeout *= 2U;
         }
         Timeout = Timeout > 1U ? Timeout - 1U : 0;
     }
-    UpdateBits(Host, SDC_CFG, SDC_CFG_TIMEOUT_MASK, (uint32_t)(Timeout > 255U ? 255U : Timeout) << 24);
+    const uint32_t Current = Host->Read32(Host->Context, SDC_CFG);
+    const uint32_t Field = (uint32_t)(Timeout > 255U ? 255U : Timeout) << 24;
+    if ((Current & SDC_CFG_TIMEOUT_MASK) != Field) {
+        Host->Write32(Host->Context, SDC_CFG, (Current & ~SDC_CFG_TIMEOUT_MASK) | Field);
+    }
     return true;
 }
 

@@ -2563,9 +2563,10 @@ static ULONG UsbServiceDelayLocked(USB_CONTROLLER *D,ULONGLONG Now) {
     for(Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
       USB_ENDPOINT *E=CONTAINING_RECORD(Link,USB_ENDPOINT,Link);
       ULONGLONG Interval;
-      // More than one pass of endpoints: service the unvisited ones soon.
-      if(++Scanned>USB_EP_BUDGET) return USB_SERVICE_US;
+      ++Scanned;
       if(E->Dead || E->Stopped || !UsbWaiting(E) || !E->Device->Enabled) continue;
+      // Only actual work beyond the next pass needs an early wake.
+      if(Scanned>USB_EP_BUDGET) return USB_SERVICE_US;
       if(E->Type!=USB_ENDPOINT_TYPE_INTERRUPT) return USB_SERVICE_US;
       if(E->Pipe) Interval=E->PollUs;
       else Interval=E->NextPoll>Now?E->NextPoll-Now:0;
@@ -2646,7 +2647,15 @@ static void UsbWork(WDFWORKITEM Work) {
       WdfSpinLockAcquire(D->EndpointLock);
       if(IsListEmpty(&D->Endpoints)) {WdfSpinLockRelease(D->EndpointLock);break;}
       E=CONTAINING_RECORD(RemoveHeadList(&D->Endpoints),USB_ENDPOINT,Link);
-      InsertTailList(&D->Endpoints,&E->Link); WdfObjectReference(E->Handle);
+      InsertTailList(&D->Endpoints,&E->Link);
+      // Keep round-robin order. Admission schedules work under this lock.
+      // Inflight includes completions, so a draining request cannot hide a new one.
+      if(!E->Inflight && !E->Pipe &&
+          (E->Type==USB_ENDPOINT_TYPE_BULK || E->Type==USB_ENDPOINT_TYPE_INTERRUPT)) {
+        WdfSpinLockRelease(D->EndpointLock);
+        continue;
+      }
+      WdfObjectReference(E->Handle);
       WdfSpinLockRelease(D->EndpointLock);
       if(!E->Dead && !E->Stopped) {
         if(E->Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) UsbServiceIso(D,E);

@@ -438,6 +438,20 @@ main(void)
     CHECK(MtkSdSetDataTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0));
     CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
     Host.Registers[Config / 4] &= ~(3U << 20);
+    MTK_SD_TIMEOUT_CACHE Cache = {0};
+    Writes = Host.Writes;
+    CHECK(MtkSdApplyTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0, &Cache));
+    CHECK(Host.Writes == Writes && Cache.Units == 3);
+    Host.Registers[CardConfig / 4] &= 0xffffff;
+    CHECK(MtkSdApplyTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0, &Cache));
+    CHECK(Host.Writes == Writes + 1 && Host.Registers[CardConfig / 4] == 0x02890190);
+    Host.Registers[Config / 4] |= 2U << 20;
+    CHECK(MtkSdApplyTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0, &Cache));
+    CHECK(Host.Registers[CardConfig / 4] == 0x05890190);
+    Host.Registers[Config / 4] &= ~(3U << 20);
+    CHECK(MtkSdApplyTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0, &Cache));
+    CHECK(Host.Registers[CardConfig / 4] == 0x01890190);
+    CHECK(MtkSdApplyTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0, &Cache));
     /* A clock above any source, or no register access, writes nothing. */
     Writes = Host.Writes;
     CHECK(!MtkSdSetDataTimeout(&Io, MTK_SD_MAX_SOURCE_HZ + 1U, MTK_SD_READ_TIMEOUT_NS, 0));

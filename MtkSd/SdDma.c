@@ -64,26 +64,25 @@ MtkSdBuildDmaChain(
         return false;
     }
 
+    uint32_t RequiredBytes = GpdBytes + (uint32_t)SegmentCount * MTK_SD_DMA_BD_BYTES;
+    if (TableBytes < RequiredBytes ||
+        !DmaRangeValid(TableAddress, RequiredBytes)) {
+        return false;
+    }
+
     for (size_t Index = 0; Index < SegmentCount; ++Index) {
         uint32_t Length = Segments[Index].Length;
         if (!DmaRangeValid(Segments[Index].Address, Length) || Length > TransferBytes - TotalBytes) {
             return false;
         }
         TotalBytes += Length;
-    }
-
-    uint32_t RequiredBytes = GpdBytes + (uint32_t)SegmentCount * MTK_SD_DMA_BD_BYTES;
-    if (TotalBytes != TransferBytes || TableBytes < RequiredBytes ||
-        !DmaRangeValid(TableAddress, RequiredBytes)) {
-        return false;
-    }
-
-    for (size_t Index = 0; Index < SegmentCount; ++Index) {
         uint64_t Address = Segments[Index].Address;
-        uint64_t End = Address + Segments[Index].Length;
-        if (Address < TableAddress + RequiredBytes && TableAddress < End) {
+        if (Address < TableAddress + RequiredBytes && TableAddress < Address + Length) {
             return false;
         }
+    }
+    if (TotalBytes != TransferBytes) {
+        return false;
     }
 
     uint32_t Offset = GpdBytes;

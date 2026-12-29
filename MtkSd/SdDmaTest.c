@@ -84,6 +84,9 @@ CheckChain(void)
                         0x20000000 + Index * 0x2000, 0x1000);
     }
     memcpy(Previous, Table, sizeof(Table));
+    Pages[1023].Address = 0x10000 + 56 + 1024 * 16 - 1;
+    CHECK(!MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, Pages, 1024, 1024 * 0x1000));
+    CHECK(memcmp(Previous, Table, sizeof(Table)) == 0);
     CHECK(!MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, Pages, 1025, 1025 * 0x1000));
     CHECK(memcmp(Previous, Table, sizeof(Table)) == 0);
 }

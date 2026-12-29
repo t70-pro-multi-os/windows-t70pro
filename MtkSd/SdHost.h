@@ -61,6 +61,12 @@ bool MtkSdSetCardClock(const MTK_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t 
 bool MtkSdSetBusWidth(const MTK_SD_HOST_IO *Io, uint32_t Width);
 /* msdc_set_timeout: the data timeout of the data request about to be issued,
  * for the card clock (CardHz) it will run at. */
+typedef struct {
+    uint64_t Nanoseconds, Clocks, Units;
+    uint32_t CardHz;
+} MTK_SD_TIMEOUT_CACHE;
+bool MtkSdApplyTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds,
+                  uint64_t Clocks, MTK_SD_TIMEOUT_CACHE *Cache);
 bool MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds, uint64_t Clocks);
 
 /* Sample command and data at Delay (0 to 63) on the rising or falling clock

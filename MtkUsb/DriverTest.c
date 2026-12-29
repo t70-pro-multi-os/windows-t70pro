@@ -4307,6 +4307,15 @@ static VOID UsbTestDemandTimer(VOID) {
   D->ColdStartPending=FALSE;
   UsbTestInitEndpoint(USB_ENDPOINT_TYPE_INTERRUPT,0x81,8,8);
   InsertTailList(&D->Endpoints,&E->Link);D->EndpointCount=1;E->Inflight=1;
+  {
+    static USB_ENDPOINT Idle[USB_EP_BUDGET];
+    for(ULONG I=0;I<USB_EP_BUDGET;I++) InsertHeadList(&D->Endpoints,&Idle[I].Link);
+    E->Inflight=0;
+    CHECK(UsbServiceDelayLocked(D,Now)==USB_TYPEC_POLL_US);
+    E->Inflight=1;
+    CHECK(UsbServiceDelayLocked(D,Now)==USB_SERVICE_US);
+    for(ULONG I=0;I<USB_EP_BUDGET;I++) RemoveEntryList(&Idle[I].Link);
+  }
   E->Pipe=2;
   CHECK(UsbServiceDelayLocked(D,Now)==8000);
   E->Pipe=0;E->NextPoll=Now+4500;
