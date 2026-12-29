@@ -1165,6 +1165,10 @@ static int RadioPersistence(void)
     WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
     CHECK(Recorded(L"MtkMdmRadioOff") == 0);
     Status.SessionsUp = 0;
+    Status.Standby[1] = MbimStandbyDisplayOff | MbimStandbyHostRadioOff;
+    WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
+    CHECK(Recorded(L"MtkMdmRadioOff") == 0 && Model.Diagnostics.SavedRadioWanted);
+    Status.Standby[1] = 0;
     WriteProgress(&Model, &Status, &Data, &Mux, FALSE, STATUS_SUCCESS);
     CHECK(Recorded(L"MtkMdmRadioOff") == 1 && !Model.Diagnostics.SavedRadioWanted);
     Status.RadioWanted = Status.RadioOn = 1;

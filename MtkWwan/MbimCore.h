@@ -417,6 +417,7 @@ typedef struct {
   /* Append-only. No command bodies, SIM identifiers or network names. */
   uint32_t RecoveryPhase; /* 0 normal, 1 checking RF, 2 awaiting packet registration */
   uint32_t FailedRadioOff, ActivationBlocked, IncompletePin;
+  uint32_t PinFromEvent, PinNoLine, PinUnparsed, SimNoticesMerged, EmptySubscriber;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
@@ -487,6 +488,7 @@ typedef struct {
   bool TransportDown; /* the slot's CMUX pipes are being reopened */
   uint32_t SimGeneration;
   uint32_t SimBusyTries, SimTimeoutTries;
+  uint64_t SimNoticeQuietUntil;
   uint64_t SubscriberAt; /* next try after SIM busy or no reply; 0 = none */
   uint32_t Cpin;
   uint32_t ReadyState;

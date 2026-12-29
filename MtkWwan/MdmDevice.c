@@ -349,7 +349,12 @@ static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const M
     UNICODE_STRING Name;
     /* Keep the last accepted setting through boot and adapter teardown.
      * Never latch OFF while the modem still reports an active radio or bearer. */
-    if (Mbim->InitDone && (Mbim->RadioWanted || (!Mbim->RadioOn && !Mbim->SessionsUp)) &&
+    /* Honor a live standby OFF but do not store a screen-off network
+     * policy transition as the preference for the next cold boot. */
+    const ULONG Standby = Mbim->Standby[0] | Mbim->Standby[1];
+    const BOOLEAN StandbyOff = (Standby & MbimStandbyDisplayOff) &&
+                                (Standby & MbimStandbyHostRadioOff);
+    if (Mbim->InitDone && (Mbim->RadioWanted || (!Mbim->RadioOn && !Mbim->SessionsUp && !StandbyOff)) &&
         Mbim->RadioWanted != D->Diagnostics.SavedRadioWanted) {
         RtlInitUnicodeString(&Name, L"MtkMdmRadioOff");
         ULONG Off = !Mbim->RadioWanted;
@@ -1416,9 +1421,15 @@ static BOOLEAN ServiceModem(MDM_DEVICE *D, uint64_t *Due, BOOLEAN CanRecover)
 
 static NTSTATUS StopEngines(MDM_DEVICE *D);
 
+static BOOLEAN BootCanRetry(const MDM_DEVICE *D)
+{
+    const uint32_t Result = D->Control.Diag.BootResult;
+    return Result == MtkMdBootHs1Timeout || Result == MtkMdBootHs2Timeout;
+}
+
 /* Called only by the modem thread before READY. The MBIM host continues
  * to get responses and deadlines on ServiceWork while MD1 starts. */
-static NTSTATUS StartOnce(MDM_DEVICE *D)
+static NTSTATUS StartOnce(MDM_DEVICE *D, BOOLEAN FirstAttempt)
 {
     /* A start can end before MdmDataStart clears what the last one left. */
     RtlZeroMemory(&D->Data.StartDiag, sizeof(D->Data.StartDiag));
@@ -1432,7 +1443,9 @@ static NTSTATUS StartOnce(MDM_DEVICE *D)
     if (NT_SUCCESS(Status)) {
         SimMuxStart(&D->Mux, NowMs());
         StartLines(D, NowMs());
-    } else LinesState(D, MbimModemFailed, NowMs());
+    } else {
+        LinesState(D, FirstAttempt && BootCanRetry(D) ? MbimModemBooting : MbimModemFailed, NowMs());
+    }
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
@@ -1483,7 +1496,7 @@ static BOOLEAN RunReadyModem(MDM_DEVICE *D, BOOLEAN CanRecover)
 static void RunModem(MDM_DEVICE *D)
 {
     for (unsigned Attempt = 0; ; ++Attempt) {
-        const NTSTATUS Status = StartOnce(D);
+        const NTSTATUS Status = StartOnce(D, Attempt == 0);
         if (!D->Active || D->Control.Stopping)
             return;
         BOOLEAN Retry;
@@ -1492,8 +1505,7 @@ static void RunModem(MDM_DEVICE *D)
                 return;
             Retry = TRUE;
         } else {
-            const uint32_t Result = D->Control.Diag.BootResult;
-            Retry = Result == MtkMdBootHs1Timeout || Result == MtkMdBootHs2Timeout;
+            Retry = BootCanRetry(D);
         }
         if (!D->Active || D->Control.Stopping)
             return;

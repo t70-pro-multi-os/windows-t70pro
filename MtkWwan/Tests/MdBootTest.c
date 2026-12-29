@@ -151,16 +151,20 @@ static void Scripted(void) {
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.Hs1At = 1; S.ReplyPeriod = 50; S.ReplyUntil = 1550;
   CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == 36000 && Boot.LastReplyMs == 31000);
+  /* The SD-backed modem file service still had successful replies at 91 s. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.Hs2After = 4900; S.ReplyPeriod = 50; S.ReplyUntil = 4902;
+  CHECK(Run(&Boot, &S) == MtkMdBootOk && Boot.WaitMs == 98040);
   /* Continuous activity also has an upper bound. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
-  Reset(&S); S.Hs1At = 1; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  Reset(&S); S.Hs1At = 1; S.ReplyPeriod = 50; S.ReplyUntil = MTK_MD_BOOT_MAX_TIMEOUT_MS / MTK_MD_BOOT_POLL_MS + 10;
   CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == MTK_MD_BOOT_MAX_TIMEOUT_MS);
   /* Activity does not mask a failed runtime send or a stop. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
-  Reset(&S); S.Hs1At = 1; S.RuntimeFail = -4; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  Reset(&S); S.Hs1At = 1; S.RuntimeFail = -4; S.ReplyPeriod = 50; S.ReplyUntil = MTK_MD_BOOT_MAX_TIMEOUT_MS / MTK_MD_BOOT_POLL_MS + 10;
   CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.WaitMs == MTK_MD_BOOT_TIMEOUT_MS);
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
-  Reset(&S); S.Hs1At = 1; S.StopAt = 1750; S.ReplyPeriod = 50; S.ReplyUntil = 5000;
+  Reset(&S); S.Hs1At = 1; S.StopAt = 1750; S.ReplyPeriod = 50; S.ReplyUntil = MTK_MD_BOOT_MAX_TIMEOUT_MS / MTK_MD_BOOT_POLL_MS + 10;
   CHECK(Run(&Boot, &S) == MtkMdBootStopped && Boot.WaitMs == 35000);
   /* HIF and power failures. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);

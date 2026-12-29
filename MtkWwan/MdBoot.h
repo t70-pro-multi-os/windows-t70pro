@@ -16,7 +16,9 @@
 #define MTK_MD_BOOT_POLL_MS 20U
 #define MTK_MD_BOOT_TIMEOUT_MS 30000U
 #define MTK_MD_BOOT_SERVICE_GRACE_MS 5000U
-#define MTK_MD_BOOT_MAX_TIMEOUT_MS 90000U
+/* On removable storage, the modem can still be accepting file replies
+ * after 90 s. The ordinary 30 s deadline and 5 s inactivity limit apply. */
+#define MTK_MD_BOOT_MAX_TIMEOUT_MS 120000U
 
 /* Stage values are stored in the diagnostic record. */
 typedef enum {

@@ -971,6 +971,9 @@ static bool SimBlocked(const MBIM_CORE *C) {
 
 static uint32_t CpinFromText(const char *S, size_t N) {
   size_t I;
+  while (N && (*S == ' ' || *S == '\t')) { ++S; --N; }
+  while (N && (S[N - 1U] == ' ' || S[N - 1U] == '\t')) --N;
+  if (N >= 2U && S[0] == '"' && S[N - 1U] == '"') { ++S; N -= 2U; }
   if (N == 5U && memcmp(S, "READY", 5) == 0) {
     return CpinReady;
   }
@@ -2559,7 +2562,7 @@ static void ClearSimCache(MBIM_CORE *C) {
   C->IndicatedSmsStorage = 0;
   C->SmsRecordCount = 0;
   PhoneReset(C, true);
-  C->SubscriberAt = 0;
+  C->SubscriberAt = C->SimNoticeQuietUntil = 0;
   C->SimBusyTries = C->SimTimeoutTries = 0;
   C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_HOME;
   memset(&C->LteAccess, 0, sizeof(C->LteAccess));
@@ -3493,8 +3496,36 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
     }
   } else if (LineIs(Line, Length, "+CPIN") ||
              LineIs(Line, Length, "+ESIMS")) {
-    if (Line[1] == 'C' && CpinFromText(Body, BodyLen) == CpinNotInserted) {
-      ConfirmSimRemoval(C);
+    const bool Pin = Line[1] == 'C';
+    const uint32_t State = Pin ? CpinFromText(Body, BodyLen) : CpinUnknown;
+    MBIM_CORE_OP *Op = &C->Op;
+    if (State == CpinNotInserted) {
+      if (!C->SimAbsent) {
+        ConfirmSimRemoval(C);
+        C->Jobs |= JOB_SUBSCRIBER;
+      }
+      return;
+    }
+    /* The event pipe and the command pipe have independent ordering.
+       A status belongs only to this live query on this physical card.
+       Removal and an explicit command failure always take precedence. */
+    if (Op->Routine == RtSubscriber && Op->Step == 1 &&
+        Op->AtId == MbimAtPinQuery && !OpLostSim(C) &&
+        !Op->GotLine && State != CpinUnknown &&
+        (Op->InFlight || (OpOk(C) && (!Op->WaitUntil || Op->WaitUntil > C->Now)))) {
+      C->Cpin = State;
+      Op->GotLine = true;
+      Op->WaitUntil = 0;
+      C->Stats.PinFromEvent++;
+      return;
+    }
+    /* Do not let each poll create another chain of polls. Keep the
+       original deadline and retry budget, even for repeated ESIMS. */
+    if (!OpLostSim(C) &&
+        (Op->Routine == RtSubscriber || C->SubscriberAt ||
+         C->Now < C->SimNoticeQuietUntil)) {
+      C->Stats.SimNoticesMerged++;
+      return;
     }
     C->SimBusyTries = C->SimTimeoutTries = 0;
     C->Jobs |= JOB_SUBSCRIBER;
@@ -3787,6 +3818,13 @@ static void FinishSubscriber(MBIM_CORE *C) {
   } else {
     C->SimBusyTries = C->SimTimeoutTries = 0;
   }
+  if (C->Cpin == CpinBusy || C->Cpin == CpinNoReply) {
+    C->Jobs &= ~JOB_SUBSCRIBER;
+    if (!C->SubscriberAt && C->Cpin == CpinNoReply)
+      C->SimNoticeQuietUntil = C->Now + 5000U;
+  } else {
+    C->SimNoticeQuietUntil = 0;
+  }
   if (CpinLocked(C->Cpin)) { /* PIN1 blocked during a session */
     for (I = 0; I < C->Config.MaxSessions; I++) {
       ReleaseContexts(C, &C->Sessions[I]);
@@ -3861,8 +3899,14 @@ static void RunSubscriber(MBIM_CORE *C) {
     if (!OpOk(C)) {
       C->Cpin = NoReply ? CpinNoReply : CpinFromError(Op->Result, Op->Error);
     } else if (!Op->GotLine || Op->QueryInvalid || C->Cpin == CpinUnknown) {
-      /* A missing or incomplete status cannot confirm this card. Only
-         retry the read. Never submit a PIN or reuse the old identity. */
+      /* Allow a status arriving after OK on the other pipe. The host
+         command is never repeated while the first response is pending. */
+      if (!Op->GotLine && !Op->QueryInvalid && !Op->WaitUntil) {
+        Op->WaitUntil = C->Now + AT_ENGINE_DRAIN_MS;
+        return;
+      }
+      if (!Op->GotLine) C->Stats.PinNoLine++;
+      else C->Stats.PinUnparsed++;
       C->Stats.IncompletePin++;
       C->Cpin = CpinNoReply;
     }
@@ -3881,6 +3925,7 @@ static void RunSubscriber(MBIM_CORE *C) {
     if (!OpOk(C) || C->Imsi[0] == '\0') {
       /* A partial line without a final OK cannot establish readiness. */
       C->Imsi[0] = '\0';
+      if (OpOk(C)) C->Stats.EmptySubscriber++;
       C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
       if (NoReply) C->Cpin = CpinNoReply;
       OpGoto(C, 4);

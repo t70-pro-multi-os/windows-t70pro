@@ -1053,6 +1053,70 @@ static void CheckDualProvisioned(void) {
   Quiescent();
 }
 
+/* Data and notifications use separate CMUX pipes. Either can be
+ * delivered first. A PIN indication is only usable on its physical line
+ * and the response must still complete with OK and a fresh subscriber. */
+static void CheckSplitSimStatus(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  for (unsigned Late = 0; Late < 3; Late++) {
+    Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+    if (Late == 2) {
+      Reply(0, "AT+CPIN?", OK "+CPIN: READY\r\n");
+    } else {
+      if (Late) {
+        Reply(0, "AT+CPIN?", OK);
+        assert(!Answer(MBIM_STATUS_SUCCESS));
+        Tick(30);
+      }
+      Event(0, "+CPIN: READY\r\n");
+      if (!Late) Reply(0, "AT+CPIN?", OK);
+    }
+    Reply(0, "AT+CIMI", "001011\r\n" OK);
+    Reply(0, "AT+ICCID?", OK);
+    Reply(0, "AT+CNUM", OK);
+    const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+    assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+    Quiescent();
+  }
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Event(0, "+CPIN: READY\r\n");
+  Reply(0, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  Quiescent();
+}
+
+/* A notification repeated by every probe must not count as a new
+ * insertion or create a second chain of immediate probes. */
+static void CheckRepeatedSimEvents(void) {
+  BootPair(true, false);
+  const unsigned Before = Port.Writes;
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  for (unsigned I = 0; I < 6; ++I) {
+    Event(0, "+ESIMS: 1\r\n");
+    Reply(0, "AT+CPIN?", OK);
+    Tick(500);
+    if (!I) assert(Answer(MBIM_STATUS_SUCCESS));
+    if (I == 5) break;
+    uint64_t Due = MbimCoreNextDeadline(&Core);
+    assert(Due > Now && Due <= Now + 15000);
+    for (int J = 0; J < 10; J++) Event(0, "+ESIMS: 1\r\n");
+    assert(MbimCoreNextDeadline(&Core) == Due);
+    Tick((uint32_t)(Due - Now));
+  }
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_FAILURE);
+  assert(Port.Writes == Before + 6 && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+  Quiescent();
+  Event(0, "+CPIN: REMOVED\r\n");
+  Reply(0, "AT+CPIN?", "+CME ERROR: 10\r\n");
+  assert(Status().Lines[0].State == SIM_EMPTY);
+  Event(0, "+ESIMS: 1\r\n");
+  Card(0, 4);
+  assert(Status().Lines[0].State == SIM_READY);
+  Quiescent();
+}
+
 /* The network manager can request data again while the shared radio
  * command is pending. Reproduce the long screen-off interval without
  * accepting a cached registration on resume. */
@@ -1202,6 +1266,8 @@ static void CheckBootRadioMask(void) {
 }
 
 int main(void) {
+  CheckSplitSimStatus();
+  CheckRepeatedSimEvents();
   CheckStandbyRadioRace(true, false);
   CheckStandbyRadioRace(false, true);
   CheckRuntimeRecovery();

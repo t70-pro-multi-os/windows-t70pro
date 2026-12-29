@@ -130,6 +130,21 @@ number of failed radio-off requests, the number of activations blocked
 during recovery or radio transitions, and the number of incomplete SIM
 status answers. These counters contain no subscriber information.
 
+Starting in 0.1.5.57, a SIM status received through the notification pipe
+can complete the current slot's pending status read, including one arriving
+up to 500 ms after OK. A negative result or card removal takes precedence.
+An unlocked status still requires a fresh subscriber read. Repeated events
+during that operation or its retry delay share the original retry budget.
+DWORDs 39 through 43 count status lines from notifications, missing lines,
+unparsed status lines, merged SIM events and empty subscriber reads.
+
+A screen-off network policy transition cannot save an OFF preference
+while the display is off. Windows retains control of the live RF state.
+A retryable first handshake timeout leaves both Windows endpoints in
+initialization while local recovery runs. An active file service can
+extend the 30-second budget up to 120 seconds, with a five-second
+inactivity limit after the original deadline.
+
 ## Services the modem needs while it starts
 
 Between the handshakes the modem already calls the AP. A missing or wrong

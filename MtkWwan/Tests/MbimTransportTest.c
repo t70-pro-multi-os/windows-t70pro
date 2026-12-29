@@ -667,6 +667,7 @@ static void CheckIncompletePin(void) {
   Discard();
   Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
   Expect("AT+CPIN?", OK);
+  Tick(AT_ENGINE_DRAIN_MS);
   const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
   assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
   assert(Core.SubscriberAt && Core.SubscriberAt > Now);
