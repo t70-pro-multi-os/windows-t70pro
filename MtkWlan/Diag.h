@@ -7,8 +7,9 @@
 /*
  * REG_BINARY MtkWlanDiag under the device's "Device Parameters" key
  * (HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67B0\<instance>\Device Parameters).
- * Written after a start, on a core fault, on connect and disconnect, and
- * every 30 seconds while the device is started. Little-endian, no padding;
+ * Written after hardware preparation and D0 transitions, and after queued
+ * core or station event records. There is no periodic diagnostic write.
+ * Little-endian, no padding;
  * every field sits at its natural alignment:
  *
  *  off  size field

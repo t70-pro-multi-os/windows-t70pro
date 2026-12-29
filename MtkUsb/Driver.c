@@ -9,6 +9,7 @@
  * share the EP1 PIO path. */
 #include <ntifs.h>
 #define T70_TRACE_DRIVER "MtkUsb"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <initguid.h>
@@ -32,6 +33,8 @@
 #include "UsbIsochronous.h"
 #include "UsbIsoFifo.h"
 #include "UsbIsoSof.h"
+#include "UsbStats.h"
+C_ASSERT(sizeof(MTK_USB_STATS)==64);
 #include "../MtkGpio/OutputReadyInterface.h"
 #include "../MtkUsbRole/HostPeer.h"
 
@@ -56,6 +59,7 @@
 #define USB_TYPEC_SAMPLE_BIST 0x08000000U
 #define USB_TYPEC_SAMPLE_MARKER_MASK 0xf1000000U
 #define USB_TYPEC_POLL_US 100000U
+#define USB_SERVICE_US 1000U
 /* USB0 connections, in _CRS order: HUSB311 and SC8989x on I2C6, then the
  * GPIO48 charge-enable and GPIO86 OTG outputs. */
 #define USB_TC_TCPC 0U
@@ -310,7 +314,8 @@ typedef struct {
 /* What the worker spent its time on; see UsbDiagStats. */
 typedef struct {
   ULONGLONG WindowStart,LastEnd,BusyUs,SpinUs,MaxWorkUs,MaxGapUs,InBytes,MaxXferUs;
-  ULONG Works,Passes,Packets,PipeOpens,PipeRefusals,PipeMask,PipeFaults;
+  ULONGLONG Works,Packets,StartWorks,StartBusy,StartSpin;
+  ULONG Passes,PipeOpens,PipeRefusals,PipeMask,PipeFaults,ReportedFaults;
   ULONG PeakWork,PeakSpin,PeakMaxWork,PeakGap;
   /* The longest EP0 transfer or EP1 PIO slice (UsbEpId) in the window and
    * since start, and where the last pipe fault was (UsbPipeFault). */
@@ -423,7 +428,7 @@ struct USB_CONTROLLER {
   ULONGLONG SessionDeadline;
   WDF_POWER_DEVICE_STATE ResumeState;
   PETHREAD WorkerThread,ResetThread;
-  BOOLEAN WorkerScheduled,SeenD0,Prepared,WaitingForVbus,TypecProbe,RouteProbe;
+  BOOLEAN WorkerScheduled,KickPending,SeenD0,Prepared,WaitingForVbus,TypecProbe,RouteProbe;
   /* HardwareLost: the next D0 entry finds what firmware started, not what
    * D0 exit left. HostAbsent: it found no host there, and the worker starts
    * one when the board supplies the port. */
@@ -448,20 +453,21 @@ struct USB_CONTROLLER {
   ULONG PipeGeneration;
   volatile LONG WorkAgain;
   BOOLEAN PassProgress,PassData; // this pass finished a URB / moved data
-  USB_STATS Stats;
+  USB_STATS Stats; // private to the worker
+  MTK_USB_STATS Published; // last completed pass, protected by EndpointLock
   /* USB-C source; a separate worker so I2C never delays USB transfers. */
   USB_TC Tc;
   USB_CHARGER Charger;
   ULONGLONG TcConnections[USB_TC_TARGETS];
   volatile LONG TcRunning;
   BOOLEAN TcEnabled,TcPinBlocked;
-  ULONG TcDiagState,TcDiagError,TcDiagEvents,TcDiagPowerUps,TcDiagRoutine;
+  ULONG TcDiagState,TcDiagError,TcDiagEvents,TcDiagPowerUps,TcDiagBusFaults;
   ULONG TcI2cRetries;    /* repeated TCPC transfers */
   NTSTATUS TcI2cStatus;  /* the last failed attempt */
   ULONGLONG TcDiagAt;
   /* The longest USB-C step and charger query, in microseconds, since start,
    * and the values last written. */
-  ULONG TcStepPeakUs,TcQueryPeakUs,TcDiagStepPeak,TcDiagQueryPeak;
+  ULONG TcStepPeakUs,TcQueryPeakUs;
   /* Worker passes that stepped a PD sink without calling BAT0, and passes
    * that found a BAT0 charger poll in progress, or a failed charger read, and
    * went on. */
@@ -727,7 +733,9 @@ static NTSTATUS UsbNewRequest(USB_CONTROLLER *D,USB_ENDPOINT *E,WDFREQUEST Reque
 }
 /* EndpointLock protects enqueue admission across D0 exit and serializes the worker. */
 static void UsbScheduleLocked(USB_CONTROLLER *D) {
-  if(D->Online && !D->Stopping && !D->WorkerScheduled) {
+  if(!D->Online || D->Stopping || D->HostRevoked || D->LeavingD0) return;
+  if(D->WorkerThread) D->KickPending=TRUE;
+  if(!D->WorkerScheduled) {
     D->WorkerScheduled=TRUE;
     WdfWorkItemEnqueue(D->Worker);
   }
@@ -841,7 +849,7 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
     return TRUE;
   }
   // After the common group asserted with nothing enabled, leave the port
-  // interrupt masked for a while; the worker polls the port meanwhile.
+  // interrupt masked until a one-shot deadline or an earlier work item.
   if(D->IsrHoldoff) {
     D->IsrHoldoff=FALSE;
     D->IsrHoldoffUntil=UsbNow(NULL)+USB_ISR_HOLDOFF_US;
@@ -942,6 +950,8 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
     D->IsrUnclaimedRun=0;D->IsrQuiesces++;
     (void)UsbMaskAllInterrupts(D);
     D->IsrHoldoff=TRUE;
+    // Start the holdoff now, even if the next session check is 100 ms away.
+    if(!D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   D->IsrUnclaimedRun=0;
@@ -978,7 +988,7 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
     }
   }
   if(!(Active&USB_L1_COMMON)) {
-    if(Data && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    if((Data || D->IsrHoldoff) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   Pending=(UCHAR)(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&
@@ -1006,13 +1016,14 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
       Pending=(UCHAR)(Pending&~USB_SOF_IRQ);
     }
     if(Pending) (void)UsbMaskPortInterrupt(D);
-    if((Port || Sof || Data) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    if((Port || Sof || Data || D->IsrHoldoff) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   D->IsrSpurious++;
   D->InterruptUnmasked=FALSE;
   (void)UsbDropInterruptGroups(D,USB_L1_COMMON);
   D->IsrHoldoff=TRUE;
+  if(!D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
   return TRUE;
 }
 
@@ -2500,47 +2511,75 @@ static void UsbDiagIsr(USB_CONTROLLER *D,ULONGLONG Now);
 static void UsbRecord(PCWSTR CountName,ULONG *Count,PCWSTR Name,ULONG Value);
 static void UsbRecordUcxFailed(USB_CONTROLLER *D,ULONG Where);
 static ULONG UsbDiagClamp(ULONGLONG Value) { return Value>MAXULONG?MAXULONG:(ULONG)Value; }
-/* Every USB_DIAG_WINDOW_US the worker records, under Parameters\Diag, where
- * its time went in that window: WorkPermille (time inside work items),
- * SpinPermille (busy waiting of the EP1 PIO path), MaxWorkUs, MaxGapUs
- * (longest time between work items while a pipe was bound, so the longest a
- * packet waited in a pipe FIFO), Works and Passes; the peaks of the first
- * four since start; and since start Pipes (bit n: EPn bound now), PipeOpens,
- * PipeRefusals (IN endpoints left on EP1 for want of a pipe), PipeFaults,
- * Packets and InKiB read through pipes, and the running processors; the
- * longest EP0 transfer, from its SETUP packet to its end, or EP1 PIO slice in
- * the window (MaxXferUs, MaxXferEp) and since start (PeakMaxXferUs,
- * PeakXferEp), and LastPipeFault (UsbPipeFault). */
+/* Keep peaks and lifetime counters in RAM. Limit persistent evidence to
+ * windows with a new pipe fault. No timer is armed to close a window. */
 static void UsbDiagStats(USB_CONTROLLER *D,ULONGLONG Now) {
   USB_STATS *T=&D->Stats; ULONGLONG Window; ULONG Work,Spin;
   if(!T->WindowStart) {T->WindowStart=Now;return;}
   Window=Now-T->WindowStart;
   if(Window<USB_DIAG_WINDOW_US) return;
-  Work=UsbDiagClamp(T->BusyUs*1000U/Window);Spin=UsbDiagClamp(T->SpinUs*1000U/Window);
+  Work=UsbDiagClamp((T->BusyUs-T->StartBusy)*1000U/Window);
+  Spin=UsbDiagClamp((T->SpinUs-T->StartSpin)*1000U/Window);
   if(Work>T->PeakWork) T->PeakWork=Work;
   if(Spin>T->PeakSpin) T->PeakSpin=Spin;
   if(T->MaxWorkUs>T->PeakMaxWork) T->PeakMaxWork=UsbDiagClamp(T->MaxWorkUs);
   if(T->MaxGapUs>T->PeakGap) T->PeakGap=UsbDiagClamp(T->MaxGapUs);
-  UsbDiag(L"WorkPermille",Work);UsbDiag(L"SpinPermille",Spin);
-  UsbDiag(L"MaxWorkUs",UsbDiagClamp(T->MaxWorkUs));UsbDiag(L"MaxGapUs",UsbDiagClamp(T->MaxGapUs));
-  UsbDiag(L"PeakWorkPermille",T->PeakWork);UsbDiag(L"PeakSpinPermille",T->PeakSpin);
-  UsbDiag(L"PeakMaxWorkUs",T->PeakMaxWork);UsbDiag(L"PeakMaxGapUs",T->PeakGap);
-  UsbDiag(L"Works",T->Works);UsbDiag(L"Passes",T->Passes);
-  UsbDiag(L"Pipes",T->PipeMask);UsbDiag(L"PipeOpens",T->PipeOpens);
-  UsbDiag(L"PipeRefusals",T->PipeRefusals);UsbDiag(L"PipeFaults",T->PipeFaults);
-  UsbDiag(L"Packets",T->Packets);UsbDiag(L"InKiB",UsbDiagClamp(T->InBytes/1024U));
-  UsbDiag(L"Processors",KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));
   if(T->MaxXferUs>T->PeakMaxXfer) {T->PeakMaxXfer=UsbDiagClamp(T->MaxXferUs);T->PeakXferId=T->MaxXferId;}
-  UsbDiag(L"MaxXferUs",UsbDiagClamp(T->MaxXferUs));UsbDiag(L"MaxXferEp",T->MaxXferId);
-  UsbDiag(L"PeakMaxXferUs",T->PeakMaxXfer);UsbDiag(L"PeakXferEp",T->PeakXferId);
-  UsbDiag(L"LastPipeFault",T->LastPipeFault);
-  T->WindowStart=Now;T->BusyUs=T->SpinUs=T->MaxWorkUs=T->MaxGapUs=T->MaxXferUs=0;T->Works=T->Passes=0;
+  if(T->PipeFaults!=T->ReportedFaults) {
+    T->ReportedFaults=T->PipeFaults;
+    UsbDiag(L"WorkPermille",Work);UsbDiag(L"SpinPermille",Spin);
+    UsbDiag(L"MaxWorkUs",UsbDiagClamp(T->MaxWorkUs));UsbDiag(L"MaxGapUs",UsbDiagClamp(T->MaxGapUs));
+    UsbDiag(L"PeakWorkPermille",T->PeakWork);UsbDiag(L"PeakSpinPermille",T->PeakSpin);
+    UsbDiag(L"PeakMaxWorkUs",T->PeakMaxWork);UsbDiag(L"PeakMaxGapUs",T->PeakGap);
+    UsbDiag(L"Works",UsbDiagClamp(T->Works-T->StartWorks));UsbDiag(L"Passes",T->Passes);
+    UsbDiag(L"Pipes",T->PipeMask);UsbDiag(L"PipeOpens",T->PipeOpens);
+    UsbDiag(L"PipeRefusals",T->PipeRefusals);UsbDiag(L"PipeFaults",T->PipeFaults);
+    UsbDiag(L"Packets",UsbDiagClamp(T->Packets));UsbDiag(L"InKiB",UsbDiagClamp(T->InBytes/1024U));
+    UsbDiag(L"Processors",KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));
+    UsbDiag(L"MaxXferUs",UsbDiagClamp(T->MaxXferUs));UsbDiag(L"MaxXferEp",T->MaxXferId);
+    UsbDiag(L"PeakMaxXferUs",T->PeakMaxXfer);UsbDiag(L"PeakXferEp",T->PeakXferId);
+    UsbDiag(L"LastPipeFault",T->LastPipeFault);
+  }
+  T->WindowStart=Now;T->StartBusy=T->BusyUs;T->StartSpin=T->SpinUs;T->StartWorks=T->Works;
+  T->MaxWorkUs=T->MaxGapUs=T->MaxXferUs=0;T->Passes=0;
   T->MaxXferId=0;
 }
+/* The host has port interrupts but no reliable notification of lost VBUS
+ * or DEVCTL session. Keep one health deadline. The permanent root interrupt
+ * request is not a transfer. A bound interrupt IN pipe polls in hardware.
+ * EndpointLock excludes arrivals between choosing a deadline and arming it. */
+static ULONG UsbServiceDelayLocked(USB_CONTROLLER *D,ULONGLONG Now) {
+  ULONGLONG Delay=USB_TYPEC_POLL_US;
+  ULONG Scanned=0;
+  PLIST_ENTRY Link;
+  if(!D->Online || D->Stopping || D->LeavingD0 || D->HostRevoked) return 0;
+  if(D->KickPending || D->AddressWaiting || D->ColdStartPending) return USB_SERVICE_US;
+  if(D->IsrHoldoffUntil>Now) Delay=min(Delay,D->IsrHoldoffUntil-Now);
+  if((D->TypecProbe || D->RouteProbe || D->WaitingForVbus) && D->NextVbusProbe>Now)
+    Delay=min(Delay,D->NextVbusProbe-Now);
+  if(D->SessionRestart && D->SessionDeadline>Now) Delay=min(Delay,D->SessionDeadline-Now);
+  if(!(D->Core.PortStatus&MUSB_PORT_SUSPEND)) {
+    if(D->Control.Request || D->IsoPipeCount) return USB_SERVICE_US;
+    for(Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
+      USB_ENDPOINT *E=CONTAINING_RECORD(Link,USB_ENDPOINT,Link);
+      ULONGLONG Interval;
+      // More than one pass of endpoints: service the unvisited ones soon.
+      if(++Scanned>USB_EP_BUDGET) return USB_SERVICE_US;
+      if(E->Dead || E->Stopped || !UsbWaiting(E) || !E->Device->Enabled) continue;
+      if(E->Type!=USB_ENDPOINT_TYPE_INTERRUPT) return USB_SERVICE_US;
+      if(E->Pipe) Interval=E->PollUs;
+      else Interval=E->NextPoll>Now?E->NextPoll-Now:0;
+      if(Interval<=USB_SERVICE_US) return USB_SERVICE_US;
+      Delay=min(Delay,Interval);
+    }
+  }
+  return (ULONG)max(Delay,USB_SERVICE_US);
+}
+
 static void UsbWork(WDFWORKITEM Work) {
   USB_CONTROLLER *D=UsbObject(Work)->Controller; WDFREQUEST Request;
   ULONG I,Count,Pass; USB_ENDPOINT *E; uint16_t Status,Change; ULONGLONG Started,Ended;
-  BOOLEAN Again=FALSE;
+  BOOLEAN Again=FALSE,ManagementFull=FALSE;
   WdfSpinLockAcquire(D->EndpointLock);
   if(D->WorkerThread) {
     WdfSpinLockRelease(D->EndpointLock);
@@ -2554,6 +2593,7 @@ static void UsbWork(WDFWORKITEM Work) {
   }
   D->WorkerThread=PsGetCurrentThread();
   D->WorkerScheduled=TRUE;
+  D->KickPending=FALSE;
   WdfSpinLockRelease(D->EndpointLock);
   Started=UsbNow(NULL);
   if(D->Stats.LastEnd && D->Stats.PipeMask && Started-D->Stats.LastEnd>D->Stats.MaxGapUs)
@@ -2577,6 +2617,7 @@ static void UsbWork(WDFWORKITEM Work) {
     else UsbRunRoot(D,R);
     if(D->Stopping) goto Done;
   }
+  ManagementFull=I==8;
   if(UsbGetRootPortStatus(D,&Status,&Change)==MusbOk) {
     ULONG Pending=Change&~D->LastPortChange;
     D->LastPortChange=Change;
@@ -2625,7 +2666,7 @@ static void UsbWork(WDFWORKITEM Work) {
   }
   // Out of passes or time with data still moving: queue the work item again
   // so other system work runs in between, without waiting for the timer.
-  // Anything else waits for the next tick, so a client that resubmits a
+  // Other requests wait until their deadline, so a client resubmitting a
   // failing URB at once cannot keep the worker busy.
   Again=D->PassData;
 Done:
@@ -2640,16 +2681,27 @@ Done:
   }
   WdfSpinLockAcquire(D->EndpointLock);
   UsbUpdatePortInterruptLocked(D,TRUE);
+  D->Published.Works=D->Stats.Works;
+  D->Published.BusyUs=D->Stats.BusyUs;
+  D->Published.SpinUs=D->Stats.SpinUs;
+  D->Published.Packets=D->Stats.Packets;
+  D->Published.PipeFaults=D->Stats.PipeFaults;
   D->WorkerThread=NULL;
   D->WorkerScheduled=FALSE;
   InterlockedExchange(&D->WorkAgain,0);
   if(Again) UsbScheduleLocked(D);
+  else {
+    ULONG Delay;
+    if(ManagementFull) D->KickPending=TRUE;
+    Delay=UsbServiceDelayLocked(D,UsbNow(NULL));
+    if(Delay) WdfTimerStart(D->Timer,-(LONGLONG)Delay*10);
+  }
   WdfSpinLockRelease(D->EndpointLock);
 }
 static void UsbTimer(WDFTIMER Timer) {
   USB_CONTROLLER *D=UsbObject(Timer)->Controller;
   WdfSpinLockAcquire(D->EndpointLock);
-  UsbScheduleLocked(D);
+  if(!D->WorkerThread) UsbScheduleLocked(D);
   WdfSpinLockRelease(D->EndpointLock);
 }
 static void UsbSubmit(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
@@ -2660,6 +2712,27 @@ static void UsbSubmit(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
 }
 static void UsbIoControl(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
   WDFDEVICE Device=WdfIoQueueGetDevice(Q);
+  if(Code==IOCTL_MTK_USB_READ_STATS) {
+    USB_CONTROLLER *D=UsbControllerContext(Device);
+    MTK_USB_STATS *Stats;
+    NTSTATUS S;
+    if(In) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
+    if(Out<sizeof(*Stats)) {UsbCompleteNow(R,STATUS_BUFFER_TOO_SMALL);return;}
+    S=WdfRequestRetrieveOutputBuffer(R,sizeof(*Stats),(PVOID *)&Stats,NULL);
+    if(!NT_SUCCESS(S)) {UsbCompleteNow(R,S);return;}
+    // No register reads, power transition, persistent writes or packet data.
+    WdfSpinLockAcquire(D->EndpointLock);
+    *Stats=D->Published;
+    Stats->Version=MTK_USB_STATS_VERSION;
+    Stats->Size=sizeof(*Stats);
+    Stats->SampleUs=UsbNow(NULL);
+    Stats->Interrupts=D->IsrClaims;
+    Stats->DpcRuns=D->DpcRuns;
+    Stats->Reserved=0;
+    WdfSpinLockRelease(D->EndpointLock);
+    WdfRequestCompleteWithInformation(R,STATUS_SUCCESS,sizeof(*Stats));
+    return;
+  }
   if(!UcxIoDeviceControl(Device,R,Out,In,Code)) UsbCompleteNow(R,STATUS_NOT_SUPPORTED);
 }
 static NTSTATUS UsbManualQueue(USB_CONTROLLER *D,WDFOBJECT Parent,WDFQUEUE *Q) {
@@ -2786,6 +2859,7 @@ static void UsbStopEndpoint(USB_ENDPOINT *E,LONG Kind) {
   WdfSpinLockAcquire(D->EndpointLock);
   E->Stopped=1;
   E->StopKind|=Kind;
+  if(E->Pipe) UsbScheduleLocked(D); // disarm a polled pipe without waiting for bInterval
   Start=UsbPrepareEndpointStopLocked(E);CheckComplete=E->QueueStopIssued;
   if(!Start && !CheckComplete)E->QueueStopPending=1;
   WdfSpinLockRelease(D->EndpointLock);
@@ -3365,7 +3439,7 @@ static int UsbTcDelay(void *Context,uint32_t Milliseconds) {
   return KeDelayExecutionThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS?0:1;
 }
 /* Written when the state, the last error, an event or a start-up changes;
- * a probe, fault or I2C retry count alone at most every USB_DIAG_WINDOW_US. */
+ * throttle bus faults and retries, ignore probe counts and timing peaks. */
 static void UsbTcDiag(USB_CONTROLLER *D) {
   USB_TC *T=&D->Tc;
   // A probe that found nothing is routine; report it as idle.
@@ -3376,17 +3450,13 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
                P->HardResetsReceived+P->SoftResets+P->Swaps+T->PdRecoveries+P->Svids+
                (ULONG)P->IdentityDone+(ULONG)P->CableDone+((ULONG)P->State<<20)+
                T->Sinks+T->SinkInputs+((ULONG)T->SinkRp<<28);
-  ULONG Index,Count,Routine=T->Probes+T->Husb.Faults+D->TcI2cRetries;
+  ULONG Index,Count,BusFaults=T->Husb.Faults+D->TcI2cRetries;
   ULONGLONG Now=UsbNow(NULL);
-  // A peak is news once it grows by a quarter (and 100 us), not every step.
-  BOOLEAN Peaks=D->TcStepPeakUs>D->TcDiagStepPeak+D->TcDiagStepPeak/4U+100U ||
-                D->TcQueryPeakUs>D->TcDiagQueryPeak+D->TcDiagQueryPeak/4U+100U;
   if(State==D->TcDiagState && T->LastError==D->TcDiagError && Events==D->TcDiagEvents &&
-      T->PowerUps==D->TcDiagPowerUps && !Peaks &&
-      (T->State==UsbTcProbing || Routine==D->TcDiagRoutine || Now-D->TcDiagAt<USB_DIAG_WINDOW_US)) return;
+      T->PowerUps==D->TcDiagPowerUps &&
+      (BusFaults==D->TcDiagBusFaults || Now-D->TcDiagAt<USB_DIAG_WINDOW_US)) return;
   D->TcDiagState=State;D->TcDiagError=T->LastError;D->TcDiagEvents=Events;
-  D->TcDiagPowerUps=T->PowerUps;D->TcDiagRoutine=Routine;D->TcDiagAt=Now;
-  D->TcDiagStepPeak=D->TcStepPeakUs;D->TcDiagQueryPeak=D->TcQueryPeakUs;
+  D->TcDiagPowerUps=T->PowerUps;D->TcDiagBusFaults=BusFaults;D->TcDiagAt=Now;
   UsbDiag(L"TcStepPeakUs",D->TcStepPeakUs);UsbDiag(L"TcQueryPeakUs",D->TcQueryPeakUs);
   UsbDiag(L"TcOwnerDefers",D->TcOwnerDefers);
   UsbDiag(L"TcOwnerBusy",D->TcOwnerBusy);UsbDiag(L"TcOwnerErrors",D->TcOwnerErrors);
@@ -5123,7 +5193,7 @@ static NTSTATUS UsbLifecycleResult(BOOLEAN Prepare,ULONG Step,ULONG Detail,NTSTA
     UsbDiag(Prepare?L"MtkUsbPrepareStage":L"MtkUsbReleaseStage",Step);
     UsbDiag(Prepare?L"MtkUsbPrepareDetail":L"MtkUsbReleaseDetail",Detail);
     UsbDiag(Prepare?L"MtkUsbPrepareStatus":L"MtkUsbReleaseStatus",(ULONG)Status);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID,NT_SUCCESS(Status)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+    if(!NT_SUCCESS(Status)) DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_ERROR_LEVEL,
         "MtkUsb: %s step %lu status 0x%08lx detail %lu\n",
         Prepare?"prepare":"release",Step,(ULONG)Status,Detail);
   }
@@ -5311,9 +5381,6 @@ static void UsbStage(USB_CONTROLLER *D,USB_STAGE Stage,ULONG Detail) {
   if(Value==D->StageValue) return;
   D->StageValue=Value;
   UsbDiag(L"Stage",Value);
-  if(KeGetCurrentIrql()==PASSIVE_LEVEL)
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_INFO_LEVEL,
-        "MtkUsb: state %lu detail 0x%06lx\n",(ULONG)Stage,Detail&0xffffffU);
 }
 /* Per-start records: the previous start's values move to Prev<name> (and the
  * stage before that to OlderStage/OlderTcStage); this start's begin at 0. */
@@ -5366,6 +5433,8 @@ static void UsbDiagIsr(USB_CONTROLLER *D,ULONGLONG Now) {
       L"DpcRuns",L"DpcBudgetYields",L"DpcMaxUs"};
   ULONG Values[ARRAYSIZE(Names)],I;BOOLEAN Changed=FALSE;
   if(Now-D->IsrDiagAt<USB_ISR_DIAG_GAP_US && D->IsrDiagAt) return;
+  if(D->IsrSpurious==D->IsrDiag[3] && D->IsrMaskFailures==D->IsrDiag[4] &&
+     D->IsrQuiesces==D->IsrDiag[5]) return;
   Values[0]=D->IsrClaims;Values[1]=D->IsrUnclaimed;Values[2]=D->IsrForeign;
   Values[3]=D->IsrSpurious;Values[4]=D->IsrMaskFailures;Values[5]=D->IsrQuiesces;
   Values[6]=D->IsrLastStatus;Values[7]=D->IsrLastMask;
@@ -5795,7 +5864,6 @@ static void UsbControllerReset(UCXCONTROLLER C) {
     WdfSpinLockRelease(D->EndpointLock);
     WdfIoQueueStart(D->Management);
     WdfIoQueueStart(D->RootInterrupt);
-    WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(1));
     Recovered=TRUE;
   }
   WdfSpinLockAcquire(D->EndpointLock);
@@ -5806,6 +5874,7 @@ static void UsbControllerReset(UCXCONTROLLER C) {
   }
   if(Recovered) {
     D->Online=1;
+    WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(1));
     D->WaitingForVbus=FALSE;D->SessionRestart=FALSE;D->SessionOvercurrent=FALSE;
     D->SessionRetries=USB_SESSION_RETRIES;
   } else {
@@ -6142,7 +6211,7 @@ static NTSTATUS UsbResumeResult(ULONG Step,NTSTATUS Status) {
   if(KeGetCurrentIrql()==PASSIVE_LEVEL) {
     UsbDiag(L"MtkUsbResumeStage",Step);
     UsbDiag(L"MtkUsbResumeStatus",(ULONG)Status);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID,NT_SUCCESS(Status)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+    if(!NT_SUCCESS(Status)) DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_ERROR_LEVEL,
         "MtkUsb: retained resume step %lu status 0x%08lx\n",Step,(ULONG)Status);
   }
   return Status;
@@ -6410,7 +6479,12 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   BOOLEAN PowerLost=FALSE;
   BOOLEAN CanResume=Target==WdfPowerDeviceD1 || Target==WdfPowerDeviceD2 || Target==WdfPowerDeviceD3;
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D,TRUE,NULL);
+  BOOLEAN Drained=FALSE;
+  S=UsbQuiesce(D,TRUE,&Drained);
+  if(Drained) {
+    NTSTATUS CompletionStatus=KeWaitForSingleObject(&D->CompletionDrained,Executive,KernelMode,FALSE,NULL);
+    if(CompletionStatus!=STATUS_SUCCESS) S=CompletionStatus;
+  }
   UsbTcPowerDown(D);
   if(S!=STATUS_SUCCESS) goto NotStopped;
   if(D->SessionRestart) {
@@ -6612,6 +6686,8 @@ static BOOLEAN UsbIsUrsHostId(PCWSTR Ids,size_t Bytes) {
   return FALSE;
 }
 
+/* These UCX and connector requests do not hold power references. Without
+ * a port wake source, unattended S0 D3 would also lose the next hotplug. */
 static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_PNPPOWER_EVENT_CALLBACKS P;WDF_OBJECT_ATTRIBUTES A;WDFDEVICE Device;USB_CONTROLLER *D;NTSTATUS S;
   UCX_CONTROLLER_CONFIG C;UCX_ROOTHUB_CONFIG H;WDF_IO_QUEUE_CONFIG Q;WDF_WORKITEM_CONFIG W;WDF_TIMER_CONFIG T;
@@ -6652,8 +6728,9 @@ static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_WORKITEM_CONFIG_INIT(&W,UsbWork);W.AutomaticSerialization=FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   S=WdfWorkItemCreate(&W,&A,&D->Worker);if(!NT_SUCCESS(S)) return S;UsbObject(D->Worker)->Controller=D;
-  WDF_TIMER_CONFIG_INIT_PERIODIC(&T,UsbTimer,1);T.AutomaticSerialization=FALSE;
-  /* Without it the 1 ms period rounds to the 15.6 ms clock tick. */
+  WDF_TIMER_CONFIG_INIT(&T,UsbTimer);T.AutomaticSerialization=FALSE;
+  /* USB frame/transfer deadlines need 1 ms precision while the controller is
+   * active. KMDF requires TolerableDelay=0 for a high-resolution timer. */
   T.UseHighResolutionTimer=WdfTrue;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   A.ExecutionLevel=WdfExecutionLevelDispatch;
@@ -6661,8 +6738,10 @@ static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_WORKITEM_CONFIG_INIT(&W,UsbTcWork);W.AutomaticSerialization=FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   S=WdfWorkItemCreate(&W,&A,&D->TcWorker);if(!NT_SUCCESS(S)) return S;UsbObject(D->TcWorker)->Controller=D;
-  // One-shot: each USB-C step chooses the delay to the next (5 ms to 30 s).
-  WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;T.UseHighResolutionTimer=WdfTrue;
+  // One-shot: each USB-C step chooses the delay to the next (1 ms to 30 s).
+  // PD negotiation has short protocol deadlines even when UCX is idle.
+  WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;
+  T.UseHighResolutionTimer=WdfTrue;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   A.ExecutionLevel=WdfExecutionLevelDispatch;
   S=WdfTimerCreate(&T,&A,&D->TcTimer);if(!NT_SUCCESS(S)) return S;UsbObject(D->TcTimer)->Controller=D;
@@ -6873,7 +6952,8 @@ NTSTATUS UsbConnectorAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   Status=WdfWorkItemCreate(&W,&A,&D->TcWorker);
   if(!NT_SUCCESS(Status)) return Status;
   UsbObject(D->TcWorker)->Controller=D;
-  WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;T.UseHighResolutionTimer=WdfTrue;
+  WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;
+  T.UseHighResolutionTimer=WdfTrue;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   A.ExecutionLevel=WdfExecutionLevelDispatch;
   Status=WdfTimerCreate(&T,&A,&D->TcTimer);
@@ -6897,4 +6977,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {
   return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

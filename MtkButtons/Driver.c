@@ -3,6 +3,7 @@
 #include <initguid.h>
 #include <wdmguid.h>
 #define T70_TRACE_DRIVER "MtkButtons"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <vhf.h>
@@ -34,9 +35,6 @@
 #define BUTTONS_WRITE_TIMEOUT_MS 1000U
 #define BUTTONS_EXIT_WRITE_TIMEOUT_MS 250U
 #define BUTTONS_PMIC_RETRY_MS 1000U
-#define BUTTONS_DIAG_FAST_MS 2000U
-#define BUTTONS_DIAG_FAST_UNTIL_MS 20000U
-#define BUTTONS_DIAG_SLOW_MS 60000U
 #define BUTTONS_INTERFACE_CHARS 4096U
 
 /* Remote targets: the inbox injection interface and the two headset providers. */
@@ -125,7 +123,6 @@ typedef struct {
   uint32_t OpenTriedMs;      /* queue time of the write no further open is forced for */
   uint32_t WriteRetriedMs;   /* queue time of the write that failed once */
   uint32_t PmicRetryAtMs;
-  uint32_t LastDiagWriteMs;
   MALI_RESULT LastAckResult;
   MALI_RESULT LastSnapshotResult;
   MALI_RESULT LastLeaseResult;
@@ -251,7 +248,6 @@ static VOID ButtonsDiagWrite(BUTTONS_DEVICE *D, ULONG Reason) {
   R->State2 = (uint32_t)C->VolumeSuppressed | ((uint32_t)C->PowerSuppressed << 8) |
               ((uint32_t)C->Count << 16) | ((uint32_t)C->ResyncPending << 24);
 
-  D->LastDiagWriteMs = Now;
   D->DiagEventPending = FALSE;
   if (InterlockedExchange(&D->DiagState, 2) == 0) WdfWorkItemEnqueue(D->DiagWork);
 }
@@ -936,14 +932,6 @@ Exit:
   return Status;
 }
 
-static VOID ButtonsDiagMaybeWrite(BUTTONS_DEVICE *D, uint32_t Now) {
-  uint32_t Interval = (uint32_t)(Now - D->D0EntryMs) < BUTTONS_DIAG_FAST_UNTIL_MS
-                    ? BUTTONS_DIAG_FAST_MS : BUTTONS_DIAG_SLOW_MS;
-  if (D->DiagEventPending) ButtonsDiagWrite(D, MtkButtonsDiagEvent);
-  else if ((uint32_t)(Now - D->LastDiagWriteMs) >= Interval)
-    ButtonsDiagWrite(D, MtkButtonsDiagHeartbeat);
-}
-
 /* A single Consumer Control bit, Play/Pause (0x0c:0xcd). No keyboard,
  * power or volume usages. The report ID is part of the two-byte report. */
 static UCHAR MediaDescriptor[] = {
@@ -1468,7 +1456,7 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
     ButtonsCloseTargets(D);
     ButtonsSelectTimer(D);
-    ButtonsDiagMaybeWrite(D, ButtonsNowMs());
+    if (D->DiagEventPending) ButtonsDiagWrite(D, MtkButtonsDiagEvent);
   }
   WdfWaitLockRelease(D->Lock);
 
@@ -2171,4 +2159,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath) {
                          &Config, WDF_NO_HANDLE));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

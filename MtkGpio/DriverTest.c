@@ -122,12 +122,7 @@ static const UCHAR *AeiResource;
 static USHORT AeiResourceBytes;
 static unsigned AeiIoctls;
 static MG_DEVICE Device;
-static MG_DIAG_TIMER_CONTEXT TimerContext;
-static PFN_WDF_TIMER TimerCallback;
-static unsigned TimerCreates,TimerStarts,TimerStops,TimerWaits,DiagWrites;
-static LONGLONG TimerDue;
-static BOOLEAN TimerArmed,InTimerCallback;
-static NTSTATUS TimerCreateStatus;
+static unsigned TimerCreates,DiagWrites;
 static MG_DIAG_RECORD LastDiag;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[MG_SPACES+MG_BANKS],TranslatedResources[MG_SPACES+MG_BANKS];
 static WDFFUNC Table[WdfFunctionTableNumEntries];
@@ -160,34 +155,12 @@ NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG V
   DiagWrites++;
   return STATUS_SUCCESS;
 }
-static NTSTATUS TimerCreate(PWDF_DRIVER_GLOBALS G,PWDF_TIMER_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attributes,WDFTIMER *Timer) {
-  UNREFERENCED_PARAMETER(G);
-  CHECK(CurrentIrql==PASSIVE_LEVEL && Config && Attributes && Timer);
-  CHECK(Config->EvtTimerFunc==MgDiagTimer && Config->Period==0 && !Config->AutomaticSerialization);
-  CHECK(Attributes->ParentObject==(WDFOBJECT)7 && Attributes->ExecutionLevel==WdfExecutionLevelPassive &&
-        Attributes->ContextTypeInfo && Attributes->ContextTypeInfo->ContextSize==sizeof(TimerContext));
-  TimerCreates++;
-  if (!NT_SUCCESS(TimerCreateStatus)) return TimerCreateStatus;
-  memset(&TimerContext,0,sizeof(TimerContext)); TimerCallback=Config->EvtTimerFunc;
-  *Timer=(WDFTIMER)11; return STATUS_SUCCESS;
-}
-static BOOLEAN TimerStart(PWDF_DRIVER_GLOBALS G,WDFTIMER Timer,LONGLONG Due) {
-  BOOLEAN Was=TimerArmed; UNREFERENCED_PARAMETER(G);
-  CHECK(Timer==(WDFTIMER)11 && Due<0 && CurrentIrql==PASSIVE_LEVEL);
-  TimerStarts++; TimerDue=Due; TimerArmed=TRUE; return Was;
-}
-static BOOLEAN TimerStop(PWDF_DRIVER_GLOBALS G,WDFTIMER Timer,BOOLEAN Wait) {
-  BOOLEAN Was=TimerArmed; UNREFERENCED_PARAMETER(G);
-  /* A waiting stop: PASSIVE_LEVEL, never from the callback, no lock held. */
-  CHECK(Timer==(WDFTIMER)11 && CurrentIrql==PASSIVE_LEVEL && !InTimerCallback &&
-        !LockDepth && !SpinDepth && !InterfaceMutexDepth && (!Wait || !ConfigurationMutexDepth));
-  TimerStops++; TimerWaits+=Wait; TimerArmed=FALSE; return Was;
-}
-static void FireTimer(void) {
-  CHECK(TimerArmed && TimerCallback);
-  TimerArmed=FALSE; InTimerCallback=TRUE;
-  if (TimerCallback) TimerCallback((WDFTIMER)11);
-  InTimerCallback=FALSE;
+static NTSTATUS UnexpectedTimerCreate(PWDF_DRIVER_GLOBALS G,PWDF_TIMER_CONFIG Config,
+                                     PWDF_OBJECT_ATTRIBUTES Attributes,WDFTIMER *Timer) {
+  UNREFERENCED_PARAMETER(G); UNREFERENCED_PARAMETER(Config);
+  UNREFERENCED_PARAMETER(Attributes); UNREFERENCED_PARAMETER(Timer);
+  ++TimerCreates;
+  return STATUS_NOT_SUPPORTED;
 }
 static unsigned SpaceFor(PULONG Address,unsigned *Offset) {
   unsigned S;
@@ -525,7 +498,6 @@ static NTSTATUS AllocateContext(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PWDF_OBJE
 }
 static PVOID GetContext(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PCWDF_OBJECT_CONTEXT_TYPE_INFO Type) {
   UNREFERENCED_PARAMETER(G);
-  if (Object==(WDFOBJECT)11) { CHECK(Type->ContextSize==sizeof(TimerContext)); return &TimerContext; }
   CHECK(Object==(WDFOBJECT)7 && Type->ContextSize==sizeof(Lna)); return &Lna;
 }
 static NTSTATUS AddPost(WDFDRIVER Driver,WDFDEVICE D) {
@@ -612,9 +584,7 @@ static void Init(void) {
   PmicRundownInitialized=PmicRundownClosed=DetachOnPmicRelease=CompletePmicCallOnDrain=FALSE;
   PmicBankRace=PmicNoRace; PmicBankRaceOperations=0;
   PmicTokenAtUnlock=PmicGenerationAtUnlock=0;
-  TimerCreates=TimerStarts=TimerStops=TimerWaits=DiagWrites=0; TimerDue=0; TimerArmed=InTimerCallback=FALSE;
-  TimerCallback=NULL; TimerCreateStatus=STATUS_SUCCESS; memset(&LastDiag,0,sizeof(LastDiag));
-  memset(&TimerContext,0,sizeof(TimerContext));
+  TimerCreates=DiagWrites=0; memset(&LastDiag,0,sizeof(LastDiag));
   HardwareAccessible=TRUE; Stoppable=TRUE; Preprocess=NULL; PreprocessCalls=DispatchCalls=DrainDirqlOnStall=Stalls=0;
   PnpStateMask=PnpStateCalls=0; PnpStateCallback=NULL; memset(PreprocessSlot,0,sizeof(PreprocessSlot));
   memset(PreprocessMinorCount,0,sizeof(PreprocessMinorCount)); memset(PreprocessMinor,0,sizeof(PreprocessMinor)); memset(&Lna,0,sizeof(Lna)); memset(&LnaInterface,0,sizeof(LnaInterface));
@@ -1494,80 +1464,42 @@ static void PmicGateDetachFence(void) {
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
   Interface->Header.InterfaceDereference(Context);
 }
-/* Every successful start arms the timer; stop disarms it without waiting for a
- * registry write, release waits, and a late callback never re-arms. */
-static void DiagTimerLifecycle(void) {
-  GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0}; GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Active={0};
-  MG_DIAG_PIN_RECORD Slot; unsigned Before; uint32_t Logical=1U<<MG_PMIC_IRQ_NUMBER;
-  const uint32_t Seen=MG_SNAPSHOT_PENDING|MG_SNAPSHOT_MASKED|MG_SNAPSHOT_LEVEL|MG_SNAPSHOT_HIGH|
-                      MG_SNAPSHOT_INPUT|MG_SNAPSHOT_NO_PAD|MG_SNAPSHOT_VALID;
-  Start(); CHECK(TimerArmed && TimerStarts==1 && Device.Diag.Run==1);
-  FireTimer(); CHECK(Device.Diag.Ticks==1 && TimerArmed && TimerStarts==2);
-  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && !TimerArmed && TimerStops==1 && !TimerWaits && Device.Diag.Run==0);
-  Before=Operations; TimerCallback((WDFTIMER)11);
-  CHECK(!TimerArmed && TimerStarts==2 && Operations==Before && DiagWrites==1 &&
-        LastDiag.Ticks==1 && Device.Diag.Ticks==1);
-  /* A restore start re-arms the 2 s phase from tick 0. */
-  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && TimerArmed && TimerStarts==3 &&
-        TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && Device.Diag.Ticks==0 && DiagWrites==1);
-  FireTimer();
-  CHECK(LastDiag.Starts==2 && LastDiag.LastStartStatus==STATUS_SUCCESS && (LastDiag.Flags&MG_DIAG_FLAG_SAMPLED));
-  /* Release without a stop disarms too. */
-  CHECK(ReleaseController()==STATUS_SUCCESS && TimerStops==2 && TimerWaits==1 && !TimerArmed && Device.Diag.Run==0);
-  Start(); CHECK(StopAndReleaseController()==STATUS_SUCCESS && TimerStops==2 && TimerWaits==1 && !TimerArmed);
-  /* Without a timer the start record is still written. */
-  Init(); TimerCreateStatus=STATUS_INSUFFICIENT_RESOURCES; Prepare();
-  CHECK(TimerCreates==1 && !Device.Diag.Timer);
-  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !TimerArmed && TimerStarts==0);
-  CHECK(DiagWrites==1 && LastDiag.TimerStatus==STATUS_INSUFFICIENT_RESOURCES && !(LastDiag.Flags&MG_DIAG_FLAG_TIMER));
-  CHECK(StopAndReleaseController()==STATUS_SUCCESS && TimerStops==0);
-  /* The PMIC route is tracked under its logical pin and sampled without a pad read. */
-  Start(); Enable.BankId=MG_PMIC_IRQ_BANK; Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
-  Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
-  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS && Device.Diag.Pins[0].Key==MG_PMIC_IRQ_PIN+1);
-  Registers[1][MG_PMIC_EINT_BANK]|=MG_PMIC_EINT_BIT;
-  Active.BankId=MG_PMIC_IRQ_BANK; Active.EnabledMask=(ULONG64)Logical;
-  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==Logical && Device.Diag.Pins[0].Hits==1);
-  Before=Operations; GpioOperations=0; FireTimer(); Slot=LastDiag.Pins[0];
-  CHECK(Slot.Pin==MG_PMIC_IRQ_PIN && Slot.Hits==1 && Operations==Before+6 && GpioOperations==0);
-  CHECK(Slot.Samples==1 && Slot.PendingSamples==1 && Slot.DinHighSamples==0 && Slot.DinTransitions==0);
-  CHECK((Slot.HwBits&Seen)==(MG_SNAPSHOT_PENDING|MG_SNAPSHOT_LEVEL|MG_SNAPSHOT_HIGH|MG_SNAPSHOT_NO_PAD|MG_SNAPSHOT_VALID));
-  CHECK(StopAndReleaseController()==STATUS_SUCCESS && !TimerArmed);
-  /* Eight slots: a ninth pin is only counted. */
-  Start(); Enable.BankId=0; Enable.InterruptMode=Latched; Enable.Polarity=InterruptActiveLow;
-  for (Before=0;Before<9;Before++) { Enable.PinNumber=Before; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS); }
-  CHECK(Device.Diag.Pins[MG_DIAG_SLOTS-1].Key==MG_DIAG_SLOTS && Device.Diag.UntrackedEnables==1);
-  CHECK(Device.Diag.UntrackedEnables==1 && DiagWrites==0);
-  FireTimer();
-  CHECK(DiagWrites==1 && LastDiag.UntrackedEnables==1 &&
-        LastDiag.Pins[MG_DIAG_SLOTS-1].Pin==MG_DIAG_SLOTS-1);
-  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-  CHECK(ReleaseController()==STATUS_SUCCESS);
+/* Controller outcomes publish once; only successful starts take a pin snapshot. */
+static void DiagStartOutcomes(void) {
+  Init(); Prepare();
+  CHECK(TimerCreates==0 && DiagWrites==0);
+  AcpiStatus=STATUS_IO_TIMEOUT;
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_IO_TIMEOUT);
+  CHECK(TimerCreates==0 && DiagWrites==1 && LastDiag.Writes==1 && LastDiag.Starts==1 &&
+        LastDiag.LastStartStatus==STATUS_IO_TIMEOUT && LastDiag.Ticks==0 &&
+        LastDiag.TimerStatus==STATUS_NOT_SUPPORTED &&
+        LastDiag.Flags==MG_DIAG_FLAG_TRANSITION);
+  AcpiStatus=STATUS_SUCCESS;
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(TimerCreates==0 && DiagWrites==2 && LastDiag.Writes==2 && LastDiag.Starts==2 &&
+        LastDiag.LastStartStatus==STATUS_SUCCESS && LastDiag.Ticks==0 &&
+        LastDiag.TimerStatus==STATUS_NOT_SUPPORTED &&
+        LastDiag.Flags==(MG_DIAG_FLAG_ACTIVE|MG_DIAG_FLAG_SAMPLED));
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && DiagWrites==2);
 }
 /* GpioClx enables the emulated ActiveBoth cover line (EINT0, 10 ms debounce
  * emulated by GpioClx) as a level line and flips its polarity. The inherited
  * EINT0 debouncer is cleared for it, stays clear across flips, and comes back
- * on disable. The sampler sees the line go high and the pending status. */
+ * on disable. The active-interrupt query sees the line go high and pending. */
 static void CoverLine(void) {
   GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0}; GPIO_DISABLE_INTERRUPT_PARAMETERS Disable={0};
   GPIO_RECONFIGURE_INTERRUPTS_PARAMETERS Reconfigure={0}; GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Active={0};
-  MG_DIAG_PIN_RECORD Slot;
   Start(); Registers[1][0x500/4]=0x5171U; Registers[0][0x200/4]&=~1U; Registers[1][0]&=~1U;
   Enable.BankId=0; Enable.PinNumber=0; Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
   Enable.PullConfiguration=GPIO_PIN_PULL_CONFIGURATION_DEFAULT; Enable.DebounceTimeout=1000;
   CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS && Registers[1][0x500/4]==0x5100U);
   CHECK((Registers[1][0x140/4]&1U) && (Registers[1][0x300/4]&1U) && !(Registers[1][0x80/4]&1U));
-  FireTimer(); Slot=LastDiag.Pins[0];
-  CHECK(Slot.Pin==0 && !(Slot.HwBits&(MG_SNAPSHOT_DEBOUNCE|MG_SNAPSHOT_INPUT)) && (Slot.HwBits&MG_SNAPSHOT_VALID));
-  CHECK(Slot.Samples==1 && Slot.DinHighSamples==0 && Slot.PendingSamples==0);
+  CHECK(DiagWrites==1 && Device.Diag.Pins[0].Samples==0);
   /* Cover closes: the input goes high and the level line reports pending. */
   Registers[0][0x200/4]|=1U; Registers[1][0]|=1U;
   Active.BankId=0; Active.EnabledMask=1U;
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==1U);
-  FireTimer();
-  CHECK(Device.Diag.Pins[0].Hits==1 && Device.Diag.Pins[0].Samples==2 &&
-        Device.Diag.Pins[0].DinHighSamples==1 && Device.Diag.Pins[0].DinTransitions==1 &&
-        Device.Diag.Pins[0].PendingSamples==1 && DiagWrites==1 && LastDiag.Ticks==1);
+  CHECK(Device.Diag.Pins[0].Hits==1 && Device.Diag.Pins[0].Samples==0 && DiagWrites==1);
   Reconfigure.BankId=0; Reconfigure.PinNumber=0; Reconfigure.InterruptMode=LevelSensitive;
   Reconfigure.Polarity=InterruptActiveLow;
   CHECK(MgReconfigure(&Device,&Reconfigure)==STATUS_SUCCESS && !(Registers[1][0x300/4]&1U));
@@ -1840,9 +1772,7 @@ int TestMain(void) {
   Table[WdfCmResourceListGetDescriptorTableIndex]=(WDFFUNC)Resource;
   Table[WdfDeviceGetIoTargetTableIndex]=(WDFFUNC)IoTarget;
   Table[WdfIoTargetSendIoctlSynchronouslyTableIndex]=(WDFFUNC)Ioctl;
-  Table[WdfTimerCreateTableIndex]=(WDFFUNC)TimerCreate;
-  Table[WdfTimerStartTableIndex]=(WDFFUNC)TimerStart;
-  Table[WdfTimerStopTableIndex]=(WDFFUNC)TimerStop;
+  Table[WdfTimerCreateTableIndex]=(WDFFUNC)UnexpectedTimerCreate;
   GpioClxExportedInterfaces[AcquireInterruptLockIndex]=(PGPIO_CLX_EXPORTED_INTERFACES)Acquire;
   GpioClxExportedInterfaces[ReleaseInterruptLockIndex]=(PGPIO_CLX_EXPORTED_INTERFACES)Release;
   CHECK(MgInformation(NULL,&Info)==STATUS_SUCCESS && Info.TotalPins==MG_TOTAL_PINS &&
@@ -1877,13 +1807,13 @@ int TestMain(void) {
   }
   Init(); Prepare(); AcpiStatus=STATUS_IO_TIMEOUT;
   CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_IO_TIMEOUT && Writes==0);
-  /* A failed start is recorded, without MMIO sampling, and leaves the timer idle. */
-  CHECK(TimerCreates==1 && DiagWrites==1 && LastDiag.Starts==1 && LastDiag.LastStartStatus==STATUS_IO_TIMEOUT);
-  CHECK(LastDiag.Flags==MG_DIAG_FLAG_TRANSITION && !TimerArmed && TimerStarts==0);
+  /* A failed start publishes its status; a fresh successful start publishes its snapshot. */
+  CHECK(TimerCreates==0 && DiagWrites==1 && LastDiag.Starts==1 && LastDiag.LastStartStatus==STATUS_IO_TIMEOUT);
+  CHECK(LastDiag.Flags==MG_DIAG_FLAG_TRANSITION && LastDiag.Ticks==0 &&
+        LastDiag.TimerStatus==STATUS_NOT_SUPPORTED);
   Start(); CHECK(Ioctls==1 && Device.SeenStart && Device.Core.Active);
-  /* A successful start arms the 2 s passive timer; its first tick writes the record. */
-  CHECK(TimerCreates==1 && DiagWrites==0);
-  CHECK(TimerArmed && TimerStarts==1 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && TimerContext.Controller==&Device);
+  CHECK(TimerCreates==0 && DiagWrites==1 && LastDiag.Starts==1 &&
+        LastDiag.Flags==(MG_DIAG_FLAG_ACTIVE|MG_DIAG_FLAG_SAMPLED));
   Before=Writes; Mask.BankId=5; Clear.BankId=5;
   CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && MgClearInterrupts(&Device,&Clear)==STATUS_SUCCESS && Writes==Before);
   Mask.BankId=Clear.BankId=0;
@@ -1893,7 +1823,7 @@ int TestMain(void) {
   /* The first enable of a pin claims a diagnostic slot. */
   CHECK(Device.Diag.Pins[0].Key==10 && Device.Diag.Pins[1].Key==0 && Device.Diag.Pins[0].Enables==1);
   CHECK(Device.Diag.Pins[0].Mode==LevelSensitive && Device.Diag.Pins[0].Polarity==InterruptActiveLow &&
-        Device.Diag.Pins[0].LastEnableStatus==STATUS_SUCCESS && DiagWrites==0);
+        Device.Diag.Pins[0].LastEnableStatus==STATUS_SUCCESS && DiagWrites==1);
   Registers[1][0]=(1U<<9)|(1U<<10); Active.EnabledMask=UINT32_MAX;
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<9));
   CHECK(Device.Diag.ActiveQueries==1 && Device.Diag.ActiveQueriesWithBits==1 && Device.Diag.Pins[0].Hits==1);
@@ -1904,59 +1834,25 @@ int TestMain(void) {
   Reconfigure.PinNumber=9; Reconfigure.InterruptMode=Latched; Reconfigure.Polarity=InterruptActiveHigh;
   CHECK(MgReconfigure(&Device,&Reconfigure)==STATUS_SUCCESS && LockCalls==1);
   CHECK(!(Registers[1][0x140/4]&(1U<<9)) && (Registers[1][0x300/4]&(1U<<9)));
-  /* The timer callback writes the counters and a read-only line snapshot, then re-arms. */
+  /* No diagnostic sample or registry write follows ordinary interrupt callbacks. */
+  CHECK(DiagWrites==1 && Device.Diag.Pins[0].Samples==0);
+  Registers[0][0x200/4]|=1U<<9;
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && DiagWrites==1);
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   {
-    const uint32_t Seen=MG_SNAPSHOT_PENDING|MG_SNAPSHOT_MASKED|MG_SNAPSHOT_LEVEL|MG_SNAPSHOT_HIGH|
-                        MG_SNAPSHOT_INPUT|MG_SNAPSHOT_NO_PAD|MG_SNAPSHOT_VALID;
-    MG_DIAG_PIN_RECORD Slot; const MG_DIAG_PIN_RECORD *R=&Slot;
-    unsigned OpsBefore=Operations,WritesBefore=Writes,Tick,Count;
-    Registers[0][0x200/4]|=1U<<9;
-    FireTimer(); Slot=LastDiag.Pins[0];
-    /* One snapshot per slot: six EINT words, DIN, debounce, mux, PU, PD, IES. */
-    CHECK(DiagWrites==1 && LastDiag.Writes==1 && LastDiag.Ticks==1 && Writes==WritesBefore && Operations==OpsBefore+12);
-    CHECK(LastDiag.Version==MG_DIAG_VERSION && LastDiag.Size==sizeof(MG_DIAG_RECORD) && LastDiag.Size==560);
-    CHECK(LastDiag.Starts==1 && LastDiag.LastStartStatus==STATUS_SUCCESS && LastDiag.TimerStatus==STATUS_SUCCESS);
-    CHECK(LastDiag.SlotCount==MG_DIAG_SLOTS && LastDiag.Pins[MG_DIAG_SLOTS-1].Pin==MAXULONG && !LastDiag.Pins[1].HwBits);
-    CHECK(LastDiag.Flags==(MG_DIAG_FLAG_ACTIVE|MG_DIAG_FLAG_TIMER|MG_DIAG_FLAG_SAMPLED));
-    CHECK(TimerArmed && TimerStarts==2 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2) && Device.Diag.Run==1);
-    CHECK(R->Pin==9 && R->Mode==LevelSensitive && R->Polarity==InterruptActiveLow && R->Enables==1);
-    CHECK(R->Hits==1 && R->Masks==1 && R->Unmasks==1 && R->Clears==1 && R->Reconfigures==1 && R->Disables==0);
-    CHECK(R->LastEnableStatus==STATUS_SUCCESS && (R->HwBits&Seen)==(MG_SNAPSHOT_HIGH|MG_SNAPSHOT_INPUT|MG_SNAPSHOT_VALID));
-    CHECK(LastDiag.ActiveQueries==2 && LastDiag.ActiveQueriesWithBits==1 && LastDiag.Pins[1].Pin==MAXULONG);
-    /* The sampler counts what each tick saw. */
-    CHECK(R->Samples==1 && R->DinHighSamples==1 && R->DinTransitions==0 && R->PendingSamples==0);
-    Registers[0][0x200/4]&=~(1U<<9); FireTimer();
-    CHECK(Device.Diag.Pins[0].Samples==2 && Device.Diag.Pins[0].DinTransitions==1 &&
-          DiagWrites==1 && LastDiag.Ticks==1);
-    Registers[1][0]|=1U<<9; FireTimer();
-    CHECK(Device.Diag.Pins[0].Samples==3 && Device.Diag.Pins[0].PendingSamples==1 && DiagWrites==1);
-    Registers[1][0]&=~(1U<<9); Registers[0][0x200/4]|=1U<<9;
-    for (Tick=4;Tick<MG_DIAG_SAVE_TICKS;Tick++) {
-      FireTimer();
-      CHECK(DiagWrites==1 && TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(2));
-    }
-    FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(Device.Diag.Ticks==MG_DIAG_SAVE_TICKS && DiagWrites==2 && TimerStops==0);
-    CHECK(R->Samples==MG_DIAG_SAVE_TICKS && R->DinTransitions==2 &&
-          R->DinHighSamples==MG_DIAG_SAVE_TICKS-2 && R->PendingSamples==1);
-    CHECK(TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
-    MgDiagArm(&Device);
-    CHECK(Device.Diag.Ticks==MG_DIAG_SAVE_TICKS && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
-    /* The second save interval still observes changes between writes. */
-    for (Count=1;Count<MG_DIAG_SAVE_TICKS;Count++) {
-      if (Count==7) Registers[0][0x200/4]&=~(1U<<9);
-      FireTimer();
-      CHECK(TimerArmed && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30) && DiagWrites==2);
-    }
-    FireTimer(); Slot=LastDiag.Pins[0];
-    CHECK(Device.Diag.Ticks==2*MG_DIAG_SAVE_TICKS &&
-          DiagWrites==3 && LastDiag.Ticks==2*MG_DIAG_SAVE_TICKS);
-    CHECK(R->Samples==2*MG_DIAG_SAVE_TICKS && R->DinTransitions==3);
-    CHECK(R->DinHighSamples==MG_DIAG_SAVE_TICKS-2+6 && TimerDue==WDF_REL_TIMEOUT_IN_SEC(30));
-    /* Above PASSIVE_LEVEL the write is skipped, and so is the sample. */
-    CurrentIrql=DISPATCH_LEVEL; MgDiagWrite(&Device); MgDiagUpdate(&Device,TRUE,TRUE); CurrentIrql=PASSIVE_LEVEL;
-    CHECK(DiagWrites==3 && Device.Diag.Pins[0].Samples==2*MG_DIAG_SAVE_TICKS);
-    Registers[0][0x200/4]|=1U<<9;
+    const uint32_t Seen=MG_SNAPSHOT_HIGH|MG_SNAPSHOT_INPUT|MG_SNAPSHOT_VALID;
+    const MG_DIAG_PIN_RECORD *R=&LastDiag.Pins[0];
+    CHECK(DiagWrites==2 && LastDiag.Writes==2 && LastDiag.Starts==2 &&
+          LastDiag.LastStartStatus==STATUS_SUCCESS && LastDiag.Ticks==0 &&
+          LastDiag.TimerStatus==STATUS_NOT_SUPPORTED);
+    CHECK(LastDiag.Flags==(MG_DIAG_FLAG_ACTIVE|MG_DIAG_FLAG_SAMPLED) &&
+          LastDiag.Size==sizeof(MG_DIAG_RECORD) && LastDiag.Size==560 &&
+          LastDiag.Pins[MG_DIAG_SLOTS-1].Pin==MAXULONG);
+    CHECK(R->Pin==9 && R->Mode==LevelSensitive && R->Polarity==InterruptActiveLow &&
+          R->Enables==1 && R->Hits==1 && R->Masks==1 && R->Unmasks==1 &&
+          R->Clears==1 && R->Reconfigures==1 && R->Samples==1 &&
+          R->DinHighSamples==1 && R->DinTransitions==0 &&
+          (R->HwBits&Seen)==Seen);
   }
   Before=Writes; Enable.BankId=3; Enable.PinNumber=30;
   CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_NOT_SUPPORTED && Writes==Before);
@@ -2102,7 +1998,7 @@ int TestMain(void) {
   WakeMachineCode(); MaskAlwaysSucceeds(); AeiWakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
   LnaMachineCode(); LnaInterfaceMachineCode();
   HeadsetMachineCode();
-  ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();
+  ConnPinsMachineCode(); DiagStartOutcomes(); CoverLine(); FunctionConfigMachineCode();
   FirstOutputMachineCode(); InterleavedFirstOutputs();
   CHECK(LockDepth==0 && LockMask==0 && InterfaceMutexDepth==0);
   CHECK(ConfigurationMutexDepth==0);

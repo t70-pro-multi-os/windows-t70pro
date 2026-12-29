@@ -55,9 +55,9 @@ def check_inf():
     parts = version.strip().split(".")
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": (stamp >= datetime(2026, 12, 28) and len(parts) == 4
+        "DriverVer": (stamp >= datetime(2026, 12, 29) and len(parts) == 4
                       and all(re.fullmatch(r"[0-9]{1,5}", part) and int(part) <= 65535 for part in parts)
-                      and tuple(map(int, parts)) >= (0, 1, 0, 24)),
+                      and tuple(map(int, parts)) >= (0, 1, 0, 25)),
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,

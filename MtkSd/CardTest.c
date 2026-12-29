@@ -1149,11 +1149,25 @@ CardRecords(void)
     CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS && R->Gap.Ms >= 40000U && R->Gap.Ms < 40010U && R->Gap.What == 18U);
     CHECK(SdIoWrites == Published);
     Now += 100000000ULL;
-    CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 1 &&
-          LastSdIo.ReadCommands == R->ReadCommands);
+    CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published);
+    // Real DMA completions, unchanged negotiation, over three hours of I/O.
+    for (unsigned Interval = 0; Interval < 20; ++Interval) {
+        Now += 6000000000ULL;
+        CHECK(SimIo(FALSE, 0, 8, 1) == STATUS_SUCCESS);
+    }
+    QueueIoSnapshot(Slot, SdIoNegotiated);
+    CHECK(SdIoWrites == Published && R->ReadCommands == Reads + 32);
     Fault.ProgramUs = 1050000U;
-    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 2 &&
+    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && SdIoWrites == Published + 1 &&
+          LastSdIo.ReadCommands == R->ReadCommands &&
           LastSdIo.MaxUs >= 1000000U && LastSdIo.MaxIndex == 25U);
+    QueueIoSnapshot(Slot, SdIoAlert);
+    CHECK(SdIoWrites == Published + 1);
+    Now += 30000000ULL;
+    InjectIoAlertDuringWrite = TRUE;
+    QueueIoSnapshot(Slot, SdIoAlert);
+    CHECK(!InjectIoAlertDuringWrite && SdIoWrites == Published + 3 &&
+          LastSdIo.Errors == R->Errors && Slot->IoGeneration == Slot->IoWrittenGeneration);
     Fault.ProgramUs = 0;
     PortPowerDown();
     PowerBusy = 5;
@@ -1167,7 +1181,7 @@ CardRecords(void)
           R->Bus.What == SdResetHw && R->Bus.Ms >= 4000U);
     const ULONG BusWrites = SdIoWrites;
     CHECK(LastSdIo.Bus.Ms == R->Bus.Ms);
-    QueueIoSnapshot(Slot, SlotTime(), TRUE);
+    QueueIoSnapshot(Slot, SdIoAlert);
     CHECK(SdIoWrites == BusWrites);
     CHECK(PortPowerOn());
     SimDisk(48000000U, SdModeHigh);

@@ -33,6 +33,7 @@
 #include "ReservedMemory.h"
 #include "../MtkNvData/MtkNvData.h"
 #define T70_TRACE_DRIVER "MtkWlan"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 
 #define WLAN_FIRMWARE_MAX_BYTES (4U * 1024U * 1024U)
@@ -63,7 +64,6 @@ EVT_WIFI_DEVICE_SEND_COMMAND WlanSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER WlanCreateAdapter;
 EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE WlanCreateWifiDirectDevice;
 EVT_WDF_TIMER WlanTick;
-EVT_WDF_TIMER WlanRecordTimer;
 EVT_WDF_WORKITEM WlanWork;
 KDEFERRED_ROUTINE WlanServiceDpc;
 MTK_CONN_WLAN_REVOKE WlanConnRevoke;
@@ -105,6 +105,9 @@ typedef struct {
 } OUTBOX_RECORD;
 C_ASSERT(sizeof(OUTBOX_RECORD) % 8 == 0);
 
+/* The D0 datapath can call these helpers at DISPATCH_LEVEL. Keep the
+ * firmware driver-owned for D0; the LPCTL acquire poll belongs only in the
+ * serialized lifecycle path, never under this spin lock. */
 VOID WlanLockCore(WLAN_DEVICE *Wlan)
 {
     WdfSpinLockAcquire(Wlan->CoreLock);
@@ -306,16 +309,17 @@ static void OsRecordStart(void *Context, uint32_t Stage, int32_t Status, uint32_
         }
         ZwClose(Key);
     }
-    DbgPrintEx(DPFLTR_IHVNETWORK_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-               "MtkWlan: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
+    if (!NT_SUCCESS(Status))
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkWlan: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
 }
 
 static VOID WlanRecordLifecycle(WLAN_DEVICE *Wlan, PCWSTR Name, const char *Phase, NTSTATUS Status)
 {
     HANDLE Key;
-    DbgPrintEx(DPFLTR_IHVNETWORK_ID,
-               Status == STATUS_SUCCESS || Status == STATUS_PENDING ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-               "MtkWlan: %s status 0x%08lx\n", Phase, (ULONG)Status);
+    if (!NT_SUCCESS(Status))
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkWlan: %s status 0x%08lx\n", Phase, (ULONG)Status);
     if (NT_SUCCESS(WlanRecordKey(Wlan, KEY_SET_VALUE, &Key))) {
         UNICODE_STRING ValueName;
         RtlInitUnicodeString(&ValueName, Name);
@@ -757,9 +761,10 @@ static void OsReleaseLease(void *Context, bool Quiesced, bool FirmwareReset)
         }
         NTSTATUS Status = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, Flags);
         Wlan->LeaseReleaseStatus = Status;
-        DbgPrintEx(DPFLTR_IHVNETWORK_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-                   "MtkWlan: WCN0 lease release flags 0x%x status 0x%08lx\n",
-                   (unsigned)Flags, (ULONG)Status);
+        if (!NT_SUCCESS(Status))
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                       "MtkWlan: WCN0 lease release flags 0x%x status 0x%08lx\n",
+                       (unsigned)Flags, (ULONG)Status);
     }
 }
 
@@ -1065,12 +1070,6 @@ VOID WlanTick(WDFTIMER Timer)
     WlanUnlockCoreAndFlush(Wlan);
 }
 
-VOID WlanRecordTimer(WDFTIMER Timer)
-{
-    WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
-    WlanQueueWork(Wlan, WLAN_WORK_RECORD);
-}
-
 /* LifeLock held, before the first call using a newly acquired lease. */
 static VOID WlanPrepareCoreStart(WLAN_DEVICE *Wlan)
 {
@@ -1335,9 +1334,10 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     WlanPrepareCoreStart(Wlan);
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
     InterlockedExchange(&Wlan->D0Active, Status == STATUS_SUCCESS);
-    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL,
-               "MtkWlan: D0 core-stage=%lu status=0x%08lx detail=0x%08lx\n",
-               Wlan->Front.Diag.CoreStage, (ULONG)Status, Wlan->Front.CoreDetail);
+    if (!NT_SUCCESS(Status))
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkWlan: D0 core-stage=%lu status=0x%08lx detail=0x%08lx\n",
+                   Wlan->Front.Diag.CoreStage, (ULONG)Status, Wlan->Front.CoreDetail);
     NTSTATUS Cleanup = Wlan->Removed ? STATUS_PENDING : Wlan->Front.StartCleanupStatus;
     NTSTATUS Release = Wlan->LeaseReleaseStatus;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
@@ -1354,7 +1354,6 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         Wlan->TickDueUs = 0;
         WlanScheduleTickLocked(Wlan);
         WlanUnlockCore(Wlan);
-        WdfTimerStart(Wlan->RecordTimer, WDF_REL_TIMEOUT_IN_MS(WLAN_RECORD_MS));
         // Serve WFDMA status that arrived during the start.
         KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
     }
@@ -1388,7 +1387,6 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     Wlan->TickDueUs = 0;
     WlanUnlockCore(Wlan);
     WdfTimerStop(Wlan->Tick, TRUE);
-    WdfTimerStop(Wlan->RecordTimer, TRUE);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     Wlan->LeaseReleaseStatus = STATUS_PENDING;
     NTSTATUS Status = FrontD0Exit(&Wlan->Front, (uint32_t)Target);
@@ -1658,18 +1656,6 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         Status = WdfTimerCreate(&Timer, &Attributes, &Wlan->Tick);
     }
     if (Status == STATUS_SUCCESS) {
-        // The periodic timer queues registry writes to the existing passive worker.
-        WDF_OBJECT_ATTRIBUTES TimerAttributes;
-        WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
-        TimerAttributes.ParentObject = Device;
-        TimerAttributes.ExecutionLevel = WdfExecutionLevelDispatch;
-        WDF_TIMER_CONFIG Timer;
-        WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, WlanRecordTimer, WLAN_RECORD_MS);
-        Timer.TolerableDelay = TolerableDelayUnlimited;
-        Timer.AutomaticSerialization = FALSE;
-        Status = WdfTimerCreate(&Timer, &TimerAttributes, &Wlan->RecordTimer);
-    }
-    if (Status == STATUS_SUCCESS) {
         WDF_WORKITEM_CONFIG Work;
         WDF_WORKITEM_CONFIG_INIT(&Work, WlanWork);
         Work.AutomaticSerialization = FALSE;
@@ -1718,4 +1704,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object, PUNICODE_STRING Path)
     return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(WdfDriverCreate(Object, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE)));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

@@ -197,6 +197,46 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
     return MtkWlanOk;
 }
 
+MTK_WLAN_STATUS MtkWlanCoreAcquire(MTK_WLAN_CORE *Core)
+{
+    if (!Core || !Core->Initialized)
+        return MtkWlanInvalid;
+    if (!Core->Started || Core->Faulted)
+        return MtkWlanNotReady;
+    if (Core->DriverOwn)
+        return MtkWlanOk;
+    const MTK_WLAN_STATUS Status = WlanDriverOwn(Core);
+    if (Status != MtkWlanOk)
+        WlanFault(Core, Status, MtkWlanStageRunning, WLAN_REG_LPCTL);
+    return Status;
+}
+
+MTK_WLAN_STATUS MtkWlanCoreRelease(MTK_WLAN_CORE *Core)
+{
+    static const unsigned RxRings[] = {WlanRingRxData, WlanRingRxEvent};
+    if (!Core || !Core->Initialized)
+        return MtkWlanInvalid;
+    if (!Core->Started || Core->Faulted || !Core->DriverOwn)
+        return Core->Faulted ? MtkWlanDeviceError : MtkWlanOk;
+
+    /* Match stock halSetFWOwn: do not hand ownership over while an RX
+     * descriptor has completed and still needs host service. */
+    for (unsigned Index = 0; Index < sizeof(RxRings) / sizeof(RxRings[0]); ++Index) {
+        const WLAN_RING *Ring = &Core->Rings[RxRings[Index]];
+        const uint32_t Didx = WlanRead(Core, Ring->Register + WLAN_RING_DIDX);
+        if (Didx == UINT32_MAX || Didx >= Ring->Count) {
+            WlanFault(Core, MtkWlanDeviceError, MtkWlanStageRunning,
+                      Ring->Register + WLAN_RING_DIDX);
+            return MtkWlanDeviceError;
+        }
+        const uint32_t Next = Ring->Cpu + 1U == Ring->Count ? 0U : Ring->Cpu + 1U;
+        if (Next != Didx)
+            return MtkWlanPending;
+    }
+    WlanFirmwareOwn(Core);
+    return MtkWlanOk;
+}
+
 bool MtkWlanCoreDmaQuiesced(const MTK_WLAN_CORE *Core)
 {
     return Core && Core->Initialized && !Core->DmaRunning;
@@ -215,6 +255,23 @@ MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core)
         return MtkWlanInvalid;
     if (!Core->Touched)
         return MtkWlanOk;
+    /* If an explicit runtime handoff occurred, reclaim ownership before
+     * touching the device. On timeout, finish software requests and disconnect
+     * CONN, then let the lease owner reset the still-running device. */
+    if (!Core->DriverOwn && (Core->DmaRunning || Core->FirmwareRunning || Core->InterruptOn)) {
+        const MTK_WLAN_STATUS Own = WlanDriverOwn(Core);
+        if (Own != MtkWlanOk) {
+            WlanFault(Core, Own, MtkWlanStageRunning, WLAN_REG_LPCTL);
+            WlanMlmeStop(Core);
+            WlanDataStop(Core);
+            WlanCommandFlush(Core);
+            (void)Core->Platform.SetInterrupt(Core->Platform.Context, false);
+            Core->Started = false;
+            Core->Touched = Core->DmaRunning;
+            Core->InStart = false;
+            return Own;
+        }
+    }
     /* Complete everything the front end still waits for. */
     WlanMlmeStop(Core);
     WlanDataStop(Core);

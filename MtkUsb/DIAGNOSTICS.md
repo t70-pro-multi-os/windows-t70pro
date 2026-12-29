@@ -24,12 +24,29 @@ D0FailedAt, D0Failed, TcStage and D0ExitFailed remain unchanged.
   result is not the final cold fallback result; use Stage and D0Failed
   to see the final path. Deferred does not mean the port is ready.
 
-Debugger IHVDRIVER messages record stages/status from passive paths.
+Debugger IHVDRIVER messages record failure status from passive paths.
 No additional USB transfers or register accesses are required. Diagnostic
 registry values are visible immediately. Windows persists them on its regular
 schedule, so a sudden power loss can omit the latest entries.
 
 ## Worker and USB-C timing
+
+A one-shot timer backs up port interrupts. An idle host checks VBUS
+and session health every 100 ms. A port interrupt or newly queued request
+schedules work directly. Active PIO and isochronous transfers can request
+1 ms service. The independent Type-C timer follows its protocol deadlines.
+
+Use T70DeviceCheck's 15-second measurement for current activity.
+IOCTL_MTK_USB_READ_STATS returns a 64-byte versioned snapshot under
+EndpointLock. Counter differences include completed worker runs, busy
+and spin microseconds, IN pipe packets, claimed interrupts, completion
+DPCs and pipe faults. Spin time is included in worker time. The query
+does not sample USB registers or copy transfer contents.
+
+The registry holds the last window with a new pipe fault. A new interrupt
+mask fault, spurious interrupt or quiesce saves the ISR counters at most
+once per second. Normal traffic, Type-C probe counts and timing peaks
+alone do not update the registry. Old values can outlive the current run.
 
 * MaxXferUs and MaxXferEp: the longest control transfer or single EP1
   PIO transfer in the 10-second window, and its endpoint (engine status

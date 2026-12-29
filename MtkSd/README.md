@@ -197,10 +197,12 @@ Notes the slot makes itself carry these values:
 | `0x53490001` | claims | interrupts claimed with MSDC1 unreadable |
 
 `MtkSdIo` holds transfer totals and, from version 3, timing records for
-diagnosing a freeze. Ordinary I/O publishes a snapshot at most once a minute.
-A clock or width change updates it on the next transfer. Failures, transfers
-lasting at least one second and new bus delays of at least one second share
-a two-second publication interval.
+diagnosing a freeze. Successful I/O keeps updating the in-memory totals and
+never schedules a timed registry write. The first valid negotiated clock and
+width, later changes to clock, width, mode or sampling, actual power transitions,
+and transport recovery events publish a snapshot. Failures and transfers
+lasting at least one second publish immediately, with repeated alerts coalesced
+for up to two seconds. Crash dump operation does not write diagnostics.
 Its 200 bytes are 32-bit words except where noted.
 
 | Offset | Content |

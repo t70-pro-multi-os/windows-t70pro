@@ -51,6 +51,15 @@ def host_tests(work, images, firmware_only):
                      *[part for folder in wdk for part in ("-isystem", folder)]])
 
 
+def driver_policy_test():
+    driver = (HERE / "Driver.c").read_text()
+    device = (HERE / "Device.h").read_text()
+    if any(name in driver for name in ("WlanRecordTimer", "MtkWlanCoreAcquire(", "MtkWlanCoreRelease(")):
+        raise ValueError("Driver.c must not poll firmware ownership from the D0 datapath or run a diagnostic timer")
+    if "RecordTimer" in device or "WLAN_RECORD_MS" in device:
+        raise ValueError("Device.h still declares a periodic diagnostic timer")
+
+
 def firmware_sources():
     return [HERE / "Core" / name for name in ("WlanHal.c", "WlanFwdl.c")]
 
@@ -91,6 +100,7 @@ def main():
     parser.add_argument("--firmware-only", action="store_true", help="exercise the ROM downloader up to firmware-ready")
     parser.add_argument("--host-only", action="store_true", help="skip the WDK compile")
     args = parser.parse_args()
+    driver_policy_test()
     images = [args.stock_firmware / f"WIFI_RAM_CODE_soc2_2_{flavor}_1.bin" for flavor in ("1d", "1e")]
     if not all(image.is_file() for image in images):
         parser.error("stock WLAN RAM images are required for the firmware plan tests")

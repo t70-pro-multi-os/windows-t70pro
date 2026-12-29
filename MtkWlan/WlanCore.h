@@ -339,6 +339,13 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
 /* Stops WFDMA, masks interrupts and returns firmware own. Idempotent;
  * safe after a failed Start and from the CONN revoke callback. */
 MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core);
+/* Explicit owner-control primitives. Acquire may poll for up to the LPCTL
+ * timeout and must run at PASSIVE_LEVEL with all core activity serialized;
+ * never call it under a spin lock or from a DPC. Release returns Pending while
+ * either RX ring has unserviced descriptors. The KMDF front end keeps driver
+ * ownership throughout D0. */
+MTK_WLAN_STATUS MtkWlanCoreAcquire(MTK_WLAN_CORE *Core);
+MTK_WLAN_STATUS MtkWlanCoreRelease(MTK_WLAN_CORE *Core);
 /* Caller serializes these queries with start and stop. */
 bool MtkWlanCoreDmaQuiesced(const MTK_WLAN_CORE *Core);
 /* Something since the last start made stock reset the chip

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
+#include "../MtkUsb/UsbStats.h"
 #include <cfg.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
@@ -230,18 +232,18 @@ static void Thermal()
 static void Storage()
 {
     DWORD io[50] = {}, bytes = sizeof(io);
-    Line(L"\r\nSD 누적 기록\r\n");
+    Line(L"\r\nSD 최근 시작/오류 저장 스냅샷 (누적 전송 계수)\r\n");
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\MtkSd",
                     L"MtkSdIo", RRF_RT_REG_BINARY, nullptr, io, &bytes) == ERROR_SUCCESS &&
         bytes >= 56 && io[0] >= 1 && io[0] <= 3) {
+        Line(L"스냅샷 저장 시점  부팅 후 %.1f초\r\n", io[2]/1000.0);
         Line(L"협상  %.1f MHz / %lu비트  ·  블록 전송 실패 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
         Line(L"최장 블록 전송  %.1f ms (CMD%lu)\r\n", io[10]/1000.0, io[11]);
         if (io[0] == 3 && bytes >= 140 && io[20])
-            Line(L"최장 SD 요청  %lu ms (CMD%lu, 부팅 후 %.1f초)  ·  최장 버스 작업 %lu ms\r\n",
+            Line(L"최장 SD 요청  %lu ms (CMD%lu, 요청 당시 부팅 후 %.1f초)  ·  최장 버스 작업 %lu ms\r\n",
                  io[20], io[21], io[22]/1000.0, io[26]);
-    } else Line(L"MtkSd 기록 없음\r\n");
+    } else Line(L"MtkSd 스냅샷 없음\r\n");
 }
-
 static void CpuParking()
 {
     ULONG bytes = 0;
@@ -267,9 +269,214 @@ static void CpuParking()
     HeapFree(GetProcessHeap(), 0, buffer);
 }
 
+enum UsbReadStatus {
+    UsbReadOk, UsbNoHost, UsbAccessDenied, UsbUnsupported, UsbInvalidResponse, UsbReadFailed
+};
+
+static GUID UsbHostControllerInterface =
+    {0x3abf6f2d, 0x71c4, 0x462a, {0x8a,0x92,0x1e,0x68,0x61,0xe6,0xaf,0x27}};
+
+static UsbReadStatus FindUsbHostPath(wchar_t **result)
+{
+    *result = nullptr;
+    ULONG chars = 0;
+    if (CM_Get_Device_ID_List_SizeW(&chars, nullptr, CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS)
+        return UsbReadFailed;
+    if (chars < 2) return UsbNoHost;
+    if (chars > 1048576) return UsbInvalidResponse;
+    auto *ids = static_cast<wchar_t *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                  static_cast<SIZE_T>(chars) * sizeof(wchar_t)));
+    if (!ids) return UsbReadFailed;
+    if (CM_Get_Device_ID_ListW(nullptr, ids, chars, CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS) {
+        HeapFree(GetProcessHeap(), 0, ids);
+        return UsbReadFailed;
+    }
+    const wchar_t prefix[] = L"ACPI\\HANA67AC\\";
+    bool queryFailed = false;
+    for (wchar_t *id = ids; *id; id += wcslen(id) + 1) {
+        if (_wcsnicmp(id, prefix, ARRAYSIZE(prefix) - 1) != 0) continue;
+        ULONG pathChars = 0;
+        const CONFIGRET sizeResult = CM_Get_Device_Interface_List_SizeW(
+            &pathChars, &UsbHostControllerInterface, id, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (sizeResult != CR_SUCCESS) {
+            queryFailed = true;
+            continue;
+        }
+        if (pathChars < 2) continue;
+        if (pathChars > 65536) {
+            queryFailed = true;
+            continue;
+        }
+        auto *paths = static_cast<wchar_t *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                        static_cast<SIZE_T>(pathChars) * sizeof(wchar_t)));
+        if (!paths) {
+            queryFailed = true;
+            continue;
+        }
+        const CONFIGRET listResult = CM_Get_Device_Interface_ListW(
+            &UsbHostControllerInterface, id, paths, pathChars, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (listResult == CR_SUCCESS && paths[0]) {
+            *result = paths;
+            HeapFree(GetProcessHeap(), 0, ids);
+            return UsbReadOk;
+        }
+        if (listResult != CR_SUCCESS) queryFailed = true;
+        HeapFree(GetProcessHeap(), 0, paths);
+    }
+    HeapFree(GetProcessHeap(), 0, ids);
+    return queryFailed ? UsbReadFailed : UsbNoHost;
+}
+static UsbReadStatus ReadUsbStats(MTK_USB_STATS *stats, DWORD *error)
+{
+    *error = ERROR_SUCCESS;
+    wchar_t *path = nullptr;
+    UsbReadStatus status = FindUsbHostPath(&path);
+    if (status != UsbReadOk) return status;
+    HANDLE device = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    const DWORD createError = device == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    HeapFree(GetProcessHeap(), 0, path);
+    if (device == INVALID_HANDLE_VALUE) {
+        *error = createError;
+        return *error == ERROR_ACCESS_DENIED ? UsbAccessDenied : UsbReadFailed;
+    }
+    DWORD bytes = 0;
+    const BOOL ok = DeviceIoControl(device, IOCTL_MTK_USB_READ_STATS, nullptr, 0,
+                                    stats, sizeof(*stats), &bytes, nullptr);
+    const DWORD callError = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(device);
+    if (!ok) {
+        *error = callError;
+        if (callError == ERROR_ACCESS_DENIED) return UsbAccessDenied;
+        if (callError == ERROR_INVALID_FUNCTION || callError == ERROR_NOT_SUPPORTED)
+            return UsbUnsupported;
+        return UsbReadFailed;
+    }
+    if (bytes >= sizeof(stats->Version) && stats->Version != MTK_USB_STATS_VERSION)
+        return UsbUnsupported;
+    if (bytes != sizeof(*stats) || stats->Size != sizeof(*stats))
+        return UsbInvalidResponse;
+    return UsbReadOk;
+}
+
+static constexpr bool UsbCountersMonotonic(const MTK_USB_STATS &before, const MTK_USB_STATS &after)
+{
+    return after.SampleUs > before.SampleUs &&
+           after.Works >= before.Works && after.BusyUs >= before.BusyUs &&
+           after.SpinUs >= before.SpinUs && after.Packets >= before.Packets &&
+           after.Interrupts >= before.Interrupts && after.DpcRuns >= before.DpcRuns &&
+           after.PipeFaults >= before.PipeFaults;
+}
+static_assert(UsbCountersMonotonic(
+    MTK_USB_STATS{MTK_USB_STATS_VERSION, static_cast<ULONG>(sizeof(MTK_USB_STATS)), 100, 1, 2, 3, 4, 5, 6, 7, 0},
+    MTK_USB_STATS{MTK_USB_STATS_VERSION, static_cast<ULONG>(sizeof(MTK_USB_STATS)), 200, 2, 3, 4, 5, 6, 7, 8, 0}),
+    "monotonic USB counters are accepted");
+static_assert(!UsbCountersMonotonic(
+    MTK_USB_STATS{MTK_USB_STATS_VERSION, static_cast<ULONG>(sizeof(MTK_USB_STATS)), 100, 2, 2, 3, 4, 5, 6, 7, 0},
+    MTK_USB_STATS{MTK_USB_STATS_VERSION, static_cast<ULONG>(sizeof(MTK_USB_STATS)), 200, 1, 3, 4, 5, 6, 7, 8, 0}),
+    "reset USB counters are rejected");
+
+static const wchar_t *UsbStatusText(UsbReadStatus status)
+{
+    switch (status) {
+    case UsbNoHost: return L"해당 T70 USB 호스트 인터페이스 없음";
+    case UsbAccessDenied: return L"읽기 접근 거부";
+    case UsbUnsupported: return L"통계 IOCTL 또는 버전 미지원";
+    case UsbInvalidResponse: return L"통계 응답 크기/버전 오류";
+    default: return L"읽기 실패";
+    }
+}
+
+static void ReportUsbStats(UsbReadStatus beforeStatus, DWORD beforeError, const MTK_USB_STATS &before,
+                          UsbReadStatus afterStatus, DWORD afterError, const MTK_USB_STATS &after)
+{
+    if (beforeStatus != UsbReadOk) {
+        if (beforeStatus == UsbReadFailed && beforeError != ERROR_SUCCESS)
+            Line(L"T70 USB 통계: 시작 조회 불가 (%s, 오류 %lu)\r\n",
+                                                  UsbStatusText(beforeStatus), beforeError);
+        else Line(L"T70 USB 통계: 시작 조회 불가 (%s)\r\n", UsbStatusText(beforeStatus));
+        return;
+    }
+    if (afterStatus != UsbReadOk) {
+        if (afterStatus == UsbReadFailed && afterError != ERROR_SUCCESS)
+            Line(L"T70 USB 통계: 종료 조회 불가 (%s, 오류 %lu)\r\n",
+                                                 UsbStatusText(afterStatus), afterError);
+        else Line(L"T70 USB 통계: 종료 조회 불가 (%s)\r\n", UsbStatusText(afterStatus));
+        return;
+    }
+    if (!UsbCountersMonotonic(before, after)) {
+        Line(L"T70 USB 통계: 시간 역행 또는 카운터 재설정으로 구간 계산 불가\r\n");
+        return;
+    }
+    const ULONGLONG elapsedUs = after.SampleUs - before.SampleUs;
+    const double elapsed = static_cast<double>(elapsedUs);
+    const double elapsedSeconds = elapsed / 1000000.0;
+    const double workRate = static_cast<double>(after.Works - before.Works) * 1000000.0 / elapsed;
+    const double packetRate = static_cast<double>(after.Packets - before.Packets) * 1000000.0 / elapsed;
+    const double busyUs = static_cast<double>(after.BusyUs - before.BusyUs);
+    const double busySeconds = busyUs / 1000000.0;
+    const double spinSeconds = static_cast<double>(after.SpinUs - before.SpinUs) / 1000000.0;
+    const double duty = busyUs * 100.0 / elapsed;
+    const double interruptRate = static_cast<double>(after.Interrupts - before.Interrupts) * 1000000.0 / elapsed;
+    const ULONG pipeFaults = after.PipeFaults - before.PipeFaults;
+    Line(L"T70 USB 호스트: 작업 %.2f회/초 · 패킷 %.2f회/초 · 작업자 바쁨 %.3f초/%.2f초 (%.1f%% 경과시간, CPU 사용률 아님) · 스핀 대기 %.3f초 · 인터럽트 %.2f회/초 · 파이프 오류 +%lu회\r\n",
+         workRate, packetRate, busySeconds, elapsedSeconds, duty, spinSeconds, interruptRate, pipeFaults);
+}
+
+static void WaitUntilQpc(LONGLONG deadline, LONGLONG frequency)
+{
+    for (;;) {
+        LARGE_INTEGER now;
+        if (!QueryPerformanceCounter(&now) || now.QuadPart >= deadline) return;
+        const LONGLONG remaining = deadline - now.QuadPart;
+        const LONGLONG milliseconds = remaining * 1000 / frequency;
+        Sleep(milliseconds > 2 ? static_cast<DWORD>(milliseconds - 1) : 1);
+    }
+}
+
+static void PrintCounter(bool collected, PDH_HCOUNTER counter, double scale, const wchar_t *format)
+{
+    double value;
+    if (collected && ReadCounter(counter, value)) Line(format, value * scale);
+    else Line(L"값 없음");
+}
+
+static void PrintDiskAverage(bool collected, PDH_HCOUNTER rateCounter, PDH_HCOUNTER latencyCounter)
+{
+    double rate, latency;
+    if (!collected || !ReadCounter(rateCounter, rate)) Line(L"값 없음");
+    else if (rate <= 0) Line(L"I/O 없음");
+    else if (!ReadCounter(latencyCounter, latency)) Line(L"값 없음");
+    else Line(L"%.1f", latency * 1000);
+}
+
+struct DiskPeak {
+    unsigned valid;
+    bool hasIo;
+    double ms;
+};
+
+static void SampleDiskPeak(DiskPeak &peak, bool intervalValid,
+                           PDH_HCOUNTER rateCounter, PDH_HCOUNTER latencyCounter)
+{
+    double rate, latency;
+    if (!intervalValid || !ReadCounter(rateCounter, rate) || !ReadCounter(latencyCounter, latency)) return;
+    ++peak.valid;
+    if (rate <= 0) return;
+    if (!peak.hasIo || latency * 1000 > peak.ms) peak.ms = latency * 1000;
+    peak.hasIo = true;
+}
+
+static void PrintDiskPeak(const DiskPeak &peak)
+{
+    if (peak.hasIo) Line(L"%.1f%s", peak.ms, peak.valid == 4 ? L"" : L"*");
+    else if (peak.valid) Line(peak.valid == 4 ? L"I/O 없음" : L"I/O 없음*");
+    else Line(L"값 없음");
+}
+
 static void Performance(bool trackLag)
 {
-    enum { Cpu, Dpc, Mhz, C2, C3, ReadMs, WriteMs, Queue, ReadRate, WriteRate, PageReads };
+    enum { Cpu, Dpc, Mhz, C2, C3, ReadMs, WriteMs, Queue, ReadRate, WriteRate, PageReads, Interrupts, Available };
     wchar_t system[MAX_PATH] = {}, read[100], write[100], queue[100], reads[100], writes[100];
     if (!GetWindowsDirectoryW(system, ARRAYSIZE(system)) || system[1] != L':') wcscpy_s(system, L"C:");
     const wchar_t drive = system[0];
@@ -291,13 +498,20 @@ static void Performance(bool trackLag)
         {reads, nullptr, 1, nullptr},
         {writes, nullptr, 1, nullptr},
         {L"\\Memory\\Page Reads/sec", nullptr, 1, nullptr},
+        {L"\\Processor(_Total)\\Interrupts/sec", nullptr, 1, nullptr},
+        {L"\\Memory\\Available MBytes", nullptr, 1, nullptr},
     };
     Line(L"\r\n%u초 %s  ·  논리 프로세서 %lu개\r\n", trackLag ? LagSeconds : 2u,
          trackLag ? L"잔랙 측정" : L"성능 샘플", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
     CpuParking();
+    MTK_USB_STATS usbBefore = {}, usbAfter = {};
+    DWORD usbBeforeError = ERROR_SUCCESS, usbAfterError = ERROR_SUCCESS;
+    UsbReadStatus usbBeforeStatus = UsbReadFailed, usbAfterStatus = UsbReadFailed;
+    if (trackLag) usbBeforeStatus = ReadUsbStats(&usbBefore, &usbBeforeError);
+
     PDH_HQUERY query = nullptr;
     if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
-        Line(L"성능 카운터가 응답하지 않습니다.\r\n");
+        Line(L"성능 카운터가 응답하지 않습니다\r\n");
     if (query) {
         for (auto &row : rows) PdhAddEnglishCounterW(query, row.path, 0, &row.handle);
         PdhCollectQueryData(query);
@@ -315,46 +529,105 @@ static void Performance(bool trackLag)
         return;
     }
 
+    struct FastCounter { const wchar_t *path; PDH_HCOUNTER handle; };
+    FastCounter fast[] = {
+        {reads, nullptr}, {writes, nullptr},
+        {read, nullptr}, {write, nullptr},
+    };
+    PDH_HQUERY fastQuery = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &fastQuery) == ERROR_SUCCESS) {
+        for (auto &counter : fast) PdhAddEnglishCounterW(fastQuery, counter.path, 0, &counter.handle);
+    } else Line(L"250ms 디스크 표본을 열지 못했습니다\r\n");
+    const bool fastReady = fastQuery && PdhCollectQueryData(fastQuery) == ERROR_SUCCESS;
+    LARGE_INTEGER fastPrevious = {};
+    if (fastReady) QueryPerformanceCounter(&fastPrevious);
+
     DWM_TIMING_INFO previous = {};
     previous.cbSize = sizeof(previous);
     bool haveDwm = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &previous));
     if (haveDwm && previous.rateRefresh.uiDenominator)
         Line(L"DWM 보고 주사율  %.2f Hz\r\n",
              static_cast<double>(previous.rateRefresh.uiNumerator) / previous.rateRefresh.uiDenominator);
-    Line(L"경과  CPU%% / DPC%% / MHz  ·  읽기 ms / 쓰기 ms / 대기열 / 페이지 읽기·초  ·  DWM 합성 / 지연 / 드롭 / 누락\r\n");
-    const unsigned columns[] = {Cpu, Dpc, Mhz, ReadMs, WriteMs, Queue, PageReads};
-    const ULONGLONG start = GetTickCount64();
-    for (unsigned sample = 0; sample < LagSeconds; ++sample) {
-        Sleep(1000);
-        const bool collected = query && PdhCollectQueryData(query) == ERROR_SUCCESS;
-        Line(L"%5.1fs", (GetTickCount64() - start) / 1000.0);
-        for (unsigned column : columns) {
-            double value;
-            double rate;
-            bool hasIo = true;
-            if (column == ReadMs || column == WriteMs)
-                hasIo = ReadCounter(rows[column == ReadMs ? ReadRate : WriteRate].handle, rate) && rate > 0;
-            Line(column == Cpu || column == ReadMs ? L"  ·  " : L" / ");
-            if (collected && hasIo && ReadCounter(rows[column].handle, value))
-                Line(L"%.1f", value * rows[column].scale);
-            else Line(L"—");
+    Line(L"경과 | CPU%% | CPU 인터럽트/초 | 사용 가능 RAM MiB | DPC%% | MHz | 읽기/쓰기 1초 평균 ms | 읽기/쓰기 250ms 구간 평균 최고 ms | 대기열 | 페이지 읽기/s | DWM 합성/지연/드롭/누락\r\n");
+    Line(L"250ms 최고는 각 구간 평균 중 가장 큰 값이며 개별 I/O 최댓값이 아닙니다. * 표본 일부 누락.\r\n");
+
+    LARGE_INTEGER frequency = {}, start = {};
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&start)) {
+        Line(L"QPC 경과 시간을 읽지 못했습니다\r\n");
+        usbAfterStatus = ReadUsbStats(&usbAfter, &usbAfterError);
+        ReportUsbStats(usbBeforeStatus, usbBeforeError, usbBefore,
+                       usbAfterStatus, usbAfterError, usbAfter);
+        if (fastQuery) PdhCloseQuery(fastQuery);
+        if (query) PdhCloseQuery(query);
+        return;
+    }
+
+    for (unsigned second = 0; second < LagSeconds; ++second) {
+        DiskPeak readPeak = {}, writePeak = {};
+        for (unsigned quarter = 0; quarter < 4; ++quarter) {
+            const unsigned tick = second * 4 + quarter + 1;
+            WaitUntilQpc(start.QuadPart + frequency.QuadPart * tick / 4, frequency.QuadPart);
+            const bool fastCollected = fastQuery && PdhCollectQueryData(fastQuery) == ERROR_SUCCESS;
+            LARGE_INTEGER sampleTime = {};
+            bool intervalValid = false;
+            if (fastCollected && QueryPerformanceCounter(&sampleTime)) {
+                const LONGLONG interval = sampleTime.QuadPart - fastPrevious.QuadPart;
+                intervalValid = fastPrevious.QuadPart && interval >= frequency.QuadPart / 8 &&
+                                interval <= frequency.QuadPart * 3 / 8;
+                fastPrevious = sampleTime;
+            }
+            SampleDiskPeak(readPeak, intervalValid, fast[0].handle, fast[2].handle);
+            SampleDiskPeak(writePeak, intervalValid, fast[1].handle, fast[3].handle);
         }
+
+        const bool collected = query && PdhCollectQueryData(query) == ERROR_SUCCESS;
+        LARGE_INTEGER rowTime = {};
+        const bool hasTime = QueryPerformanceCounter(&rowTime);
+        if (hasTime) Line(L"%.2fs", static_cast<double>(rowTime.QuadPart - start.QuadPart) / frequency.QuadPart);
+        else Line(L"값 없음");
+        Line(L"  ");
+        PrintCounter(collected, rows[Cpu].handle, 1, L"%.1f");
+        Line(L" / ");
+        PrintCounter(collected, rows[Interrupts].handle, 1, L"%.1f");
+        Line(L" / ");
+        PrintCounter(collected, rows[Available].handle, 1, L"%.0f");
+        Line(L" / ");
+        PrintCounter(collected, rows[Dpc].handle, 1, L"%.1f");
+        Line(L" / ");
+        PrintCounter(collected, rows[Mhz].handle, 1, L"%.0f");
+        Line(L"  ·  ");
+        PrintDiskAverage(collected, rows[ReadRate].handle, rows[ReadMs].handle);
+        Line(L" / ");
+        PrintDiskAverage(collected, rows[WriteRate].handle, rows[WriteMs].handle);
+        Line(L"  ·  ");
+        PrintDiskPeak(readPeak);
+        Line(L" / ");
+        PrintDiskPeak(writePeak);
+        Line(L"  ·  ");
+        PrintCounter(collected, rows[Queue].handle, 1, L"%.2f");
+        Line(L" / ");
+        PrintCounter(collected, rows[PageReads].handle, 1, L"%.1f");
         DWM_TIMING_INFO now = {};
         now.cbSize = sizeof(now);
         const bool dwmNow = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &now));
         if (haveDwm && dwmNow && now.cFrame >= previous.cFrame &&
             now.cFramesLate >= previous.cFramesLate && now.cFramesDropped >= previous.cFramesDropped &&
             now.cFramesMissed >= previous.cFramesMissed) {
-            Line(L"  ·  %llu / %llu / %llu / %llu\r\n", now.cFrame - previous.cFrame,
+            Line(L"  ·  %llu/%llu/%llu/%llu\r\n", now.cFrame - previous.cFrame,
                  now.cFramesLate - previous.cFramesLate, now.cFramesDropped - previous.cFramesDropped,
                  now.cFramesMissed - previous.cFramesMissed);
         } else Line(L"  ·  DWM 값 없음\r\n");
         previous = now;
         haveDwm = dwmNow;
     }
+
+    usbAfterStatus = ReadUsbStats(&usbAfter, &usbAfterError);
+    ReportUsbStats(usbBeforeStatus, usbBeforeError, usbBefore,
+                   usbAfterStatus, usbAfterError, usbAfter);
+    if (fastQuery) PdhCloseQuery(fastQuery);
     if (query) PdhCloseQuery(query);
 }
-
 static void Collect(bool trackLag)
 {
     report[0] = 0;
@@ -425,7 +698,7 @@ static LRESULT CALLBACK Window(HWND parent, UINT message, WPARAM w, LPARAM l)
         const auto font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
         const HWND controls[] = {view, refresh, lag, copy};
         for (HWND control : controls) SendMessageW(control, WM_SETFONT, font, TRUE);
-        SetWindowTextW(view, L"새로 고침은 장치와 2초 성능을 조회합니다. 잔랙 15초 측정은 화면과 시스템 응답을 같이 기록합니다.");
+        SetWindowTextW(view, L"새로 고침은 장치와 2초 성능을 조회합니다. 잔랙 15초 측정은 CPU·RAM·디스크·T70 USB 호스트·DWM을 기록합니다.");
         EnableWindow(copy, FALSE);
         return 0;
     }

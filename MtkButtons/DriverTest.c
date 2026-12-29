@@ -3006,14 +3006,11 @@ static void TestDiagnosticRecord(void) {
         mLastRecord.Version == MTK_BUTTONS_DIAG_VERSION &&
         mLastRecord.Size == sizeof(MTK_BUTTONS_DIAG_RECORD));
   CHECK(mRegOpens == mRegCloses && mRegSets == mRegOpens);
-  /* Heartbeats: every 2 s during the first 20 s, then every 60 s. */
-  Run(BUTTONS_DIAG_FAST_UNTIL_MS);
+  /* Long idle periods keep functional polling alive without diagnostic writes. */
   Sets = mRegSets;
-  Run(BUTTONS_DIAG_SLOW_MS);
-  CHECK(mRegSets == Sets + 1U && mLastRecord.Reason == MtkButtonsDiagHeartbeat);
-  CHECK(mLastRecord.TimerTicks > 3000U && mLastRecord.WorkRuns == mLastRecord.TimerTicks + 1U);
-  CHECK(mLastRecord.MsSinceD0 > BUTTONS_DIAG_SLOW_MS + BUTTONS_DIAG_FAST_UNTIL_MS - 2100U &&
-        mLastRecord.MsSinceD0 <= BUTTONS_DIAG_SLOW_MS + BUTTONS_DIAG_FAST_UNTIL_MS);
+  Run(80000U);
+  CHECK(mRegSets == Sets && (uint32_t)mDevice.TimerTicks > 3000U &&
+        mDevice.Diag.WorkRuns == (uint32_t)mDevice.TimerTicks + 1U);
   /* A key event is written at once. */
   Sets = mRegSets;
   SetKeys(MTK_BUTTON_STATE_POWER);

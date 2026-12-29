@@ -200,6 +200,7 @@ SameBytes(const UCHAR *A, const UCHAR *B, ULONG Bytes)
 /* MtkSlot: the worker runs at once, as a PASSIVE system thread would. */
 static UCHAR WorkToken;
 static ULONG WorkAllocs, WorkFrees, WorkQueues, RecordWrites, SdIoWrites;
+static BOOLEAN InjectIoAlertDuringWrite;
 static SD_RECORD LastSlotRecord;
 static SD_IO_RECORD LastSdIo;
 static UCHAR CardWorkToken;
@@ -299,6 +300,14 @@ WriteRegistry(ULONG Relative, PCWSTR Path, PCWSTR Name, ULONG Type, PVOID Data, 
               Name[4] == L'd' && Name[5] == L'I' && Name[6] == L'o' && Name[7] == 0);
         RtlCopyMemory(&LastSdIo, Data, sizeof(LastSdIo));
         ++SdIoWrites;
+        if (InjectIoAlertDuringWrite) {
+            KIRQL SavedIrql;
+            InjectIoAlertDuringWrite = FALSE;
+            SavedIrql = SlotLock(Slot);
+            Slot->IoRecord.Errors++;
+            InterlockedIncrement(&Slot->IoGeneration);
+            SlotUnlock(Slot, SavedIrql);
+        }
         return STATUS_SUCCESS;
     }
     CHECK(Relative == RTL_REGISTRY_SERVICES && Type == REG_BINARY && Length == sizeof(SD_RECORD) &&
@@ -1780,6 +1789,7 @@ ReadAndStop(void)
     /* Successful block I/O is counted, not noted: 1 command and 128 blocks. */
     const LONG NotesBefore = Slot->Record.Count;
     const LONG RoutineBefore = Slot->Record.Routine;
+    QueueIoSnapshot(Slot, SdIoNegotiated);
     const SD_IO_RECORD IoBefore = Slot->IoRecord;
     const ULONG IoWritesBefore = SdIoWrites;
     BeginRead(512, 128, TRUE);
@@ -1809,15 +1819,14 @@ ReadAndStop(void)
     CHECK(ReadBuffer[0] == 0xCC && ReadBuffer[1 + 128 * 512] == 0xCC);
     CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer && !Queued);
     CHECK(Slot->Record.Count == NotesBefore && Slot->Record.Routine == RoutineBefore + 129);
-    /* MtkSdIo: one read of 128 blocks, 128 block hand-overs, nothing failed,
-     * written by the worker with the card clock and bus width. */
+    /* Normal I/O updates RAM totals without another registry write. */
     CHECK(!Slot->IoActive && Slot->IoRecord.ReadCommands == IoBefore.ReadCommands + 1 &&
           Slot->IoRecord.ReadBlocks == IoBefore.ReadBlocks + 128 &&
           Slot->IoRecord.Rounds == IoBefore.Rounds + 128 && Slot->IoRecord.Errors == IoBefore.Errors &&
           Slot->IoRecord.WriteCommands == IoBefore.WriteCommands && Slot->IoRecord.Passes > IoBefore.Passes &&
           Slot->IoRecord.ReadUs == IoBefore.ReadUs + 4000U && Slot->IoRecord.MaxIndex == 18);
-    CHECK(SdIoWrites == IoWritesBefore + 1 && LastSdIo.Version == 3 &&
-          LastSdIo.ReadBlocks == Slot->IoRecord.ReadBlocks && LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
+    CHECK(SdIoWrites == IoWritesBefore && LastSdIo.Version == 3 &&
+          LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
           LastSdIo.BusWidth == Slot->BusWidth && LastSdIo.RecordWrites == Slot->IoRecord.RecordWrites);
     CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
 }
@@ -2941,6 +2950,11 @@ TimeoutAndRemoval(void)
     CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && Hclk && Source);
     CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
 
+    /* The next Initialize publishes a fresh controller with zero transfers.
+     * Inspect the active slot's power-transition record before that reset. */
+    CHECK(SdIoWrites > 0 && LastSdIo.Version == 3 && LastSdIo.ReadCommands > 0);
+    CHECK(LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
+
     /* Removal with a STOP that only the core reset ends still releases
      * everything. */
     BeginRead(512, 1, FALSE);
@@ -3394,6 +3408,7 @@ DumpMode(void)
           IoctlAllocations == IoctlBefore && !Timer && !Queued && !Locked && !ControlHeld &&
           Registers[MSDC_INTEN / 4] == 0);
     CHECK(Writes[0] + Writes[1] + Writes[2] + Writes[3] == ClockCalls && PadWrites == PadsBefore);
+    CHECK(Slot->Record.Count == 0 && Slot->IoGeneration == 0 && Slot->IoWrittenGeneration == 0);
 
     DumpPort = FALSE;
     DumpHook = NULL;
@@ -3442,9 +3457,8 @@ TestMain(void)
     CHECK(WorkAllocs > 0 && WorkQueues > 0 && RecordWrites > 0 && LastSlotRecord.Version == 1);
     CHECK(LastSlotRecord.Count > 0 && LastSlotRecord.Writes > 0 && LastSlotRecord.Writes <= SD_RECORD_WRITES);
     CHECK(LastSlotRecord.Notes[(ULONG)(LastSlotRecord.Count - 1) % SD_NOTE_SLOTS].Line != 0);
-    CHECK(SdIoWrites > 0 && LastSdIo.Version == 3 && LastSdIo.ReadCommands > 0);
     /* Each slot allocated a high-resolution poll timer and cleanup deleted it. */
-    CHECK(HrAllocs > 0 && HrDeletes > 0 && LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
+    CHECK(HrAllocs > 0 && HrDeletes > 0);
     CardNotifications();
     CardTests();
     return (int)Failure;

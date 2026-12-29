@@ -280,12 +280,11 @@ typedef struct {
 } SD_RECORD;
 C_ASSERT(sizeof(SD_NOTE) == 16);
 C_ASSERT(sizeof(SD_RECORD) == 16 + 16 * SD_NOTE_SLOTS);
-/* Block transfers since start, kept beside MtkSlot as REG_BINARY MtkSdIo at
- * most once a minute on the normal path. Errors and long transfers have a
- * separate, shorter interval. A transfer runs from its CMD17/18/24/25 to the
- * last block; Rounds counts the per-block hand-overs to SDPORT (PIO), Passes
- * the slot DPC runs, ReadUs/WriteUs the summed transfer times. */
-#define SD_IO_RECORD_MS 60000U
+/* Block totals stay in RAM during ordinary I/O. MtkSdIo is published for
+ * negotiated hardware changes, recovery events, failures, or slow requests.
+ * A transfer runs from CMD17/18/24/25 to the last block; Rounds counts the
+ * per-block hand-overs to SDPORT (PIO), Passes the slot DPC runs, and ReadUs/
+ * WriteUs the summed transfer times. */
 #define SD_IO_ALERT_MS 2000U
 /* The longest of a kind, what it was and when it ended (ms since boot). */
 typedef struct {
@@ -460,8 +459,8 @@ typedef struct {
     SD_RECORD Record;
     /* The block transfer in flight (IoActive) and the MtkSdIo totals. */
     SD_IO_RECORD IoRecord;
-    volatile LONG IoDirty;
-    ULONGLONG IoFlushed;
+    volatile LONG IoGeneration;
+    volatile LONG IoWrittenGeneration;
     ULONGLONG IoAlert;
     ULONGLONG IoStart;
     ULONG IoBlocks;
@@ -471,6 +470,8 @@ typedef struct {
 } MTK_SD_SLOT;
 
 static IO_WORKITEM_ROUTINE RecordWorker;
+typedef enum { SdIoNegotiated, SdIoAlert, SdIoTransition } SD_IO_EVENT;
+static void QueueIoSnapshot(MTK_SD_SLOT *Slot, SD_IO_EVENT Event);
 
 /* The clock of every limit. KeQueryInterruptTime is only accurate within a
  * clock tick, up to 15.625 ms of a 20 ms limit (MSDN
@@ -576,14 +577,15 @@ NoteLongest(SD_IO_LONGEST *Longest, ULONGLONG Start, ULONG What)
     return FALSE;
 }
 
-/* DISPATCH_LEVEL or lower, outside Slot->Lock: the worker writes MtkSlot
- * while it has news and write budget, and MtkSdIo when IoDue. News past the
- * budget goes with the next MtkSdIo. */
+/* DISPATCH_LEVEL or lower, outside Slot->Lock. */
 static void
-QueueRecord(MTK_SD_SLOT *Slot, BOOLEAN IoDue)
+QueueRecord(MTK_SD_SLOT *Slot)
 {
+    const LONG IoGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
+    const LONG IoWritten = InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0);
+
     if (Slot->RecordWork != NULL &&
-        ((Slot->RecordDirty != 0 && Slot->Record.Writes < SD_RECORD_WRITES) || IoDue) &&
+        ((Slot->RecordDirty != 0 && Slot->Record.Writes < SD_RECORD_WRITES) || IoGeneration != IoWritten) &&
         InterlockedCompareExchange(&Slot->RecordState, 1, 0) == 0) {
         IoQueueWorkItem(Slot->RecordWork, RecordWorker, DelayedWorkQueue, Slot);
     }
@@ -595,6 +597,9 @@ QueueRecord(MTK_SD_SLOT *Slot, BOOLEAN IoDue)
 static void
 SdNoteAt(MTK_SD_SLOT *Slot, ULONG Line, ULONG Status, ULONG Value)
 {
+    if (Slot->CrashdumpMode) {
+        return;
+    }
     ULONG Index = (ULONG)InterlockedIncrement(&Slot->Record.Count) - 1U;
     SD_NOTE *Note = &Slot->Record.Notes[Index % SD_NOTE_SLOTS];
 
@@ -607,7 +612,7 @@ SdNoteAt(MTK_SD_SLOT *Slot, ULONG Line, ULONG Status, ULONG Value)
     Note->Value = Value;
     Note->Ms = (ULONG)(KeQueryInterruptTime() / 10000ULL);
     InterlockedExchange(&Slot->RecordDirty, 1);
-    QueueRecord(Slot, FALSE);
+    QueueRecord(Slot);
 }
 #define SdNote(Slot, Status, Value) SdNoteAt((Slot), __LINE__, (ULONG)(Status), (ULONG)(Value))
 
@@ -616,6 +621,9 @@ SdNoteAt(MTK_SD_SLOT *Slot, ULONG Line, ULONG Status, ULONG Value)
 static void
 SdNoteSetupAt(MTK_SD_SLOT *Slot, ULONG Line, bool Success, ULONG Status, ULONG Value)
 {
+    if (Slot->CrashdumpMode) {
+        return;
+    }
     if (Success && Slot->IoRecord.ReadCommands != 0) {
         InterlockedIncrement(&Slot->Record.Routine);
     } else {
@@ -722,8 +730,17 @@ TakeRequest(MTK_SD_SLOT *Slot, NTSTATUS Status)
 static void
 WritePassNotes(MTK_SD_SLOT *Slot, const SD_PASS_NOTES *Notes)
 {
+    BOOLEAN Snapshot = FALSE;
     for (ULONG Index = 0; Index < Notes->Count; ++Index) {
+        const ULONG Kind = Notes->Note[Index].Value & 0xffff0000U;
+        if ((Notes->Note[Index].Value & 0xffff000fU) == SD_NOTE_RECOVERY(1, 0) ||
+            Kind == SD_NOTE_LATE || Kind == SD_NOTE_RESENT) {
+            Snapshot = TRUE;
+        }
         SdNoteAt(Slot, Notes->Note[Index].Line, Notes->Note[Index].Status, Notes->Note[Index].Value);
+    }
+    if (Snapshot) {
+        QueueIoSnapshot(Slot, SdIoTransition);
     }
 }
 
@@ -733,34 +750,59 @@ RecordWorker(PDEVICE_OBJECT Device, PVOID Context)
     MTK_SD_SLOT *Slot = Context;
     SD_RECORD Copy;
     ULONG Round;
+    LONG IoGeneration;
+    BOOLEAN IoWriteFailed = FALSE, HaveIo = FALSE;
 
     UNREFERENCED_PARAMETER(Device);
-    for (Round = 0; Round < 4U && (Slot->Record.Writes < SD_RECORD_WRITES || Slot->IoDirty != 0) &&
+    if (Slot->CrashdumpMode) {
+        InterlockedExchange(&Slot->RecordState, 0);
+        return;
+    }
+    for (Round = 0; Round < 4U && Slot->Record.Writes < SD_RECORD_WRITES &&
          InterlockedExchange(&Slot->RecordDirty, 0) != 0; Round++) {
         Slot->Record.Writes++;
         RtlCopyMemory(&Copy, &Slot->Record, sizeof(Copy));
         (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", L"MtkSlot", REG_BINARY,
                                     &Copy, sizeof(Copy));
     }
-    if (InterlockedExchange(&Slot->IoDirty, 0) != 0) {
-        SD_IO_RECORD Io;
-        Slot->IoRecord.Version = 3;
-        Slot->IoRecord.RecordWrites++;
-        Slot->IoRecord.Interrupts = (ULONG)Slot->Interrupts;
-        Slot->IoRecord.PollWakes = (ULONG)Slot->PollWakes;
-        Slot->IoRecord.Ms = (ULONG)(KeQueryInterruptTime() / 10000ULL);
-        Slot->IoRecord.ClockKhz = Slot->CardClockHz / 1000U;
-        Slot->IoRecord.BusWidth = Slot->BusWidth;
-        Slot->IoRecord.Mode = Slot->CardMode | ((ULONG)Slot->ModeLimit << 8);
-        Slot->IoRecord.Sampling = Slot->TunedDelay | (Slot->TunedFalling ? 0x100U : 0U) |
-                                  (Slot->Tuned ? 0x200U : 0U);
-        Slot->IoRecord.TunePass[0] = Slot->TunePass[0];
-        Slot->IoRecord.TunePass[1] = Slot->TunePass[1];
-        RtlCopyMemory(&Io, &Slot->IoRecord, sizeof(Io));
-        (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", L"MtkSdIo", REG_BINARY,
-                                    &Io, sizeof(Io));
+    IoGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
+    if (IoGeneration != InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0)) {
+        KIRQL Irql = SlotLock(Slot);
+        IoGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
+        if (IoGeneration != InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0)) {
+            Slot->IoRecord.Version = 3;
+            Slot->IoRecord.RecordWrites++;
+            Slot->IoRecord.Interrupts = (ULONG)Slot->Interrupts;
+            Slot->IoRecord.PollWakes = (ULONG)Slot->PollWakes;
+            Slot->IoRecord.Ms = (ULONG)(KeQueryInterruptTime() / 10000ULL);
+            Slot->IoRecord.ClockKhz = Slot->CardClockHz / 1000U;
+            Slot->IoRecord.BusWidth = Slot->BusWidth;
+            Slot->IoRecord.Mode = Slot->CardMode | ((ULONG)Slot->ModeLimit << 8);
+            Slot->IoRecord.Sampling = Slot->TunedDelay | (Slot->TunedFalling ? 0x100U : 0U) |
+                                      (Slot->Tuned ? 0x200U : 0U);
+            Slot->IoRecord.TunePass[0] = Slot->TunePass[0];
+            Slot->IoRecord.TunePass[1] = Slot->TunePass[1];
+            RtlCopyMemory(&Copy, &Slot->IoRecord, sizeof(Slot->IoRecord));
+            HaveIo = TRUE;
+        }
+        SlotUnlock(Slot, Irql);
+        if (HaveIo) {
+            const NTSTATUS Status = RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", L"MtkSdIo",
+                                                           REG_BINARY, &Copy, sizeof(Slot->IoRecord));
+            if (NT_SUCCESS(Status)) {
+                InterlockedExchange(&Slot->IoWrittenGeneration, IoGeneration);
+            } else {
+                IoWriteFailed = TRUE;
+            }
+        }
     }
     InterlockedExchange(&Slot->RecordState, 0);
+    const LONG CurrentGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
+    const LONG WrittenGeneration = InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0);
+    if ((Slot->RecordDirty != 0 && Slot->Record.Writes < SD_RECORD_WRITES) ||
+        (CurrentGeneration != WrittenGeneration && (!IoWriteFailed || CurrentGeneration != IoGeneration))) {
+        QueueRecord(Slot);
+    }
 }
 
 /* PASSIVE_LEVEL. Waits for a queued worker; one that never runs keeps its
@@ -907,7 +949,9 @@ AcpiInteger(MTK_SD_SLOT *Slot, const char Name[4], bool HasArgument, ULONG Argum
     IoStatus = Irp->IoStatus;
     IoFreeIrp(Irp);
     RtlCopyMemory(&Method, Name, sizeof(Method));
+    KIRQL Irql = SlotLock(Slot);
     NoteLongest(&Slot->IoRecord.Acpi, Start, Method);
+    SlotUnlock(Slot, Irql);
     if (Status != STATUS_SUCCESS || IoStatus.Information < sizeof(ACPI_EVAL_OUTPUT_BUFFER) ||
         IoStatus.Information > sizeof(Buffer) ||
         Buffer.Acpi.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Buffer.Acpi.Count != 1 ||
@@ -1700,49 +1744,67 @@ EraseStatus(const MTK_SD_SLOT *Slot, NTSTATUS Status)
            STATUS_MEDIA_WRITE_PROTECTED : STATUS_DEVICE_DATA_ERROR;
 }
 
-/* Bus operations and transfer completions share the same publication
- * deadlines. The worker writes both classes of evidence to MtkSdIo. */
-static void
-QueueIoSnapshot(MTK_SD_SLOT *Slot, ULONGLONG Now, BOOLEAN Alert)
+/* The slot lock covers both the counters and the decision to publish.
+ * Queue the passive worker only after dropping that lock. */
+static BOOLEAN
+MarkIoSnapshotLocked(MTK_SD_SLOT *Slot, SD_IO_EVENT Event)
 {
-    const SD_IO_RECORD *R = &Slot->IoRecord;
-
-    /* On a Windows boot card a normal registry write can itself generate
-     * more card I/O. Accumulate in memory between publication deadlines. */
-    if (Alert) {
+    if (Slot->CrashdumpMode) {
+        return FALSE;
+    }
+    if (Event == SdIoAlert) {
+        const ULONGLONG Now = SlotTime();
         if (Slot->IoAlert && Now >= Slot->IoAlert && Now - Slot->IoAlert < SD_IO_ALERT_MS * 10000ULL) {
-            return;
+            return FALSE;
         }
         Slot->IoAlert = Now;
-    } else if (Slot->IoFlushed && Now >= Slot->IoFlushed &&
-               Now - Slot->IoFlushed < SD_IO_RECORD_MS * 10000ULL &&
-               Slot->CardClockHz / 1000U == R->ClockKhz && Slot->BusWidth == R->BusWidth) {
-        return;
+    } else if (Event == SdIoNegotiated) {
+        const SD_IO_RECORD *R = &Slot->IoRecord;
+        const ULONG Mode = Slot->CardMode | ((ULONG)Slot->ModeLimit << 8);
+        const ULONG Sampling = Slot->TunedDelay | (Slot->TunedFalling ? 0x100U : 0U) |
+                               (Slot->Tuned ? 0x200U : 0U);
+        if (!Slot->CardClockHz || (Slot->BusWidth != 1U && Slot->BusWidth != 4U)) {
+            return FALSE;
+        }
+        if (R->ClockKhz == Slot->CardClockHz / 1000U && R->BusWidth == Slot->BusWidth &&
+            R->Mode == Mode && R->Sampling == Sampling && R->TunePass[0] == Slot->TunePass[0] &&
+            R->TunePass[1] == Slot->TunePass[1]) {
+            return FALSE;
+        }
     }
-    Slot->IoFlushed = Now;
-    InterlockedExchange(&Slot->IoDirty, 1);
-    QueueRecord(Slot, TRUE);
+    InterlockedIncrement(&Slot->IoGeneration);
+    return TRUE;
 }
 
-/* DISPATCH_LEVEL or lower, outside Slot->Lock (SDPORT runs one request at a
- * time): a block transfer ends with its last block or with any failure; the
- * command's own success only starts the data. */
 static void
-RecordTransfer(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Status)
+QueueIoSnapshot(MTK_SD_SLOT *Slot, SD_IO_EVENT Event)
+{
+    KIRQL Irql = SlotLock(Slot);
+    const BOOLEAN Queue = MarkIoSnapshotLocked(Slot, Event);
+    SlotUnlock(Slot, Irql);
+    if (Queue) {
+        QueueRecord(Slot);
+    }
+}
+
+/* Reuse ServiceRequest's lock. A successful command starts the data
+ * phase. Count the transfer once, at its last block or first failure. */
+static BOOLEAN
+RecordTransferLocked(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Status)
 {
     SD_IO_RECORD *R = &Slot->IoRecord;
     ULONGLONG Now, Us;
 
     if (!Slot->IoActive || Request->Type == SdRequestTypeCommandNoTransfer) {
-        return;
+        return FALSE;
     }
     if (Request->Type == SdRequestTypeStartTransfer) {
         R->Rounds++;
         if (Status == STATUS_MORE_PROCESSING_REQUIRED) {
-            return;
+            return FALSE;
         }
     } else if (Status == STATUS_SUCCESS) {
-        return;
+        return FALSE;
     }
     Now = SlotTime();
     Us = Now >= Slot->IoStart ? (Now - Slot->IoStart) / 10ULL : 0;
@@ -1759,7 +1821,8 @@ RecordTransfer(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Status
         R->MaxIndex = Slot->IoIndex;
     }
     Slot->IoActive = FALSE;
-    QueueIoSnapshot(Slot, Now, Status != STATUS_SUCCESS || Us >= SD_SLOW_REQUEST_MS * 1000ULL);
+    return (Status != STATUS_SUCCESS || Us >= SD_SLOW_REQUEST_MS * 1000ULL) &&
+           MarkIoSnapshotLocked(Slot, SdIoAlert);
 }
 
 /* DISPATCH_LEVEL or lower, outside Slot->Lock, before the request completes. */
@@ -1770,7 +1833,6 @@ RecordCompletion(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Stat
     const ULONG Response = Slot->Response[0];
     const ULONG Ms = (ULONG)((Slot->IdleSince - Slot->RequestStart) / 10000ULL);
 
-    RecordTransfer(Slot, Request, Status);
     if (Ms >= SD_SLOW_REQUEST_MS) {
         SdNote(Slot, Ms, SD_NOTE_SLOW | Index);
     }
@@ -2410,7 +2472,9 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
     ULONGLONG Now;
     ULONG Sources;
 
-    Slot->IoRecord.Passes++;
+    if (!Slot->CrashdumpMode) {
+        Slot->IoRecord.Passes++;
+    }
     if (Slot->Busy || Slot->Removing) {
         goto Exit;
     }
@@ -2672,12 +2736,16 @@ ServiceRequest(KDPC *Dpc, void *Context, void *Argument1, void *Argument2)
     UNREFERENCED_PARAMETER(Argument2);
     KeAcquireSpinLockAtDpcLevel(&Slot->Lock);
     Completion = ServiceSlot(Slot, &Status);
+    const BOOLEAN Publish = Completion && RecordTransferLocked(Slot, Completion, Status);
     Notes = TakePassNotes(Slot);
     // The ISR only counts claims it could not read MSDC1 for; note them here.
     Unread = (ULONG)Slot->UnreadInterrupts;
     NoteUnread = Unread != Slot->UnreadNoted;
     Slot->UnreadNoted = Unread;
     KeReleaseSpinLockFromDpcLevel(&Slot->Lock);
+    if (Publish) {
+        QueueRecord(Slot);
+    }
     WritePassNotes(Slot, &Notes);
     if (NoteUnread) {
         SdNote(Slot, Unread, SD_NOTE_INTERRUPT_UNREAD);
@@ -3090,7 +3158,9 @@ SampleCardDetect(MTK_SD_SLOT *Slot)
             Slot->CardRemoved = FALSE;
         } else {
             Slot->CardOut = TRUE;
+            KIRQL Irql = SlotLock(Slot);
             Slot->IoRecord.Absent += Slot->RcaValid;
+            SlotUnlock(Slot, Irql);
         }
     }
     SdNoteSetup(Slot, Known && Slot->CardPresent, Known ? (ULONG)State : 0xffffffffU, Slot->CardPresent);
@@ -3250,7 +3320,9 @@ static NTSTATUS
 SwitchRails(MTK_SD_SLOT *Slot, BOOLEAN On)
 {
     const ULONGLONG Start = SlotTime();
+    const BOOLEAN WasSettled = Slot->Power.Settled;
     NTSTATUS Status;
+    KIRQL Irql;
 
     for (ULONG Try = 1; ; ++Try) {
         Status = MtkSdPowerSet(&Slot->Power, On);
@@ -3262,10 +3334,15 @@ SwitchRails(MTK_SD_SLOT *Slot, BOOLEAN On)
         SdNote(Slot, Status, SD_POWER_NOTE(On, MtkSdPowerNoChange));
         SdPortWait(SD_POWER_RETRY_US);
     }
+    Irql = SlotLock(Slot);
     if (Status == STATUS_SUCCESS) {
         (*(On ? &Slot->IoRecord.PowerOns : &Slot->IoRecord.PowerOffs))++;
     }
     NoteLongest(&Slot->IoRecord.Power, Start, On);
+    SlotUnlock(Slot, Irql);
+    if (WasSettled != Slot->Power.Settled) {
+        QueueIoSnapshot(Slot, SdIoTransition);
+    }
     return Status;
 }
 
@@ -3631,7 +3708,9 @@ ReviveCard(MTK_SD_SLOT *Slot)
     Slot->RcaValid = TRUE;
     Slot->BusWidth = Width;
     if (Failed == 0) {
+        KIRQL Irql = SlotLock(Slot);
         Slot->IoRecord.Revivals++;
+        SlotUnlock(Slot, Irql);
     }
     SdNote(Slot, Cycled, SD_NOTE_REVIVED | Failed);
     return Failed == 0;
@@ -3862,13 +3941,15 @@ Exit:
         Schedule(Slot, 0);
     }
     Notes = TakePassNotes(Slot);
-    SlotUnlock(Slot, Irql);
     /* A stalled control path can leave the slot with no more transfers. */
     const BOOLEAN SlowBus = NoteLongest(&Slot->IoRecord.Bus, Start, Operation->Type) &&
                             Slot->IoRecord.Bus.Ms >= SD_SLOW_REQUEST_MS;
+    const BOOLEAN Publish = MarkIoSnapshotLocked(Slot, Status != STATUS_SUCCESS || SlowBus ?
+                                                 SdIoAlert : SdIoNegotiated);
+    SlotUnlock(Slot, Irql);
     SlotReleaseControl(Slot);
-    if (SlowBus) {
-        QueueIoSnapshot(Slot, SlotTime(), TRUE);
+    if (Publish) {
+        QueueRecord(Slot);
     }
     WritePassNotes(Slot, &Notes);
     SdNoteSetup(Slot, Status == STATUS_SUCCESS, Status,

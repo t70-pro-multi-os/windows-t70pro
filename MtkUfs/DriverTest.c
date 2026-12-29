@@ -945,18 +945,46 @@ static void CheckDirectIo(void) {
   BlockRequest(0x28,100,2);
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && !SavedWork && !D.IoDirty);
-  PerfClock+=UFS_IO_RECORD_SECONDS*PerfFrequency;
-  BlockRequest(0x28,100,2);
-  CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
-  CHECK(Interrupt() && SavedWork==UfsRecordWork);
-  RunWork();
-  CHECK(IoWrites==2 && LastIo.ReadBytes==D.Io.ReadBytes);
+  // Crossing minutes or hours of successful I/O must not enqueue a writer.
+  for(I=0;I<4;I++) {
+    PerfClock+=(I?3600:60)*PerfFrequency;
+    BlockRequest((I&1)?0x2a:0x28,100,2);
+    CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
+    CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && !SavedWork && !D.IoDirty);
+  }
+  CHECK(IoWrites==1 && D.Io.ReadBytes>LastIo.ReadBytes && D.Io.WriteBytes>LastIo.WriteBytes);
   BlockRequest(0x28,100,2);
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
   Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && SavedWork==UfsRecordWork);
   RunWork();
-  CHECK(IoWrites==3 && LastIo.Errors==2);
+  CHECK(IoWrites==2 && LastIo.Errors==2 && LastIo.ReadBytes==D.Io.ReadBytes);
+  // Exercise the publication threshold without delaying the request timer.
+  for(I=0;I<2;I++) {
+    PerfClock+=PerfFrequency;
+    BlockRequest(0x28,100,2);
+    CHECK(UfsStartIo(&D,&S));
+    D.IoStart=PerfClock-PerfFrequency;
+    Finish(FALSE);
+    CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS);
+    if(!I) CHECK(!SavedWork && !D.IoDirty);
+    else CHECK(SavedWork==UfsRecordWork);
+  }
+  RunWork();
+  CHECK(IoWrites==3 && LastIo.MaxUs>=UFS_IO_SLOW_US && LastIo.Errors==2);
+  // A broken performance clock must not turn repeated failures into writes.
+  D.PerformanceFrequency=0;
+  for(I=0;I<2;I++) {
+    STOR_LOCK_HANDLE Lock;
+    UfsLockInterrupt(&D,&Lock);
+    UfsIoDoneLocked(&D,SRB_STATUS_ERROR,0);
+    UfsUnlockInterrupt(&D,&Lock);
+    UfsRecordFlush(&D);
+    if(!I) CHECK(SavedWork==UfsRecordWork);
+    else CHECK(!SavedWork && !D.IoDirty);
+    RunWork();
+  }
+  CHECK(IoWrites==4 && D.Io.Errors==4);
   /* A link that does not answer leaves the attributes unread, not the disk. */
   Reset(); UicSilent=TRUE; Ready();
   CHECK(!D.Io.LinkRead && D.Io.Link[0]==MAXULONG && D.Stage==UfsReady);
@@ -1662,7 +1690,7 @@ static void CheckIdleRestart(void) {
   /* Let StopAdapter acquire InterruptLock as soon as the DPC drops it. */
   Reset(); Ready(); RunWork(); ReadRequest();
   CHECK(UfsStartIo(&D,&S) && !SavedWork);
-  D.IoFlushed=0; StopAtDpcExit=TRUE;
+  D.IoStart=PerfClock-PerfFrequency; StopAtDpcExit=TRUE;
   Finish(FALSE); CHECK(Interrupt() && !StopAtDpcExit && D.Restartable);
   CHECK(QueuedAtStop==2 && QueuedAtStop==WorkQueued && !DpcQueued && !D.TimerArmed);
 }

@@ -229,6 +229,19 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
     assert(Detail != UINT32_MAX);
     assert(Stage == MtkWlanStageRunning && !memcmp(Caps.PermanentAddress, Model->Mac, 6));
+    /* Stock full-PM hands ownership back only after outstanding RX is drained. */
+    const WLAN_RING *Rx = &Core->Rings[WlanRingRxEvent];
+    const uint32_t RxDidxIndex = (Rx->Register + WLAN_RING_DIDX) / 4U;
+    const uint32_t SavedRxDidx = Model->RxDidx[WLAN_HW_RX_EVENT];
+    const uint32_t NextRx = Rx->Cpu + 1U == Rx->Count ? 0U : Rx->Cpu + 1U;
+    assert(SavedRxDidx == NextRx);
+    Model->RxDidx[WLAN_HW_RX_EVENT] = (NextRx + 1U) % Rx->Count;
+    Model->Regs[RxDidxIndex] = Model->RxDidx[WLAN_HW_RX_EVENT];
+    assert(MtkWlanCoreRelease(Core) == MtkWlanPending && Core->DriverOwn && !Model->FwOwn);
+    Model->RxDidx[WLAN_HW_RX_EVENT] = SavedRxDidx;
+    Model->Regs[RxDidxIndex] = SavedRxDidx;
+    assert(MtkWlanCoreRelease(Core) == MtkWlanOk && !Core->DriverOwn && Model->FwOwn);
+    assert(MtkWlanCoreAcquire(Core) == MtkWlanOk && Core->DriverOwn && !Model->FwOwn);
     /* wlanAdapterStart and wlanOnPreNetRegister, in stock order. */
     static const uint8_t StartCommands[] = {0x8a, 0x02, 0x0f, 0x0f, 0x28, 0x0a, 0xc1};
     assert(Model->NvramCommands == 0 && Model->NvramBytes == 0);
@@ -371,9 +384,9 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
            Model->PowerCommands == PowerCommands + 1);
     assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveFast) == MtkWlanOk &&
            MtkWlanCurrentPowerMode(Core) == MtkWlanPowerSaveFast && Model->PowerMode == 2);
-    /* Link quality once per second. */
-    Idle(Model, Core, 25);
-    assert(Model->LinkQueries >= 2 && Model->LinkQueries <= 4 && Seen.Quality == Model->LinkQueries);
+    /* Link quality is a host-side refresh, so it should not poll each second. */
+    Idle(Model, Core, 105);
+    assert(Model->LinkQueries >= 1 && Model->LinkQueries <= 2 && Seen.Quality == Model->LinkQueries);
     Data[12] = 8;
     Data[13] = 0;
     Model->HoldTxReports = true;
@@ -436,12 +449,41 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     assert(Seen.Left == 3 && !Model->LastDeauthProtected && !Model->BssActive);
     assert(MtkWlanSetRadio(Core, false) == MtkWlanOk);
 
-    assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
+    assert(MtkWlanCoreRelease(Core) == MtkWlanOk && Model->FwOwn);
+    assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core) && Model->FwOwn);
     assert(!Model->InterruptEnabled && !Model->DownloadErrors && !Model->OwnViolations &&
            !Model->RangeViolations && !Model->IgnoredCommands && !Seen.Faults);
     assert(Model->IsrClaims && !Model->DisabledArmed && !INT_MSK(Model) && !MtkWlanCoreResetRequested(Core));
     Close(&F);
 #undef Seen
+}
+
+static void ExerciseOwnTimeout(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    FIXTURE F;
+    Open(&F, Image, Bytes);
+    uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
+    assert(MtkWlanCoreStart(F.Core, Adie, Image, Bytes, &F.Caps, &Stage, &Detail) == MtkWlanOk);
+
+    MTK_WLAN_SCAN_REQUEST Search = {.ChannelCount = 1, .Channels = {{MtkWlanBand2G, 6}}};
+    memset(Search.Bssid, 0xff, sizeof(Search.Bssid));
+    F.Model->ScanHold = true;
+    assert(MtkWlanScan(F.Core, &Search) == MtkWlanPending);
+    assert(MtkWlanCoreRelease(F.Core) == MtkWlanOk && F.Model->FwOwn);
+
+    F.Model->OwnStuck = true;
+    assert(MtkWlanCoreAcquire(F.Core) == MtkWlanTimeout);
+    const uint32_t Commands = F.Model->Commands;
+    assert(MtkWlanCoreStop(F.Core) == MtkWlanTimeout);
+    assert(F.Model->Commands == Commands && F.Model->FwOwn && !F.Model->OwnViolations);
+    assert(MtkWlanCoreResetRequested(F.Core));
+    assert(!F.Model->InterruptEnabled && F.Seen.Faults == 1 && F.Seen.Scans == 1);
+    assert(F.Seen.ScanStatus == MtkWlanRemoved && !MtkWlanCoreDmaQuiesced(F.Core));
+    assert(!F.Core->Started && F.Core->FirmwareRunning && F.Core->DmaRunning);
+
+    F.Model->OwnStuck = false;
+    assert(MtkWlanCoreStop(F.Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(F.Core));
+    Close(&F);
 }
 
 static MTK_WLAN_STATUS StartCore(FIXTURE *F, uint32_t Adie, uint32_t *Stage)
@@ -727,7 +769,7 @@ static void CheckRoom(FIXTURE *F)
     Seen->RxLimit = Rx + 32;
     for (unsigned Index = 0; Index < 60; ++Index, Data.Sequence += 16)
         ModelQueueData(F->Model, Ip, sizeof(Ip), &Data);
-    Idle(F->Model, F->Core, 30);
+    Idle(F->Model, F->Core, 110);
     assert(Seen->Rx == Rx + 32 && Seen->Quality > Quality);
     assert(MtkWlanScan(F->Core, &Search) == MtkWlanPending);
     Service(F->Model, F->Core);
@@ -794,10 +836,10 @@ static void ExerciseLink(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 
     /* Unanswered commands fail alone; three in a row mean a dead chip. */
     Model->DropCid = 0x81;
-    Idle(Model, Core, 12);
+    Idle(Model, Core, 130);
     Model->DropCid = 0;
     const unsigned Answers = Seen.Quality;
-    Idle(Model, Core, 30);
+    Idle(Model, Core, 100);
     assert(!Seen.Faults && Seen.Quality > Answers);
 
     /* nicRxProcessMgmtPacket: an ICV error is the only bad flag. */
@@ -926,7 +968,7 @@ static void ExerciseLink(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     Join(&F, false);
     Secure(&F);
     Model->DropCid = 0x81;
-    for (unsigned Tick = 0; Tick < 60 && !Seen.Faults; ++Tick) {
+    for (unsigned Tick = 0; Tick < 350 && !Seen.Faults; ++Tick) {
         ModelAdvance(Model, 100000);
         MtkWlanCoreTick(Core);
     }
@@ -1157,6 +1199,7 @@ int main(int Argc, char **Argv)
         assert(Image && fread(Image, 1, (size_t)Bytes, File) == (size_t)Bytes);
         fclose(File);
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseOwnTimeout(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseNvram(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseLink(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseLateDescriptor(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
@@ -1178,6 +1221,7 @@ int main(int Argc, char **Argv)
     puts("MtkWlan link: 5 GHz and ERP parameters, power mode, held data, duplicates, replays, fragments, EAPOL protection, refused joins, SA Query, beacon loss, deauthentication status, command timeouts and late descriptors passed");
     puts("MtkWlan Wi-Fi 5: legacy fallback, HT20/40, VHT80, WMM, block ack, large sequence gaps, and DTIM gating passed");
     puts("MtkWlan NVRAM: optional CID 0x48 in stock order, exact synthetic payload, no command when input is absent, and 0x7f000 DMA layout within 6 MiB passed");
+    puts("MtkWlan ownership: failed LPCTL acquire completes software requests without touching firmware-owned registers passed");
     puts("MtkWlan GSIV 441: owner ISR masks WPDMA_INT_MSK, service re-arms, SER fault and stop stay masked passed");
     return 0;
 }

@@ -112,6 +112,9 @@
   },
   "12/26/2026,0.1.5.19": {
    "MtkButtons.sys": "d9fcc4f8dcc46871c59eabc603404f07b78104fece57b6def18c5874064e1d85"
+  },
+  "12/29/2026,0.1.5.20": {
+   "MtkButtons.sys": "659f7d096e2231911488f827140ac202faf1497cf1844c68e2990762baeed15d"
   }
  },
  "MtkCamera": {
@@ -228,6 +231,9 @@
   },
   "12/29/2026,0.1.7.16": {
    "MtkGpio.sys": "51199153319cb5d20a40ec7e9e66d5b91b99be726e37708390baeb6171ab1db1"
+  },
+  "12/29/2026,0.1.7.17": {
+   "MtkGpio.sys": "bfa29eca01cb4158177fb8aec0bcb35ebd18b2e17838cdd19713392e3239313b"
   }
  },
  "MtkI2c": {
@@ -313,6 +319,9 @@
   },
   "12/29/2026,0.1.5.52": {
    "MtkMdm.sys": "729605255c4adcc2ab1f0a75600a08b3a54dd2a8dff2f9c336dffe0d9ef0f670"
+  },
+  "12/29/2026,0.1.5.53": {
+   "MtkMdm.sys": "059502e52cb6b58d11e84dd080cde074750d15172126f7fa41cb0cf49f62ad52"
   }
  },
  "MtkMdmNet": {
@@ -332,6 +341,9 @@
    "MtkMdmNet.sys": "d92a2aacc67825c34b12c374ae8957a4a33c80da81ee1c982eb1d80de6531cf3"
   },
   "12/29/2026,0.1.5.52": {
+   "MtkMdmNet.sys": "67ab82b9813a82472cd723663ea53ccbb0834356b4593fd3e7f1d91f2597003a"
+  },
+  "12/29/2026,0.1.5.53": {
    "MtkMdmNet.sys": "67ab82b9813a82472cd723663ea53ccbb0834356b4593fd3e7f1d91f2597003a"
   }
  },
@@ -373,6 +385,9 @@
   },
   "12/29/2026,0.2.15.16": {
    "MtkSd.sys": "88700b07fa85448a2063e6c0e865cf43f59cc2bef44344992a5124dd5a69144b"
+  },
+  "12/29/2026,0.2.15.17": {
+   "MtkSd.sys": "1a02f2cb5a8b9c146caf8313503e2bb15c8678b3aa2f4a488e6449ca3fea6186"
   }
  },
  "MtkSensors": {
@@ -485,6 +500,9 @@
   },
   "12/29/2026,0.3.4.10": {
    "MtkUfs.sys": "cda832a07f266a796a76c4bf2f5cd351b5c09622e729581e7ab6e81824487eee"
+  },
+  "12/29/2026,0.3.4.11": {
+   "MtkUfs.sys": "6812d32be6b3a90fc5bc2d029647ce98d0947b3c1bce1b5bcd2c102849e18876"
   }
  },
  "MtkUfsPower": {
@@ -516,6 +534,9 @@
   },
   "12/26/2026,0.3.14.22": {
    "MtkUsb.sys": "1032ada1f463d21aba8653f9d72dcea26b1f940440257a5095837ab341acc12e"
+  },
+  "12/29/2026,0.3.14.23": {
+   "MtkUsb.sys": "c3c8eac7361eaa11ccfc51c2a087fce95f0fc964f26aed66ee15ab09fd24365b"
   }
  },
  "MtkUsbConnector": {
@@ -594,6 +615,9 @@
   },
   "12/24/2026,0.1.0.23": {
    "MtkWlan.sys": "cc871be15c31b7045d06e1359c2846537d24b5af76c5b70679c01da163dee39b"
+  },
+  "12/29/2026,0.1.0.25": {
+   "MtkWlan.sys": "baec0e7b4af1fa0c047941f6bf8328eebed9c667d128c82a74f97f22038b7868"
   }
  },
  "MtkWwan": {

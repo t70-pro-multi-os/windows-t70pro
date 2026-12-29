@@ -79,6 +79,24 @@ when the thermal driver's device ACL restricts access. 결과 복사 copies the
 displayed report. The optional `--report PATH` writes a new UTF-8 text file
 and returns exit code 2 if the file already exists.
 
+Select **잔랙 15초 측정** and repeat the action that stutters. The program
+samples the Windows volume four times per second for 15 seconds.
+Compare the largest 250 ms interval average with the one-second average
+and the DWM, CPU, DPC, interrupt, available RAM and page-read columns
+on the same row. A peak represents an interval average. A star indicates
+a missing sample. An idle interval is reported separately from a failed
+counter read. The SD driver record is a saved snapshot.
+
+With MtkUsb 0.3.14.23 or later the check also reads host counters at
+both ends of the measurement. Worker time includes waits. A missing
+controller, access denial or incompatible driver leaves the other
+measurements usable. No packet contents are requested.
+
+The GUI keeps results in memory until the next measurement or exit.
+Use 결과 복사 to copy them. The optional command
+`T70DeviceCheck.exe --stutter-report PATH` creates a new UTF-8 file.
+Both modes stop automatically. No tracing service is installed.
+
 Run `Check-T70.cmd` from the output folder on the local Windows desktop.
 It runs all four programs and records their exit codes, selected GPU settings
 and the disk roles in `T70Checks.txt`. The script exits with 1 if any check

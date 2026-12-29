@@ -1108,7 +1108,7 @@ elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h
 elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
     ('MusbHostCore.h','MtkMusbPlatformCore.h','MtkUsbPhyCore.h','MtkHusb311TypecCore.h','MtkSc8989xOtgCore.h','StockPowerCore.h')]+[
     w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
-    w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',w/'MtkUsb/UsbIsochronous.h',w/'MtkUsb/UsbIsoSof.h',w/'MtkUsb/UsbIsoFifo.h',
+    w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',w/'MtkUsb/UsbStats.h',w/'MtkUsb/UsbIsochronous.h',w/'MtkUsb/UsbIsoSof.h',w/'MtkUsb/UsbIsoFifo.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecDevicePortInterface.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecRolePortInterface.h',

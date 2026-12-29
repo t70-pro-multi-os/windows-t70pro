@@ -60,7 +60,9 @@ static void ScanComplete(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status)
     Core->Scanning = false;
     Core->ScanDonePending = false;
     Core->ScanDeadlineUs = 0;
-    (void)WlanIdle(Core);
+    /* Stop may run without firmware ownership after a failed LPCTL acquire. */
+    if (Core->DriverOwn)
+        (void)WlanIdle(Core);
     Core->Events.ScanComplete(Core->Events.Context, Status);
 }
 

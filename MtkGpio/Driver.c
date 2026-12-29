@@ -37,56 +37,30 @@ GPIO_CLIENT_READ_PINS_MASK MgReadPins;
 GPIO_CLIENT_WRITE_PINS_MASK MgWritePins;
 typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
 /* Diagnostic record: REG_BINARY value MtkGpioDiag under the MtkGpio service
- * key (RTL_REGISTRY_SERVICES). Little-endian 32-bit fields:
- *   0x00 Version (2)   0x04 Size (560)   0x08 Writes   0x0c Ticks
- *   0x10 Starts        0x14 LastStartStatus             0x18 Flags
- *   0x1c ActiveQueries 0x20 ActiveQueriesWithBits       0x24 UntrackedEnables
- *   0x28 TimerStatus   0x2c SlotCount (8)
- *   0x30 eight 64-byte pin slots, each:
- *     +0x00 Pin (bank*32+number, 0xffffffff unused) +0x04 Mode +0x08 Polarity
- *     +0x0c Enables +0x10 Disables +0x14 Masks +0x18 Unmasks +0x1c Hits
- *     +0x20 Clears +0x24 Reconfigures +0x28 LastEnableStatus +0x2c HwBits
- *     +0x30 Samples +0x34 DinTransitions +0x38 DinHighSamples
- *     +0x3c PendingSamples
- * Ticks counts sampler callbacks since the last arm. Flags: bit0
- * core active, bit1 core suspended, bit2 power transition (no MMIO), bit3
- * timer armed, bit4 HwBits were sampled. A slot is claimed by the first enable
- * of a pin; Mode/Polarity are the KINTERRUPT_MODE/KINTERRUPT_POLARITY of the
- * last enable request and LastEnableStatus its result. Hits counts the pin's
- * bit in successful active-interrupt queries. HwBits is the MG_SNAPSHOT_* view
- * taken when the record is written.
- * Every tick samples each claimed slot through the same read-only snapshot,
- * whether or not the record is written: Samples counts valid snapshots,
- * PendingSamples those with EINT STA set, DinHighSamples those with the GPIO
- * input high, and DinTransitions the input level changes between consecutive
- * valid samples. The PMIC route has no pad and counts no input. These sample
- * counters cover the whole driver lifetime; a power transition skips a tick.
- * The record is written at PASSIVE_LEVEL only: after a failed controller
- * start, at the first tick after arming and then every 15th tick.
- * DIRQL callbacks only update the
- * enable, mask and query counters, with interlocked operations. */
+ * key (RTL_REGISTRY_SERVICES). The 560-byte version 2 layout remains stable:
+ * Ticks is zero and TimerStatus is STATUS_NOT_SUPPORTED because the legacy
+ * diagnostic sampler was removed. Bit 3 of Flags is reserved and stays clear.
+ * The eight fixed pin slots keep bounded interrupt counters in memory. On a
+ * successful controller start or restore, one passive read-only snapshot
+ * updates their sample counters and the record. Every failed start also writes
+ * its status immediately so a later recovery result is recorded separately.
+ * DIRQL callbacks only update counters with interlocked operations. */
 #define MG_DIAG_VERSION 2UL
 #define MG_DIAG_SLOTS 8U
-#define MG_DIAG_PERIOD 2L
-#define MG_DIAG_STEADY_PERIOD 30L
-#define MG_DIAG_SAVE_TICKS 15L
 #define MG_DIAG_FLAG_ACTIVE 0x01UL
 #define MG_DIAG_FLAG_SUSPENDED 0x02UL
 #define MG_DIAG_FLAG_TRANSITION 0x04UL
-#define MG_DIAG_FLAG_TIMER 0x08UL
+#define MG_DIAG_FLAG_TIMER 0x08UL /* legacy flag; always clear */
 #define MG_DIAG_FLAG_SAMPLED 0x10UL
 typedef struct {
   volatile LONG Key; /* pin+1, 0 when free */
   volatile LONG Mode,Polarity,Enables,Disables,Masks,Unmasks,Hits,Clears,Reconfigures,LastEnableStatus;
-  /* Sampler, passive timer only. LastDin: 0 unknown, 1 low, 2 high. */
+  /* Startup snapshots only. LastDin: 0 unknown, 1 low, 2 high. */
   volatile LONG Samples,DinTransitions,DinHighSamples,PendingSamples,LastDin;
 } MG_DIAG_PIN;
 typedef struct {
   MG_DIAG_PIN Pins[MG_DIAG_SLOTS];
-  volatile LONG Writes,Ticks,Starts,LastStartStatus,ActiveQueries,ActiveQueriesWithBits,UntrackedEnables;
-  volatile LONG Run; /* 0 disarmed, 1 armed, 2 callback re-arming */
-  NTSTATUS TimerStatus;
-  WDFTIMER Timer;
+  volatile LONG Writes,Starts,LastStartStatus,ActiveQueries,ActiveQueriesWithBits,UntrackedEnables;
 } MG_DIAG;
 #pragma pack(push,1)
 typedef struct {
@@ -116,16 +90,11 @@ typedef struct {
   MG_INTERFACE_CONTEXT *Interfaces;
   ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
   ULONGLONG PmicGateToken; /* Bank 5 lock, or exclusive controller rundown. */
-  PVOID DisplayPowerNotify;
-  volatile LONG DisplayOff;
   /* GpioClx writes the first output level before ConnectIoPins. Keep it
    * per physical pin until connect (0 absent, 1 low, 2 high). */
   CHAR InitialOutput[MG_PINS];
   MG_DIAG Diag;
 } MG_DEVICE;
-typedef struct { MG_DEVICE *Controller; } MG_DIAG_TIMER_CONTEXT;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MG_DIAG_TIMER_CONTEXT,MgGetDiagTimerContext)
-EVT_WDF_TIMER MgDiagTimer;
 /* This WDF context outlives GpioClx resource preparation. Gate serializes
  * the other interfaces with release. ReferenceLock also protects Controller
  * publication and PMIC rundown admission. */
@@ -588,7 +557,7 @@ static VOID MgDiagCountBank(MG_DEVICE *D,unsigned Bank,ULONG64 Bits,MG_DIAG_BANK
     InterlockedIncrement(Which==MgDiagMasks?&T->Masks:Which==MgDiagHits?&T->Hits:&T->Clears);
   }
 }
-/* One valid sample of a claimed slot. Called from the passive timer only. */
+/* One valid startup snapshot of a claimed slot. */
 static VOID MgDiagCountSample(MG_DIAG_PIN *T,uint32_t Bits) {
   LONG Din,Previous;
   InterlockedIncrement(&T->Samples);
@@ -599,11 +568,9 @@ static VOID MgDiagCountSample(MG_DIAG_PIN *T,uint32_t Bits) {
   Previous=InterlockedExchange(&T->LastDin,Din);
   if (Previous && Previous!=Din) InterlockedIncrement(&T->DinTransitions);
 }
-/* PASSIVE_LEVEL only (skipped otherwise). Hardware bits are sampled through
- * the DIRQL rundown gate, so no MMIO happens during a power transition. Count
- * adds the snapshot of every claimed slot to its sample counters; Write
- * stores the record. Each slot is read once for both. */
-static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
+/* PASSIVE_LEVEL at controller start/restore. Sample claimed pins once after a
+ * successful start and publish every outcome, including failures, immediately. */
+static VOID MgDiagPublish(MG_DEVICE *D,BOOLEAN CountSample) {
   MG_DIAG_RECORD R; unsigned I; LONG Key; BOOLEAN Sample; uint32_t Bits;
   if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
   RtlZeroMemory(&R,sizeof(R));
@@ -612,7 +579,7 @@ static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
     MG_DIAG_PIN *T=&D->Diag.Pins[I]; MG_DIAG_PIN_RECORD *P=&R.Pins[I];
     Key=T->Key; Bits=0;
     if (Sample && Key && MgSnapshotInterrupt(&D->Core,(unsigned)(Key-1),&Bits)!=MgOk) Bits=0;
-    if (Count && (Bits&MG_SNAPSHOT_VALID)) MgDiagCountSample(T,Bits);
+    if (CountSample && (Bits&MG_SNAPSHOT_VALID)) MgDiagCountSample(T,Bits);
     P->Pin=Key?(ULONG)(Key-1):MAXULONG;
     P->Mode=(ULONG)T->Mode; P->Polarity=(ULONG)T->Polarity;
     P->Enables=(ULONG)T->Enables; P->Disables=(ULONG)T->Disables;
@@ -623,97 +590,18 @@ static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
     P->DinHighSamples=(ULONG)T->DinHighSamples; P->PendingSamples=(ULONG)T->PendingSamples;
   }
   if (Sample) LeaveDirql(D);
-  if (!Write) return;
   R.Version=MG_DIAG_VERSION; R.Size=sizeof(R); R.SlotCount=MG_DIAG_SLOTS;
   R.Writes=(ULONG)InterlockedIncrement(&D->Diag.Writes);
-  R.Ticks=(ULONG)D->Diag.Ticks; R.Starts=(ULONG)D->Diag.Starts;
-  R.LastStartStatus=D->Diag.LastStartStatus; R.TimerStatus=D->Diag.TimerStatus;
+  R.Starts=(ULONG)D->Diag.Starts; R.Ticks=0;
+  R.LastStartStatus=D->Diag.LastStartStatus; R.TimerStatus=STATUS_NOT_SUPPORTED;
   R.ActiveQueries=(ULONG)D->Diag.ActiveQueries;
   R.ActiveQueriesWithBits=(ULONG)D->Diag.ActiveQueriesWithBits;
   R.UntrackedEnables=(ULONG)D->Diag.UntrackedEnables;
   if (D->Core.Active) R.Flags|=MG_DIAG_FLAG_ACTIVE;
   if (D->Core.Suspended) R.Flags|=MG_DIAG_FLAG_SUSPENDED;
   if (InterlockedCompareExchange(&D->PowerTransition,0,0)) R.Flags|=MG_DIAG_FLAG_TRANSITION;
-  if (InterlockedCompareExchange(&D->Diag.Run,0,0)) R.Flags|=MG_DIAG_FLAG_TIMER;
   if (Sample) R.Flags|=MG_DIAG_FLAG_SAMPLED;
   (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkGpio",L"MtkGpioDiag",REG_BINARY,&R,sizeof(R));
-}
-/* Writes the record without adding a sample (failed controller start). */
-static VOID MgDiagWrite(MG_DEVICE *D) { MgDiagUpdate(D,FALSE,TRUE); }
-/* Passive WDF timer, re-armed only from here; stopped only by MgDiagDisarm.
- * Sample startup and wake at two seconds for the first 30 s. Once
- * settled, sample every 30 s and publish every 15 samples. Interrupt
- * handling keeps its own per-pin counters throughout. */
-VOID MgDiagTimer(WDFTIMER Timer) {
-  MG_DEVICE *D=MgGetDiagTimerContext(Timer)->Controller; LONG Ticks;
-  if (!D || !InterlockedCompareExchange(&D->Diag.Run,0,0)) return;
-  Ticks=InterlockedIncrement(&D->Diag.Ticks);
-  MgDiagUpdate(D,TRUE,Ticks==1 || !(Ticks%MG_DIAG_SAVE_TICKS));
-  if (InterlockedCompareExchange(&D->Diag.Run,2,1)==1) {
-    LONG Period=Ticks<MG_DIAG_SAVE_TICKS?MG_DIAG_PERIOD:MG_DIAG_STEADY_PERIOD;
-    (VOID)WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_SEC(Period));
-    InterlockedExchange(&D->Diag.Run,1);
-  }
-}
-static VOID MgDiagArm(MG_DEVICE *D);
-static VOID MgDiagDisarm(MG_DEVICE *D,BOOLEAN Wait);
-
-#ifndef RtlWriteRegistryValue
-/* GUID_CONSOLE_DISPLAY_STATE: pause the diagnostic timer while the
- * display is off (Modern Standby) so GPO0 causes zero background wakeups. */
-static const GUID MgGuidConsoleDisplayState =
-  {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
-
-static NTSTATUS MgDisplayPowerCallback(LPCGUID SettingGuid,PVOID Value,ULONG ValueLength,PVOID Context) {
-  MG_DEVICE *D=Context;
-  if (!D || !SettingGuid || !Value || ValueLength<sizeof(ULONG) ||
-      !RtlEqualMemory(SettingGuid,&MgGuidConsoleDisplayState,sizeof(GUID)))
-    return STATUS_SUCCESS;
-  if (*(const ULONG *)Value==0) {
-    InterlockedExchange(&D->DisplayOff,1);
-    MgDiagDisarm(D,FALSE);
-  } else {
-    InterlockedExchange(&D->DisplayOff,0);
-    if (D->Core.Active && !D->Core.Suspended &&
-        !InterlockedCompareExchange(&D->PowerTransition,0,0))
-      MgDiagArm(D);
-  }
-  return STATUS_SUCCESS;
-}
-#endif
-
-/* PASSIVE_LEVEL, never from the timer callback. */
-static VOID MgDiagPrepare(MG_DEVICE *D,WDFDEVICE Device) {
-  WDF_TIMER_CONFIG Config; WDF_OBJECT_ATTRIBUTES A; WDFTIMER Timer;
-  if (D->Diag.Timer) return;
-  WDF_TIMER_CONFIG_INIT(&Config,MgDiagTimer);
-  Config.AutomaticSerialization=FALSE;
-  Config.TolerableDelay=TolerableDelayUnlimited;
-  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_DIAG_TIMER_CONTEXT);
-  A.ParentObject=Device; A.ExecutionLevel=WdfExecutionLevelPassive;
-  D->Diag.TimerStatus=WdfTimerCreate(&Config,&A,&Timer);
-  if (!NT_SUCCESS(D->Diag.TimerStatus)) return;
-  MgGetDiagTimerContext(Timer)->Controller=D;
-  D->Diag.Timer=Timer;
-#ifndef RtlWriteRegistryValue
-  (VOID)PoRegisterPowerSettingCallback(NULL,&MgGuidConsoleDisplayState,MgDisplayPowerCallback,D,&D->DisplayPowerNotify);
-#endif
-}
-static VOID MgDiagArm(MG_DEVICE *D) {
-  if (!D->Diag.Timer || InterlockedCompareExchange(&D->DisplayOff,0,0)) return;
-  /* A repeat display-on notification must not restart the startup window. */
-  if (!InterlockedCompareExchange(&D->Diag.Run,1,0)) {
-    InterlockedExchange(&D->Diag.Ticks,0);
-    (VOID)WdfTimerStart(D->Diag.Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
-  }
-}
-/* PASSIVE_LEVEL, never from the timer callback. Only release waits for the
- * callback: it samples behind the DIRQL gate and may be waiting for the
- * registry, and it takes no lock. */
-static VOID MgDiagDisarm(MG_DEVICE *D,BOOLEAN Wait) {
-  if (!D->Diag.Timer) return;
-  while (InterlockedCompareExchange(&D->Diag.Run,0,1)==2) KeStallExecutionProcessor(1);
-  (VOID)WdfTimerStop(D->Diag.Timer,Wait);
 }
 /* GpioClx owns the WDF PnP/power callbacks, and its
  * GPIO_CLX_ProcessAddDevicePreDeviceCreate already fills this DeviceInit's
@@ -780,7 +668,6 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
   D->Device=Device; D->Interfaces=MgGetInterfaceContext(Device);
   if (!D->Interfaces) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   if (D->Interfaces->SurpriseRemoved) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_REMOVED);
-  MgDiagPrepare(D,Device);
   InterlockedExchange(&D->PowerTransition,1);
   InterlockedExchange(&D->ActiveDirql,0); D->SeenStart=FALSE;
   for (I=0;I<MG_SPACES;I++) {
@@ -810,13 +697,6 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; KIRQL Irql;
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
-#ifndef RtlWriteRegistryValue
-  if (D->DisplayPowerNotify) {
-    (VOID)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
-    D->DisplayPowerNotify=NULL;
-  }
-#endif
-  MgDiagDisarm(D,TRUE);
   Q=D->Interfaces; MgAcquireInterfaceLock(Q);
   MgAcquireConfigurationLock(D); BeginTransition(D);
   /* GpioClx calls CLIENT_ReleaseController after hardware becomes inaccessible.
@@ -865,16 +745,15 @@ static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore) {
   MgReleaseConfigurationLock(D);
   return S;
 }
-/* GpioClx starts the controller at PASSIVE_LEVEL. A successful start leaves the
- * record to the first timer tick: a hive flush "blocks modifications to all
- * keys" (MSDN, RegFlushKey), and every GPIO client waits for this start. */
+/* GpioClx starts the controller at PASSIVE_LEVEL. Publish one record for each
+ * start outcome; no diagnostic polling is scheduled while the controller runs. */
 NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
   MG_DEVICE *D=Context; NTSTATUS S;
   if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   S=MgStartController(D,Restore);
   InterlockedIncrement(&D->Diag.Starts); InterlockedExchange(&D->Diag.LastStartStatus,S);
-  if (NT_SUCCESS(S) && D->Diag.Timer) MgDiagArm(D); else MgDiagWrite(D);
+  MgDiagPublish(D,NT_SUCCESS(S));
   return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
@@ -901,7 +780,6 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     }
     D->HeadsetToken=0;
   }
-  MgDiagDisarm(D,FALSE);
   if (Save) {
     /* GpioClx's live interrupt masks determine which firmware wake
      * connections are armed. */

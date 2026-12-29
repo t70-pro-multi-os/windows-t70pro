@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
 #define T70_TRACE_DRIVER "MtkUfs"
+#define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <ntddscsi.h>
 #include <storport.h>
@@ -157,8 +158,8 @@ typedef struct {
 C_ASSERT(sizeof(UFS_NOTE)==12);
 C_ASSERT(sizeof(UFS_INIT_RECORD)==24+80+12*UFS_NOTE_SLOTS);
 /* Link state and I/O since start, kept beside MtkInit as REG_BINARY MtkIo
- * on link setup, at most once a minute for normal requests, and at most
- * once every two seconds for failed or very slow requests.
+ * on link setup and at most once every two seconds for failed or very
+ * slow requests. Normal completions only update the in-memory totals.
  *  - Link: the local UniPro attributes after Ready (UfsLinkAttributes
  *    order); LinkRead bit n is set when Link[n] was read.
  *  - Direct/Copy: block reads and writes the controller moved straight to
@@ -167,7 +168,6 @@ C_ASSERT(sizeof(UFS_INIT_RECORD)==24+80+12*UFS_NOTE_SLOTS);
  *    command. Bytes and BusyUs (StartIo to completion) cover all of them.
  *  - ByInterrupt/ByTimer: completions the interrupt found, or only the
  *    UFS_TICK_US backup timer. */
-#define UFS_IO_RECORD_SECONDS 60U
 #define UFS_IO_ALERT_SECONDS 2U
 #define UFS_IO_SLOW_US 1000000U
 #define UFS_LINK_ATTRIBUTES 9U
@@ -221,9 +221,9 @@ typedef struct _UFS_DEVICE {
   BOOLEAN PendingDirect;
   ULONG PendingSegmentCount;
   MTK_UFS_SEGMENT PendingSegments[MTK_UFS_PRD_ENTRIES];
-  ULONGLONG IoStart, IoFlushed, IoAlert;
+  ULONGLONG IoStart, IoAlert;
   UCHAR ServiceWork;
-  BOOLEAN IoDirty;
+  BOOLEAN IoDirty, IoAlertSeen;
   UFS_IO_RECORD Io;
   ULONGLONG MiniPowerGeneration;
   ULONGLONG MiniPowerOperationGeneration;
@@ -468,18 +468,15 @@ static void UfsIoDoneLocked(UFS_DEVICE *D,UCHAR Status,ULONG Bytes) {
   else if(D->ServiceWork&UFS_DPC_WORK_TIMER) R->ByTimer++;
   R->BusyUs+=Us;
   if(Us>R->MaxUs) { R->MaxUs=(ULONG)(Us>MAXULONG?MAXULONG:Us); R->MaxOpcode=D->PendingCdb[0]; }
-  /* Reuse the completion timestamp. Only the interrupt-locked producer
-   * decides when counters require a snapshot, never an unrelated DPC. */
-  if(Now==MAXULONGLONG) return;
-  if(Failed || Us>=UFS_IO_SLOW_US) {
-    if(D->IoAlert && Now>=D->IoAlert &&
+  if(!Failed && Us<UFS_IO_SLOW_US) return;
+  // A missing clock still permits one failure record, never a retry loop.
+  if(D->IoAlertSeen) {
+    if(Now==MAXULONGLONG && D->IoAlert==MAXULONGLONG) return;
+    if(Now!=MAXULONGLONG && Now>=D->IoAlert &&
        Now-D->IoAlert<D->PerformanceFrequency*UFS_IO_ALERT_SECONDS) return;
-    D->IoAlert=Now;
-  } else if(D->IoFlushed && Now>=D->IoFlushed &&
-            Now-D->IoFlushed<D->PerformanceFrequency*UFS_IO_RECORD_SECONDS) {
-    return;
   }
-  D->IoFlushed=Now;
+  D->IoAlertSeen=TRUE;
+  D->IoAlert=Now;
   D->IoDirty=TRUE;
 }
 static BOOLEAN UfsCompletePending(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,UCHAR Status,ULONG Bytes) {
@@ -926,21 +923,28 @@ static void UfsMiniportControlRequest(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
 BOOLEAN UfsPassiveInitialize(PVOID Extension) {
     T70_TRACE_ENTRY();
   UFS_DEVICE *D=Extension;
-  if(!D || !D->Registers || !D->Dma || D->DmaQuarantined || D->Stage!=UfsStarting) return (BOOLEAN)T70_TRACE_RESULT(FALSE);
+  if(!D || !D->Registers || !D->Dma || D->DmaQuarantined || D->Stage!=UfsStarting) {
+    T70_TRACE_STAGE(0,STATUS_DEVICE_NOT_READY,0);
+    return FALSE;
+  }
   if(!D->DpcInitialized) {
     StorPortInitializeDpc(D,&D->Dpc,UfsDpc);
     D->DpcInitialized=TRUE;
-  } else if(!D->Restartable) return (BOOLEAN)T70_TRACE_RESULT(FALSE);
+  } else if(!D->Restartable) {
+    T70_TRACE_STAGE(D->Stage,STATUS_INVALID_DEVICE_STATE,0);
+    return FALSE;
+  }
   if(!D->RecordWorker && StorPortInitializeWorker(D,&D->RecordWorker)!=STOR_STATUS_SUCCESS) D->RecordWorker=NULL;
   UfsNote(D,D->RecordWorker!=NULL,0);
   if(!StorPortSynchronizeAccess(D,UfsQueueInitialWorkLocked,NULL)) {
     (void)StorPortSynchronizeAccess(D,UfsMarkInitFailedLocked,NULL);
     UfsNote(D,0,0);
     UfsRecordFlush(D);
-    return (BOOLEAN)T70_TRACE_RESULT(FALSE);
+    T70_TRACE_STAGE(D->Stage,STATUS_UNSUCCESSFUL,0);
+    return FALSE;
   }
   UfsRecordFlush(D);
-  return (BOOLEAN)T70_TRACE_RESULT(TRUE);
+  return TRUE;
 }
 /* Sense key, ASC and ASCQ of a fixed-format sense, for the event record. */
 static ULONG UfsSenseCode(const MTK_UFS_IO_RESULT *Result) {
@@ -1045,7 +1049,6 @@ static void UfsReadLink(UFS_DEVICE *D) {
   }
   UfsLockInterrupt(D,&Lock);
   RtlCopyMemory(D->Io.Link,Link,sizeof(D->Io.Link)); D->Io.LinkRead=Read;
-  D->IoFlushed=UfsNow(D);
   D->IoDirty=TRUE;
   UfsUnlockInterrupt(D,&Lock);
 }
@@ -2559,4 +2562,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
   return (NTSTATUS)T70_TRACE_RESULT((NTSTATUS)StorPortInitialize(DriverObject,RegistryPath,&H,NULL));
 }
 
+#undef T70_TRACE_FAILURES_ONLY
 #undef T70_TRACE_DRIVER

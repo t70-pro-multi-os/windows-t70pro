@@ -10,16 +10,22 @@ existing PRM acquire/release and guard records for the raw lock and unwind
 results; Busy alone does not identify the owner.
 
 MtkI2c, MtkGpio, HimaxTouch, MtkSd, MtkBattery, MtkPmicWake, MtkUfsPower,
-MtkMdm and MtkMdmNet use the failure-only lifecycle trace. Warnings and
-errors retain their NTSTATUS severity. MtkGpio samples every two seconds
-for the first 30 seconds after arming, then every 30 seconds. It saves
-the first sample and every fifteenth sample. Startup failures are saved
-immediately. The first tick after resume records the restored state.
+MtkMdm, MtkMdmNet, MtkButtons, MtkWlan, MtkUfs and MtkUsb use the failure-only
+lifecycle trace. Warnings and errors retain their NTSTATUS severity.
 
-MtkSd and MtkUfs publish cumulative transfer statistics once a minute
-during normal I/O. A failed transfer or one lasting at least a second
-can trigger an earlier update at two-second intervals. Link changes
-and initial setup have their own records.
+* MtkGpio records the outcome of start or restore and samples claimed
+  pins once after success. In the version 2 record, Ticks stays at zero,
+  the timer flag is clear and TimerStatus is STATUS_NOT_SUPPORTED.
+* MtkButtons still samples keys. Events, including PMIC read failures
+  and recovery, replace the idle heartbeat. MtkWlan saves start, power,
+  station and fault events without a periodic record timer.
+* MtkUsb schedules host work on requests, port interrupts and deadlines.
+  See [USB diagnostics](../MtkUsb/DIAGNOSTICS.md) for the counters in RAM
+  and the distinction between current traffic and saved fault windows.
+* MtkSd and MtkUfs keep cumulative transfer counters in RAM. Ordinary
+  traffic on a stable link no longer triggers a snapshot every minute.
+  Use [the 15-second measurement](README-diagnostic-coverage.md) for
+  current Windows volume latency. A saved record may be from a prior run.
 
 [Microsoft debug print filter masks](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/reading-and-filtering-debugging-messages)
 
