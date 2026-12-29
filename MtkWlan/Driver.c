@@ -966,11 +966,6 @@ static void StaIndicate(void *Context, uint16_t MessageId, const uint8_t *Messag
     }
 }
 
-static bool StaReceive(void *Context, const uint8_t *Frame, uint32_t Bytes)
-{
-    return WlanQueueReceive(Context, Frame, Bytes) != FALSE;
-}
-
 static bool StaReceiveFull(void *Context)
 {
     return WlanReceiveFull(Context) != FALSE;
@@ -1679,7 +1674,8 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         .LoadFirmware = OsLoadFirmware, .AddressLoad = OsAddressLoad,
         .AddressStore = OsAddressStore, .Random = OsRandom, .LockCore = OsLockCore, .UnlockCore = OsUnlockCore};
     Wlan->StationOs = (STATION_OS){
-        .Context = Wlan, .NowUs = PlatformNowUs, .Complete = StaComplete, .Indicate = StaIndicate, .Receive = StaReceive,
+        .Context = Wlan, .NowUs = PlatformNowUs, .Complete = StaComplete, .Indicate = StaIndicate,
+        .ReserveReceive = WlanReserveReceive, .CommitReceive = WlanCommitReceive,
         .ReceiveFull = StaReceiveFull, .TransmitReady = StaTransmitReady, .Link = StaLink, .Record = StaRecord,
         .Fault = StaFault};
     FrontInit(&Wlan->Front, &Wlan->FrontOs, Wlan->Core, &Wlan->Platform, &Wlan->StationOs);

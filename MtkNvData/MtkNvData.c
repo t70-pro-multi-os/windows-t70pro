@@ -583,10 +583,12 @@ static NTSTATUS ReadRecord(WORK *W, PVOID Buffer, ULONG Bytes)
     NTSTATUS Status = Result(W, MtkExt4Read(&W->Fs, &W->File, 0, W->Data, Size));
     if (!NT_SUCCESS(Status))
         return Status;
-    for (ULONG Index = 0; Index < Bytes; ++Index)
-        Sum = (UCHAR)(Index & 1 ? Sum ^ W->Data[Index] : Sum + W->Data[Index]);
-    if (Size != Bytes && (W->Data[Bytes] != 0xaa || W->Data[Bytes + 1] != Sum))
-        return STATUS_CRC_ERROR;
+    if (Size != Bytes) {
+        for (ULONG Index = 0; Index < Bytes; ++Index)
+            Sum = (UCHAR)(Index & 1 ? Sum ^ W->Data[Index] : Sum + W->Data[Index]);
+        if (W->Data[Bytes] != 0xaa || W->Data[Bytes + 1] != Sum)
+            return STATUS_CRC_ERROR;
+    }
     RtlCopyMemory(Buffer, W->Data, Bytes);
     W->Record->Files = 1;
     W->Record->Bytes = Bytes;

@@ -110,7 +110,8 @@ VOID WlanUnlockCoreAndFlush(WLAN_DEVICE *Wlan);
 EVT_NET_ADAPTER_CREATE_TXQUEUE WlanCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE WlanCreateRxQueue;
 /* STATION_OS.Receive and ReceiveFull, under CoreLock. */
-BOOLEAN WlanQueueReceive(WLAN_DEVICE *Wlan, const UCHAR *Frame, ULONG Bytes);
+uint8_t *WlanReserveReceive(void *Context, uint32_t *Capacity);
+void WlanCommitReceive(void *Context, uint32_t Bytes);
 BOOLEAN WlanReceiveFull(WLAN_DEVICE *Wlan);
 
 #endif

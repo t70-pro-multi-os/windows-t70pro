@@ -36,7 +36,10 @@ typedef struct {
     /* M4 or unsolicited indication; Message starts with WDI_MESSAGE_HEADER. */
     void (*Indicate)(void *Context, uint16_t MessageId, const uint8_t *Message, uint32_t Bytes);
     /* 802.11 data frame for the RX ring; false when the glue had no room. */
-    bool (*Receive)(void *Context, const uint8_t *Frame, uint32_t Bytes);
+    /* Core lock protects the reserved tail until commit. A failed
+     * conversion leaves the tail unpublished for reuse. */
+    uint8_t *(*ReserveReceive)(void *Context, uint32_t *Capacity);
+    void (*CommitReceive)(void *Context, uint32_t Bytes);
     /* It has none for the next frame: service the core again when it has. */
     bool (*ReceiveFull)(void *Context);
     /* TX slots were freed after a refused transmit. */

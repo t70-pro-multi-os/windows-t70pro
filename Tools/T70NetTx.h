@@ -4,12 +4,13 @@
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 
-/* Both T70 adapters copy the packet before returning its buffers. NetAdapterCx
+/* Borrow only until T70ReturnTxPacket. Both senders consume synchronously. NetAdapterCx
  * "Net ring element management" forbids using the fragment fields of an
  * ignored Tx packet. The framework owns Tx metadata, including Ignore. */
-static inline ULONG T70CopyTxPacket(const NET_PACKET *Packet, const NET_RING *Fragments,
-                                    const NET_EXTENSION *Va, UCHAR *Frame, ULONG Capacity)
+static inline ULONG T70ViewTxPacket(const NET_PACKET *Packet, const NET_RING *Fragments,
+                                    const NET_EXTENSION *Va, UCHAR *Frame, ULONG Capacity, const UCHAR **View)
 {
+    *View = Frame;
     if (Packet->Ignore)
         return 0;
     ULONG Bytes = 0;
@@ -20,10 +21,26 @@ static inline ULONG T70CopyTxPacket(const NET_PACKET *Packet, const NET_RING *Fr
         if (!Address->VirtualAddress || F->Offset > F->Capacity || F->ValidLength > F->Capacity - F->Offset ||
             F->ValidLength > Capacity - Bytes)
             return 0;
-        RtlCopyMemory(Frame + Bytes, (const UCHAR *)Address->VirtualAddress + F->Offset, F->ValidLength);
+        const UCHAR *Data = (const UCHAR *)Address->VirtualAddress + F->Offset;
+        if (Packet->FragmentCount == 1) {
+            *View = Data;
+            return (ULONG)F->ValidLength;
+        }
+        RtlCopyMemory(Frame + Bytes, Data, F->ValidLength);
         Bytes += (ULONG)F->ValidLength;
         Index = NetRingIncrementIndex(Fragments, Index);
     }
+    return Bytes;
+}
+
+/* Compatibility for callers requiring an owned copy. */
+static inline ULONG T70CopyTxPacket(const NET_PACKET *Packet, const NET_RING *Fragments,
+                                    const NET_EXTENSION *Va, UCHAR *Frame, ULONG Capacity)
+{
+    const UCHAR *View;
+    ULONG Bytes = T70ViewTxPacket(Packet, Fragments, Va, Frame, Capacity, &View);
+    if (Bytes && View != Frame)
+        RtlCopyMemory(Frame, View, Bytes);
     return Bytes;
 }
 

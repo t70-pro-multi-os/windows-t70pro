@@ -332,7 +332,20 @@ static void Indicate(void *Context, uint16_t Id, const uint8_t *Message, uint32_
     CHECK(Header.TransactionId);
     Say(Header.Status ? "%s:%x " : "%s ", Name, (uint32_t)Header.Status);
 }
-static bool ReceiveFrame(void *Context, const uint8_t *Frame, uint32_t Bytes) { (void)Context, (void)Frame; Say("rx:%u ", Bytes); return true; }
+static uint8_t RxSlot[1600];
+static bool NoSlot;
+static uint8_t *ReserveReceive(void *Context, uint32_t *Capacity)
+{
+    (void)Context;
+    *Capacity = sizeof(RxSlot);
+    return NoSlot ? NULL : RxSlot;
+}
+static void CommitReceive(void *Context, uint32_t Bytes)
+{
+    (void)Context;
+    CHECK(Bytes <= sizeof(RxSlot) && RxSlot[0] == 8);
+    Say("rx:%u ", Bytes);
+}
 static bool ReceiveFull(void *Context) { (void)Context; return Full; }
 static void TransmitReady(void *Context) { (void)Context; Say("tx-ready "); }
 static void LinkState(void *Context, bool IsUp, uint32_t Kbps) { (void)Context; Say("link:%d:%u ", IsUp, Kbps); }
@@ -341,7 +354,7 @@ static uint64_t Clock(void *Context) { (void)Context; return Now; }
 
 static const STATION_OS Os = {
     .NowUs = Clock,
-    .Complete = Complete, .Indicate = Indicate, .Receive = ReceiveFrame, .ReceiveFull = ReceiveFull, .TransmitReady = TransmitReady,
+    .Complete = Complete, .Indicate = Indicate, .ReserveReceive = ReserveReceive, .CommitReceive = CommitReceive, .ReceiveFull = ReceiveFull, .TransmitReady = TransmitReady,
     .Link = LinkState, .Record = Nothing, .Fault = Nothing,
 };
 static const MTK_WLAN_CAPABILITIES Caps = {.Sae = true, .ManagementFrameProtection = true};
@@ -860,6 +873,9 @@ static void Wpa2(void)
     Data(0x800, 0, "tx ");
     Data(0x800, DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE, "tx ");
     Data(0x88b4, DOT11_EXEMPT_ALWAYS, "tx:exempt ");
+    NoSlot = true;
+    Received(0x800, 0, "");
+    NoSlot = false;
     Received(0x800, 0, "rx:78 ");
     Received(0x800, MTK_WLAN_RX_UNPROTECTED, "");
     /* The AP leaves or goes silent: one report, and the keys are gone. */

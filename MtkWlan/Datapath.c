@@ -52,13 +52,14 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
     while (Packets->NextIndex != Packets->EndIndex) {
         NET_PACKET const *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
         if (!Packet->Ignore) {
-            ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Queue->Va, Queue->Frame, sizeof(Queue->Frame));
+            const UCHAR *View;
+            ULONG Bytes = T70ViewTxPacket(Packet, Fragments, &Queue->Va, Queue->Frame, sizeof(Queue->Frame), &View);
             UCHAR Action = WifiExtensionGetExemptionAction(&Queue->Exemption, Packets->NextIndex)->ExemptionAction;
             WlanLockCore(Wlan);
             CoreTouched = TRUE;
             MTK_WLAN_STATUS Status = MtkWlanOk;
             if (Bytes) {
-                Status = StationTransmit(&Wlan->Front.Station, Queue->Frame, Bytes, Action,
+                Status = StationTransmit(&Wlan->Front.Station, View, Bytes, Action,
                                          Queue->WmmInfo, Packets->NextIndex);
             } else {
                 Wlan->Front.Diag.TxDrops++;
@@ -168,17 +169,23 @@ NTSTATUS WlanCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *Init)
     return Registered ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
-BOOLEAN WlanQueueReceive(WLAN_DEVICE *Wlan, const UCHAR *Frame, ULONG Bytes)
+uint8_t *WlanReserveReceive(void *Context, uint32_t *Capacity)
 {
-    if (!Wlan->RxQueue || Wlan->RxCount == WLAN_RX_SLOTS || Bytes > sizeof(Wlan->Rx[0].Data)) {
-        return FALSE;
-    }
+    WLAN_DEVICE *Wlan = Context;
+    if (!Wlan->RxQueue || Wlan->RxCount == WLAN_RX_SLOTS)
+        return NULL;
     WLAN_RX_SLOT *Slot = &Wlan->Rx[(Wlan->RxHead + Wlan->RxCount) % WLAN_RX_SLOTS];
-    RtlCopyMemory(Slot->Data, Frame, Bytes);
+    *Capacity = sizeof(Slot->Data);
+    return Slot->Data;
+}
+
+void WlanCommitReceive(void *Context, uint32_t Bytes)
+{
+    WLAN_DEVICE *Wlan = Context;
+    WLAN_RX_SLOT *Slot = &Wlan->Rx[(Wlan->RxHead + Wlan->RxCount) % WLAN_RX_SLOTS];
     Slot->Bytes = (USHORT)Bytes;
     Wlan->RxCount++;
     Wlan->RxKick = TRUE;
-    return TRUE;
 }
 
 BOOLEAN WlanReceiveFull(WLAN_DEVICE *Wlan)

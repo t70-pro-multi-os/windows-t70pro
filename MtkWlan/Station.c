@@ -1028,11 +1028,14 @@ static void Receive(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_
     }
     const uint8_t Tid = (Flags & MTK_WLAN_RX_QOS) ?
         (uint8_t)((Flags & MTK_WLAN_TID_MASK) >> MTK_WLAN_TID_SHIFT) : DATA_FRAME_NO_TID;
-    uint32_t Size = DataFrameTo80211(Frame, Bytes, Station->Bssid, Tid, Station->Frame, sizeof(Station->Frame));
-    if (!Size || !Station->Os->Receive(Station->Os->Context, Station->Frame, Size)) {
+    uint32_t Capacity = 0;
+    uint8_t *Slot = Station->Os->ReserveReceive(Station->Os->Context, &Capacity);
+    uint32_t Size = Slot ? DataFrameTo80211(Frame, Bytes, Station->Bssid, Tid, Slot, Capacity) : 0;
+    if (!Size) {
         ++Station->Diag->RxDrops;
         return;
     }
+    Station->Os->CommitReceive(Station->Os->Context, Size);
     ++Station->Diag->RxPackets;
     Station->GroupReceived += Frame[0] & 1U;
 }
