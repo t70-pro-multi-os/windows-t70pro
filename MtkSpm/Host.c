@@ -209,9 +209,16 @@ static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE L
                                    (MTK_VCODEC_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
     }
     if(Lease==ShCamLease) {
-        if(Stack->Parameters.QueryInterface.Version!=MTK_CAM_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
-        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CAM_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
-        return MtkSpmGetCamPower(&H->Spm,(MTK_CAM_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+        const BOOLEAN V2=RtlEqualMemory(Stack->Parameters.QueryInterface.InterfaceType,
+            &GUID_MTK_CAM_POWER_INTERFACE_V2,sizeof(GUID));
+        USHORT Version=Stack->Parameters.QueryInterface.Version;
+        ULONG Required=V2?sizeof(MTK_CAM_POWER_INTERFACE_V2):sizeof(MTK_CAM_POWER_INTERFACE);
+        if(Version!=(V2?MTK_CAM_POWER_INTERFACE_VERSION_2:MTK_CAM_POWER_INTERFACE_VERSION))
+            return STATUS_NOT_SUPPORTED;
+        if(Stack->Parameters.QueryInterface.Size<Required)return STATUS_BUFFER_TOO_SMALL;
+        return V2?
+            MtkSpmGetCamPowerV2(&H->Spm,(MTK_CAM_POWER_INTERFACE_V2 *)Stack->Parameters.QueryInterface.Interface):
+            MtkSpmGetCamPower(&H->Spm,(MTK_CAM_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
     }
     if(Lease==ShMfgLease) {
         const BOOLEAN V2=RtlEqualMemory(Stack->Parameters.QueryInterface.InterfaceType,
@@ -503,7 +510,8 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
             BOOLEAN Conn=Guid && RtlEqualMemory(Guid,&GUID_MTK_CONN_POWER_INTERFACE_V1,sizeof(*Guid));
             BOOLEAN Mfg=Guid && (RtlEqualMemory(Guid,&GUID_MTK_MFG_POWER_INTERFACE_V1,sizeof(*Guid)) ||
                 RtlEqualMemory(Guid,&GUID_MTK_MFG_POWER_INTERFACE_V2,sizeof(*Guid)));
-            BOOLEAN Cam=Guid && RtlEqualMemory(Guid,&GUID_MTK_CAM_POWER_INTERFACE_V1,sizeof(*Guid));
+            BOOLEAN Cam=Guid && (RtlEqualMemory(Guid,&GUID_MTK_CAM_POWER_INTERFACE_V1,sizeof(*Guid)) ||
+                RtlEqualMemory(Guid,&GUID_MTK_CAM_POWER_INTERFACE_V2,sizeof(*Guid)));
             BOOLEAN Vcodec=Guid && RtlEqualMemory(Guid,&GUID_MTK_VCODEC_POWER_INTERFACE_V1,sizeof(*Guid));
             BOOLEAN Md=Guid && RtlEqualMemory(Guid,&GUID_MTK_MD_POWER_INTERFACE_V1,sizeof(*Guid));
             BOOLEAN Pmic=Guid && RtlEqualMemory(Guid,&GUID_MTK_PMIC_INTERFACE_V1,sizeof(*Guid));

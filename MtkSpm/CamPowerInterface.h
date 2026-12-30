@@ -56,4 +56,28 @@ typedef struct {
     VOID (NTAPI *Leave)(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine);
     NTSTATUS (NTAPI *Release)(PVOID Context,ULONGLONG Token);
 } MTK_CAM_POWER_INTERFACE;
+
+/* V2 keeps the complete V1 prefix and uses the same exclusive CAM lease.
+   Its typed operation updates only a selected RAW domain's PWR_CON bits;
+   ClearMask and SetMask must be disjoint, and their union must be a nonzero
+   subset of bits 0..4 and 8. The provider requires parent CAM status in both
+   SPM status registers and preserves SRAM_ACK and all other live bits. */
+static const GUID GUID_MTK_CAM_POWER_INTERFACE_V2 =
+    {0x0247d7c5,0x0c08,0x4d6f,{0x93,0xca,0xe4,0x8b,0x33,0x60,0x11,0x19}};
+#define MTK_CAM_POWER_INTERFACE_VERSION_2 2U
+typedef enum {
+    MtkCamRawA=0,
+    MtkCamRawB=1
+} MTK_CAM_RAW_DOMAIN;
+typedef struct {
+    INTERFACE Header;
+    NTSTATUS (NTAPI *Acquire)(PVOID Context,PULONGLONG Token);
+    NTSTATUS (NTAPI *Enter)(PVOID Context,ULONGLONG Token);
+    NTSTATUS (NTAPI *Read32)(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,PULONG Value);
+    NTSTATUS (NTAPI *Write32)(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,ULONG Value);
+    VOID (NTAPI *Leave)(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine);
+    NTSTATUS (NTAPI *Release)(PVOID Context,ULONGLONG Token);
+    NTSTATUS (NTAPI *UpdateRawPowerCon)(PVOID Context,ULONGLONG Token,MTK_CAM_RAW_DOMAIN Domain,
+                                        ULONG ClearMask,ULONG SetMask);
+} MTK_CAM_POWER_INTERFACE_V2;
 #endif

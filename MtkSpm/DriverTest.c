@@ -1381,8 +1381,18 @@ static void CamLease(void) {
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
     RtlZeroMemory(&Cam,sizeof(Cam));
     CHECK(Query(Guid,1,Bytes,(PINTERFACE)&Cam)==STATUS_SUCCESS);
+    MTK_CAM_POWER_INTERFACE_V2 CamV2={0};
+    const GUID *GuidV2=&GUID_MTK_CAM_POWER_INTERFACE_V2;
+    const USHORT CamV2Bytes=sizeof(CamV2);
+    CHECK(Query(GuidV2,1,CamV2Bytes,(PINTERFACE)&CamV2)==STATUS_NOT_SUPPORTED && !CamV2.Header.Context);
+    CHECK(Query(GuidV2,2,CamV2Bytes-1,(PINTERFACE)&CamV2)==STATUS_BUFFER_TOO_SMALL && !CamV2.Header.Context);
+    CHECK(Query(GuidV2,2,CamV2Bytes,(PINTERFACE)&CamV2)==STATUS_SUCCESS &&
+        CamV2.Header.Size==CamV2Bytes && CamV2.Header.Version==2);
     Context=Cam.Header.Context;
+    CHECK(CamV2.Header.Context==Context &&
+        FIELD_OFFSET(MTK_CAM_POWER_INTERFACE_V2,UpdateRawPowerCon)==sizeof(MTK_CAM_POWER_INTERFACE));
     CHECK(Cam.Acquire(Context,&Token)==STATUS_SUCCESS && Token);
+    CHECK(CamV2.Acquire(Context,&Additional)==STATUS_DEVICE_BUSY && !Additional);
     CHECK(Cam.Enter(Context,Token+1)==STATUS_ACCESS_DENIED && !Store->Spm.AccessThread && !Store->Spm.CamEntered);
     CHECK(Cam.Enter(Context,Token)==STATUS_SUCCESS);
     CHECK(Store->Spm.AccessThread==MockThreadNow() && Store->Spm.CamEntered && Store->Spm.Mutex.Header.SignalState==0);
@@ -1438,6 +1448,48 @@ static void CamLease(void) {
     CHECK(!CamFailures(&Cam,Context,Token,MtkCamPowerSpm,0x360,0x1,TRUE));
     CHECK(!CamFailures(&Cam,Context,Token,MtkCamPowerSpm,0x354,0x1,TRUE));
     CHECK(!CamFailures(&Cam,Context,Token,MtkCamPowerSpm,0x16c,0x1,TRUE));
+    {
+        ULONG ParentStatus=Spm[0x16c/4],ParentStatus2=Spm[0x170/4];
+        ULONG RawReads,RawWrites,RawBefore;
+        Spm[0x16c/4]=1u<<23;Spm[0x170/4]=1u<<23;
+        Spm[0x360/4]=0x80005112u;
+        RawWrites=HardwareWrites;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawA,0,1u<<2)==STATUS_SUCCESS &&
+            Spm[0x360/4]==0x80005116u && HardwareWrites==RawWrites+1);
+        Spm[0x364/4]=0x20005012u;
+        RawWrites=HardwareWrites;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawB,1u<<4,1u<<8)==STATUS_SUCCESS &&
+            Spm[0x364/4]==0x20005102u && HardwareWrites==RawWrites+1);
+
+        RawReads=HardwareReads;RawWrites=HardwareWrites;
+        CHECK(CamV2.Write32(Context,Token,MtkCamPowerSpm,0x364,1u<<2)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareReads==RawReads && HardwareWrites==RawWrites);
+        Store->Spm.CamQuarantined=0;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,(MTK_CAM_RAW_DOMAIN)2,0,1u<<2)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareReads==RawReads && HardwareWrites==RawWrites);
+        Store->Spm.CamQuarantined=0;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawA,0,1u<<12)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareWrites==RawWrites);
+        Store->Spm.CamQuarantined=0;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawB,0,1u<<20)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareWrites==RawWrites);
+        Store->Spm.CamQuarantined=0;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawB,1u<<2,1u<<2)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareWrites==RawWrites);
+        Store->Spm.CamQuarantined=0;
+
+        Spm[0x170/4]=0;
+        RawBefore=Spm[0x360/4];RawReads=HardwareReads;RawWrites=HardwareWrites;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawA,0,1u<<2)==STATUS_DEVICE_NOT_READY &&
+            HardwareReads==RawReads+2 && HardwareWrites==RawWrites &&
+            Spm[0x360/4]==RawBefore && !Store->Spm.CamQuarantined);
+        Spm[0x16c/4]=ParentStatus;Spm[0x170/4]=ParentStatus2;
+
+        MockThread=2;RawReads=HardwareReads;RawWrites=HardwareWrites;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawA,0,1u<<2)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareReads==RawReads && HardwareWrites==RawWrites);
+        MockThread=1;Store->Spm.CamQuarantined=0;
+    }
     /* Bus protection: nonzero subsets of the four CAM bits. */
     for(ULONG Offset=0x2d4;Offset<=0x2d8;Offset+=4) {
         for(ULONG Mask=1;Mask<=0xf;Mask++) {
@@ -1517,6 +1569,13 @@ static void CamLease(void) {
     CHECK(Cam.Enter(Context,Token)==STATUS_SUCCESS);
     CHECK(Power(PowerDeviceD3,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY && !Store->Spm.Suspended);
     Cam.Leave(Context,Token,FALSE);
+    {
+        ULONG ReadsBefore=HardwareReads,WritesBefore=HardwareWrites;
+        CHECK(CamV2.UpdateRawPowerCon(Context,Token,MtkCamRawA,0,1u<<2)==STATUS_ACCESS_DENIED &&
+            Store->Spm.CamQuarantined && HardwareReads==ReadsBefore && HardwareWrites==WritesBefore);
+        Store->Spm.CamQuarantined=0;
+    }
+    CamV2.Header.InterfaceDereference(Context);
     /* A clean lease is given back; a poisoned one is retained. */
     CHECK(DeviceRefs==4 && Cam.Release(Context,Token)==STATUS_SUCCESS && DeviceRefs==3 && !Store->Spm.CamToken);
     CHECK(Cam.Release(Context,Token)==STATUS_ACCESS_DENIED);

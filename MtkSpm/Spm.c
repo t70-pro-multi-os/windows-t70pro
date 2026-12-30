@@ -748,6 +748,11 @@ NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out,ULON
 #define SPM_CAM_PWR_CON 0x35cU
 #define SPM_CAM_PWR_CON_CLIENT 0x11fU /* RST_B, ISO, ON, ON_2ND, CLK_DIS, SRAM_PDN */
 #define SPM_CAM_PWR_CON_ACK (1U<<12)  /* SRAM_PDN_ACK, read-only */
+#define SPM_CAM_RAWA_PWR_CON 0x360U
+#define SPM_CAM_RAWB_PWR_CON 0x364U
+#define SPM_CAM_PARENT_STATUS 0x16cU
+#define SPM_CAM_PARENT_STATUS_2ND 0x170U
+#define SPM_CAM_PARENT_STATUS_MASK (1U<<23)
 static const struct {ULONG Offset,Mask;} SpmCamTopFields[]={
     {0x34,0x008f0000},{0x38,0x008f0000}, /* CFG_2: CAM_SEL [19:16], pdn 23 */
     {0x54,0x87000000},{0x58,0x87000000}, /* CFG_4: CAMTG [26:24], pdn 31 */
@@ -845,6 +850,30 @@ static NTSTATUS NTAPI SpmCamWrite32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_
     }
     return SpmCamDeny(S);
 }
+static NTSTATUS NTAPI SpmCamUpdateRawPowerCon(PVOID Context,ULONGLONG Token,
+    MTK_CAM_RAW_DOMAIN Domain,ULONG ClearMask,ULONG SetMask) {
+    MTK_SPM_PROVIDER *S=Context;
+    ULONG Offset,ParentStatus,ParentStatus2,Live,Updated;
+    volatile ULONG *Register;
+    if(!SpmCamEntered(S,Token))return SpmCamDeny(S);
+    if(Domain==MtkCamRawA)Offset=SPM_CAM_RAWA_PWR_CON;
+    else if(Domain==MtkCamRawB)Offset=SPM_CAM_RAWB_PWR_CON;
+    else return SpmCamDeny(S);
+    if(!(ClearMask|SetMask) || ((ClearMask|SetMask)&~SPM_CAM_PWR_CON_CLIENT) ||
+       (ClearMask&SetMask))return SpmCamDeny(S);
+    ParentStatus=READ_REGISTER_ULONG(SpmCamRegister(S,MtkCamPowerSpm,SPM_CAM_PARENT_STATUS));
+    ParentStatus2=READ_REGISTER_ULONG(SpmCamRegister(S,MtkCamPowerSpm,SPM_CAM_PARENT_STATUS_2ND));
+    if(ParentStatus==MAXULONG || ParentStatus2==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    if((ParentStatus&SPM_CAM_PARENT_STATUS_MASK)!=SPM_CAM_PARENT_STATUS_MASK ||
+       (ParentStatus2&SPM_CAM_PARENT_STATUS_MASK)!=SPM_CAM_PARENT_STATUS_MASK)
+        return STATUS_DEVICE_NOT_READY;
+    Register=SpmCamRegister(S,MtkCamPowerSpm,Offset);
+    Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    Updated=(Live&~ClearMask)|SetMask;
+    WRITE_REGISTER_ULONG(Register,Updated);
+    return STATUS_SUCCESS;
+}
 static VOID NTAPI SpmCamLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
     MTK_SPM_PROVIDER *S=Context;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
@@ -903,6 +932,23 @@ NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *S,MTK_CAM_POWER_INTERFACE *Out) {
     MTK_CAM_POWER_INTERFACE Interface={
         {sizeof(Interface),MTK_CAM_POWER_INTERFACE_VERSION,S,SpmCamReference,SpmCamDereference},
         SpmCamAcquire,SpmCamEnter,SpmCamRead32,SpmCamWrite32,SpmCamLeave,SpmCamRelease
+    };
+    SpmCamHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+NTSTATUS MtkSpmGetCamPowerV2(MTK_SPM_PROVIDER *S,MTK_CAM_POWER_INTERFACE_V2 *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault || S->CamQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->CamReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_CAM_POWER_INTERFACE_V2 Interface={
+        {sizeof(Interface),MTK_CAM_POWER_INTERFACE_VERSION_2,S,SpmCamReference,SpmCamDereference},
+        SpmCamAcquire,SpmCamEnter,SpmCamRead32,SpmCamWrite32,SpmCamLeave,SpmCamRelease,
+        SpmCamUpdateRawPowerCon
     };
     SpmCamHold(S);
     *Out=Interface;
