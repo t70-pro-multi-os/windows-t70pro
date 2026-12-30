@@ -300,6 +300,23 @@ typedef struct {
     ULONG What;
     ULONG At;
 } SD_IO_LONGEST;
+
+enum { SdWriteFirstIrq = 1, SdWriteFirstPoll = 2 };
+
+typedef struct {
+    ULONG CompletedMs;
+    ULONG TotalUs;
+    ULONG Blocks;
+    ULONG Command;
+    ULONG FirstSource;          /* 0: unavailable; IRQ or a locked status read */
+    ULONG FirstSeenUs;          /* DMA start to first XFER_COMPL observation */
+    ULONG PendingChecks;
+    ULONG LastPendingUs;        /* DMA start to last confirmed incomplete */
+    ULONG MaxCheckGapUs;        /* includes start and first XFER_COMPL */
+    ULONG FirstToServiceUs;
+    ULONG ServiceToStopUs;
+} SD_WRITE_OBSERVATION;
+
 typedef struct {
     ULONG Version;
     ULONG RecordWrites;
@@ -348,9 +365,14 @@ typedef struct {
     ULONG MaxWriteStopUs;
     ULONG MaxWriteBusyUs;
     ULONG SplitStops;       /* DMA finished before automatic CMD12 */
+    /* v5. Keep the split with the corresponding write beyond MtkSlot's cap. */
+    SD_WRITE_OBSERVATION PeakWrite;
+    SD_WRITE_OBSERVATION LastSlowWrite;
 } SD_IO_RECORD;
 C_ASSERT(FIELD_OFFSET(SD_IO_RECORD, SlowWrites) == 200);
-C_ASSERT(sizeof(SD_IO_RECORD) == 232);
+C_ASSERT(FIELD_OFFSET(SD_IO_RECORD, PeakWrite) == 232);
+C_ASSERT(FIELD_OFFSET(SD_IO_RECORD, LastSlowWrite) == 276);
+C_ASSERT(sizeof(SD_IO_RECORD) == 320);
 C_ASSERT(sizeof(SD_IO_RECORD) <= sizeof(SD_RECORD));
 typedef struct {
     ULONG Count;
@@ -491,6 +513,8 @@ typedef struct {
     ULONG WriteSequence;
     ULONG BufferedSlowWrites;   /* under Lock, reset when MtkSlot is copied */
     ULONGLONG WriteObserved, WriteService;
+    ULONGLONG WriteLastPending, WriteMaxCheckGap;
+    ULONG WritePendingChecks;
     BOOLEAN WriteByIrq;
     BOOLEAN IoRecovered, WaitedForAutoStop;
     ULONG IoBlocks;
@@ -811,7 +835,7 @@ RecordWorker(PDEVICE_OBJECT Device, PVOID Context)
         KIRQL Irql = SlotLock(Slot);
         IoGeneration = InterlockedCompareExchange(&Slot->IoGeneration, 0, 0);
         if (IoGeneration != InterlockedCompareExchange(&Slot->IoWrittenGeneration, 0, 0)) {
-            Slot->IoRecord.Version = 4;
+            Slot->IoRecord.Version = 5;
             Slot->IoRecord.RecordWrites++;
             Slot->IoRecord.Interrupts = (ULONG)Slot->Interrupts;
             Slot->IoRecord.PollWakes = (ULONG)Slot->PollWakes;
@@ -1672,7 +1696,7 @@ StartWrite(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command)
         Slot->DataStatus = STATUS_IO_DEVICE_ERROR;
         ServiceData(Slot, MtkSdDmaCancel);
     } else if (!Slot->CrashdumpMode && Slot->IoActive && Slot->IoWrite && !Slot->IoRecovered &&
-               Slot->RecordWork && Slot->Record.Writes < SD_RECORD_WRITES) {
+               Slot->RecordWork) {
         // Arm before ArmWake unmasks the line. MtkSdArmDma installs the
         // ordinary register reader again on every new transfer.
         Slot->Dma.Io.Read32 = ReadForWriteTiming;
@@ -1914,7 +1938,8 @@ WriteInterval(ULONGLONG Ticks)
 static BOOLEAN
 SlowWriteTiming(MTK_SD_SLOT *Slot, ULONG Index, BOOLEAN NewPeak, BOOLEAN *Noted)
 {
-    if (!Slot->WriteObserved || Slot->IoRecovered || Slot->WriteStarted < Slot->RequestStart ||
+    if (Slot->Record.Writes >= SD_RECORD_WRITES || !Slot->WriteObserved || Slot->IoRecovered ||
+        Slot->WriteStarted < Slot->RequestStart ||
         Slot->WriteObserved < Slot->WriteStarted || Slot->WriteService < Slot->WriteObserved ||
         Slot->WriteDmaEnd < Slot->WriteService || Slot->IdleSince < Slot->WriteDmaEnd ||
         Slot->IdleSince - Slot->RequestStart >= SD_PORT_DATA_100NS) {
@@ -1945,6 +1970,35 @@ SlowWriteTiming(MTK_SD_SLOT *Slot, ULONG Index, BOOLEAN NewPeak, BOOLEAN *Noted)
     return TRUE;
 }
 
+/* Pair the completion with the last data pass that still had an
+ * incomplete DMA. Its timestamp preceded the status read, so it is a
+ * lower bound. FirstSeen is an observation, not a hardware timestamp. */
+static void
+SaveWriteObservation(const MTK_SD_SLOT *Slot, ULONGLONG Now, ULONG Us, SD_WRITE_OBSERVATION *Record)
+{
+    const ULONGLONG Pending = Slot->WritePendingChecks ? Slot->WriteLastPending : Slot->WriteStarted;
+
+    if (!Slot->WriteObserved || Slot->WriteStarted < Slot->IoStart ||
+        Pending < Slot->WriteStarted || Slot->WriteObserved < Pending ||
+        Slot->WriteService < Slot->WriteObserved || Slot->WriteDmaEnd < Slot->WriteService ||
+        Now < Slot->WriteDmaEnd) {
+        return;
+    }
+    *Record = (SD_WRITE_OBSERVATION){
+        .CompletedMs = (ULONG)(Now / 10000ULL),
+        .TotalUs = Us,
+        .Blocks = Slot->IoBlocks,
+        .Command = Slot->IoIndex,
+        .FirstSource = Slot->WriteByIrq ? SdWriteFirstIrq : SdWriteFirstPoll,
+        .FirstSeenUs = (ULONG)((Slot->WriteObserved - Slot->WriteStarted) / 10ULL),
+        .PendingChecks = Slot->WritePendingChecks,
+        .LastPendingUs = (ULONG)((Pending - Slot->WriteStarted) / 10ULL),
+        .MaxCheckGapUs = (ULONG)(max(Slot->WriteMaxCheckGap, Slot->WriteObserved - Pending) / 10ULL),
+        .FirstToServiceUs = (ULONG)((Slot->WriteService - Slot->WriteObserved) / 10ULL),
+        .ServiceToStopUs = (ULONG)((Slot->WriteDmaEnd - Slot->WriteService) / 10ULL)
+    };
+}
+
 /* Reuse ServiceRequest's lock. A successful command starts the data
  * phase. Count the transfer once, at its last block or first failure. */
 static BOOLEAN
@@ -1970,23 +2024,32 @@ RecordTransferLocked(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS 
     Us = Now >= Slot->IoStart ? (Now - Slot->IoStart) / 10ULL : 0;
     if (Slot->IoWrite) {
         R->WriteCommands++; R->WriteBlocks += Slot->IoBlocks; R->WriteUs += Us;
-        if (Us >= SD_SLOW_REQUEST_MS * 1000ULL) {
+        const BOOLEAN Slow = Us >= SD_SLOW_REQUEST_MS * 1000ULL;
+        if (Slow) {
             R->SlowWrites++;
             if (Status == STATUS_SUCCESS && Slot->IdleSince >= Slot->RequestStart + SD_SLOW_REQUEST_MS * 10000ULL) {
                 SaveSlot = SlowWriteTiming(Slot, Request->Command.Index, Us > R->MaxWriteUs, SlowNoted);
             }
         }
-        if (Status == STATUS_SUCCESS && !Slot->IoRecovered && Us > R->MaxWriteUs &&
+        if (Status == STATUS_SUCCESS && !Slot->IoRecovered && Us <= MAXULONG &&
             Slot->WriteStarted >= Slot->IoStart && Slot->WriteDmaEnd >= Slot->WriteStarted &&
-            Now >= Slot->WriteDmaEnd && Us <= MAXULONG) {
-            const ULONGLONG Busy = Slot->WriteBusyStart ? Slot->WriteBusyStart : Now;
-            R->MaxWriteUs = (ULONG)Us;
-            R->MaxWriteBlocks = Slot->IoBlocks;
-            R->MaxWriteSetupUs = (ULONG)((Slot->WriteStarted - Slot->IoStart) / 10ULL);
-            R->MaxWriteDmaUs = (ULONG)((Slot->WriteDmaEnd - Slot->WriteStarted) / 10ULL);
-            R->MaxWriteStopUs = Slot->WaitedForAutoStop && Busy >= Slot->WriteDmaEnd ?
-                                (ULONG)((Busy - Slot->WriteDmaEnd) / 10ULL) : 0;
-            R->MaxWriteBusyUs = Now >= Busy ? (ULONG)((Now - Busy) / 10ULL) : 0;
+            Now >= Slot->WriteDmaEnd && (Slow || Us > R->MaxWriteUs)) {
+            SD_WRITE_OBSERVATION Observation = {0};
+            SaveWriteObservation(Slot, Now, (ULONG)Us, &Observation);
+            if (Slow && Observation.FirstSource) {
+                R->LastSlowWrite = Observation;
+            }
+            if (Us > R->MaxWriteUs) {
+                const ULONGLONG Busy = Slot->WriteBusyStart ? Slot->WriteBusyStart : Now;
+                R->MaxWriteUs = (ULONG)Us;
+                R->MaxWriteBlocks = Slot->IoBlocks;
+                R->MaxWriteSetupUs = (ULONG)((Slot->WriteStarted - Slot->IoStart) / 10ULL);
+                R->MaxWriteDmaUs = (ULONG)((Slot->WriteDmaEnd - Slot->WriteStarted) / 10ULL);
+                R->MaxWriteStopUs = Slot->WaitedForAutoStop && Busy >= Slot->WriteDmaEnd ?
+                                    (ULONG)((Busy - Slot->WriteDmaEnd) / 10ULL) : 0;
+                R->MaxWriteBusyUs = Now >= Busy ? (ULONG)((Now - Busy) / 10ULL) : 0;
+                R->PeakWrite = Observation;
+            }
         }
     } else {
         R->ReadCommands++; R->ReadBlocks += Slot->IoBlocks; R->ReadUs += Us;
@@ -1999,7 +2062,7 @@ RecordTransferLocked(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS 
         R->MaxIndex = Slot->IoIndex;
     }
     Slot->IoActive = FALSE;
-    // Evaluate the v4 alert independently. A single worker can save both.
+    // Evaluate the I/O alert independently of the capped event ring.
     const BOOLEAN SaveIo = (Status != STATUS_SUCCESS || Us >= SD_SLOW_REQUEST_MS * 1000ULL) &&
                            MarkIoSnapshotLocked(Slot, SdIoAlert);
     return SaveIo || SaveSlot;
@@ -2826,6 +2889,17 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
     }
     if (Slot->Command.Phase == MtkSdCommandIdle && Slot->DataBytes != 0) {
         ServiceData(Slot, Stop);
+        if (Slot->Dma.Phase == MtkSdDmaRunning && Slot->DataStatus == STATUS_PENDING &&
+            ReadNoFence64(&Slot->WriteIrq) != 0) {
+            // ServiceData already checked the status and left DMA running.
+            // Reuse this pass's clock, with no additional polling.
+            const ULONGLONG Previous = Slot->WritePendingChecks ? Slot->WriteLastPending : Slot->WriteStarted;
+            if (Now >= Previous) {
+                Slot->WriteMaxCheckGap = max(Slot->WriteMaxCheckGap, Now - Previous);
+                Slot->WriteLastPending = Now;
+                Slot->WritePendingChecks++;
+            }
+        }
         if (Slot->Dma.Phase == MtkSdDmaDraining && !Slot->DrainTimedOut) {
             if (Slot->DrainDeadline == 0) {
                 Slot->DrainDeadline = Now + SD_DMA_STOP_TIMEOUT_100NS;
@@ -3112,6 +3186,8 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
         Slot->IoRecovered = Slot->WaitedForAutoStop = FALSE;
         Slot->WriteStarted = Slot->WriteDmaEnd = Slot->WriteBusyStart = 0;
         Slot->WriteObserved = Slot->WriteService = 0;
+        Slot->WriteLastPending = Slot->WriteMaxCheckGap = 0;
+        Slot->WritePendingChecks = 0;
         Slot->WriteByIrq = FALSE;
         Slot->IoBlocks = Length / 512U;
         Slot->IoIndex = (UCHAR)Input->Index;

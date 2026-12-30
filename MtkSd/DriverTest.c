@@ -1842,7 +1842,7 @@ ReadAndStop(void)
           Slot->IoRecord.Rounds == IoBefore.Rounds + 128 && Slot->IoRecord.Errors == IoBefore.Errors &&
           Slot->IoRecord.WriteCommands == IoBefore.WriteCommands && Slot->IoRecord.Passes > IoBefore.Passes &&
           Slot->IoRecord.ReadUs == IoBefore.ReadUs + 4000U && Slot->IoRecord.MaxIndex == 18);
-    CHECK(SdIoWrites == IoWritesBefore && LastSdIo.Version == 4 &&
+    CHECK(SdIoWrites == IoWritesBefore && LastSdIo.Version == 5 &&
           LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
           LastSdIo.BusWidth == Slot->BusWidth && LastSdIo.RecordWrites == Slot->IoRecord.RecordWrites);
     CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
@@ -2674,13 +2674,20 @@ LongWriteObservations(void)
     Tick(2);
     CheckCompletion(Before, STATUS_SUCCESS);
     CHECK(RecordWrites == Saved + 1 && SdIoWrites == Published + 1 && WorkQueues == Workers + 1 &&
-          LastSdIo.Version == 4 && LastSdIo.MaxWriteDmaUs == 1053125U &&
+          LastSdIo.Version == 5 && LastSdIo.MaxWriteDmaUs == 1053125U &&
           LastSlotRecord.Count == Count + 2 && LastSlotRecord.Writes == Slot->Record.Writes);
     Note = &LastSlotRecord.Notes[(ULONG)Count % SD_NOTE_SLOTS];
     CHECK(Note->Status == (48U | (0xc000U | 1050U) << 16) && Note->Value == (SD_NOTE_WRITE_IRQ | 3077U) &&
           Note->Ms == (ULONG)(First / 10000ULL));
     CHECK(LastNote()->Value == (SD_NOTE_SLOW | 25U) && LastNote()->Status == 1053U &&
           LastNote()->Ms == (ULONG)((First + 10530770ULL) / 10000ULL) && LastNote()->Line == Note->Line);
+    const SD_WRITE_OBSERVATION *Peak = &LastSdIo.PeakWrite;
+    CHECK(Peak->FirstSource == SdWriteFirstIrq && Peak->Command == 25U && Peak->Blocks == 8U &&
+          Peak->FirstSeenUs == 48U && Peak->FirstToServiceUs == 1050000U &&
+          Peak->ServiceToStopUs == 3077U && Peak->PendingChecks == 0 &&
+          Peak->LastPendingUs == 0 && Peak->MaxCheckGapUs == 48U &&
+          Peak->TotalUs == LastSdIo.MaxWriteUs && Peak->CompletedMs == LastNote()->Ms);
+    CHECK(SameBytes((const UCHAR *)Peak, (const UCHAR *)&LastSdIo.LastSlowWrite, sizeof(*Peak)));
 
     // No auto-stop read, no IRQ. The DMA engine sees completion on the
     // fallback pass. Simulate an old ISR trying to publish into this arm.
@@ -2701,6 +2708,10 @@ LongWriteObservations(void)
           Slot->WriteIrq == 0 && Note->Status == (0x80004000U | 1061U) && Note->Value == SD_NOTE_WRITE_POLL &&
           Note->Ms == LastNote()->Ms && LastNote()->Value == (SD_NOTE_SLOW | 24U));
     CHECK(RecordWrites == Saved + 1 && LastSlotRecord.Count == Count + 2 && SdIoWrites == Published);
+    Peak = &Slot->IoRecord.PeakWrite;
+    CHECK(Peak->FirstSource == SdWriteFirstPoll && Peak->FirstSeenUs == 1061000U &&
+          Peak->PendingChecks == 0 && Peak->MaxCheckGapUs == 1061000U &&
+          Peak->FirstToServiceUs == 0 && Peak->ServiceToStopUs == 0);
 
     // An all-ones status must not supply an IRQ timestamp. The pending
     // DPC polls the valid status later, before the STOP write.
@@ -2735,6 +2746,28 @@ LongWriteObservations(void)
     CheckCompletion(Before, STATUS_SUCCESS);
     CHECK(!Slot->WriteByIrq && Slot->WriteObserved == Slot->IdleSince && !Slot->WriteIrq &&
           RecordWrites == Saved && Slot->Record.Count == Count && SdIoWrites == Published);
+
+    // The guard DPC did run throughout the slow transfer. Its last read
+    // bounds when XFER_COMPL could occur, unlike the blind poll above.
+    Now += 30000000ULL;
+    PrepareWrite(1, FALSE);
+    AcceptWriteCommand();
+    StartAcceptedWrite();
+    Before = Completions;
+    Published = SdIoWrites;
+    for (ULONG Pass = 0; Pass < 110; ++Pass) {
+        Tick(10);
+    }
+    CHECK(Completions == Before && Slot->WritePendingChecks == 110 &&
+          Slot->WriteLastPending == Slot->WriteStarted + 11000000ULL);
+    Now += 20000ULL;
+    DeliverStatus(MTK_SD_DMA_IRQ_COMPLETE);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    Peak = &LastSdIo.PeakWrite;
+    CHECK(SdIoWrites == Published + 1 && Peak->FirstSource == SdWriteFirstIrq &&
+          Peak->PendingChecks == 110 && Peak->LastPendingUs == 1100000U &&
+          Peak->MaxCheckGapUs == 10000U && Peak->FirstSeenUs == 1102000U &&
+          Peak->FirstToServiceUs == 0 && Peak->ServiceToStopUs == 0);
 }
 
 static void
@@ -3199,7 +3232,7 @@ TimeoutAndRemoval(void)
 
     /* The next Initialize publishes a fresh controller with zero transfers.
      * Inspect the active slot's power-transition record before that reset. */
-    CHECK(SdIoWrites > 0 && LastSdIo.Version == 4 && LastSdIo.ReadCommands > 0);
+    CHECK(SdIoWrites > 0 && LastSdIo.Version == 5 && LastSdIo.ReadCommands > 0);
     CHECK(LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
 
     /* Removal with a STOP that only the core reset ends still releases

@@ -15,6 +15,7 @@
 #include <strsafe.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <string.h>
 
 struct Device {
     const wchar_t *prefix;
@@ -229,14 +230,44 @@ static void Thermal()
     CloseHandle(device);
 }
 
+struct SdWriteTiming {
+    DWORD completedMs, totalUs, blocks, command, firstSource, firstSeenUs;
+    DWORD pendingChecks, lastPendingUs, maxCheckGapUs, firstToServiceUs, serviceToStopUs;
+};
+
+struct SdIoSnapshot {
+    DWORD prefix[58];  // v4
+    SdWriteTiming peak, lastSlow;
+};
+
+static_assert(sizeof(SdWriteTiming) == 44 && sizeof(SdIoSnapshot) == 320, "MtkSdIo v5 layout");
+
+static void PrintSdWriteTiming(const wchar_t *label, const SdWriteTiming &t)
+{
+    if (t.firstSource != 1 && t.firstSource != 2) return;
+    Line(L"  %s  CMD%lu · %lu블록 · 총 %luµs · 부팅 후 %lums에 완료\r\n",
+         label, t.command, t.blocks, t.totalUs, t.completedMs);
+    Line(L"    DMA 시작 후 최초 완료 관측  %s +%luµs · ",
+         t.firstSource == 1 ? L"IRQ" : L"폴링", t.firstSeenUs);
+    if (t.pendingChecks)
+        Line(L"마지막 미완료 +%luµs (미완료 %lu회)\r\n", t.lastPendingUs, t.pendingChecks);
+    else
+        Line(L"미완료 관측 없음\r\n");
+    Line(L"    최대 확인 간격 %luµs · 최초 관측→DPC 처리 %luµs · 처리→DMA 정지 %luµs\r\n",
+         t.maxCheckGapUs, t.firstToServiceUs, t.serviceToStopUs);
+}
+
 static void Storage()
 {
-    DWORD io[58] = {}, bytes = sizeof(io);
+    SdIoSnapshot snapshot = {};
+    DWORD bytes = sizeof(snapshot);
+    const DWORD *io = snapshot.prefix;
     Line(L"\r\nSD 저장 스냅샷 (누적 전송 계수)\r\n");
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\MtkSd",
-                    L"MtkSdIo", RRF_RT_REG_BINARY, nullptr, io, &bytes) == ERROR_SUCCESS &&
+                    L"MtkSdIo", RRF_RT_REG_BINARY, nullptr, &snapshot, &bytes) == ERROR_SUCCESS &&
         ((io[0] == 1 && bytes >= 72) || (io[0] == 2 && bytes >= 80) ||
-         (io[0] == 3 && bytes >= 200) || (io[0] == 4 && bytes >= 232))) {
+         (io[0] == 3 && bytes >= 200) || (io[0] == 4 && bytes >= 232) ||
+         (io[0] == 5 && bytes >= sizeof(snapshot)))) {
         Line(L"저장 시점  부팅 후 %.1f초\r\n", io[2]/1000.0);
         Line(L"카드 전송 설정  %.1f MHz / %lu비트  ·  전송 실패 %lu회\r\n", io[12]/1000.0, io[13], io[7]);
         Line(L"가장 긴 블록 전송  %.1f ms (CMD%lu)\r\n", io[10]/1000.0, io[11]);
@@ -253,7 +284,7 @@ static void Storage()
         if (io[0] >= 3 && io[20])
             Line(L"가장 긴 SD 요청  %lu ms (CMD%lu, 부팅 후 %.1f초에 완료)  ·  가장 긴 버스 작업 %lu ms\r\n",
                  io[20], io[21], io[22]/1000.0, io[26]);
-        if (io[0] == 4) {
+        if (io[0] >= 4) {
             Line(L"1초 이상 걸린 쓰기  %lu회\r\n", io[50]);
             if (io[51]) {
                 Line(L"재시도 없이 완료된 가장 긴 쓰기  %.2f ms (%lu블록)\r\n",
@@ -262,6 +293,14 @@ static void Storage()
                      io[53]/1000.0, io[54]/1000.0, io[55]/1000.0, io[56]/1000.0);
             }
             Line(L"DMA 후 자동 정지 응답 대기 횟수  %lu회\r\n", io[57]);
+        }
+        if (io[0] == 5) {
+            if (memcmp(&snapshot.peak, &snapshot.lastSlow, sizeof(SdWriteTiming)) == 0) {
+                PrintSdWriteTiming(L"최장 쓰기 겸 최근 1초 이상 쓰기", snapshot.peak);
+            } else {
+                PrintSdWriteTiming(L"최장 쓰기", snapshot.peak);
+                PrintSdWriteTiming(L"최근 1초 이상 쓰기", snapshot.lastSlow);
+            }
         }
     } else Line(L"MtkSd 저장 스냅샷 없음 또는 형식이 맞지 않음\r\n");
 }

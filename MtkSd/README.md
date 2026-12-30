@@ -233,9 +233,8 @@ STOP. Automatic CMD12 and DAT0 can still delay slot completion after STOP.
 The pair uses the existing slow-note publication. Once 64 of the 128
 `MtkSlot` saves have been used, up to four repeated successful slow writes
 share a save. Up to three recent pairs can remain only in RAM until the
-next batch, new peak or other slot note. New peaks and errors still request
-an immediate save. At the cap the driver stops sampling these timings.
-The independent `MtkSdIo` totals and alert policy continue unchanged.
+next batch, new peak or other slot note. The separate `MtkSdIo` snapshot
+continues to record write observations after the ring stops saving.
 Run `python3 Windows/MtkSd/test-write-timing.py` to check both record readers.
 
 ### Transfer snapshots
@@ -247,9 +246,9 @@ width, later changes to clock, width, mode or sampling, actual power transitions
 and transport recovery events publish a snapshot. Failures and transfers
 lasting at least one second publish immediately, with repeated alerts coalesced
 for up to two seconds. Crash dump operation does not write diagnostics.
-Version 4 keeps the 200-byte layout of version 3 and adds 32 bytes to
-the same snapshot. It adds no periodic writes. All fields are 32-bit
-words except where noted.
+Version 4 extends the snapshot to 232 bytes. Version 5 keeps that
+layout and extends it to 320 bytes. All fields are 32-bit words except
+where noted.
 
 | Offset | Content |
 | --- | --- |
@@ -265,6 +264,18 @@ words except where noted.
 | 200 | writes lasting at least 1 s, longest successful write in microseconds, its 512-byte block count |
 | 212 | microseconds of setup, DMA through engine stop, additional automatic CMD12 wait and observed DAT0 busy for that write |
 | 228 | transfers still waiting for automatic CMD12 after DMA stopped, both reads and writes |
+| 232, 276 | observations for the longest successful unretried write and for the latest such write of at least 1 s. Each has completion time in boot-relative ms, total us, blocks, CMD index, first source (0 unavailable, 1 IRQ, 2 poll), time from DMA start to first completion observation in us, number of incomplete observations, time from DMA start to last incomplete observation in us, largest observation gap in us including start and first completion, first completion to DPC service in us, and DPC service through DMA STOP in us |
+
+The DPC uses its existing status reads. When a pass leaves DMA running
+with the transfer pending, the time at the start of that pass is a lower
+bound on when the controller still had not signalled completion. It is
+available when the count of incomplete observations is positive. The
+first observed completion is the upper bound. A large gap leaves the
+exact completion time uncertain. A late completion with closely spaced
+observations places the delay before MSDC1 signalled completion. That
+interval can include the card's own programming. A long time after an
+observed IRQ places the delay on the host. Both observations follow the
+existing alert threshold and publication cadence.
 
 The longest write breakdown excludes retries. A host observation includes
 time spent waiting for the DPC to run. The DMA interval may include card

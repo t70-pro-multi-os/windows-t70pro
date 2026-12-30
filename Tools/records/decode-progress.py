@@ -121,11 +121,30 @@ def io(b, last):
     return out, (ms, n, rb + wb, busy)
 
 
+def sd_write_timing(label, timing):
+    (completed_ms, total_us, blocks, command, source, first_us, checks,
+     last_pending_us, max_gap_us, service_us, stop_us) = timing
+    how = {1: 'IRQ', 2: 'poll'}.get(source)
+    if not how:
+        return []
+    pending = f'+{last_pending_us} us' if checks else 'not observed'
+    block_unit = 'block' if blocks == 1 else 'blocks'
+    check_unit = 'check' if checks == 1 else 'checks'
+    return [
+        f'    {label}: CMD{command}, {blocks} {block_unit}, {total_us} us total, '
+        f'completed at {completed_ms} ms since boot',
+        f'      from DMA start: first XFER_COMPL by {how} +{first_us} us, '
+        f'last pending {pending} ({checks} pending {check_unit}), max check gap {max_gap_us} us',
+        f'      first observation to DPC service {service_us} us, service through DMA STOP {stop_us} us',
+    ]
+
+
 def sd_io(b, last):
     # v1: 72-byte prefix; v2 adds interrupt and poll counters (80 bytes).
     # v3 keeps that prefix and extends it to 200 bytes; v4 appends 8 ULONGs.
+    # v5 appends two 44-byte write observations after the entire v4 record.
     ver = struct.unpack_from('<I', b, 0)[0] if len(b) >= 4 else 0
-    sizes = {1: 72, 2: 80, 3: 200, 4: 232}
+    sizes = {1: 72, 2: 80, 3: 200, 4: 232, 5: 320}
     required = sizes.get(ver)
     if required is None:
         return ['MtkSdIo unsupported version {}'.format(ver)], last
@@ -156,7 +175,7 @@ def sd_io(b, last):
         if extra[0]:
             out.append('    longest SD request {} ms (command {}, completed at {} ms since boot); '
                        'longest bus operation {} ms'.format(extra[0], extra[1], extra[2], extra[6]))
-    if ver == 4:
+    if ver >= 4:
         slow, write_us, write_blocks, setup_us, dma_us, stop_us, busy_us, split_stops = struct.unpack_from('<8I', b, 200)
         out.append('    writes taking at least 1 s: {}'.format(slow))
         if write_us:
@@ -166,6 +185,14 @@ def sd_io(b, last):
                            write_us / 1000, write_blocks, setup_us / 1000, dma_us / 1000,
                            stop_us / 1000, busy_us / 1000))
         out.append('    delayed auto-stop completions after transfer (reads/writes): {}'.format(split_stops))
+    if ver == 5:
+        peak = struct.unpack_from('<11I', b, 232)
+        recent = struct.unpack_from('<11I', b, 276)
+        if peak == recent:
+            out.extend(sd_write_timing('peak and latest slow write', peak))
+        else:
+            out.extend(sd_write_timing('peak write', peak))
+            out.extend(sd_write_timing('latest slow write', recent))
     if last and ms > last[0] and rb + wb >= last[1] and rus + wus >= last[2]:
         dt = (ms - last[0]) / 1000
         dbytes = (rb + wb - last[1]) * 512

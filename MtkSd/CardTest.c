@@ -1191,7 +1191,7 @@ CardRecords(void)
     CHECK(SdIoWrites == BusWrites);
     CHECK(PortPowerOn());
     SimDisk(48000000U, SdModeHigh);
-    CHECK(LastSdIo.Version == 4U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,
+    CHECK(LastSdIo.Version == 5U && SameBytes((const UCHAR *)&LastSdIo.Gap, (const UCHAR *)&R->Gap,
                                               4U * sizeof(R->Gap)));
 }
 
@@ -1217,7 +1217,7 @@ CardWriteTiming(void)
               Slot->WriteService == Slot->WriteObserved && Slot->WriteDmaEnd == Slot->WriteService);
         CHECK(SdIoWrites == Published + I + 1 && RecordWrites == Saved + I + 1 &&
               LastSlotRecord.Count == Count + 2 * (LONG)(I + 1) && LastSdIo.SlowWrites == I + 1);
-        CHECK(LastSdIo.Version == 4 && LastSdIo.MaxWriteBlocks == 504 && LastSdIo.MaxWriteDmaUs == 1911616U);
+        CHECK(LastSdIo.Version == 5 && LastSdIo.MaxWriteBlocks == 504 && LastSdIo.MaxWriteDmaUs == 1911616U);
         Now += 110000000ULL;
     }
     for (ULONG I = 0; I < 12; ++I) {
@@ -1247,12 +1247,19 @@ CardWriteTiming(void)
           LastSlotRecord.Count == Count + 257 && LastNote()->Value == (SD_NOTE_LATE | 13U));
     Now += 110000000ULL;
     const ULONG BeforeCap = RecordWrites, Queries = IrqTimeQueries;
-    // The existing MtkSlot cap suppresses timing work. It must not
-    // suppress the separate v4 slow-write total and coalesced snapshot.
+    // The capped ring no longer saves, but the existing coalesced I/O
+    // write carries the latest slow transfer and retains the earlier peak.
     Slot->Record.Writes = SD_RECORD_WRITES;
-    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && !Slot->WriteObserved && !Slot->WriteIrq);
+    CHECK(SimIo(TRUE, 0, 8, 1) == STATUS_SUCCESS && Slot->WriteByIrq && !Slot->WriteIrq);
     CHECK(RecordWrites == BeforeCap && SdIoWrites == Published + 129 && LastSdIo.SlowWrites == 129 &&
-          IrqTimeQueries == Queries);
+          IrqTimeQueries == Queries + 1);
+    CHECK(LastSdIo.PeakWrite.FirstSource == SdWriteFirstIrq && LastSdIo.PeakWrite.Command == 24U &&
+          LastSdIo.PeakWrite.Blocks == 1U && LastSdIo.PeakWrite.FirstSeenUs == 2010000U);
+    CHECK(LastSdIo.LastSlowWrite.CompletedMs > LastSdIo.PeakWrite.CompletedMs &&
+          LastSdIo.LastSlowWrite.FirstSource == SdWriteFirstIrq && LastSdIo.LastSlowWrite.Command == 25U &&
+          LastSdIo.LastSlowWrite.Blocks == 8U && LastSdIo.LastSlowWrite.FirstSeenUs == 1010000U &&
+          LastSdIo.LastSlowWrite.PendingChecks > 0 &&
+          LastSdIo.LastSlowWrite.LastPendingUs < LastSdIo.LastSlowWrite.FirstSeenUs);
 }
 
 /* SDCD can read low while the card works (cd-debounce-delay-ms 0): it is only
