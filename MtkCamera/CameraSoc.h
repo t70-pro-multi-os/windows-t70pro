@@ -195,6 +195,9 @@ MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *Soc);
  * a clean start-of-frame. A status that cannot be read masks the
  * CAMSV interrupt and returns CLAIMED | ERROR. */
 uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *Soc);
+/* Non-acknowledging size registers from a running stream. A bit in the
+ * return value marks each readable word. Caller serializes with Stop. */
+unsigned MtkCamSocFrameSizes(MTK_CAM_SOC *Soc, uint32_t Sizes[2]);
 /* Stops CAMSV, the muxes, CSI-2 and the PHY. Safe after a partial start.
  * Masks and acknowledges the CAMSV interrupt, then calls Io.Fence after
  * clearing Streaming, before anything that could unclock the CAMSV. */

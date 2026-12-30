@@ -778,6 +778,15 @@ Mask:
     return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR;
 }
 
+unsigned MtkCamSocFrameSizes(MTK_CAM_SOC *C, uint32_t Sizes[2])
+{
+    if (!Ready(C) || !C->Streaming || C->Stream.Route.Port > 2u || !Sizes) return 0;
+    Sizes[0] = Sizes[1] = 0;
+    unsigned Valid = Rd(C, MtkCamSeninf, C->Stream.Route.Port * 0x2000u + MUX_SIZE, &Sizes[0]) == MtkCamOk;
+    if (Rd(C, MtkCamCamsv, SV_TG_FRMSIZE_ST, &Sizes[1]) == MtkCamOk) Valid |= 2u;
+    return Valid;
+}
+
 MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
 {
     unsigned Port, Base; MTK_CAM_STATUS S, First = MtkCamOk;

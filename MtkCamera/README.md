@@ -308,7 +308,13 @@ registers. Successful frames generate no register snapshots.
 first-frame attempt. It stores timing and buffer-control registers from
 the first fault, so a repeated assertion near shutdown cannot replace
 the original values. The record contains two attempts in chronological
-order, a boot-relative timestamp and the start count. The raw interrupt
+order, a boot-relative timestamp and the start count. Event 16 records
+the two measured sizes on the first good stream of each slot, so the
+timing-generator line count can be compared with a stream that works.
+For OV13855, event 17 reports changes to a marker in the unused DMA
+padding after the image and frame header. It checks for an out-of-span
+write after a failed attempt and hardware stop. The marker and its
+counter contain no pixel values. The raw interrupt
 status comes from the same read that acknowledged the interrupt.
 
 ## Physical checks

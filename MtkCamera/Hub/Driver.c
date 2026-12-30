@@ -870,6 +870,52 @@ static NTSTATUS HubStopLocked(HUB_DEVICE *D) {
 static NTSTATUS HubEnsureBuffers(HUB_DEVICE *D, ULONG Slot);
 static BOOLEAN HubDiscardIdleRing(HUB_DEVICE *D);
 
+typedef struct {
+  ULONG Offset, Length, Buffers;
+} HUB_DMA_TAIL;
+
+/* The OV13855 timing generator measured an extra line. Mark only the
+ * padding after the intended image and its separate DMA header. A changed
+ * byte there establishes a write beyond both programmed outputs without
+ * reading or storing any camera pixels. */
+static HUB_DMA_TAIL HubMarkDmaTail(HUB_DEVICE *D, ULONG Slot) {
+  HUB_DMA_TAIL Tail = {0};
+  uint32_t Width, Height, Stride, Bytes;
+  if (Slot != MTK_CAMERA_SLOT_REAR ||
+      MtkCamHubMode(&D->Hub, Slot, &Width, &Height, &Stride, &Bytes) != MtkHubOk ||
+      D->Hub.Sensor[Slot].Desc->Id != OV13855_SENSOR_ID ||
+      MtkCamHubDmaBytes(Bytes) >= D->BufferBytes)
+    return Tail;
+
+  Tail.Offset = (ULONG)MtkCamHubDmaBytes(Bytes);
+  Tail.Length = D->BufferBytes - Tail.Offset;
+  if (Tail.Length > Stride) Tail.Length = Stride;
+  if (Tail.Length > PAGE_SIZE) Tail.Length = PAGE_SIZE;
+  HubLock(D);
+  for (ULONG I = 0; I < D->Hub.BufferCount; ++I)
+    if (D->Hub.Buffer[I].State != MtkHubBufferClient) Tail.Buffers |= 1u << I;
+  HubUnlock(D);
+  for (ULONG I = 0; I < D->BufferCount; ++I) {
+    if (!(Tail.Buffers & (1u << I))) continue;
+    UCHAR *Guard = D->BufferVa[I] + Tail.Offset;
+    for (ULONG J = 0; J < Tail.Length; ++J) Guard[J] = (J & 1u) ? 0x5Au : 0xA5u;
+    HubCacheMaintain(D, Guard, Tail.Length);
+  }
+  return Tail;
+}
+
+static ULONG HubCountChangedDmaTail(HUB_DEVICE *D, const HUB_DMA_TAIL *Tail) {
+  ULONG Changed = 0;
+  for (ULONG I = 0; I < D->BufferCount; ++I) {
+    if (!(Tail->Buffers & (1u << I))) continue;
+    UCHAR *Guard = D->BufferVa[I] + Tail->Offset;
+    HubCacheInvalidate(D, Guard, Tail->Length);
+    for (ULONG J = 0; J < Tail->Length; ++J)
+      Changed += Guard[J] != ((J & 1u) ? 0x5Au : 0xA5u);
+  }
+  return Changed;
+}
+
 /* Control protects the complete hardware transition. */
 static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
   HUB_DEVICE *D = Client->Device;
@@ -900,14 +946,22 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
     BOOLEAN RetriedWithSnapshot = FALSE;
     HUB_DMA_FAULT_RECORD DmaFault = {.Version = 1, .Size = sizeof(DmaFault), .Slot = Client->Slot};
     for (ULONG Attempt = 0; ; ++Attempt) {
+      HUB_DMA_TAIL Tail = HubMarkDmaTail(D, Client->Slot);
       KeClearEvent(&D->FrameEvent);
       ++D->Starts;
       R = MtkCamHubStart(&D->Hub, Client->Slot);
       Status = HubStatus(R);
       /* A first-frame failure goes through Stop and fences the ISR.
        * A failure before capture could still have the last attempt's sample. */
-      if (R != MtkHubOk && D->Hub.FailedStage == MtkHubStageFirstFrame)
+      if (R != MtkHubOk && D->Hub.FailedStage == MtkHubStageFirstFrame) {
         DmaFault.Attempts[Attempt] = D->Hub.Soc.FirstDmaFault;
+        if (Tail.Buffers && DmaFault.Attempts[Attempt].InterruptStatus &&
+            !D->Hub.Soc.PowerStarted && !D->Hub.Soc.Powered) {
+          ULONG Changed = HubCountChangedDmaTail(D, &Tail);
+          HubDiagEvent(D, MtkCameraHubEventDmaTail, (UCHAR)Client->Slot, (UCHAR)Attempt,
+                       STATUS_SUCCESS, Tail.Length << 16 | Changed);
+        }
+      }
       /* An IMGO fault may consume the first output without DONE. Give
        * normal frames the whole wait first. Only retry a frame timeout
        * after the first attempt has fenced the ISR and DPC, stopped the
@@ -934,6 +988,13 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
       D->FocusBest = 128;
       D->FocusWait = 2;
       InterlockedExchange(&D->ActiveSlot, (LONG)Client->Slot);
+      if (!(D->StreamedSlots & (1u << Client->Slot))) {
+        uint32_t Sizes[2] = {0};
+        unsigned Valid = MtkCamSocFrameSizes(&D->Hub.Soc, Sizes);
+        for (UCHAR I = 0; I < 2; ++I)
+          if (Valid & (1u << I))
+            HubDiagEvent(D, MtkCameraHubEventGeometry, (UCHAR)Client->Slot, I, STATUS_SUCCESS, Sizes[I]);
+      }
       D->StreamedSlots |= 1u << Client->Slot;
       /* Start waited for a frame written by the camera DMA. */
       HubDiagStage(D, MtkCameraHubStageFrame);
@@ -1480,10 +1541,18 @@ static NTSTATUS HubMapDmaPool(HUB_DEVICE *D) {
   ULONG Base = HubReadLe32(Resource + 4);
   ULONG Length = HubReadLe32(Resource + 8);
   if (Resource[0] != 0x86 || Resource[1] != 9 || Resource[2] != 0 ||
-      Resource[3] != 1 || Resource[12] != 0x79 || Resource[13] != 0 ||
+      Resource[3] != 1 || Resource[12] != 0x79 ||
       Length != HUB_DMA_POOL_BYTES || (Base & (PAGE_SIZE - 1u)) ||
       Base < HUB_DRAM_START || (ULONGLONG)Base + Length > HUB_DMA_LIMIT)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+  /* An ACPI EndTag checksum of zero denotes an unchecked template. */
+  if (Resource[13]) {
+    UCHAR Sum = 0;
+    for (unsigned I = 0; I < sizeof(Resource); ++I)
+      Sum = (UCHAR)(Sum + Resource[I]);
+    if (Sum) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
 
   PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
   if (!Ranges) return STATUS_INSUFFICIENT_RESOURCES;

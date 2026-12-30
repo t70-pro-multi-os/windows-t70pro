@@ -69,7 +69,7 @@ static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
 static uint8_t Regs[HUB_I2C][0x10000];
-static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput;
+static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput, ChangeDmaTail;
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
@@ -88,8 +88,8 @@ typedef struct { uint8_t *Va; uint32_t Pa, Bytes; } BUFFER;
 static BUFFER Buffers[8];
 static unsigned BufferLive, BufferSerial, BufferLimit, BufferAttempts;
 static enum {
-    PoolAbsent, PoolValid, PoolTruncated, PoolBadFlags, PoolUnaligned, PoolAboveLimit,
-    PoolOverlap, PoolMapFail, PoolRangesFail
+    PoolAbsent, PoolValid, PoolUnchecked, PoolTruncated, PoolBadFlags, PoolUnaligned,
+    PoolAboveLimit, PoolBadChecksum, PoolOverlap, PoolMapFail, PoolRangesFail
 } PoolReply;
 static const uint32_t FirmwareBase = 0xA0000000u;
 static uint8_t *FirmwarePool;
@@ -632,6 +632,13 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
                     Resource[4 + B] = (uint8_t)(Base >> (8u * B));
                     Resource[8 + B] = (uint8_t)(HUB_DMA_POOL_BYTES >> (8u * B));
                 }
+                if (PoolReply != PoolUnchecked) {
+                    unsigned Sum = 0;
+                    for (unsigned I = 0; I < sizeof(Resource) - 1; ++I) Sum += Resource[I];
+                    Resource[sizeof(Resource) - 1] = (uint8_t)(0u - Sum);
+                    if (PoolReply == PoolBadChecksum)
+                        Resource[sizeof(Resource) - 1] ^= 0x01u;
+                }
                 CHECK(Out->BufferType.Length >= Start + sizeof(Resource));
                 Reply->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
                 Reply->Count = 1;
@@ -938,6 +945,12 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
              * Eleven discarded frames still mean no first frame. */
             for (unsigned N = 0; N < 11; ++N) {
                 CamsvSof(); Raise(0);
+                if (ChangeDmaTail) {
+                    BUFFER B = BufferByPa(M.Latched);
+                    ULONG Tail = Ctx->Hub.Stream.Stride * Ctx->Hub.Stream.Height + MTK_CAM_FRAME_HEADER_BYTES;
+                    CHECK(B.Va && Tail < B.Bytes);
+                    if (B.Va && Tail < B.Bytes) B.Va[Tail] = 0xC7;
+                }
                 CamsvDone(); Raise(MTK_CAM_SV_IMGO_ERROR);
                 CHECK(!E->Signaled);
             }
@@ -1015,7 +1028,7 @@ static void Fresh(void)
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     TrimReply = TrimQueries = 0;
     PresenceClient = NULL;
-    InterruptAtTimeout = DroppedOutput = 0;
+    InterruptAtTimeout = DroppedOutput = ChangeDmaTail = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
@@ -1150,6 +1163,8 @@ static void TestHappyPath(void)
     FirstWrite = Writes;
     FirstFlush = Flushes;
     WatchLease = 1; StageAtLease = 0;
+    *Cr(MtkCamSeninf, 0x2d30) = (1560u << 16) | 2104u;
+    *Cr(MtkCamCamsv, 0x168) = (2104u << 16) | 1561u;
     S = Itf.Start(Rear);
     CHECK(S == STATUS_SUCCESS);
     CHECK(StageAtLease == MtkCameraHubStageCoreBase + MtkHubStageSocPower);
@@ -1165,6 +1180,11 @@ static void TestHappyPath(void)
         CHECK(WriteReason[(FirstWrite + sizeof(Order)) % 256] == MtkCameraHubDiagStart);
     }
     CHECK(Record()->Reason == MtkCameraHubDiagStart && (Record()->StageMask >> MtkCameraHubStageFrame & 1));
+    const MTK_CAMERA_HUB_DIAG_EVENT *Sizes = Record()->Events;
+    CHECK(Sizes[(Record()->EventCount - 3u) % MTK_CAMERA_HUB_DIAG_EVENTS].Kind == MtkCameraHubEventGeometry);
+    CHECK(Sizes[(Record()->EventCount - 3u) % MTK_CAMERA_HUB_DIAG_EVENTS].Value == (1560u << 16 | 2104u));
+    CHECK(Sizes[(Record()->EventCount - 2u) % MTK_CAMERA_HUB_DIAG_EVENTS].Kind == MtkCameraHubEventGeometry);
+    CHECK(Sizes[(Record()->EventCount - 2u) % MTK_CAMERA_HUB_DIAG_EVENTS].Value == (2104u << 16 | 1561u));
     CHECK((Record()->StageMask >> (MtkCameraHubStageCoreBase + MtkHubStageStreaming)) & 1);
     CHECK(Ctx->ActiveSlot == 0 && Muxed[0] && Regs[0][0x0100] == 1 && CamDomainOn());
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS);  /* already streaming */
@@ -1558,12 +1578,13 @@ static void TestFirmwareDmaPool(void)
         BufferLimit = Case == PoolMapFail ? HUB_BUFFERS : 0;
         CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
         CHECK(DmaPoolQueries == 1 && !FirmwareRanges);
-        CHECK(FirmwareMapAttempts == (Case == PoolValid || Case == PoolMapFail));
+        const int Accepted = Case == PoolValid || Case == PoolUnchecked;
+        CHECK(FirmwareMapAttempts == (Accepted || Case == PoolMapFail));
         CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
 
         PMTK_CAMERA_CLIENT Rear = NULL;
         CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
-        if (Case == PoolValid) {
+        if (Accepted) {
             /* The largest mode fits exactly four slices of this reservation. */
             CHECK(Ctx->DmaPool == FirmwarePool && Ctx->DmaPoolBase == FirmwareBase);
             CHECK(Ctx->BuffersFromFirmware && Ctx->BuffersReserved && !BufferAttempts && !BufferLive);
@@ -1610,9 +1631,15 @@ static void TestOutputRetry(void)
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
     CHECK(Ctx->Starts == 2 && Ctx->StartFailures == 1 && !M.Hang);
     CHECK(Ctx->StreamedSlots == 1 && !Ctx->StartingSlotBit);
-    unsigned Fault = (Record()->EventCount + MTK_CAMERA_HUB_DIAG_EVENTS - 2) % MTK_CAMERA_HUB_DIAG_EVENTS;
-    CHECK(Record()->Events[Fault].Kind == MtkCameraHubEventCamsv &&
-          Record()->Events[Fault].Detail == 1 && Record()->Events[Fault].Value == (1u << 16));
+    unsigned Retries = 0;
+    for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+        const MTK_CAMERA_HUB_DIAG_EVENT *Event = &Record()->Events[I];
+        if (Event->Kind == MtkCameraHubEventCamsv && Event->Detail == 1) {
+            CHECK(Event->Value == MTK_CAM_SV_IMGO_ERROR);
+            ++Retries;
+        }
+    }
+    CHECK(Retries == 1);
     if (Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS) {
         CHECK(F.Sequence == 1 && F.Bytes == 2640u * 1560u);
         Itf.ReleaseFrame(Rear, F.Index);
@@ -2029,8 +2056,22 @@ static void TestLargeCamsvResources(void)
             }
             M.PacketCounters = 0x06210621;
             DroppedOutput = 2;
+            unsigned BeforeTail = Record()->EventCount;
+            ChangeDmaTail = 1;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
             CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
+            ChangeDmaTail = 0;
+            unsigned EndEvent = Record()->EventCount;
+            CHECK(EndEvent - BeforeTail <= MTK_CAMERA_HUB_DIAG_EVENTS);
+            unsigned TailEvents = 0;
+            for (unsigned I = BeforeTail; I < EndEvent; ++I) {
+                const MTK_CAMERA_HUB_DIAG_EVENT *E = &Record()->Events[I % MTK_CAMERA_HUB_DIAG_EVENTS];
+                if (E->Kind == MtkCameraHubEventDmaTail && (E->Value & 0xFFFFu)) {
+                    CHECK((E->Value >> 16) == Info.Stride);
+                    ++TailEvents;
+                }
+            }
+            CHECK(TailEvents == 2);
             CHECK(!CamDomainOn() && !Ctx->PendingEvents && !Ctx->OutputFault);
             DroppedOutput = 1;
             CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
