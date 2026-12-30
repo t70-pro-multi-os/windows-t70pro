@@ -1190,40 +1190,34 @@ static void CheckRepeatedSimEvents(void) {
   Quiescent();
 }
 
-/* The network manager can request data again while the shared radio
- * command is pending. Reproduce the long screen-off interval without
- * accepting a cached registration on resume. */
-static void CheckStandbyRadioRace(bool Timeout, bool PoweredDown) {
+static uint32_t ConnectDuringStandbyOff(uint32_t DelayMs) {
   BootPair(true, false);
   MbimLinesSetExecutors(&Routes, SIM_COUNT);
   Bearer();
   Discard();
-  const unsigned PeerWrites = Other.Writes;
+
   const uint32_t Off = MBIM_RADIO_OFF;
   MbimLineDisplayPower(&Core, false);
   Set(MBIM_CID_RADIO_STATE, &Off, 1);
   Reply(0, "AT+EAPNACT=0,5,1", OK);
   Reply(0, "AT+EFUN=2", "");
-  Tick(1459);
+  Tick(DelayMs);
   Activate(0);
-  assert(Answer(MBIM_STATUS_BUSY));
-  assert(!Core.PendingCount && !Core.Sessions[0].AidCount);
-  if (Timeout) Tick(39909);
-  else Modem("ERROR\r\n");
-  assert(Core.DesiredRadioOn && Core.AcceptedRadioOn && Port.LinkDown == 1);
-  MbimLineDisplayPower(&Core, true);
-  Tick(AT_ENGINE_DRAIN_MS);
-  Activate(0);
-  assert(Answer(MBIM_STATUS_BUSY));
-  Reply(0, "AT+CFUN?", PoweredDown ? "+CFUN: 4\r\n" OK : "+CFUN: 1\r\n" OK);
-  if (PoweredDown) Reply(0, "AT+EFUN=3", OK);
-  Activate(0);
-  assert(Answer(MBIM_STATUS_NOT_REGISTERED));
-  Network(0);
-  if (PoweredDown) Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
-  Quiescent();
-  Activate(0);
-  if (PoweredDown) {
+  assert(Core.PendingCount == 1U && !Core.Sessions[0].AidCount);
+  assert(Core.Stats.ActivationDeferred == 1U && !Core.Stats.DeferredActivationStarted);
+  return Tid;
+}
+
+static const uint8_t *AnswerTransaction(uint32_t RequestedTid, uint32_t Status) {
+  const uint32_t PreviousTid = Tid;
+  Tid = RequestedTid;
+  const uint8_t *Result = Answer(Status);
+  Tid = PreviousTid;
+  return Result;
+}
+
+static void FinishResumedBearer(bool RefreshData) {
+  if (RefreshData) {
     Reply(0, "AT+EDALLOW=2,1", OK);
     Reply(0, "AT+EDALLOW=1", OK);
     Reply(0, "AT+ECNCFG=1,1,,0", OK);
@@ -1234,9 +1228,114 @@ static void CheckStandbyRadioRace(bool Timeout, bool PoweredDown) {
   Reply(0, "AT+EIF=203, \"ifst\", \"up\", 1", OK);
   Reply(0, "AT+EPDN=5,\"ifst\",20", "+EPDN: 5, \"new\", 7, 203, 1450, 1, \"10.1.2.3\"\r\n" OK);
   Reply(0, "AT+CGCONTRDP=5", OK);
-  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 2);
+}
+
+/* Windows can submit only one CONNECT just before radio-off completes
+ * on resume. Keep that transaction until RF and packet registration
+ * are confirmed. The host never reopens the MBIM device or retries. */
+static void CheckStandbyRadioRace(bool Timeout, bool PoweredDown) {
+  const uint32_t ConnectTid = ConnectDuringStandbyOff(Timeout ? 29700U : 1459U);
+  const unsigned PeerWrites = Other.Writes;
+  if (Timeout) Tick(600U);
+  else Modem("ERROR\r\n");
+  assert(Core.DesiredRadioOn && Core.AcceptedRadioOn && Port.LinkDown == 1);
+
+  MbimLineDisplayPower(&Core, true);
+  Tick(AT_ENGINE_DRAIN_MS);
+  assert(Core.PendingCount == 1U);
+  Reply(0, "AT+CFUN?", PoweredDown ? "+CFUN: 4\r\n" OK : "+CFUN: 1\r\n" OK);
+  if (PoweredDown) Reply(0, "AT+EFUN=3", OK);
+  assert(Core.PendingCount == 1U && !Core.Stats.DeferredActivationStarted);
+  Network(0);
+  assert(!Core.PendingCount && Core.Opened && Core.Stats.DeferredActivationStarted == 1U);
+  FinishResumedBearer(PoweredDown);
+  if (PoweredDown) Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_SUCCESS) && Port.LinkUp == 2);
   assert(Other.Writes == PeerWrites && Status().Lines[1].State == SIM_EMPTY);
   Quiescent();
+}
+
+static void CompleteStandbyRadioOff(void) {
+  Modem(OK);
+  Reply(0, "AT+EGREG?", "+EGREG: 3,0\r\n" OK);
+  Reply(0, "AT+EREG?", "+EREG: 3,0\r\n" OK);
+  Reply(0, "AT+COPS?", "+COPS: 0\r\n" OK);
+  assert(!Core.SwRadioOn && !Core.AcceptedRadioOn);
+  Quiescent();
+}
+
+static void CheckStandbyActivationAfterRadioOn(bool DisplayOn) {
+  const uint32_t ConnectTid = ConnectDuringStandbyOff(100U);
+  CompleteStandbyRadioOff();
+  if (DisplayOn) MbimLineDisplayPower(&Core, true);
+  Tick(8500U);
+  assert(Core.PendingCount == 1U && !Port.LastAt[0]);
+
+  const uint32_t On = MBIM_RADIO_ON;
+  Set(MBIM_CID_RADIO_STATE, &On, 1);
+  Reply(0, "AT+EFUN=3", OK);
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  Reply(0, "AT+EGREG?", "+EGREG: 3,2\r\n" OK);
+  Reply(0, "AT+EREG?", "+EREG: 3,1,\"01\",\"02\",4096,0,0\r\n" OK);
+  Reply(0, "AT+COPS=3,2", OK);
+  Reply(0, "AT+COPS?", "+COPS: 0,2,\"00101\",7\r\n" OK);
+  Reply(0, "AT+COPS=3,0", OK);
+  Reply(0, "AT+COPS?", "+COPS: 0,0,\"Test\",7\r\n" OK);
+  Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  assert(Core.PendingCount == 1U && Port.LinkUp == 1 && !Core.Stats.DeferredActivationStarted);
+  Quiescent(); /* A circuit-switched registration did not start the PDN. */
+
+  /* With the display off, an explicit Windows query can verify PS. */
+  if (DisplayOn) Tick(1000U);
+  else Query(MBIM_CID_REGISTER_STATE);
+  Network(0);
+  if (!DisplayOn) assert(Answer(MBIM_STATUS_SUCCESS));
+  FinishResumedBearer(true);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_SUCCESS) && Port.LinkUp == 2);
+  assert(Core.Stats.DeferredActivationStarted == 1U);
+  Quiescent();
+}
+
+static void CheckStandbyActivationExpires(void) {
+  const uint32_t ConnectTid = ConnectDuringStandbyOff(100U);
+  CompleteStandbyRadioOff();
+  const uint64_t Due = MbimCoreNextDeadline(&Core);
+  assert(Due == Core.Pending[0].DueMs && Due > Now);
+  Tick((uint32_t)(Due - Now) - 1U);
+  assert(Core.PendingCount == 1U);
+  Tick(1U);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_RADIO_POWER_OFF));
+  assert(!Core.PendingCount);
+  assert(MbimCoreNextDeadline(&Core) == UINT64_MAX && !Core.Stats.DeferredActivationStarted);
+  Quiescent();
+}
+
+static void CheckStandbyActivationCancelled(void) {
+  uint32_t ConnectTid = ConnectDuringStandbyOff(100U);
+  MbimLineDisplayPower(&Core, true);
+  const uint32_t Off = MBIM_RADIO_OFF;
+  Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_RADIO_POWER_OFF));
+  assert(Core.PendingCount == 1U && !Core.Stats.DeferredActivationStarted);
+
+  ConnectTid = ConnectDuringStandbyOff(100U);
+  Deactivate(0);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_CONTEXT_NOT_ACTIVATED));
+  CompleteStandbyRadioOff();
+  assert(Answer(MBIM_STATUS_CONTEXT_NOT_ACTIVATED));
+  assert(!Core.PendingCount && !Core.Stats.DeferredActivationStarted);
+
+  ConnectTid = ConnectDuringStandbyOff(100U);
+  Event(0, "+CPIN: REMOVED\r\n");
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_SIM_NOT_INSERTED));
+  assert(!Core.PendingCount && !Core.Stats.DeferredActivationStarted);
+
+  ConnectTid = ConnectDuringStandbyOff(100U);
+  uint8_t Close[MBIM_MESSAGE_HEADER_SIZE] = {0};
+  Submit(MBIM_CLOSE_MSG, Close, sizeof(Close));
+  assert(Fetch() && Get32(Message) == MBIM_CLOSE_DONE);
+  assert(!AnswerTransaction(ConnectTid, MBIM_STATUS_SUCCESS));
+  assert(!Core.Opened && !Core.PendingCount && !Core.Stats.DeferredActivationStarted);
 }
 
 /* MD1 recovered with both Windows endpoints still alive. A solicited
@@ -1344,6 +1443,10 @@ int main(void) {
   CheckRepeatedSimEvents();
   CheckStandbyRadioRace(true, false);
   CheckStandbyRadioRace(false, true);
+  CheckStandbyActivationAfterRadioOn(true);
+  CheckStandbyActivationAfterRadioOn(false);
+  CheckStandbyActivationExpires();
+  CheckStandbyActivationCancelled();
   CheckRuntimeRecovery();
   CheckDataSetupAfterRefusal();
   CheckBootRadioMask();

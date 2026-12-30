@@ -51,6 +51,8 @@
 /* MbbCx.sys waits 10 s for the first DEVICE_CAPS and drops the adapter
    without it. */
 #define MBIM_CORE_CAPS_WAIT_MS 8000U
+/* Bound the wait for RF and packet registration before starting CONNECT. */
+#define MBIM_CORE_STANDBY_CONNECT_WAIT_MS 20000U
 /* "MB miniport driver performance requirements": PDP activation. */
 #define MBIM_CORE_INTERFACE_WAIT_MS 10000U
 
@@ -252,7 +254,7 @@ typedef struct {
   uint32_t Service; /* 0 basic connect, 1 SMS, 2 basic connect extensions */
   uint32_t Cid;
   uint32_t CommandType;
-  uint64_t DueMs; /* DEVICE_CAPS: answer without the IMEI from then on */
+  uint64_t DueMs; /* caps/SMS deadline, or nonzero for a deferred CONNECT */
   union {
     struct {
       uint32_t State;
@@ -419,6 +421,7 @@ typedef struct {
   uint32_t FailedRadioOff, ActivationBlocked, IncompletePin;
   uint32_t PinFromEvent, PinNoLine, PinUnparsed, SimNoticesMerged, EmptySubscriber;
   uint32_t EarlyOk, Realigned, RegistrationReadbacks;
+  uint32_t ActivationDeferred, DeferredActivationStarted;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
@@ -481,6 +484,7 @@ typedef struct {
   bool SwRadioOn;
   bool DesiredRadioOn;  /* newest request, including one in flight */
   bool AcceptedRadioOn; /* last accepted Windows preference */
+  bool StandbyDataInterrupted; /* a screen-off radio request ended data */
   uint32_t RecoveryTries;
   uint64_t RecoveryAt;
 

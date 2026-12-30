@@ -2548,6 +2548,7 @@ static void ClearSimCache(MBIM_CORE *C) {
   C->Iccid[0] = '\0';
   C->NumberCount = 0;
   C->Pin1Known = false;
+  C->StandbyDataInterrupted = false;
   SetRecovery(C, RecoveryIdle);
   C->MncLength = 0;
   C->Spn[0] = '\0';
@@ -2737,8 +2738,10 @@ static void ParseRegistration(MBIM_CORE *C, uint32_t Domain, const char *Body,
   }
   R->Stat = Stat;
   if (Domain == REG_PS && RegKind(Stat) <= 1U && C->SwRadioOn &&
-      C->DesiredRadioOn && C->Stats.RecoveryPhase == RecoveryPacket)
+      C->DesiredRadioOn && C->Stats.RecoveryPhase == RecoveryPacket) {
+    C->StandbyDataInterrupted = false;
     SetRecovery(C, RecoveryIdle);
+  }
   if (K > S + 3U && FieldU32(&F[S + 3U], &V)) {
     R->Act = V;
   } else if (RegKind(Stat) > 1U) {
@@ -5479,8 +5482,50 @@ static void PendingRemove(MBIM_CORE *C, uint32_t I) {
   C->PendingCount = Last;
 }
 
-/* DEVICE_CAPS names the device by its IMEI: hold it while the modem starts. */
-static void AnswerDeviceCaps(MBIM_CORE *C) {
+static bool IsDeferredActivation(const MBIM_CORE_COMMAND *Cmd) {
+  return Cmd->Routine == RtConnect && Cmd->DueMs != 0;
+}
+
+static void ReplyActivation(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd, uint32_t Status) {
+  MW W;
+  InfoBegin(C, &W, false);
+  BuildConnect(C, &W, Cmd->P.Connect.SessionId);
+  SendDone(C, Cmd, Status, &W);
+}
+
+static void CancelDeferredActivations(MBIM_CORE *C, uint32_t Session, uint32_t Status) {
+  for (uint32_t I = 0; I < C->PendingCount;) {
+    const MBIM_CORE_COMMAND *Cmd = &C->Pending[I];
+    if (IsDeferredActivation(Cmd) &&
+        (Session == VALUE_UNKNOWN || Session == Cmd->P.Connect.SessionId)) {
+      ReplyActivation(C, Cmd, Status);
+      PendingRemove(C, I);
+    } else {
+      ++I;
+    }
+  }
+}
+
+static uint32_t DeferredActivationError(const MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
+  if (Cmd->SimGeneration != C->SimGeneration || C->SimAbsent)
+    return MBIM_STATUS_SIM_NOT_INSERTED;
+  if (!AtReady(C))
+    return MBIM_STATUS_NOT_INITIALIZED;
+  if (!DataOwner(C))
+    return MBIM_STATUS_BUSY;
+  if (C->Now < Cmd->DueMs)
+    return MBIM_STATUS_SUCCESS;
+  if (!C->DesiredRadioOn || !C->SwRadioOn)
+    return MBIM_STATUS_RADIO_POWER_OFF;
+  if (C->ReadyState != MBIM_SUBSCRIBER_READY_INITIALIZED)
+    return MBIM_STATUS_NOT_INITIALIZED;
+  if (RegKind(C->Reg[REG_PS].Stat) > 1U || C->Stats.RecoveryPhase != RecoveryIdle)
+    return MBIM_STATUS_NOT_REGISTERED;
+  return MBIM_STATUS_BUSY;
+}
+
+/* Complete pending deadlines even while the AT port owns another request. */
+static void ServicePendingCommands(MBIM_CORE *C) {
   const bool Starting =
       C->ModemState == MbimModemBooting ||
       (C->ModemState == MbimModemReady && !C->InitDone);
@@ -5494,8 +5539,18 @@ static void AnswerDeviceCaps(MBIM_CORE *C) {
   uint32_t I = 0;
   MW W;
   while (I < C->PendingCount) {
-    if (C->Pending[I].Routine != RtDeviceCaps ||
-        (Hold && C->Now < C->Pending[I].DueMs)) {
+    const MBIM_CORE_COMMAND *Cmd = &C->Pending[I];
+    if (IsDeferredActivation(Cmd)) {
+      const uint32_t Status = DeferredActivationError(C, Cmd);
+      if (Status == MBIM_STATUS_SUCCESS) {
+        ++I;
+      } else {
+        ReplyActivation(C, Cmd, Status);
+        PendingRemove(C, I);
+      }
+      continue;
+    }
+    if (Cmd->Routine != RtDeviceCaps || (Hold && C->Now < Cmd->DueMs)) {
       I++;
       continue;
     }
@@ -5516,8 +5571,27 @@ static bool PeerChangingRadio(const MBIM_CORE *C) {
   return Routine == RtRadioSet || Routine == RtRadioResume;
 }
 
-/* Reject a conflicting activation before it can move the data slot,
-   replace the APN table or hold the queue ahead of a radio probe. */
+static bool CanStartDeferredActivation(const MBIM_CORE *C) {
+  return !C->At.Draining && C->DesiredRadioOn &&
+         C->AcceptedRadioOn && C->SwRadioOn &&
+         C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED && !C->SubscriberAt &&
+         C->Stats.RecoveryPhase == RecoveryIdle && RegKind(C->Reg[REG_PS].Stat) <= 1U &&
+         (C->Op.Routine != RtRadioSet && C->Op.Routine != RtRadioResume) &&
+         !PeerChangingRadio(C);
+}
+
+static void ScheduleActivationRecovery(MBIM_CORE *C) {
+  if (!C->DesiredRadioOn || C->RecoveryAt)
+    return;
+  if (C->Stats.RecoveryPhase == RecoveryRadio && C->Op.Routine != RtRadioResume &&
+      !(C->Standby & MbimStandbyDisplayOff))
+    C->Jobs |= JOB_RADIO_RESUME;
+  if (C->Stats.RecoveryPhase == RecoveryPacket && C->Op.Routine != RtRegistration)
+    C->Jobs |= JOB_INITIAL_REGISTRATION;
+}
+
+/* Reject other conflicting activations before they can move the data slot
+   or replace the APN table. */
 static bool BlockActivation(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
   uint32_t Status;
   if ((!C->DesiredRadioOn && C->SwRadioOn) ||
@@ -5525,22 +5599,17 @@ static bool BlockActivation(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
       PeerChangingRadio(C)) {
     Status = MBIM_STATUS_BUSY;
   } else if (C->Stats.RecoveryPhase == RecoveryRadio) {
-    if (!C->RecoveryAt && C->Op.Routine != RtRadioResume && C->DesiredRadioOn &&
-        !(C->Standby & MbimStandbyDisplayOff)) C->Jobs |= JOB_RADIO_RESUME;
+    ScheduleActivationRecovery(C);
     Status = MBIM_STATUS_BUSY;
   } else if (C->Stats.RecoveryPhase == RecoveryPacket) {
-    if (!C->RecoveryAt && C->Op.Routine != RtRegistration && C->DesiredRadioOn)
-      C->Jobs |= JOB_INITIAL_REGISTRATION;
+    ScheduleActivationRecovery(C);
     Status = MBIM_STATUS_NOT_REGISTERED;
   } else if (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE || C->SubscriberAt) {
     if (C->DesiredRadioOn && C->SwRadioOn && !C->SubscriberAt &&
         C->Op.Routine != RtSubscriber) RecoverSubscriber(C);
     Status = MBIM_STATUS_NOT_INITIALIZED;
   } else return false;
-  MW W;
-  InfoBegin(C, &W, false);
-  BuildConnect(C, &W, Cmd->P.Connect.SessionId);
-  SendDone(C, Cmd, Status, &W);
+  ReplyActivation(C, Cmd, Status);
   C->Stats.ActivationBlocked++;
   return true;
 }
@@ -5585,7 +5654,10 @@ static bool StartNextOp(MBIM_CORE *C) {
     if (!C->Routes->SwapExecutors && C->Routes->Executors == SIM_COUNT) return false;
     for (I = 0; I < C->PendingCount; I++) {
       if (C->Pending[I].Routine != RtDeviceCaps) {
-        if (C->Pending[I].AppTicket &&
+        if (IsDeferredActivation(&C->Pending[I])) {
+          /* This Windows link is moving to another physical SIM. */
+          ReplyActivation(C, &C->Pending[I], MBIM_STATUS_BUSY);
+        } else if (C->Pending[I].AppTicket &&
             (C->Pending[I].AppTicket != C->Inbox.Ticket || C->Inbox.State != SIM_SMS_WAITING ||
              C->Now >= C->Pending[I].DueMs || !C->SmsReady || !C->SwRadioOn)) {
           SendDone(C, &C->Pending[I], MBIM_STATUS_NOT_INITIALIZED, NULL);
@@ -5619,6 +5691,8 @@ static bool StartNextOp(MBIM_CORE *C) {
       if (C->Pending[I].Routine == RtRadioSet && PeerChangingRadio(C)) {
         continue;
       }
+      if (IsDeferredActivation(&C->Pending[I]) && !CanStartDeferredActivation(C))
+        continue; /* Allow radio SETs and registration work to run first. */
       if (C->Pending[I].Routine == RtConnect && AtReady(C) &&
           BlockActivation(C, &C->Pending[I])) {
         PendingRemove(C, I);
@@ -5661,6 +5735,7 @@ static bool StartNextOp(MBIM_CORE *C) {
            C->Now >= C->Pending[I].DueMs || !C->SmsReady || !C->SwRadioOn)) {
         SendDone(C, &C->Pending[I], MBIM_STATUS_NOT_INITIALIZED, NULL);
       } else if (AtReady(C)) {
+        if (IsDeferredActivation(&C->Pending[I])) C->Stats.DeferredActivationStarted++;
         OpStart(C, C->Pending[I].Routine, &C->Pending[I]);
       } else {
         AnswerNotReady(C, &C->Pending[I]);
@@ -5718,7 +5793,7 @@ static void Pump(MBIM_CORE *C) {
   for (Round = 0; Round < 256U; Round++) {
     AtEngineTick(&C->At, C->Now);
     PhoneWork(C);
-    AnswerDeviceCaps(C);
+    ServicePendingCommands(C);
     if (C->Op.Routine == RtNone) {
       if (!StartNextOp(C)) {
         break;
@@ -5760,14 +5835,39 @@ static bool TidInUse(const MBIM_CORE *C, uint32_t Tid) {
 
 static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   Cmd->Routine = Routine;
-  if (Routine == RtConnect && AtReady(C) && BlockActivation(C, Cmd)) return;
+  Cmd->DueMs = Routine == RtConnect ? 0 : C->Now + MBIM_CORE_CAPS_WAIT_MS;
+  const bool RadioOff = Routine == RtRadioSet && Cmd->P.Radio.State == MBIM_RADIO_OFF;
+  if (RadioOff)
+    CancelDeferredActivations(C, VALUE_UNKNOWN, MBIM_STATUS_RADIO_POWER_OFF);
+  else if (Routine == RtDisconnect)
+    CancelDeferredActivations(C, Cmd->P.Connect.SessionId, MBIM_STATUS_CONTEXT_NOT_ACTIVATED);
+  else if (Routine == RtConnect) {
+    /* A newer CONNECT owns its session, including its profile. */
+    CancelDeferredActivations(C, Cmd->P.Connect.SessionId, MBIM_STATUS_BUSY);
+    if (AtReady(C)) {
+      if (C->StandbyDataInterrupted && (C->Standby & MbimStandbySessionEnded) &&
+          DataOwner(C) && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+          !CanStartDeferredActivation(C)) {
+        /* Reserve room for the radio ON needed to complete this request. */
+        if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS - 1U) {
+          ReplyActivation(C, Cmd, MBIM_STATUS_BUSY);
+          C->Stats.ActivationBlocked++;
+          return;
+        }
+        Cmd->DueMs = C->Now + MBIM_CORE_STANDBY_CONNECT_WAIT_MS;
+        C->Stats.ActivationDeferred++;
+        ScheduleActivationRecovery(C);
+      } else if (BlockActivation(C, Cmd)) {
+        return;
+      }
+    }
+  }
   /* These queries can be answered while RtInit is still using the AT port. */
   if ((Routine == RtSubscriber || Routine == RtRadioQuery) && !AtReady(C)) {
     AnswerNotReady(C, Cmd);
     return;
   }
   Cmd->SimGeneration = C->SimGeneration;
-  Cmd->DueMs = C->Now + MBIM_CORE_CAPS_WAIT_MS;
   if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS) {
     SendDone(C, Cmd, MBIM_STATUS_BUSY, NULL);
     return;
@@ -5779,6 +5879,8 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
     }
     C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
     if (!C->DesiredRadioOn) {
+      const uint32_t ActiveStandby = MbimStandbyDisplayOff | MbimStandbyDataAtEntry;
+      C->StandbyDataInterrupted = (C->Standby & ActiveStandby) == ActiveStandby;
       if (C->Standby & MbimStandbyDisplayOff)
         C->Standby |= MbimStandbyHostRadioOff;
       C->Jobs &= ~JOB_DEFERRED_REGISTRATION;
@@ -7177,6 +7279,7 @@ static void HandleCommand(MBIM_CORE *C, uint32_t Tid, const uint8_t *Payload,
 static void CloseFunction(MBIM_CORE *C) {
   uint32_t I;
   C->Opened = false;
+  C->StandbyDataInterrupted = false;
   C->DesiredRadioOn = C->AcceptedRadioOn;
   if (C->Op.Routine == RtRadioSet) C->Op.Superseded = true;
   C->IdleHint = MBIM_NETWORK_IDLE_HINT_DISABLED;
@@ -7533,6 +7636,7 @@ void MbimLineDisplayPower(MBIM_CORE *C, bool On) {
       RecoverSubscriber(C);
   } else {
     if (!(C->Standby & MbimStandbyDisplayOff)) {
+      C->StandbyDataInterrupted = false;
       C->Standby = MbimStandbyDisplayOff;
       if (C->SwRadioOn && Registered(C))
         C->Standby |= MbimStandbyRegisteredAtEntry;
@@ -7656,8 +7760,8 @@ void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs) {
   Pump(Core);
 }
 
-/* Mirror the conditions that can make progress in Tick, AnswerDeviceCaps
- * and Pump without waiting for another incoming CCIF message. InitPending
+/* Mirror the conditions that can make progress in Tick and Pump
+ * without waiting for another incoming CCIF message. InitPending
  * stays set throughout initialization. An active operation owns its own
  * deadline, so an old InitAt cannot make the caller spin. */
 uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
@@ -7677,7 +7781,8 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
     Next = Core->SignalAt;
   for (uint32_t I = 0; I < Core->PendingCount; ++I) {
     const MBIM_CORE_COMMAND *Cmd = &Core->Pending[I];
-    if (Cmd->Routine == RtDeviceCaps && Cmd->DueMs < Next)
+    const bool Deferred = IsDeferredActivation(Cmd);
+    if ((Cmd->Routine == RtDeviceCaps || Deferred) && Cmd->DueMs < Next)
       Next = Cmd->DueMs;
     if (Cmd->Routine != RtDeviceCaps && Core->Op.Routine == RtNone) {
       if (Core->Routes && Core->Routes->SwitchStep &&
@@ -7685,6 +7790,9 @@ uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
             (Core->Routes->SwapExecutors || Core->Routes->Executors == 1U)))
         continue;
       if (Cmd->Routine == RtRadioSet && PeerChangingRadio(Core))
+        continue;
+      if (Deferred && !CanStartDeferredActivation(Core) &&
+          !(Core->Routes && Core->Routes->SwitchStep == 1U))
         continue;
       return 0;
     }

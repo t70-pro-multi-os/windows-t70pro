@@ -110,8 +110,14 @@ The offline tests inject CME 5847 without assuming a carrier cause.
 Hardware validation requires a new data session and a separate screen-off
 cycle with matching Windows and modem readiness and registration.
 
-In 0.1.5.56 an activation that races radio shutdown gets BUSY before
-slot selection or APN setup. A failed screen-off request invalidates the
+In 0.1.5.61 a Windows CONNECT that overlaps standby shutdown of an
+active bearer can wait up to 20 seconds for RF and packet registration.
+The driver completes the original request on the same SIM and starts
+it as soon as the radio and packet network are ready. A newer radio-off,
+deactivation, SIM change or MBIM close cancels the waiting request.
+Slot selection and APN setup start after these readiness checks.
+DWORDs 47 and 48 count held CONNECT requests and activations started
+after waiting. A failed screen-off request invalidates the
 cached network status. Resume checks RF first. If the modem reports RF
 on, the driver still waits for fresh packet registration before allowing
 an activation. A voice-only registration cannot satisfy this check. With
