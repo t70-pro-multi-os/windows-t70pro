@@ -24,6 +24,7 @@ typedef uintptr_t ULONG_PTR, KSPIN_LOCK, *PULONG_PTR;
 typedef wchar_t WCHAR, *PWSTR;
 typedef const WCHAR *PCWSTR;
 typedef union { struct { ULONG LowPart; LONG HighPart; } u; LONGLONG QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
+typedef struct { PHYSICAL_ADDRESS BaseAddress; LARGE_INTEGER NumberOfBytes; } PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
 typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNICODE_STRING, *PUNICODE_STRING;
 typedef struct { ULONG Data1; USHORT Data2, Data3; UCHAR Data4[8]; } GUID;
 typedef struct {
@@ -154,6 +155,7 @@ PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T Bytes, PHYSICAL_ADDRESS Low,
                                              PHYSICAL_ADDRESS Boundary, MEMORY_CACHING_TYPE Cache);
 VOID MmFreeContiguousMemorySpecifyCache(PVOID Address, SIZE_T Bytes, MEMORY_CACHING_TYPE Cache);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Address);
+PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(VOID);
 NTSTATUS IoGetDeviceInterfaces(const GUID *Class, PDEVICE_OBJECT Pdo, ULONG Flags, PWSTR *List);
 NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, HANDLE *Key);
 NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG Index, ULONG Type, PVOID Data, ULONG Bytes);

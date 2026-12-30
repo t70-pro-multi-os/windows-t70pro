@@ -85,6 +85,14 @@ static int ReadyIrqlOk = 1;
 typedef struct { uint8_t *Va; uint32_t Pa, Bytes; } BUFFER;
 static BUFFER Buffers[8];
 static unsigned BufferLive, BufferSerial, BufferLimit, BufferAttempts;
+static enum {
+    PoolAbsent, PoolValid, PoolTruncated, PoolBadFlags, PoolUnaligned, PoolAboveLimit,
+    PoolOverlap, PoolMapFail, PoolRangesFail
+} PoolReply;
+static const uint32_t FirmwareBase = 0xA0000000u;
+static uint8_t *FirmwarePool;
+static PPHYSICAL_MEMORY_RANGE FirmwareRanges;
+static unsigned FirmwareMapAttempts, DmaPoolQueries;
 
 static MTK_CAMERA_HUB_DIAG_RECORD *Record(void) { return (MTK_CAMERA_HUB_DIAG_RECORD *)Written; }
 
@@ -152,7 +160,17 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Bytes, ULONG Protect)
 {
     unsigned R;
     SIZE_T Expected;
-    CHECK(Irql == PASSIVE_LEVEL && Protect == (PAGE_READWRITE | PAGE_NOCACHE));
+    CHECK(Irql == PASSIVE_LEVEL);
+    if (Pa.QuadPart == FirmwareBase) {
+        CHECK(Bytes == HUB_DMA_POOL_BYTES && Protect == PAGE_READWRITE && !FirmwarePool);
+        ++FirmwareMapAttempts;
+        if (PoolReply == PoolMapFail) return NULL;
+        FirmwarePool = aligned_alloc(PAGE_SIZE, Bytes);
+        CHECK(FirmwarePool != NULL);
+        memset(FirmwarePool, 0xEE, Bytes);
+        return FirmwarePool;
+    }
+    CHECK(Protect == (PAGE_READWRITE | PAGE_NOCACHE));
     if ((uint64_t)Pa.QuadPart == 0x1A094000u) {
         R = MtkCamCamsv;
         M.Camsv = MtkCamsv4;
@@ -170,6 +188,12 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Bytes, ULONG Protect)
 }
 VOID MmUnmapIoSpace(PVOID A, SIZE_T Bytes)
 {
+    if (FirmwarePool && A == FirmwarePool) {
+        CHECK(Bytes == HUB_DMA_POOL_BYTES);
+        free(FirmwarePool);
+        FirmwarePool = NULL;
+        return;
+    }
     for (unsigned R = 0; R < MtkCamRegions; ++R)
         if (A == (PVOID)M.Cam[R]) {
             CHECK((Mapped >> R & 1) && Bytes == MappedBytes[R]);
@@ -218,11 +242,29 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID A)
     CHECK(P.QuadPart != 0);
     return P;
 }
-static int BufferByPa(uint32_t Pa)
+static BUFFER BufferByPa(uint32_t Pa)
 {
-    unsigned I;
-    for (I = 0; I < 8; I++) if (Buffers[I].Va && Buffers[I].Pa == Pa) return (int)I;
-    return -1;
+    if (FirmwarePool && Pa >= FirmwareBase && Pa - FirmwareBase < HUB_DMA_POOL_BYTES) {
+        uint32_t Offset = Pa - FirmwareBase;
+        CHECK(Ctx->BufferBytes && Offset % Ctx->BufferBytes == 0 &&
+              Ctx->BufferBytes <= HUB_DMA_POOL_BYTES - Offset);
+        return (BUFFER){FirmwarePool + Offset, Pa, Ctx->BufferBytes};
+    }
+    for (unsigned I = 0; I < 8; I++)
+        if (Buffers[I].Va && Buffers[I].Pa == Pa) return Buffers[I];
+    return (BUFFER){0};
+}
+PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(VOID)
+{
+    CHECK(Irql == PASSIVE_LEVEL && !FirmwareRanges);
+    if (PoolReply == PoolRangesFail) return NULL;
+    FirmwareRanges = calloc(3, sizeof(*FirmwareRanges));
+    CHECK(FirmwareRanges != NULL);
+    FirmwareRanges[0].BaseAddress.QuadPart = 0x40000000LL;
+    FirmwareRanges[0].NumberOfBytes.QuadPart = PoolReply == PoolOverlap ? 0x61000000LL : 0x5F000000LL;
+    FirmwareRanges[1].BaseAddress.QuadPart = (LONGLONG)FirmwareBase + HUB_DMA_POOL_BYTES;
+    FirmwareRanges[1].NumberOfBytes.QuadPart = 0x60000000LL;
+    return FirmwareRanges;
 }
 
 static const WCHAR SpmPath[] = L"\\??\\ACPI#HANA6780#0#{spm}";
@@ -237,7 +279,17 @@ NTSTATUS IoGetDeviceInterfaces(const GUID *Class, PDEVICE_OBJECT Pdo, ULONG Flag
     *List = P;
     return STATUS_SUCCESS;
 }
-VOID ExFreePool(PVOID P) { CHECK(PathsLive > 0); --PathsLive; free(P); }
+VOID ExFreePool(PVOID P)
+{
+    if (P == FirmwareRanges) {
+        CHECK(FirmwareRanges);
+        FirmwareRanges = NULL;
+    } else {
+        CHECK(PathsLive > 0);
+        --PathsLive;
+    }
+    free(P);
+}
 
 static int RegistryKey;
 NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, HANDLE *Key)
@@ -559,7 +611,30 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
             const ACPI_EVAL_INPUT_BUFFER *Request = In->BufferType.Buffer;
             uint8_t Data[MTK_CAM_CSI_TRIM_BYTES] = {0};
             const ULONG Start = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data);
-            CHECK(Request->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE && !memcmp(Request->MethodName, "CTRM", 4));
+            CHECK(Request->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
+            if (!memcmp(Request->MethodName, "CDMA", 4)) {
+                uint8_t Resource[HUB_DMA_RESOURCE_BYTES] = {0x86, 9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x79, 0};
+                ++DmaPoolQueries;
+                if (PoolReply == PoolAbsent) return STATUS_OBJECT_NAME_NOT_FOUND;
+                uint32_t Base = FirmwareBase;
+                if (PoolReply == PoolUnaligned) Base += 1;
+                if (PoolReply == PoolAboveLimit) Base = 0xFFFFF000u;
+                if (PoolReply == PoolBadFlags) Resource[3] = 0;
+                for (unsigned B = 0; B < 4; ++B) {
+                    Resource[4 + B] = (uint8_t)(Base >> (8u * B));
+                    Resource[8 + B] = (uint8_t)(HUB_DMA_POOL_BYTES >> (8u * B));
+                }
+                CHECK(Out->BufferType.Length >= Start + sizeof(Resource));
+                Reply->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+                Reply->Count = 1;
+                Reply->Argument[0].Type = ACPI_METHOD_ARGUMENT_BUFFER;
+                Reply->Argument[0].DataLength = PoolReply == PoolTruncated ? sizeof(Resource) - 1 : sizeof(Resource);
+                Reply->Length = Start + sizeof(Resource);
+                memcpy((uint8_t *)Reply + Start, Resource, sizeof(Resource));
+                *Bytes = Reply->Length;
+                return STATUS_SUCCESS;
+            }
+            CHECK(!memcmp(Request->MethodName, "CTRM", 4));
             ++TrimQueries;
             if (!TrimReply) return STATUS_NOT_SUPPORTED;
             for (unsigned B = 0; B < 4; ++B) Data[4 + B] = (uint8_t)(CsiRearTrim >> (8u * B));
@@ -823,15 +898,14 @@ static void RunDpcs(void)
 static void Raise(uint32_t Bits) { RunIsr(Bits); RunDpcs(); }
 static int SimulateFrame(void)
 {
-    int B;
     if (!CamDomainOn() || !CamsvRuns()) return 0;
     CamsvSof(); Raise(0);
-    B = BufferByPa(M.Latched);
-    CHECK(B >= 0);
-    if (B >= 0) memset(Buffers[B].Va, 0x3C, Buffers[B].Bytes);
-    if (B >= 0 && SceneFocus) {
+    BUFFER B = BufferByPa(M.Latched);
+    CHECK(B.Va);
+    if (B.Va) memset(B.Va, 0x3C, B.Bytes);
+    if (B.Va && SceneFocus) {
         for (ULONG Y = Ctx->Hub.Stream.Height / 4; Y < 3 * Ctx->Hub.Stream.Height / 4; Y += 8) {
-            UCHAR *Row = Buffers[B].Va + (SIZE_T)Y * Ctx->Hub.Stream.Stride;
+            UCHAR *Row = B.Va + (SIZE_T)Y * Ctx->Hub.Stream.Stride;
             for (ULONG X = (Ctx->Hub.Stream.Width / 4) & ~3U; X < 3 * Ctx->Hub.Stream.Width / 4; X += 8) {
                 UCHAR *Pair = Row + (X / 4) * 5;
                 Pair[0] = (UCHAR)(LensPosition == SceneFocus ? SceneHigh : SceneLow);
@@ -925,6 +999,8 @@ static void Fresh(void)
     PoolCount = 0; Dev = Irq = Timer = Work = FrameDpc = NULL; Ctx = NULL;
     Reset();
     BufferAttempts = 0; BufferLimit = HUB_BUFFERS;
+    CHECK(!FirmwarePool && !FirmwareRanges);
+    PoolReply = PoolAbsent; FirmwareMapAttempts = DmaPoolQueries = 0;
     M.SensorPort = 1;
     memset(Line, 0, sizeof(Line)); memset(Muxed, 0, sizeof(Muxed)); memset(Regs, 0, sizeof(Regs));
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
@@ -950,7 +1026,8 @@ static void Fresh(void)
 }
 static int Leaks(void)
 {
-    return Mapped || OpenTargets() || BufferLive || PathsLive || SpmRefs || SpmLeased || SpmEntered || KeyOpen;
+    return Mapped || OpenTargets() || BufferLive || FirmwarePool || FirmwareRanges ||
+           PathsLive || SpmRefs || SpmLeased || SpmEntered || KeyOpen;
 }
 static void ReadyCb(PVOID C)
 {
@@ -1463,6 +1540,54 @@ static void TestDeferredBuffers(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestFirmwareDmaPool(void)
+{
+    for (unsigned Case = PoolValid; Case <= PoolRangesFail; ++Case) {
+        Fresh();
+        Resources(HUB_BASE_GPIO, 0, 0);
+        PoolReply = Case;
+        BufferLimit = Case == PoolMapFail ? HUB_BUFFERS : 0;
+        CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+        CHECK(DmaPoolQueries == 1 && !FirmwareRanges);
+        CHECK(FirmwareMapAttempts == (Case == PoolValid || Case == PoolMapFail));
+        CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+        PMTK_CAMERA_CLIENT Rear = NULL;
+        CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+        if (Case == PoolValid) {
+            /* The largest mode fits exactly four slices of this reservation. */
+            CHECK(Ctx->DmaPool == FirmwarePool && Ctx->DmaPoolBase == FirmwareBase);
+            CHECK(Ctx->BuffersFromFirmware && Ctx->BuffersReserved && !BufferAttempts && !BufferLive);
+            CHECK(Ctx->BufferCount == MTK_HUB_BUFFERS_MIN);
+            CHECK(Ctx->BufferVa[0][0] == 0 && Ctx->BufferVa[3][Ctx->BufferBytes - 1] == 0);
+            for (ULONG I = 0; I < Ctx->BufferCount; ++I) {
+                CHECK(Ctx->BufferPa[I].QuadPart == FirmwareBase + I * Ctx->BufferBytes);
+                CHECK(Ctx->BufferVa[I] == FirmwarePool + I * Ctx->BufferBytes);
+            }
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+            MTK_CAMERA_FRAME Frame;
+            CHECK(SimulateFrame() && Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS);
+            CHECK(Frame.Data == Ctx->BufferVa[Frame.Index] && Frame.Data[Frame.Bytes - 1] == 0x3C);
+            Itf.ReleaseFrame(Rear, Frame.Index);
+            Itf.Close(Rear);
+            CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+            CHECK(Ctx->BufferCount == MTK_HUB_BUFFERS_MIN && Ctx->DmaPool == FirmwarePool);
+            CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+            CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS && !BufferAttempts);
+        } else if (Case == PoolMapFail) {
+            CHECK(!Ctx->DmaPool && !Ctx->BuffersFromFirmware && Ctx->BufferCount == HUB_BUFFERS);
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS && BufferAttempts == HUB_BUFFERS);
+        } else {
+            CHECK(!Ctx->DmaPool && !Ctx->BufferCount && !Ctx->BuffersFromFirmware);
+            CHECK(Itf.Start(Rear) == STATUS_INSUFFICIENT_RESOURCES && !CamDomainOn());
+        }
+        Itf.Close(Rear);
+        CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+        CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    }
+}
+
 static void TestOutputRetry(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
@@ -1572,9 +1697,9 @@ static uint64_t LastSequence;
 static void Sof(void) { CamsvSof(); RunIsr(0); }
 static void Done(uint8_t Value)
 {
-    int B = BufferByPa(M.Latched);
-    CHECK(B >= 0);
-    if (B >= 0) memset(Buffers[B].Va, Value, Buffers[B].Bytes);
+    BUFFER B = BufferByPa(M.Latched);
+    CHECK(B.Va);
+    if (B.Va) memset(B.Va, Value, B.Bytes);
     CamsvDone(); RunIsr(0);
 }
 static void DoneB(void) { Done(0xB2); }
@@ -1929,6 +2054,7 @@ int main(void)
     TestLensCompatibility();
     TestPrepareFailures();
     TestDeferredBuffers();
+    TestFirmwareDmaPool();
     TestNoFrames();
     TestOutputRetry();
     TestInterleavings();

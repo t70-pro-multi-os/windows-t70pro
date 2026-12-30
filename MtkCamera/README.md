@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.13 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.14 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -80,6 +80,24 @@ premature start. Close and D0 exit detach an idle ring allocated during
 stream start under its spin lock, then free the pages outside the lock.
 ReleaseHardware frees the reservation. A client-held frame survives Stop.
 The DMA fence and frame cache maintenance remain in the capture path.
+
+Hub 0.1.3.14 uses a firmware reservation when CAMS exposes the CDMA
+method. The camera firmware allocates 16 MiB below 4 GiB as EFI reserved
+memory, exposes it through the mainboard reservation device CDMR,
+and returns the same fixed-memory resource from CDMA. The hub
+checks the descriptor and rejects any intersection with physical
+memory available to Windows before opening its cached mapping. This
+gives the camera DMA a dedicated range throughout the boot. It sizes
+the individual buffers for the detected modes, including space for
+their frame headers. The 1280×1568 rear mode and the 1632×1224 front mode
+share a ring with five buffers of 2,510,848 bytes each. A ring
+for the larger OV13B10 mode fits four buffers.
+
+Event 15 records whether the hub mapped the firmware reservation and
+how many bytes it mapped. Event 10 reports the ring. Older firmware
+and invalid or unavailable reservations use the early and per-stream
+Windows allocation paths. When hardware is released the driver unmaps
+the region. Its physical pages belong to the firmware reservation.
 
 ### Rear preview and orientation
 

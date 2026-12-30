@@ -40,6 +40,10 @@
 #define HUB_BASE_FUNCTION MTK_CAMERA_SLOT_AUX_REAR
 #define HUB_FUNCTION MTK_CAMERA_SLOTS
 #define HUB_BUFFERS 5u
+#define HUB_DMA_POOL_BYTES 0x01000000u
+#define HUB_DRAM_START 0x40000000u
+#define HUB_DMA_LIMIT UINT64_C(0x100000000)
+#define HUB_DMA_RESOURCE_BYTES 14u
 #define HUB_FLASH_MAX_MS 1000u
 #define HUB_TARGET_TIMEOUT_MS 50
 
@@ -84,6 +88,9 @@ typedef struct _HUB_DEVICE {
   PHYSICAL_ADDRESS BufferPa[MTK_HUB_BUFFERS_MAX];
   ULONG BufferCount, BufferBytes;
   BOOLEAN BuffersReserved;  /* Prepared once for all probed modes, until release. */
+  BOOLEAN BuffersFromFirmware;
+  PUCHAR DmaPool;
+  ULONG DmaPoolBase;
   struct _MTK_CAMERA_CLIENT Clients[MTK_CAMERA_SLOTS];
   volatile LONG InterfaceRefs;
   volatile LONG64 PendingEvents;  /* interrupts counted for the DPC (HUB_EVENT_*) */
@@ -1264,12 +1271,14 @@ static NTSTATUS HubOpenTargets(HUB_DEVICE *D) {
 static VOID HubFreeBuffers(HUB_DEVICE *D) {
   ULONG I;
   for (I = 0; I < MTK_HUB_BUFFERS_MAX; ++I) {
-    if (D->BufferVa[I]) MmFreeContiguousMemorySpecifyCache(D->BufferVa[I], D->BufferBytes, MmCached);
+    if (D->BufferVa[I] && !D->BuffersFromFirmware)
+      MmFreeContiguousMemorySpecifyCache(D->BufferVa[I], D->BufferBytes, MmCached);
     D->BufferVa[I] = NULL;
     D->BufferPa[I].QuadPart = 0;
   }
   D->BufferCount = D->BufferBytes = 0;
   D->BuffersReserved = FALSE;
+  D->BuffersFromFirmware = FALSE;
 }
 
 /* The streaming and held tests share the acquire/release ring lock.
@@ -1301,13 +1310,26 @@ static NTSTATUS HubEnsureBuffers(HUB_DEVICE *D, ULONG Slot) {
   if (D->BufferCount && !HubDiscardIdleRing(D)) return STATUS_DEVICE_BUSY;
 
   D->BufferBytes = Need;
-  Low.QuadPart = 0; High.QuadPart = 0xFFFFFFFFLL; Boundary.QuadPart = 0;
-  for (I = 0; I < HUB_BUFFERS; ++I) {
-    D->BufferVa[I] = MmAllocateContiguousMemorySpecifyCache(Need, Low, High, Boundary, MmCached);
-    if (!D->BufferVa[I]) break;
-    D->BufferPa[I] = MmGetPhysicalAddress(D->BufferVa[I]);
-    Va[I] = D->BufferVa[I];
-    Pa[I] = (uint32_t)D->BufferPa[I].QuadPart;
+  if (D->DmaPool && HUB_DMA_POOL_BYTES / Need >= MTK_HUB_BUFFERS_MIN) {
+    /* The entire region belongs to CAMS. Slice it using this mode's
+     * allocation size, including each buffer's frame header. */
+    ULONG Count = HUB_DMA_POOL_BYTES / Need;
+    if (Count > HUB_BUFFERS) Count = HUB_BUFFERS;
+    D->BuffersFromFirmware = TRUE;
+    for (I = 0; I < Count; ++I) {
+      Va[I] = D->BufferVa[I] = D->DmaPool + I * Need;
+      Pa[I] = D->DmaPoolBase + I * Need;
+      D->BufferPa[I].QuadPart = Pa[I];
+    }
+  } else {
+    Low.QuadPart = 0; High.QuadPart = (LONGLONG)(HUB_DMA_LIMIT - 1u); Boundary.QuadPart = 0;
+    for (I = 0; I < HUB_BUFFERS; ++I) {
+      D->BufferVa[I] = MmAllocateContiguousMemorySpecifyCache(Need, Low, High, Boundary, MmCached);
+      if (!D->BufferVa[I]) break;
+      D->BufferPa[I] = MmGetPhysicalAddress(D->BufferVa[I]);
+      Va[I] = D->BufferVa[I];
+      Pa[I] = (uint32_t)D->BufferPa[I].QuadPart;
+    }
   }
   /* Four slots cover active, armed, ready and one frame in the ISP.
    * The fifth is headroom. Never publish an incomplete minimum ring. */
@@ -1329,6 +1351,8 @@ static NTSTATUS HubEnsureBuffers(HUB_DEVICE *D, ULONG Slot) {
     return Status;
   }
   D->BufferCount = I;
+  if (D->BuffersFromFirmware)
+    D->BuffersReserved = TRUE;
   HubDiagStage(D, MtkCameraHubStageBuffers);
   return STATUS_SUCCESS;
 }
@@ -1367,6 +1391,11 @@ static VOID HubTeardown(HUB_DEVICE *D) {
   for (I = 0; I < HUB_I2C; ++I) HubCloseTarget(&D->I2c[I]);
   for (I = 0; I < HUB_GPIO; ++I) HubCloseTarget(&D->Gpio[I]);
   HubFreeBuffers(D);
+  if (D->DmaPool) {
+    MmUnmapIoSpace(D->DmaPool, HUB_DMA_POOL_BYTES);
+    D->DmaPool = NULL;
+    D->DmaPoolBase = 0;
+  }
   HubReleaseLease(D);
   for (I = 0; I < MtkCamRegions; ++I) {
     if (D->Map[I]) MmUnmapIoSpace(D->Map[I], HubMapLength(D, I));
@@ -1376,13 +1405,13 @@ static VOID HubTeardown(HUB_DEVICE *D) {
   D->Interrupt = NULL;
 }
 
-/* The ACPI method returns only CSI analog trims. Older firmware has no
- * method or returns an empty buffer. Keep the PHY defaults in that case. */
-static NTSTATUS HubReadCsiTrim(HUB_DEVICE *D) {
+/* Read the fixed-size buffer of a camera-specific ACPI method. Evaluate
+ * it outside Control, since ACPI requests can synchronously call into PnP. */
+static NTSTATUS HubReadAcpiBuffer(HUB_DEVICE *D, const char Method[4], UCHAR *Data, USHORT Bytes) {
   ACPI_EVAL_INPUT_BUFFER In = {0};
   union {
     ACPI_EVAL_OUTPUT_BUFFER Header;
-    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + MTK_CAM_CSI_TRIM_BYTES];
+    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + HUB_DMA_RESOURCE_BYTES];
   } Reply = {0};
   const ACPI_EVAL_OUTPUT_BUFFER *Out = &Reply.Header;
   const ULONG Start = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data);
@@ -1391,7 +1420,7 @@ static NTSTATUS HubReadCsiTrim(HUB_DEVICE *D) {
   ULONG_PTR Returned = 0;
 
   In.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
-  RtlCopyMemory(In.MethodName, "CTRM", 4);
+  RtlCopyMemory(In.MethodName, Method, sizeof(In.MethodName));
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &In, sizeof(In));
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Reply, sizeof(Reply));
   WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
@@ -1406,8 +1435,59 @@ static NTSTATUS HubReadCsiTrim(HUB_DEVICE *D) {
       Out->Argument[0].DataLength > Out->Length - Start)
     return STATUS_DEVICE_PROTOCOL_ERROR;
   if (!Out->Argument[0].DataLength) return STATUS_NOT_SUPPORTED;
-  return MtkCamSocSetCsiTrim(&D->Hub.Soc, Out->Argument[0].Data, Out->Argument[0].DataLength) ?
+  if (Out->Argument[0].DataLength != Bytes) return STATUS_DEVICE_PROTOCOL_ERROR;
+  RtlCopyMemory(Data, Out->Argument[0].Data, Bytes);
+  return STATUS_SUCCESS;
+}
+
+/* Older firmware has no trim method. In that case keep the PHY defaults. */
+static NTSTATUS HubReadCsiTrim(HUB_DEVICE *D) {
+  UCHAR Trim[MTK_CAM_CSI_TRIM_BYTES];
+  NTSTATUS Status = HubReadAcpiBuffer(D, "CTRM", Trim, sizeof(Trim));
+  if (!NT_SUCCESS(Status)) return Status;
+  return MtkCamSocSetCsiTrim(&D->Hub.Soc, Trim, sizeof(Trim)) ?
       STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static ULONG HubReadLe32(const UCHAR *Data) {
+  return (ULONG)Data[0] | (ULONG)Data[1] << 8 | (ULONG)Data[2] << 16 | (ULONG)Data[3] << 24;
+}
+
+/* CDMA returns the same Memory32Fixed descriptor that the camera's
+ * PNP0C02 firmware reservation publishes. Do not map ordinary RAM,
+ * even if a malformed table declares it as camera memory. */
+static NTSTATUS HubMapDmaPool(HUB_DEVICE *D) {
+  UCHAR Resource[HUB_DMA_RESOURCE_BYTES];
+  NTSTATUS Status = HubReadAcpiBuffer(D, "CDMA", Resource, sizeof(Resource));
+  if (!NT_SUCCESS(Status)) return Status;
+
+  ULONG Base = HubReadLe32(Resource + 4);
+  ULONG Length = HubReadLe32(Resource + 8);
+  if (Resource[0] != 0x86 || Resource[1] != 9 || Resource[2] != 0 ||
+      Resource[3] != 1 || Resource[12] != 0x79 || Resource[13] != 0 ||
+      Length != HUB_DMA_POOL_BYTES || (Base & (PAGE_SIZE - 1u)) ||
+      Base < HUB_DRAM_START || (ULONGLONG)Base + Length > HUB_DMA_LIMIT)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+  PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
+  if (!Ranges) return STATUS_INSUFFICIENT_RESOURCES;
+  BOOLEAN Reserved = Ranges->NumberOfBytes.QuadPart > 0;
+  for (const PHYSICAL_MEMORY_RANGE *R = Ranges; Reserved && R->NumberOfBytes.QuadPart; ++R) {
+    ULONGLONG First = (ULONGLONG)R->BaseAddress.QuadPart;
+    ULONGLONG Size = (ULONGLONG)R->NumberOfBytes.QuadPart;
+    if (First < (ULONGLONG)Base + Length && (First >= Base || Size > Base - First))
+      Reserved = FALSE;
+  }
+  ExFreePool(Ranges);
+  if (!Reserved) return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+  PHYSICAL_ADDRESS Physical = {.QuadPart = Base};
+  /* A single cached CPU view of reserved DRAM. The same cache maintenance
+   * used for Windows allocations applies to this non-coherent DMA. */
+  D->DmaPool = MmMapIoSpaceEx(Physical, Length, PAGE_READWRITE);
+  if (!D->DmaPool) return STATUS_INSUFFICIENT_RESOURCES;
+  D->DmaPoolBase = Base;
+  return STATUS_SUCCESS;
 }
 
 /* ---- PnP and power ------------------------------------------------------------ */
@@ -1446,6 +1526,9 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     for (Slot = 0; Slot < MTK_CAMERA_SLOTS; ++Slot)
       if (D->Hub.Soc.CsiTrim[Slot]) TrimPorts |= 1u << Slot;
     HubDiagEvent(D, MtkCameraHubEventCsiTrim, 0xFF, 0, Trim, TrimPorts);
+    NTSTATUS Pool = HubMapDmaPool(D);
+    HubDiagEvent(D, MtkCameraHubEventDmaPool, 0xFF, 0, Pool,
+                 NT_SUCCESS(Pool) ? HUB_DMA_POOL_BYTES : 0);
     WdfWaitLockAcquire(D->Control, NULL);
     D->CoreReady = TRUE;
     Status = HubStatus(MtkCamHubQuiesce(&D->Hub));

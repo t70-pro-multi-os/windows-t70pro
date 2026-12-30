@@ -38,7 +38,7 @@ def check_inf():
     inf.optionxform = str
     inf.read(HUB_INF)
     if (inf["Version"]["Class"] != "System"
-            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.3.13"
+            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.3.14"
             or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
             or dict(inf["Models.NTarm64.10.0...26100"]) != {
                 "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
@@ -124,7 +124,7 @@ def main():
         link_map = wdk.link_driver(work, objects, image, kmdf=True)
         report = wdk.verify_image(image, link_map, kmdf=True, required_imports=(
             "WdfVersionBind", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "MmAllocateContiguousMemorySpecifyCache",
-            "MmMapIoSpaceEx", "IoGetDeviceInterfaces", "KeStallExecutionProcessor"))
+            "MmMapIoSpaceEx", "MmGetPhysicalMemoryRanges", "IoGetDeviceInterfaces", "KeStallExecutionProcessor"))
         if "ZwFlushKey" in report["imports"]:
             raise SystemExit("MtkCameraHub.sys must leave disk persistence to the registry")
         shutil.copyfile(HUB_INF, package / HUB_INF.name)
