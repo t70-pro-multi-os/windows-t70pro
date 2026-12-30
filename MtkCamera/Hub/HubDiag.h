@@ -114,7 +114,8 @@ typedef enum {
   MtkCameraHubEventDmaPool = 15, /* Status firmware reservation result, Value bytes mapped */
   MtkCameraHubEventGeometry = 16, /* first good stream, Detail 0 SENINF or 1 CAMSV, Value measured size */
   MtkCameraHubEventDmaTail = 17,  /* failed rear attempt, Value changed bytes | length per buffer << 16 */
-  MtkCameraHubEventDmaTimeline = 18 /* hardware progress could not be reconciled, Value reason */
+  MtkCameraHubEventDmaTimeline = 18, /* hardware progress could not be reconciled, Value reason */
+  MtkCameraHubEventFbcStartup = 19 /* raw FBC_CTL2, Detail attempt << 4 | step */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

@@ -52,8 +52,14 @@ typedef enum {
 typedef enum {
     MtkIspRotationNone = 0,
     MtkIspRotationClockwise90 = 1,
-    MtkIspRotationCounterClockwise90 = 2
+    MtkIspRotationCounterClockwise90 = 2,
+    MtkIspRotation180 = 3
 } MTK_ISP_ROTATION;
+
+static inline int MtkIspRotationSwapsAxes(MTK_ISP_ROTATION Rotation)
+{
+    return Rotation == MtkIspRotationClockwise90 || Rotation == MtkIspRotationCounterClockwise90;
+}
 
 /* One signed shadow bias per two-pixel Bayer pair for the measured
  * periodic component. Stored only for the lifetime of the input frame. */
@@ -63,12 +69,12 @@ typedef struct {
     int8_t Offset[MTK_ISP_ROW_PERIOD][2];
 } MTK_ISP_ROW_BIAS;
 
-/* Complex first-harmonic coefficient for one 20-line/column component.
- * CosQ8/SinQ8 are the in-phase and quadrature amplitudes in Q8 sample codes;
- * together they encode amplitude and phase without floating-point output. */
+/* Complex coefficients for 20- and 10-position brightness components.
+ * Each pair encodes amplitude and phase in Q8 sample codes. Both use the
+ * same complete 20-position blocks, including the same linear detrending. */
 typedef struct {
-    int32_t CosQ8, SinQ8;
-    uint32_t Samples;         /* complete 20-position blocks represented */
+    int32_t CosQ8, SinQ8, Period10CosQ8, Period10SinQ8;
+    uint32_t Samples;
 } MTK_ISP_PERIODIC_COMPONENT;
 
 typedef struct {

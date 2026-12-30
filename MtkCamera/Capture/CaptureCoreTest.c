@@ -330,16 +330,22 @@ static void Produce(HUB *H)
     H->FrameReady = 1;
 }
 
+static void QueueBuffer(HUB *H, uint32_t Pin, uint8_t *Data, uint32_t Bytes, void *Token)
+{
+    CHECK(H->QueueCount[Pin] < QUEUE_MAX);
+    MTK_CAPTURE_BUFFER *B = &H->Queue[Pin][H->QueueCount[Pin]++];
+    B->Data = Data;
+    B->Bytes = Bytes;
+    B->Token = Token;
+}
+
 static void Queue(HUB *H, uint32_t Pin, uint32_t Bytes, int Count)
 {
     for (int I = 0; I < Count; ++I) {
-        CHECK(H->QueueCount[Pin] < QUEUE_MAX);
-        MTK_CAPTURE_BUFFER *B = &H->Queue[Pin][H->QueueCount[Pin]++];
-        B->Data = malloc(Bytes);
-        CHECK(B->Data);
-        memset(B->Data, 0xA5, Bytes);
-        B->Bytes = Bytes;
-        B->Token = NULL;
+        uint8_t *Data = malloc(Bytes);
+        CHECK(Data);
+        memset(Data, 0xA5, Bytes);
+        QueueBuffer(H, Pin, Data, Bytes, NULL);
     }
 }
 
@@ -471,6 +477,15 @@ static void TestSizes(void)
     ExpectSize(&Sizes[2], 640, 360, 688, 1224, 1632, 1224);
     ExpectSize(&Sizes[3], 1216, 684, 684, 1216, 1632, 1224);
     CHECK(!Sizes[0].Wide && Sizes[3].Wide);
+    MTK_CAPTURE_SIZE Cropped[MTK_CAPTURE_MAX_SIZES];
+    MTK_CAPTURE_SENSOR FrontWindow = MakeSensor(1536, 1224, 0, 0);
+    FrontWindow.Rotation = S.Rotation;
+    CHECK(MtkCaptureSizes(&FrontWindow, Cropped, MTK_CAPTURE_MAX_SIZES) == 4);
+    for (unsigned I = 0; I < 4; ++I) {
+        CHECK(Cropped[I].Width == Sizes[I].Width && Cropped[I].Height == Sizes[I].Height);
+        CHECK(Cropped[I].CropX + 48u == Sizes[I].CropX && Cropped[I].CropY == Sizes[I].CropY);
+        CHECK(Cropped[I].CropWidth == Sizes[I].CropWidth && Cropped[I].CropHeight == Sizes[I].CropHeight);
+    }
     S.Rotation = MtkIspRotationClockwise90;
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 4);
     CHECK(Sizes[0].Width == 1216u && Sizes[0].Height == 912u);
@@ -501,7 +516,7 @@ static void TestSizes(void)
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 0);
     /* Capacity is honoured. */
     S = MakeSensor(2104, 1560, 1, 600);
-    S.Rotation = (MTK_ISP_ROTATION)3;
+    S.Rotation = (MTK_ISP_ROTATION)(MtkIspRotation180 + 1u);
     CHECK(MtkCaptureSensorCheck(&S) == MtkCaptureInvalid);
     S.Rotation = MtkIspRotationNone;
     CHECK(MtkCaptureSizes(&S, Sizes, 2) == 2);
@@ -609,8 +624,8 @@ static void TestRawLumaDiagnostic(void)
     CHECK(H->DiagnosticReport.Magic == MTK_CAPTURE_RAW_LUMA_DIAG_MAGIC &&
           H->DiagnosticReport.Version == MTK_CAPTURE_RAW_LUMA_DIAG_VERSION &&
           H->DiagnosticReport.Size == sizeof(H->DiagnosticReport) &&
-          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_RECORD) == 128u &&
-          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_REPORT) == 784u);
+          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_RECORD) == 144u &&
+          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_REPORT) == 880u);
     CHECK(H->DiagnosticReport.Record[0].Sequence == 4 && H->DiagnosticReport.Record[5].Sequence == 24);
     CHECK(H->DiagnosticReport.Record[0].RawWidth == 64 && H->DiagnosticReport.Record[0].RawStride == S.Stride &&
           H->DiagnosticReport.Record[0].RawLayout == (uint32_t)S.Layout &&
@@ -719,11 +734,17 @@ static void TestConversion(uint32_t RawW, uint32_t RawH, MTK_ISP_PIXEL_FORMAT Fo
     O.Bytes0 = Format == MtkIspNv12 ? L->Plane1Offset : L->Bytes;
     O.Bytes1 = Format == MtkIspNv12 ? L->Bytes - L->Plane1Offset : 0;
     CHECK(MtkIspConvert(Plan, &Raw, &O, 0, H, Scratch) == MtkIspOk);
-    CHECK(!memcmp(Expected, D->Buffer.Data, L->Bytes));
     uint32_t RowBytes = Format == MtkIspNv12 ? W : W * 2u;
     uint32_t Rows = Format == MtkIspNv12 ? H * 3u / 2u : H;
     for (uint32_t Y = 0; Y < Rows; ++Y) {
-        for (uint32_t X = RowBytes; X < L->Stride; ++X) CHECK(D->Buffer.Data[(size_t)Y * L->Stride + X] == 0xA5);
+        const uint8_t *Actual = D->Buffer.Data + (size_t)Y * L->Stride;
+        const uint8_t *Direct = Expected + (size_t)Y * L->Stride;
+        CHECK(!memcmp(Actual, Direct, RowBytes));
+        for (uint32_t X = RowBytes; X < L->Stride; ++X) {
+            uint8_t Neutral = Format == MtkIspNv12 ? (Y < H ? 16u : 128u) :
+                ((X & 1u) ? 128u : 16u);
+            CHECK(Actual[X] == Neutral);
+        }
     }
     /* Image bytes were written (the ramp is not uniform). */
     int Varied = 0;
@@ -1172,6 +1193,138 @@ static void TestLifecycle(void)
     RigFree(&R);
 }
 
+static void TestShortStillRetry(void)
+{
+    RIG R = Rig(0, 0, 100, 0);
+    RigRun(&R);
+    Settle(&R, 4);
+    CHECK(MtkCaptureTrigger(R.E) == MtkCaptureOk);
+
+    Queue(R.Hub, MTK_CAPTURE_PIN_STILL, R.StillBytes - 1u, 1);
+    Step(R.Hub, R.E);
+    CHECK(R.Hub->DoneCount[MTK_CAPTURE_PIN_STILL] == 1);
+    CHECK(R.Hub->Done[MTK_CAPTURE_PIN_STILL][0].Sample.Bytes == 0);
+    CHECK(R.E->Counters.ShortBuffers == 1 && R.E->Counters.Stills == 0);
+    CHECK(R.E->Pins[MTK_CAPTURE_PIN_STILL].Delivered == 0);
+    CHECK(R.E->Still == MtkCaptureStillWaiting);
+
+    Queue(R.Hub, MTK_CAPTURE_PIN_STILL, R.StillBytes, 1);
+    Step(R.Hub, R.E);
+    CHECK(R.Hub->DoneCount[MTK_CAPTURE_PIN_STILL] == 2);
+    CHECK(R.Hub->Done[MTK_CAPTURE_PIN_STILL][1].Sample.Bytes == R.StillBytes);
+    CHECK(R.E->Counters.Stills == 1 && R.E->Pins[MTK_CAPTURE_PIN_STILL].Delivered == 1);
+    CHECK(R.E->Still == MtkCaptureStillIdle);
+    RigFree(&R);
+}
+
+static void TestOverlapFallback(void)
+{
+    RIG R = Rig(0, 0, 400, 0);
+    HUB *H = R.Hub;
+    CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_VIDEO, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);
+    CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);
+    R.VideoBytes = R.E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Bytes;
+    R.StillBytes = R.E->Pins[MTK_CAPTURE_PIN_STILL].Layout.Bytes;
+    CHECK(R.VideoBytes == R.StillBytes);
+    H->Scene = SceneRamp;
+    RigRun(&R);
+
+    uint8_t *Shared = malloc(R.VideoBytes);
+    CHECK(Shared);
+    memset(Shared, 0xA5, R.VideoBytes);
+    QueueBuffer(H, MTK_CAPTURE_PIN_VIDEO, Shared, R.VideoBytes, NULL);
+    QueueBuffer(H, MTK_CAPTURE_PIN_STILL, Shared, R.StillBytes, NULL);
+    CHECK(MtkCaptureTrigger(R.E) == MtkCaptureOk);
+    Step(H, R.E);
+
+    CHECK(H->DoneCount[MTK_CAPTURE_PIN_VIDEO] == 1 && H->DoneCount[MTK_CAPTURE_PIN_STILL] == 1);
+    CHECK(H->Done[MTK_CAPTURE_PIN_VIDEO][0].Sample.Bytes == R.VideoBytes);
+    CHECK(H->Done[MTK_CAPTURE_PIN_STILL][0].Sample.Bytes == R.StillBytes);
+    CHECK(H->Done[MTK_CAPTURE_PIN_VIDEO][0].Buffer.Data ==
+          H->Done[MTK_CAPTURE_PIN_STILL][0].Buffer.Data);
+    int Varied = 0;
+    for (uint32_t X = 1; X < 640u && !Varied; ++X) Varied = Shared[X] != Shared[0];
+    CHECK(Varied);
+    for (uint32_t Y = 0; Y < 540u; ++Y) {
+        uint8_t Padding = Y < 360u ? 16u : 128u;
+        for (uint32_t X = 640; X < 644u; ++X)
+            CHECK(Shared[(size_t)Y * 644u + X] == Padding);
+    }
+    CHECK(R.E->Counters.Stills == 1 && R.E->Still == MtkCaptureStillIdle);
+
+    /* Both AVStream clones intentionally alias one allocation in this case. */
+    H->Done[MTK_CAPTURE_PIN_STILL][0].Buffer.Data = NULL;
+    RigFree(&R);
+
+    /* An incompatible overlapping still clone must remain empty and leave
+     * the held video payload byte-for-byte intact. A later distinct clone
+     * satisfies the still request. */
+    RIG Overlap = Rig(0, 0, 400, 0);
+    HUB *OverlapHub = Overlap.Hub;
+    CHECK(MtkCaptureSetFormat(Overlap.E, MTK_CAPTURE_PIN_VIDEO, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);
+    CHECK(MtkCaptureSetFormat(Overlap.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 0, 0) == MtkCaptureOk);
+    Overlap.VideoBytes = Overlap.E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Bytes;
+    Overlap.StillBytes = Overlap.E->Pins[MTK_CAPTURE_PIN_STILL].Layout.Bytes;
+    CHECK(Overlap.StillBytes < Overlap.VideoBytes);
+    OverlapHub->Scene = SceneRamp;
+    RigRun(&Overlap);
+
+    uint8_t *OverlapShared = malloc(Overlap.VideoBytes);
+    CHECK(OverlapShared);
+    memset(OverlapShared, 0xA5, Overlap.VideoBytes);
+    QueueBuffer(OverlapHub, MTK_CAPTURE_PIN_VIDEO, OverlapShared, Overlap.VideoBytes, NULL);
+    QueueBuffer(OverlapHub, MTK_CAPTURE_PIN_STILL, OverlapShared, Overlap.StillBytes, NULL);
+    CHECK(MtkCaptureTrigger(Overlap.E) == MtkCaptureOk);
+    Step(OverlapHub, Overlap.E);
+    CHECK(OverlapHub->DoneCount[MTK_CAPTURE_PIN_VIDEO] == 1 &&
+          OverlapHub->Done[MTK_CAPTURE_PIN_VIDEO][0].Sample.Bytes == Overlap.VideoBytes);
+    CHECK(OverlapHub->DoneCount[MTK_CAPTURE_PIN_STILL] == 1 &&
+          OverlapHub->Done[MTK_CAPTURE_PIN_STILL][0].Sample.Bytes == 0);
+    CHECK(Overlap.E->Counters.Stills == 0 && Overlap.E->Still == MtkCaptureStillWaiting);
+
+    const MTK_CAPTURE_LAYOUT *Layout = &Overlap.E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout;
+    uint8_t *Expected = malloc(Overlap.VideoBytes);
+    MTK_ISP_SCRATCH *Scratch = calloc(1, sizeof(*Scratch));
+    CHECK(Expected && Scratch);
+    memset(Expected, 0xA5, Overlap.VideoBytes);
+    MTK_ISP_RAW_FRAME Raw = {
+        OverlapHub->Frame, (uint32_t)OverlapHub->FrameBytes,
+        Overlap.E->Sensor.Width, Overlap.E->Sensor.Height, Overlap.E->Sensor.Stride,
+        Overlap.E->Sensor.Layout, Overlap.E->Sensor.Order, NULL
+    };
+    MTK_ISP_OUTPUT Output = {
+        Expected, Layout->Stride,
+        Layout->Format == MtkIspNv12 ? Expected + Layout->Plane1Offset : NULL,
+        Layout->Format == MtkIspNv12 ? Layout->Stride : 0u,
+        Layout->Format == MtkIspNv12 ? Layout->Plane1Offset : Layout->Bytes,
+        Layout->Format == MtkIspNv12 ? Layout->Bytes - Layout->Plane1Offset : 0u
+    };
+    CHECK(MtkIspConvert(&Overlap.E->Pins[MTK_CAPTURE_PIN_VIDEO].Plan, &Raw, &Output,
+                        0, Layout->Height, Scratch) == MtkIspOk);
+    for (uint32_t Y = 0; Y < 540u; ++Y) {
+        const uint8_t *Actual = OverlapShared + (size_t)Y * Layout->Stride;
+        const uint8_t *Direct = Expected + (size_t)Y * Layout->Stride;
+        CHECK(!memcmp(Actual, Direct, 640u));
+        uint8_t Padding = Y < 360u ? 16u : 128u;
+        for (uint32_t X = 640; X < Layout->Stride; ++X) CHECK(Actual[X] == Padding);
+    }
+
+    uint8_t *Snapshot = malloc(Overlap.VideoBytes);
+    CHECK(Snapshot);
+    memcpy(Snapshot, OverlapShared, Overlap.VideoBytes);
+    Queue(OverlapHub, MTK_CAPTURE_PIN_STILL, Overlap.StillBytes, 1);
+    Step(OverlapHub, Overlap.E);
+    CHECK(OverlapHub->DoneCount[MTK_CAPTURE_PIN_STILL] == 2 &&
+          OverlapHub->Done[MTK_CAPTURE_PIN_STILL][1].Sample.Bytes == Overlap.StillBytes);
+    CHECK(Overlap.E->Counters.Stills == 1 && Overlap.E->Still == MtkCaptureStillIdle);
+    CHECK(!memcmp(OverlapShared, Snapshot, Overlap.VideoBytes));
+    free(Snapshot);
+    free(Scratch);
+    free(Expected);
+    OverlapHub->Done[MTK_CAPTURE_PIN_STILL][0].Buffer.Data = NULL;
+    RigFree(&Overlap);
+}
+
 static void TestHubErrors(void)
 {
     /* Busy slot: the transition fails, nothing else happens, retry works. */
@@ -1210,6 +1363,19 @@ static void TestHubErrors(void)
     Queue(H, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes - 1u, 1);
     Step(H, E);
     CHECK(H->Done[MTK_CAPTURE_PIN_VIDEO][2].Sample.Bytes == 0 && E->Counters.ShortBuffers == 1);
+    CHECK(E->Pins[MTK_CAPTURE_PIN_VIDEO].Delivered == 2);
+    /* A failed conversion also returns its acquired clone empty and does not
+     * advance the successful delivery count. */
+    uint32_t SourceColumns = E->Pins[MTK_CAPTURE_PIN_VIDEO].Plan.SourceColumns;
+    uint64_t ConvertErrors = E->Counters.ConvertErrors;
+    E->Pins[MTK_CAPTURE_PIN_VIDEO].Plan.SourceColumns = 0;
+    Queue(H, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes, 1);
+    Step(H, E);
+    CHECK(H->DoneCount[MTK_CAPTURE_PIN_VIDEO] == 4 &&
+          H->Done[MTK_CAPTURE_PIN_VIDEO][3].Sample.Bytes == 0);
+    CHECK(E->Counters.ConvertErrors == ConvertErrors + 1 &&
+          E->Pins[MTK_CAPTURE_PIN_VIDEO].Delivered == 2);
+    E->Pins[MTK_CAPTURE_PIN_VIDEO].Plan.SourceColumns = SourceColumns;
     /* An empty hub (no new frame) is a no-op. */
     MtkCaptureProcess(E);
     CHECK(E->Counters.AcquireErrors == 3);
@@ -1323,11 +1489,11 @@ static void TestResumeBeforeHub(void)
     RigFree(&R);
 }
 
-/* Same pitch, packing and post-rotation raster as the tablet. Quantify
- * suppression on synthetic rows and reject local detail and bright scenes. */
-static void TestFrontRows(void)
+/* Quantify correction on both RAW windows without hiding the pitch
+ * problem; the test supplies the proper row spacing for each window. */
+static void TestFrontRows(uint32_t W, uint32_t Stride)
 {
-    const uint32_t W = 1632, H = 1224, Stride = 2048;
+    const uint32_t H = 1224, RowBytes = W * 10u / 8u;
     const uint32_t OutW = 1216, OutH = 684, YBytes = OutW * OutH;
     static const int8_t Ripple[10] = {6, 4, 0, -4, -6, -6, -4, 0, 4, 6};
     MTK_ISP_ROW_BIAS Bias;
@@ -1341,7 +1507,7 @@ static void TestFrontRows(void)
     MTK_ISP_OUTPUT Output = {Pixels, OutW, Pixels + YBytes, OutW, YBytes, YBytes / 2u};
     const MTK_ISP_COLOUR Colour = {491, 256, 350, {2416,-658,-734,-582,2300,-694,-264,-722,2010}, 256};
     MTK_ISP_GEOMETRY G = {0};
-    G.CropX = 474; G.CropY = 4; G.CropWidth = OutH; G.CropHeight = OutW;
+    G.CropX = (W - OutH) / 2u; G.CropY = 4; G.CropWidth = OutH; G.CropHeight = OutW;
     G.OutputWidth = OutW; G.OutputHeight = OutH;
     G.Rotation = MtkIspRotationCounterClockwise90; G.Format = MtkIspNv12;
     G.BlackLevel = 64; G.WhiteLevel = 1023;
@@ -1361,7 +1527,7 @@ static void TestFrontRows(void)
                 Row[Bit >> 3] |= (uint8_t)((uint32_t)V << (Bit & 7u));
                 Row[(Bit >> 3) + 1] = (uint8_t)((uint32_t)V >> (8 - (Bit & 7u)));
             }
-            memset(Row + 2040, 0xcc, 8);
+            memset(Row + RowBytes, 0xcc, Stride - RowBytes);
         }
         const int Active = MtkIspMeasureRowBias(&Raw, 64, &Bias);
         CHECK(Active == (Scene == 4));
@@ -1380,20 +1546,66 @@ static void TestFrontRows(void)
     }
     CHECK(Spread[0] >= 8 && Spread[1] <= 1);
     printf("OV08D10 synthetic luma range before %d after %d\n", Spread[0], Spread[1]);
-    CHECK(Input[2040] == 0xcc && Input[Stride * H - 1] == 0xcc);
+    if (Stride > RowBytes) CHECK(Input[RowBytes] == 0xcc && Input[Stride * H - 1] == 0xcc);
     Raw.Bias = NULL;
     Raw.Bytes--;
     CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
-    Raw.Bytes++; Raw.Stride = 2039;
+    Raw.Bytes++; Raw.Stride = RowBytes - 1u;
     CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
     Raw.Stride = Stride; Raw.Width = 1280;
     CHECK(!MtkIspMeasureRowBias(&Raw, 64, &Bias));
     free(Plan); free(Scratch); free(Pixels); free(Input);
 }
 
+static void TestLiveRoll(void)
+{
+    static const struct {
+        int32_t Degrees;
+        MTK_ISP_ROTATION Pixels;
+    } Turn[] = {
+        {0, MtkIspRotationCounterClockwise90}, {90, MtkIspRotationNone},
+        {180, MtkIspRotationClockwise90}, {-90, MtkIspRotation180},
+        {0, MtkIspRotationCounterClockwise90}
+    };
+    MTK_CAPTURE_SENSOR S = MakeSensor(960, 720, 0, 0);
+    S.Rotation = MtkIspRotationCounterClockwise90;
+    RIG R = {0};
+    R.Hub = NewHub(&S);
+    R.Hub->Scene = SceneRamp;
+    R.E = NewEngine(R.Hub);
+    CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_VIDEO, MtkIspNv12, 640, 480, 0, 0) == MtkCaptureOk);
+    CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspYuy2, 640, 480, 0, 0) == MtkCaptureOk);
+    R.VideoBytes = R.E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Bytes;
+    R.StillBytes = R.E->Pins[MTK_CAPTURE_PIN_STILL].Layout.Bytes;
+    RigRun(&R);
+    for (unsigned I = 0; I < sizeof(Turn) / sizeof(Turn[0]); ++I) {
+        CHECK(MtkCaptureSetRoll(R.E, Turn[I].Degrees) == MtkCaptureOk && R.E->Roll == Turn[I].Degrees);
+        CHECK(MtkCaptureSetRoll(R.E, 45) == MtkCaptureInvalid && R.E->Roll == Turn[I].Degrees);
+        for (unsigned P = 0; P < MTK_CAPTURE_PINS; ++P) {
+            const MTK_ISP_GEOMETRY *G = &R.E->Pins[P].Plan.Geometry;
+            const int Swap = MtkIspRotationSwapsAxes(G->Rotation);
+            CHECK(G->Rotation == Turn[I].Pixels && G->OutputWidth == 640u && G->OutputHeight == 480u);
+            CHECK((Swap ? G->CropHeight : G->CropWidth) * 3u ==
+                  (Swap ? G->CropWidth : G->CropHeight) * 4u);
+            CHECK(R.E->Pins[P].State == MtkCaptureRun);
+        }
+        Queue(R.Hub, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes, 1);
+        Queue(R.Hub, MTK_CAPTURE_PIN_STILL, R.StillBytes, 1);
+        CHECK(MtkCaptureTrigger(R.E) == MtkCaptureOk);
+        Step(R.Hub, R.E);
+        CHECK(R.Hub->DoneCount[MTK_CAPTURE_PIN_VIDEO] == (int)I + 1);
+        CHECK(R.Hub->DoneCount[MTK_CAPTURE_PIN_STILL] == (int)I + 1);
+        CHECK(R.Hub->Done[MTK_CAPTURE_PIN_VIDEO][I].Sample.Bytes == R.VideoBytes);
+        CHECK(R.Hub->Done[MTK_CAPTURE_PIN_STILL][I].Sample.Bytes == R.StillBytes);
+    }
+    RigFree(&R);
+}
+
 int main(void)
 {
-    TestFrontRows();
+    TestLiveRoll();
+    TestFrontRows(1632u, 2048u);
+    TestFrontRows(1536u, 1920u);
     {
         RIG R = Rig(0, 0, 400, 0);
         CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);
@@ -1407,7 +1619,8 @@ int main(void)
         for (unsigned Y = 0; Y < 540; ++Y) {
             uint8_t *D = R.Hub->Done[MTK_CAPTURE_PIN_STILL][0].Buffer.Data + Y * 644;
             CHECK(!memcmp(D, R.Hub->Done[MTK_CAPTURE_PIN_VIDEO][0].Buffer.Data + Y * 640, 640));
-            CHECK(D[640] == 0xA5);
+            uint8_t Padding = Y < 360u ? 16u : 128u;
+            for (unsigned X = 640; X < 644; ++X) CHECK(D[X] == Padding);
         }
         RigFree(&R);
     }
@@ -1426,6 +1639,8 @@ int main(void)
     TestFlashLimits();
     TestTorch();
     TestLifecycle();
+    TestShortStillRetry();
+    TestOverlapFallback();
     TestHubErrors();
     TestResumeBeforeHub();
     printf("CaptureCoreTest: %u checks passed\n", Checks);

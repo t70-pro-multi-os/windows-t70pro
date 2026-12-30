@@ -4,7 +4,6 @@
 
 #define LANE_MBPS(P) ((uint32_t)((uint64_t)((P##_PREVIEW_PIXEL_RATE) ? (P##_PREVIEW_PIXEL_RATE) : \
     (P##_PREVIEW_PCLK)) * (P##_RAW_BITS) / (P##_LANES) / 1000000u))
-#define OV08D10_RESET_SETTLE_US 3000u
 
 static const MTK_SENSOR_POWER_STEP Ov13b10Power[] = OV13B10_POWER_ON;
 static const MTK_SENSOR_POWER_STEP Ov13855Power[] = OV13855_POWER_ON;
@@ -155,12 +154,6 @@ static MTK_SENSOR_STATUS RunTable(MTK_SENSOR *S, const MTK_SENSOR_TABLE *T)
         if (T->Regs[I].Address == MTK_SENSOR_REG_DELAY) { DelayMs(S, T->Regs[I].Value); continue; }
         R = Write(S, T->Regs[I].Address, (uint8_t)T->Regs[I].Value);
         if (R != MtkSensorOk) return R;
-        /* The local kernel OV08D10 start sequence uses usleep_range(3000,
-         * 4000) between these same soft-reset writes. Use its proven minimum
-         * while preserving the T70 table's register order. */
-        if (S->Desc->ExposureKind == MtkSensorExposureOv08d10 &&
-            T->Regs[I].Address == 0x20 && T->Regs[I].Value == 0x0E)
-            S->Io.DelayUs(S->Io.Context, OV08D10_RESET_SETTLE_US);
     }
     return MtkSensorOk;
 }

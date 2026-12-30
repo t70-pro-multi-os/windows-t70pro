@@ -116,6 +116,10 @@
 #define SV_IMGO_FH_BASE 0x804u
 #define SV_FBC_CTL1 0xA00u
 #define SV_FBC_CTL2 0xA04u
+#define SV_FBC_RESET (1u << 8)
+#define SV_FBC_MODE (1u << 11)
+#define SV_FBC_EN (1u << 15)
+#define SV_FBC_IMGO_FIELD (1u << 10) /* bit set by NORMALSV_BUF_CTRL::_enable */
 #define SV_EN_TG (1u << 0)
 #define SV_EN_PAK (1u << 2)
 #define SV_EN_IMGO (1u << 4)
@@ -190,6 +194,19 @@ static MTK_CAM_STATUS Apply(MTK_CAM_SOC *C, unsigned Region, unsigned Base, cons
     return S;
 }
 #define APPLY(C, Region, Base, F) Apply(C, Region, Base, F, sizeof(F) / sizeof((F)[0]))
+
+static MTK_CAM_STATUS VerifyFields(MTK_CAM_SOC *C, unsigned Region, unsigned Base, const FIELD *F, unsigned Count)
+{
+    for (unsigned I = 0; I < Count; ++I) {
+        uint32_t V;
+        const unsigned Offset = Base + F[I].Offset;
+        MTK_CAM_STATUS S = Rd(C, Region, Offset, &V);
+        if (S != MtkCamOk) return Fail(C, S, Offset);
+        if ((V & F[I].Clear) != F[I].Set) return Fail(C, MtkCamIoError, Offset);
+    }
+    return MtkCamOk;
+}
+#define VERIFY(C, Region, Base, F) VerifyFields(C, Region, Base, F, sizeof(F) / sizeof((F)[0]))
 /* Polls until (value & Mask) == Want. */
 static MTK_CAM_STATUS Poll(MTK_CAM_SOC *C, int Lease, unsigned Region, unsigned Offset,
     uint32_t Mask, uint32_t Want, unsigned TimeoutUs)
@@ -251,6 +268,7 @@ MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *C, const MTK_CAM_SOC_IO *Io)
     C->Io = *Io; C->Powered = C->Streaming = C->PowerStarted = 0;
     C->DmaPhase = MtkCamDmaIdle;
     C->DmaMayWrite = 0;
+    C->StartFbcValid = 0;
     for (I = 0; I < 5; I++) C->MclkOn[I] = 0;
     for (I = 0; I < 3; I++) C->CsiTrim[I] = 0;
     C->Stage = C->FailedStage = MtkCamStageNone; C->FailedStatus = MtkCamOk;
@@ -645,7 +663,24 @@ static MTK_CAM_STATUS AttachReceiver(MTK_CAM_SOC *C, const CAM_RECEIVER_PATH *P,
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_CHK_CTL_0 + 0x10u * N, 3u, P->Clock->MuxMode);
     if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, CAM_MUX_IRQ_STATUS, 3u << (2u * N));
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_EN, 0, 1u << N);
-    return Fail(C, S, CAM_MUX_CTRL);
+    if (S != MtkCamOk) return Fail(C, S, CAM_MUX_CTRL);
+
+    /* These route fields are readable with the sensor stopped. A write
+     * dropped by a clock-gated block must not reach the DMA setup. */
+    const FIELD CsiProof[] = {
+        {CSI2_EN, 0xFu, P->LaneMask}, {CSI2_CTRL, 1u, 1u}, {SENINF_CTRL, 1u, 1u},
+        {MUX_CTRL_0, 1u, 1u},
+        {MUX_CTRL_1, 0x30Fu | MUX_CROP_EN, 8u | (P->Clock->MuxMode << 8) | (T->GrabX ? MUX_CROP_EN : 0u)}
+    };
+    const FIELD MuxProof[] = {
+        {CAM_MUX_CTRL + 4u * (N / 4u), 0xFu << Step, Sen << Step},
+        {CAM_MUX_EN, 1u << N, 1u << N},
+        {CAM_MUX_OPT + 4u * N, 0x003F0003u, 3u | (P->DataType << 16)},
+        {CAM_MUX_CHK_CTL_0 + 0x10u * N, 3u, P->Clock->MuxMode}
+    };
+    S = VERIFY(C, MtkCamSeninf, Base, CsiProof);
+    if (S == MtkCamOk) S = VERIFY(C, MtkCamSeninf, 0, MuxProof);
+    return S;
 }
 
 MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
@@ -694,131 +729,219 @@ static int BufferFits(const MTK_CAM_STREAM *T, uint32_t Address)
         (uint64_t)Address + (uint64_t)T->Stride * T->Height + MTK_CAM_FRAME_HEADER_BYTES <= 0x100000000ull;
 }
 
-/* Packed RAW10. Registers without a public name keep
- * their offsets. */
-MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
+static MTK_CAM_STATUS ReadCaptureRegister(MTK_CAM_SOC *C, unsigned Offset, uint32_t *Value)
+{
+    return Fail(C, Rd(C, MtkCamCamsv, Offset, Value), Offset);
+}
+
+static MTK_CAM_STATUS WriteCaptureRegister(MTK_CAM_SOC *C, unsigned Offset, uint32_t Value)
+{
+    return Fail(C, Wr(C, MtkCamCamsv, Offset, Value), Offset);
+}
+
+static MTK_CAM_STATUS EnableCaptureClocks(MTK_CAM_SOC *C)
+{
+    /* NORMALSV_TOP_CTRL::_enable enables TG, PAK and IMGO separately.
+     * The clocks must be running for the reset and FBC checks. */
+    static const FIELD Clocks[] = {
+        {SV_CLK_EN, 0, 1u}, {SV_CLK_EN, 0, 1u << 2}, {SV_CLK_EN, 0, 1u << 15}
+    };
+    return APPLY(C, MtkCamCamsv, 0, Clocks);
+}
+
+/* CAMSV registers, timing and stride all describe the same RAW10 window.
+ * Program the whole window with the viewfinder, interrupt and IMGO closed. */
+static MTK_CAM_STATUS ConfigureCapture(MTK_CAM_SOC *C)
+{
+    const MTK_CAM_STREAM *T = &C->Stream;
+    const CAM_PIXEL_CLOCK *Clock = &PixelClock[T->TwoPixels];
+    const MTK_CAMSV_CONFIG *Dma = &MtkCamsvConfig[C->Io.Camsv];
+    const FIELD Quiescent[] = {
+        {SV_MODULE_EN, 0x31FF0048u | SV_EN_DB | SV_EN_IMGO | SV_EN_PAK | SV_EN_TG, 0},
+        {SV_TG_SEN_MODE, 0x00062003u, Clock->TgMode},
+        {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 3u, 0},
+        {0x05Cu, 1u, 0}, {0x058u, 0x80u, 0}, {0x2D0u, 0x1F0000u, 0x0E0000u},
+        {SV_FH_EN, ~0u, 0}, {0x7B0u, 1u << 31, 0}, {0x7C4u, ~0u, ~0u},
+        {0x418u, 0, 0x61000000u},
+        {SV_IMGO_CON, ~0u, Dma->ImgoCon[0]},
+        {SV_IMGO_CON2, ~0u, Dma->ImgoCon[1]},
+        {SV_IMGO_CON3, ~0u, Dma->ImgoCon[2]}
+    };
+    const FIELD Layout[] = {
+        {SV_TG_GRAB_PXL, ~0u, T->Width << 16}, {SV_TG_GRAB_LIN, ~0u, T->Height << 16},
+        {SV_FMT_SEL, ~0u, 1u}, {SV_PAK, 0x7Fu, Clock->Packer},
+        {SV_IMGO_OFST, ~0u, 0}, {SV_IMGO_CROP, ~0u, 0},
+        {SV_IMGO_XSIZE, ~0u, LineBytes(T) - 1u}, {SV_IMGO_YSIZE, ~0u, T->Height - 1u},
+        {SV_IMGO_STRIDE, ~0u, T->Stride | Clock->StrideMode}
+    };
+    MTK_CAM_STATUS S = APPLY(C, MtkCamCamsv, 0, Quiescent);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Layout);
+    if (S != MtkCamOk) return S;
+
+    /* The FBC counter reset has its own pulse (isp_6s FBC_CTRL_1).
+     * Start from the observed zero register, before supplying an address.
+     * CAMSV can accept the strobe only with its internal clocks running. */
+    Stage(C, MtkCamStageCamsvPrime);
+    S = WriteCaptureRegister(C, SV_FBC_CTL1, SV_FBC_MODE | SV_FBC_RESET);
+    if (S == MtkCamOk) S = WriteCaptureRegister(C, SV_FBC_CTL1, SV_FBC_MODE);
+    if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_FBC_CTL2, &C->StartFbc[MtkCamFbcAfterReset]);
+    if (S != MtkCamOk) return S;
+    C->StartFbcValid |= 1u << MtkCamFbcAfterReset;
+    if (C->StartFbc[MtkCamFbcAfterReset]) return Fail(C, MtkCamIoError, C->StartFbc[MtkCamFbcAfterReset]);
+
+    /* Make the writers available with the viewfinder still disabled.
+     * Address registers are written and checked before enabling shadowing. */
+    static const FIELD Writers[] = {
+        {SV_TG_SEN_MODE, 0, 1u},
+        {SV_FBC_CTL1, 0, SV_FBC_EN},
+        {SV_FBC_CTL1, 0, SV_FBC_IMGO_FIELD},
+        {SV_FH_EN, ~0u, 1u},
+        {SV_MODULE_EN, 0, SV_EN_TG | SV_EN_PAK | SV_EN_IMGO}
+    };
+    S = APPLY(C, MtkCamCamsv, 0, Writers);
+    return S == MtkCamOk ? VERIFY(C, MtkCamCamsv, 0, Layout) : S;
+}
+
+/* Power and reset the DMA engine, set the static register bank, then submit
+ * the first buffer with the sensor in standby and the viewfinder disabled. */
+MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample)
 {
     if (!Ready(C)) return MtkCamInvalid;
     const MTK_CAM_STREAM *T = &C->Stream;
     if (!C->Powered || C->DmaPhase != MtkCamDmaIdle || MtkCamSocValidate(T) != MtkCamOk ||
-        !Frame || !BufferFits(T, Address)) return MtkCamInvalid;
-    const CAM_PIXEL_CLOCK *Clock = &PixelClock[T->TwoPixels];
-    /* NORMALSV_TG_CTRL::_config (0x109450), TOP (0x10a3a0) and
-     * DMAO_NORMALSV_B::BusSizeCal (0x10d870) must agree with SENINF.
-     * Both data paths use packed RAW10 and the same byte pitch. */
-    const FIELD Top[] = {
-        {SV_TG_SEN_MODE, 0x00062003u, Clock->TgMode}, {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 3u, 0},
-        {SV_MODULE_EN, 0x31FF0048u | SV_EN_IMGO, SV_EN_DB | SV_EN_PAK | SV_EN_TG}, {0x05C, 1u, 0}, {0x058, 0x80u, 0},
-        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, 0}, {SV_PAK, 0x7Fu, Clock->Packer}, {0x2D0, 0x1F0000u, 0x0E0000u},
-        {SV_FH_EN, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x418, 0, 0x61000000u},
-        {SV_FBC_CTL1, ~0u, 0}, {SV_FBC_CTL1, 0, 0x800u}
-    };
-    static const FIELD Dma[] = {        /* 0x10ccd0 */
-        {SV_IMGO_OFST, ~0u, 0},
-        /* enables of the TG, the frame buffer control (0x110500) and the DMA
-         * with its frame header (0x10da90) */
-        {SV_TG_SEN_MODE, 0, 1u}, {SV_FBC_CTL1, 0xFF000000u, 0}, {SV_FBC_CTL1, 0, 0x8000u}, {SV_FBC_CTL1, 0, 0x400u},
-        {SV_MODULE_EN, 0, SV_EN_IMGO}, {SV_FH_EN, 0, 1u}
-    };
-    MTK_CAM_STATUS S;
+        !Sample || !BufferFits(T, Address)) return MtkCamInvalid;
+
     C->DmaPhase = MtkCamDmaProgramming;
     C->DmaMayWrite = 1;
     C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
     C->FirstDmaFault = (MTK_CAM_DMA_FAULT){0};
+    C->StartFbcValid = 0;
     Stage(C, MtkCamStageCamsv);
-    S = Wr(C, MtkCamCamsv, SV_INT_EN, 0);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, SV_TG_VF_CON, 1u, 0);
+    MTK_CAM_STATUS S = WriteCaptureRegister(C, SV_INT_EN, 0);
+    if (S == MtkCamOk) S = Fail(C, Rmw(C, MtkCamCamsv, SV_TG_VF_CON, 3u, 0), SV_TG_VF_CON);
+    if (S == MtkCamOk) S = EnableCaptureClocks(C);
     if (S == MtkCamOk) S = CamsvReset(C);
-    if (S != MtkCamOk) return Fail(C, S, 0);
+    if (S != MtkCamOk) return S;
+
     Stage(C, MtkCamStageCamsv);
-    S = APPLY(C, MtkCamCamsv, 0, Top);
-    /* NORMALSV_TG_CTRL::_config (0x109f0c): [start, start + width).
-     * IMGO sees the result of the grab, so its own crop stays at zero. */
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->Width << 16);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_LIN, T->Height << 16);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_XSIZE, LineBytes(T) - 1u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_YSIZE, T->Height - 1u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | Clock->StrideMode);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CROP, 0);
-    const MTK_CAMSV_CONFIG *DmaConfig = &MtkCamsvConfig[C->Io.Camsv];
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON, DmaConfig->ImgoCon[0]);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON2, DmaConfig->ImgoCon[1]);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_CON3, DmaConfig->ImgoCon[2]);
-    if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Dma);
-    if (S != MtkCamOk) return Fail(C, S, 0);
+    S = EnableCaptureClocks(C);
+    if (S == MtkCamOk) S = ConfigureCapture(C);
+    if (S != MtkCamOk) return S;
 
     C->DmaPhase = MtkCamDmaArmed;
-    return MtkCamSocArm(C, Address, Frame);
+    return MtkCamSocArm(C, Address, Sample);
+}
+
+static int FirstBufferState(uint32_t Fbc)
+{
+    /* Some controllers account for the address immediately; others wait for
+     * the first SOF. Neither can have retired a buffer before the gate. */
+    const uint32_t Submitted = MtkCamFbcReadCount(Fbc);
+    return Submitted <= 1u && !MtkCamFbcWriteCount(Fbc) &&
+        MtkCamFbcQueued(Fbc) <= Submitted && !(Fbc >> 25);
 }
 
 MTK_CAM_STATUS MtkCamSocEnableCapture(MTK_CAM_SOC *C)
 {
-    static const FIELD Run[] = { /* stock 0x10bb60, viewfinder last */
-        {SV_CLK_EN, 0, 0x8005u}, {SV_MODULE_EN, SV_EN_DB, 0}, {SV_MODULE_EN, 0, SV_EN_DB}
-    };
     uint32_t Latched;
-    if (!Ready(C) || !C->Powered || C->DmaPhase != MtkCamDmaArmed)
-        return MtkCamInvalid;
+    if (!Ready(C) || !C->Powered || C->DmaPhase != MtkCamDmaArmed ||
+        !(C->StartFbcValid & (1u << MtkCamFbcAfterArm))) return MtkCamInvalid;
 
-    MTK_CAM_STATUS S = APPLY(C, MtkCamCamsv, 0, Run);
-    if (S == MtkCamOk) S = Rd(C, MtkCamCamsv, SV_INT_STATUS, &Latched);
-    if (S != MtkCamOk) return Fail(C, S, SV_INT_STATUS);
-
-    /* The caller's ring and the DMA address are both live before the first
-     * interrupt can be delivered. Keep IRQ access enabled through rollback. */
-    C->DmaPhase = MtkCamDmaRunning;
-    C->Streaming = 1;
-    S = Wr(C, MtkCamCamsv, SV_INT_EN, SV_INT_ENABLE);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, SV_TG_VF_CON, 0, 1u);
+    Stage(C, MtkCamStageCamsvPrime);
+    MTK_CAM_STATUS S = ReadCaptureRegister(C, SV_FBC_CTL2, &C->StartFbc[MtkCamFbcBeforeView]);
+    if (S == MtkCamOk) {
+        const uint32_t Armed = C->StartFbc[MtkCamFbcAfterArm];
+        const uint32_t BeforeView = C->StartFbc[MtkCamFbcBeforeView];
+        C->StartFbcValid |= 1u << MtkCamFbcBeforeView;
+        if (!FirstBufferState(BeforeView) || MtkCamFbcReadCount(BeforeView) < MtkCamFbcReadCount(Armed) ||
+            MtkCamFbcQueued(BeforeView) < MtkCamFbcQueued(Armed))
+            S = Fail(C, MtkCamIoError, BeforeView);
+    }
+    if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_INT_STATUS, &Latched);
     if (S != MtkCamOk) {
         C->DmaPhase = MtkCamDmaPoisoned;
-        return Fail(C, S, SV_INT_EN);
+        return S;
+    }
+
+    /* The caller has published the only submitted address. The FBC, TG,
+     * header writer and clocks are live before the viewfinder can run. */
+    C->DmaPhase = MtkCamDmaRunning;
+    C->Streaming = 1;
+    S = WriteCaptureRegister(C, SV_INT_EN, SV_INT_ENABLE);
+    if (S == MtkCamOk) S = Fail(C, Rmw(C, MtkCamCamsv, SV_TG_VF_CON, 0, 1u), SV_TG_VF_CON);
+    if (S != MtkCamOk) {
+        C->DmaPhase = MtkCamDmaPoisoned;
+        return S;
     }
     Stage(C, MtkCamStageFrame);
     return MtkCamOk;
 }
 
-MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
+MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample)
 {
-    MTK_CAM_STATUS S = MtkCamSocPrepareCapture(C, Address, Frame);
+    MTK_CAM_STATUS S = MtkCamSocPrepareCapture(C, Address, Sample);
     return S == MtkCamOk ? MtkCamSocEnableCapture(C) : S;
 }
 
-/* Stock enqueueHwBuf (0x1139cc): the image and frame header addresses, then
- * one more buffer for the frame buffer control. The DMA latches the addresses
- * at the start of frame. */
-MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
+/* IMGO and its header share a submission. Write both addresses before the
+ * RCNT command. The command register receives one pulse while the hardware
+ * and the CPU agree which address is next. */
+MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample)
 {
-    MTK_CAM_STATUS S; uint32_t Count;
-    if (!Ready(C) || !Frame || (C->DmaPhase != MtkCamDmaArmed && C->DmaPhase != MtkCamDmaRunning) ||
+    if (!Ready(C) || !Sample || (C->DmaPhase != MtkCamDmaArmed && C->DmaPhase != MtkCamDmaRunning) ||
         !BufferFits(&C->Stream, Address)) return MtkCamInvalid;
-    S = Wr(C, MtkCamCamsv, SV_IMGO_BASE, Address);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_FH_BASE, Address + C->Stream.Stride * C->Stream.Height);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, SV_RCNT_INC, 0, 1u);
-    if (S == MtkCamOk) S = MtkCamSocQueue(C, &Count, Frame);
-    /* A failure after the address pair or the increment may leave a live
-     * DMA target even if the progress read failed. Only Stop can revoke it. */
+    const int First = C->DmaPhase == MtkCamDmaArmed;
+    if (First && (C->StartFbcValid & (1u << MtkCamFbcAfterArm))) return MtkCamInvalid;
+    /* Stock enqueue gates every submission on FBC_EN. Live callers hold
+     * the ring lock across the address pair and the single RCNT operation. */
+    uint32_t Control;
+    MTK_CAM_STATUS S = ReadCaptureRegister(C, SV_FBC_CTL1, &Control);
+    if (S == MtkCamOk && !(Control & SV_FBC_EN)) S = Fail(C, MtkCamIoError, SV_FBC_CTL1);
+    uint32_t Header = Address + C->Stream.Stride * C->Stream.Height;
+    if (S == MtkCamOk) S = WriteCaptureRegister(C, SV_IMGO_BASE, Address);
+    if (S == MtkCamOk) S = WriteCaptureRegister(C, SV_IMGO_FH_BASE, Header);
+    if (S == MtkCamOk && First) {
+        uint32_t Seen;
+        /* Commit the static bank and first address pair while there is
+         * no submit command to replay. Check the bank the DMA will use. */
+        S = Fail(C, Rmw(C, MtkCamCamsv, SV_MODULE_EN, 0, SV_EN_DB), SV_MODULE_EN);
+        if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_IMGO_BASE, &Seen);
+        if (S == MtkCamOk && Seen != Address) S = Fail(C, MtkCamIoError, SV_IMGO_BASE);
+        if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_IMGO_FH_BASE, &Seen);
+        if (S == MtkCamOk && Seen != Header) S = Fail(C, MtkCamIoError, SV_IMGO_FH_BASE);
+        if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_FBC_CTL2, &C->StartFbc[MtkCamFbcBeforeArm]);
+        if (S == MtkCamOk) {
+            C->StartFbcValid |= 1u << MtkCamFbcBeforeArm;
+            if (C->StartFbc[MtkCamFbcBeforeArm])
+                S = Fail(C, MtkCamIoError, C->StartFbc[MtkCamFbcBeforeArm]);
+        }
+    }
+    if (S == MtkCamOk) S = Fail(C, Rmw(C, MtkCamCamsv, SV_RCNT_INC, 0, 1u), SV_RCNT_INC);
+    if (S == MtkCamOk) S = MtkCamSocQueue(C, Sample);
+    if (S == MtkCamOk && First) {
+        C->StartFbc[MtkCamFbcAfterArm] = Sample->Fbc;
+        C->StartFbcValid |= 1u << MtkCamFbcAfterArm;
+        if (!FirstBufferState(Sample->Fbc)) S = Fail(C, MtkCamIoError, Sample->Fbc);
+    }
+    /* A partial address pair or a failed read after the command can leave
+     * DMA ownership unresolved. Stop is responsible for revoking it. */
     if (S != MtkCamOk) C->DmaPhase = MtkCamDmaPoisoned;
     return S;
 }
 
-/* FBC_CNT and the TG frame counter (isp_6s/inc/cam_regs.h FBC_CTRL_2,
- * camera_isp.c ISP_RD32_TG_CAMX_FRM_CNT). */
-MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *C, uint32_t *Count, uint8_t *Frame)
+MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *C, MTK_CAM_DMA_SAMPLE *Sample)
 {
-    uint32_t Fbc, Tg; MTK_CAM_STATUS S;
-    if (!Ready(C) || (!C->Streaming && C->DmaPhase != MtkCamDmaArmed) ||
-        !Count || !Frame) return MtkCamInvalid;
-    S = Rd(C, MtkCamCamsv, SV_FBC_CTL2, &Fbc);
+    uint32_t Fbc, Tg;
+    if (!Ready(C) || (!C->Streaming && C->DmaPhase != MtkCamDmaArmed) || !Sample) return MtkCamInvalid;
+    MTK_CAM_STATUS S = Rd(C, MtkCamCamsv, SV_FBC_CTL2, &Fbc);
     if (S == MtkCamOk) S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &Tg);
-    if (S != MtkCamOk) return S;
-    *Count = (Fbc >> 16) & 0x1FFu; *Frame = (uint8_t)(Tg >> 16);
-    return MtkCamOk;
+    if (S == MtkCamOk) *Sample = (MTK_CAM_DMA_SAMPLE){Fbc, (uint8_t)(Tg >> 16)};
+    return S;
 }
 
-MTK_CAM_STATUS MtkCamSocSampleProgress(MTK_CAM_SOC *C, uint32_t *Count, uint8_t *Frame)
+MTK_CAM_STATUS MtkCamSocSampleProgress(MTK_CAM_SOC *C, MTK_CAM_DMA_SAMPLE *Sample)
 {
-    if (!Ready(C) || !C->Streaming || !Count || !Frame) return MtkCamInvalid;
+    if (!Ready(C) || !C->Streaming || !Sample) return MtkCamInvalid;
     for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
         uint32_t Before, Fbc, After;
         MTK_CAM_STATUS S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &Before);
@@ -826,8 +949,7 @@ MTK_CAM_STATUS MtkCamSocSampleProgress(MTK_CAM_SOC *C, uint32_t *Count, uint8_t 
         if (S == MtkCamOk) S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &After);
         if (S != MtkCamOk) return S;
         if ((uint8_t)(Before >> 16) == (uint8_t)(After >> 16)) {
-            *Count = (Fbc >> 16) & 0x1FFu;
-            *Frame = (uint8_t)(After >> 16);
+            *Sample = (MTK_CAM_DMA_SAMPLE){Fbc, (uint8_t)(After >> 16)};
             return MtkCamOk;
         }
     }
@@ -913,10 +1035,10 @@ Mask:
     return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR | MTK_CAM_IRQ_PROGRESS_LOST;
 }
 
-MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *C, uint32_t *Flags, uint32_t *Count, uint8_t *Frame)
+MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *C, uint32_t *Flags, MTK_CAM_DMA_SAMPLE *Sample)
 {
     uint32_t Before, Fbc, After;
-    if (!Flags || !Count || !Frame) return MtkCamInvalid;
+    if (!Flags || !Sample) return MtkCamInvalid;
     *Flags = 0;
     if (!Ready(C) || !C->Streaming) return MtkCamInvalid;
 
@@ -929,8 +1051,7 @@ MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *C, uint32_t *Flags, uint32_
     if (S == MtkCamOk) S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &After);
     if (S != MtkCamOk) return S;
     if ((uint8_t)(Before >> 16) != (uint8_t)(After >> 16)) return MtkCamTimeout;
-    *Count = (Fbc >> 16) & 0x1FFu;
-    *Frame = (uint8_t)(After >> 16);
+    *Sample = (MTK_CAM_DMA_SAMPLE){Fbc, (uint8_t)(After >> 16)};
     return MtkCamOk;
 }
 

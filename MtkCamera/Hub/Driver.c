@@ -544,7 +544,8 @@ static BOOLEAN HubIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   if (!D->CoreReady) return FALSE;
   MTK_HUB_DMA_EVENT Event = {0};
   Event.Time = KeQueryPerformanceCounter(NULL).QuadPart;
-  MTK_CAM_STATUS Sample = MtkCamSocSampleInterrupt(&D->Hub.Soc, &Event.Flags, &Event.Queued, &Event.Frame);
+  MTK_CAM_DMA_SAMPLE Progress;
+  MTK_CAM_STATUS Sample = MtkCamSocSampleInterrupt(&D->Hub.Soc, &Event.Flags, &Progress);
   if (!(Event.Flags & MTK_CAM_IRQ_CLAIMED)) return FALSE;
   Event.Flags &= ~MTK_CAM_IRQ_CLAIMED;
   if (!Event.Flags || !D->Hub.Soc.Streaming || HubReadInterlocked(&D->IrqFault)) return TRUE;
@@ -559,6 +560,7 @@ static BOOLEAN HubIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
     HubPoisonTimeline(D, HubDmaTimelineOverflow);
   } else {
     Event.SampleValid = 1;
+    Event.Fbc = Progress.Fbc;
     D->IrqEvents[Head & (HUB_DMA_IRQ_CAPACITY - 1u)] = Event;
     InterlockedExchange(&D->IrqHead, (LONG)(Head + 1u));
   }
@@ -1003,9 +1005,16 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
       HUB_DMA_TAIL Tail = HubMarkDmaTail(D, Client->Slot);
       KeClearEvent(&D->FrameEvent);
       D->LastIrqFault = HubDmaTimelineOk;
+      D->Hub.Soc.StartFbcValid = 0;
       ++D->Starts;
       R = MtkCamHubStart(&D->Hub, Client->Slot);
       Status = HubStatus(R);
+      if (R != MtkHubOk || !(D->StreamedSlots & (1u << Client->Slot))) {
+        for (UCHAR I = 0; I < MtkCamFbcStartSteps; ++I)
+          if (D->Hub.Soc.StartFbcValid & (1u << I))
+            HubDiagEvent(D, MtkCameraHubEventFbcStartup, (UCHAR)Client->Slot,
+                         (UCHAR)(I | (Attempt << 4)), Status, D->Hub.Soc.StartFbc[I]);
+      }
       if (D->LastIrqFault)
         HubDiagEvent(D, MtkCameraHubEventDmaTimeline, (UCHAR)Client->Slot, (UCHAR)Attempt,
                      Status, (uint32_t)D->LastIrqFault);

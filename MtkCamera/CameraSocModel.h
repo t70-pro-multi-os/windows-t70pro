@@ -29,7 +29,13 @@ static struct {
     /* TG frame counter, FBC buffer count, and the buffer address the
      * running frame was given at its start (0: the frame is dropped) with the
      * address of its frame header (0: the header is off) */
-    uint8_t TgFrame; unsigned Queued, Drops; uint32_t Latched, LatchedHeader;
+    uint8_t TgFrame, FbcRead, FbcWrite;
+    unsigned Queued, Drops;
+    uint32_t Latched, LatchedHeader;
+    int DmaActive;
+    int DuplicateArm;         /* the controller accepts two buffers on one command */
+    int QueueOnEnable;        /* a foreign submission appears before the first address */
+    int IgnoreDmaStride;      /* a geometry write succeeds without changing the register */
     int CountAtEnd;           /* the frame counter moves at the end of a frame */
     int QueueAtStart;         /* the count takes in RCNT_INC at the next start of frame */
     unsigned Late;            /* buffers waiting for that */
@@ -124,7 +130,8 @@ static int CamRead(void *Ctx, unsigned R, unsigned O, uint32_t *V)
         *Cr(R, O - 0xADC + 0xAD4) = M.SensorDt | (M.SensorWc << 16);
     }
     if (R == MtkCamCamsv && O == 0x16C) *Cr(R, O) = (*Cr(R, O) & ~0xFF0000u) | ((uint32_t)M.TgFrame << 16);
-    if (R == MtkCamCamsv && O == 0xA04) *Cr(R, O) = (M.Queued << 16) | (M.Drops << 25);
+    if (R == MtkCamCamsv && O == 0xA04)
+        *Cr(R, O) = M.FbcRead | ((uint32_t)M.FbcWrite << 8) | (M.Queued << 16) | (M.Drops << 25);
     *V = *Cr(R, O);
     if (R == MtkCamCamsv && O == 0x1C) *Cr(R, O) = 0; /* read clears */
     return 0;
@@ -140,6 +147,7 @@ static inline void CamsvSof(void)
     if (!M.CountAtEnd) M.TgFrame++;
     M.Latched = M.Queued ? *Cr(MtkCamCamsv, 0x420) : 0;
     M.LatchedHeader = M.Latched && (*Cr(MtkCamCamsv, 0x800) & 1u) ? *Cr(MtkCamCamsv, 0x804) : 0;
+    M.DmaActive = M.Latched != 0;
     if (!M.Queued) M.Drops = (M.Drops + 1) & 0x7F;
     *Cr(MtkCamCamsv, 0x1C) |= 1u << 6;
 }
@@ -147,7 +155,12 @@ static inline void CamsvDone(void)
 {
     if (M.CountAtEnd) M.TgFrame++;
     *Cr(MtkCamCamsv, 0x1C) |= 1u << 11;
-    if (M.Latched) { M.Queued--; *Cr(MtkCamCamsv, 0x1C) |= 1u << 12; }
+    if (M.DmaActive) {
+        M.Queued--;
+        M.FbcWrite++;
+        M.DmaActive = 0;
+        *Cr(MtkCamCamsv, 0x1C) |= 1u << 12;
+    }
 }
 /* Frames flow: packets on the port, its SENINF mux and selected camera mux on, and
  * CAMSV with TG, packer, IMGO, double buffering, clocks and view finder on. */
@@ -171,17 +184,36 @@ static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
     if (!CamDomainOn()) { M.Hang = 1; return 0; }
     if (Fault()) return 1;
     Log(0, R, O, V);
+    if (R == MtkCamCamsv && O == 0x438 && M.IgnoreDmaStride) return 0;
     if (R == MtkCamCamsys && O == 4) { *Cr(R, 0) |= V; return 0; }
     if (R == MtkCamCamsys && O == 8) { *Cr(R, 0) &= ~V; return 0; }
     if (R == MtkCamSeninf && ((O & 0xFFF) == 0xAC8 || (O & 0xFFF) == 0xD18 || O == 0x4A8)) { *Cr(R, O) &= ~V; return 0; }
     if (R == MtkCamCamsv && O == 0x20) {
-        if (V == 4) M.Queued = M.Late = M.Drops = 0;
+        if (V == 4) {
+            M.DmaActive = 0;
+            M.Queued = M.Late = M.Drops = 0;
+            M.FbcRead = M.FbcWrite = 0;
+        }
         *Cr(R, O) = V == 1 && !M.DmaBusy ? 3 : V;
         return 0;
     }
+    if (R == MtkCamCamsv && O == 0xA00 && (V & (1u << 8))) {
+        M.Queued = M.Late = M.Drops = 0;
+        M.FbcRead = M.FbcWrite = 0;
+    }
+    if (R == MtkCamCamsv && O == 0xA00 && (V & (1u << 15)) &&
+        !(*Cr(R, O) & (1u << 15)) && M.QueueOnEnable) {
+        M.Queued++;
+        M.FbcRead++;
+    }
     if (R == MtkCamCamsv && O == 0x2C) {   /* RCNT_INC, taken while the FBC is enabled */
         if (M.SofOnQueue == 2) { M.SofOnQueue = 0; CamsvSof(); }
-        if ((V & 1) && (*Cr(R, 0xA00) & (1u << 15))) { if (M.QueueAtStart) M.Late++; else M.Queued++; }
+        if ((V & 1) && (*Cr(R, 0xA00) & (1u << 15))) {
+            unsigned Issued = M.DuplicateArm ? 2u : 1u;
+            M.FbcRead = (uint8_t)(M.FbcRead + Issued);
+            if (M.QueueAtStart) M.Late += Issued;
+            else M.Queued += Issued;
+        }
         if (M.SofOnQueue) { M.SofOnQueue = 0; CamsvSof(); }
         return 0;
     }

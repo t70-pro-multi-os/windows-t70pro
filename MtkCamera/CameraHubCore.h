@@ -92,6 +92,7 @@ typedef enum {
     MtkHubBufferActive,
     MtkHubBufferReady,
     MtkHubBufferClient,
+    MtkHubBufferPending,
     MtkHubBufferQuarantined
 } MTK_HUB_BUFFER_STATE;
 
@@ -106,13 +107,10 @@ typedef struct {
     uint32_t Lines, Gain;    /* exposure in effect, gain in Q10 */
 } MTK_HUB_BUFFER;
 
-/* One CAMSV interrupt-status read paired with the FBC and TG values sampled
- * for that same interrupt. Keep this field order and natural alignment for
- * the WDF snapshot FIFO. SampleValid is zero if either register read failed. */
+/* One CAMSV status read paired with the FBC value from the same TG
+ * epoch. SampleValid is zero when the progress sample could not be trusted. */
 typedef struct {
-    uint32_t Flags;
-    uint32_t Queued;
-    uint8_t Frame;
+    uint32_t Flags, Fbc;
     uint8_t SampleValid;
     int64_t Time;
 } MTK_HUB_DMA_EVENT;
@@ -155,8 +153,6 @@ typedef struct _MTK_HUB {
     uint32_t BufferCount, BufferBytes;
     uint8_t ArmedBuffer, ActiveBuffer, ReadyBuffer;
     uint8_t RingSlot;        /* current DMA stream, protected by the ring lock */
-    uint8_t LastFrame;       /* hardware frame counter at the last event */
-    uint8_t ArmedFrame;      /* and right after the armed buffer was queued */
     uint64_t Sequence;       /* starts of frame since Start */
     uint64_t LastAcquired;   /* Sequence of the last acquired frame, 0 before the first */
     uint32_t CurLines, CurGain, PendLines, PendGain;
@@ -171,15 +167,15 @@ typedef struct _MTK_HUB {
     /* Newest snapshot first. A failed retry can retain the first
      * attempt in the second half without another registry write. */
     MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
-    /* Ordered DMA accounting. Appended so existing diagnostic field offsets
-     * remain fixed. TgPhaseMask learns whether this TG revision counts SOF or
-     * EOF; both remain possible until an unambiguous event is observed. */
-    uint8_t RingPoisoned, EventSampleValid, TgPhaseMask, FrameOpen;
-    uint8_t ArmedFrameOpen, ArmedCounted, HaveQueueBaseline, HaveEventTime;
-    uint8_t RetiredDonePending;
-    uint32_t LastQueued, ArmsSinceEvent;
-    uint64_t ArmedSequence;
-    int64_t LastEventTime;
+    /* Ordered address accounting. RCNT and WCNT are modulo-256 submission
+     * and completion counters. FBC_CNT may lag until SOF, so it is a bound,
+     * not the source of buffer identity. */
+    uint8_t RingPoisoned, HaveEventTime;
+    uint8_t ArmReadPending, ArmReadSeen, PendingBuffer, PendingDoneSeen;
+    uint8_t PendingCompleteSeen, FbcOutstanding, LastRead, LastWrite;
+    uint8_t ArmReadBefore, ArmReadAfter;
+    uint32_t LastQueued;
+    int64_t LastEventTime, PendingTime;
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);

@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.4.0 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.2.0.0 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -43,15 +43,16 @@ FIFO for the four-lane rear stream. Firmware with IRQ 391 and the original
 register window continues to use camera mux 5 and CAMSV2. IMGO writes
 packed RAW10 to memory. The register values and their order come from the vendor libraries `libcam.halsensor.so`
 (receiver) and `libimageio_plat_drv.so` (CAMSV); `CameraSoc.c` names the
-function at each step. The sensor stays in standby while the receiver resets
-its packet filters, loads PHY settings and attaches the route. The hub then
-sets up CAMSV and arms the first image and header while interrupts and the
-viewfinder are disabled. It records the buffer owner, enables capture, and
-starts the sensor. CAMSV drops a frame that starts with no buffer queued.
-A failed sensor stop retains the pending rail and clock state until cleanup
-completes. The hub checks this before it starts a different slot on the
-shared rails. OV08D10 soft reset includes the 3 ms settling delay used
-between the same register writes in the kernel sensor driver.
+function at each step. The sensor stays in standby while the receiver
+resets its packet filters, loads PHY settings and attaches the checked route.
+The hub clocks and resets CAMSV with interrupts and the viewfinder disabled.
+It writes and reads back the raw geometry, resets the frame-buffer controller
+and checks that the queue is empty. It programs the first image and header
+addresses, commits the register bank and verifies both addresses. The queue
+must still be empty when the hub issues the first submission command. Only a consistent controller state permits the viewfinder to open.
+The sensor sends packets after that. The OV08D10 uses the board table's reset
+writes and delays. Failed sensor stops retain rail and clock state for cleanup
+before another slot may use the shared rails.
 
 SENINF runs at 208 MHz (univpll_d6_d2). The stock preloader selects
 286 MHz (npupll_ck), so the settle and trail counts are converted to
@@ -107,6 +108,21 @@ the region. Its physical pages belong to the firmware reservation.
 Windows-allocated pages are returned only after CAMSV reset and writer
 readback or both CAM power-off acknowledgements establish DMA retirement.
 
+### Front RAW10 window
+
+The OV08D10 and OV8856 modes transmit 1632×1224. Windows takes the
+centred 1536 columns before packing to get 1920 bytes for both the
+image row and the DMA pitch. The 48-column offset is Bayer-aligned.
+The resulting 4:3 and wide Windows formats retain the same centre and
+visible sensor crop after software rotation.
+
+The supplied 1216×684 JPEG has a 10-column periodic stripe. A host
+fixture reproduces that period when a reader uses a 2048-byte pitch for
+2040-byte packed RAW10 rows. The same fixture with a 1920-byte image row
+and pitch has zero periodic luma spread. The equal-pitch mode removes
+this mismatch mechanism. The JPEG alone does not identify which stage
+introduced the physical fault.
+
 ### Rear preview and orientation
 
 On the G3D1 tablet, OV13855 still timed out on a first frame with hub
@@ -149,11 +165,20 @@ both muxes and 1280×1569 at the timing generator. The later power-on
 test failed earlier, at DMA allocation. A rear stream still needs
 physical first-frame validation after the buffer change.
 
-Capture 0.1.0.7 rotates at YUV conversion, using the same two RGB lines
-for both preview and stills. The advertised sizes and pitches describe
-the corrected output. Keep the firmware with zero rotation in both
-`_PLD` fields and install both camera packages. The capture INF overwrites
-old Frame Server offsets with zero. See [Windows camera orientation](https://learn.microsoft.com/windows-hardware/drivers/stream/camera-device-orientation).
+The capture ISP corrects the sensor's installed angle when it builds the
+YUV frame. ACPI records the front and back panel positions with zero
+rotation, and the INF declares zero additional Frame Server rotation.
+Windows Camera can use those panel positions, the device orientation
+sensor and the current display angle for preview and capture orientation.
+See [Windows camera orientation](https://learn.microsoft.com/windows-hardware/drivers/stream/camera-device-orientation)
+and [MediaCapture orientation](https://learn.microsoft.com/windows/uwp/audio-video-camera/handle-device-orientation-with-mediacapture).
+
+The AVStream filter also exposes CAMERACONTROL_ROLL for clients that
+request output rotation directly. Its default is zero, with 90-degree
+steps from -180 through +180. A request composes with the installed
+angle and applies to both preview and stills. A running pin keeps its
+negotiated dimensions and byte stride. A quarter-turn uses a centred
+crop matching the output aspect, and a half-turn preserves the crop.
 
 ### CAMSV interrupt and frame recovery
 
@@ -163,13 +188,13 @@ the read of CAMSV2 INT_STATUS at 0x1c. The returned value was 0x10000
 (SV_IMGO_ERR). This establishes the output fault at the interrupt, but
 does not identify what caused the first failed DMA.
 
-The ISR captures CAMSV status once, together with a timestamp and a
-TG/FBC sample. A FIFO passes those ordered records to the DPC. The DPC
-matches frame start and completion evidence to the queued DMA address,
-then either publishes the clean buffer or discards it. It refills after
-draining the snapshots. A missing or inconsistent snapshot invalidates
-the outstanding DMA evidence and starts recovery. A held client frame
-remains owned by its client.
+The ISR captures CAMSV status once, together with a timestamp and the
+frame-buffer controller register. A FIFO passes those ordered records
+to the DPC. A submitted address is tied to RCNT, and WCNT identifies
+when it has retired. A frame reaches the client after the DPC can match
+its address, retirement and clean software DONE. Refills are submitted
+at the end of the ordered drain. Unresolved progress starts recovery.
+A client-held frame retains its owner through stream shutdown.
 
 On a level-triggered fault the ISR gates the affected bits. SOF and DONE
 remain enabled, and a clean SOF restores the gated sources. Stop masks
@@ -182,8 +207,11 @@ an active stream. Only the passive worker waits. A second stall ends the
 stream with a timeout, and a new start has a fresh recovery budget. Event
 13 identifies the error bits, with detail 0 at stop, 1 for startup retry
 and 2 for live recovery. Event 18 identifies FIFO overflow, an unstable
-hardware sample, an interrupt failure or DMA progress the hub could
-not reconcile. First-start markers are tracked for each slot.
+hardware sample, an interrupt failure or unresolved DMA progress.
+Event 19 records FBC after reset, before and after the first submit
+command, and immediately before the viewfinder opens. Its four points
+show where the hardware's submitted, retired and queued counts change.
+First-start markers are tracked for each slot.
 These paths have host coverage. Check live preview and switching after
 installing the signed update and restarting Windows.
 
@@ -305,7 +333,7 @@ Capture 0.1.0.10 accepts `MtkCameraRawLumaDiagEnable=1` (REG_DWORD) under
 the front camera's Device Parameters key. The next successful front
 stream consumes the opt-in. For an OV08D10 stream whose rotated crop
 maps sensor rows to output columns one for one, it compares the
-20-position RAW and output luma components on up to six frames. The
+20- and 10-position RAW and output luma components on up to six frames. The
 latest report is the REG_BINARY value `MtkCameraRawLumaDiagData` in that
 key. It contains numeric components, geometry and exposure metadata,
 with no image data. Leave preview active long enough to produce at

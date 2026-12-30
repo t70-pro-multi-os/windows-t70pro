@@ -88,7 +88,7 @@ typedef enum {
     MtkCamStageMclk, MtkCamStageCsiReset, MtkCamStagePhy, MtkCamStageCsi,
     MtkCamStageSeninfMux, MtkCamStageCamMux, MtkCamStageSignal,
     MtkCamStageCamsvReset, MtkCamStageCamsv, MtkCamStageFrame,
-    MtkCamStageStop, MtkCamStagePowerOff
+    MtkCamStageStop, MtkCamStagePowerOff, MtkCamStageCamsvPrime
 } MTK_CAM_STAGE;
 
 /* CSI port 0..2 with 1, 2 or 4 data lanes. The port always runs as one
@@ -136,6 +136,26 @@ typedef enum {
     MtkCamDmaPoisoned
 } MTK_CAM_DMA_PHASE;
 
+/* The frame-buffer controller returns all counters in one register. RCNT
+ * is the submitted buffer count, WCNT the retired count, both modulo 256.
+ * The number waiting or in flight can lag an address programmed for SOF. */
+typedef struct {
+    uint32_t Fbc;
+    uint8_t Frame;
+} MTK_CAM_DMA_SAMPLE;
+
+static inline uint8_t MtkCamFbcReadCount(uint32_t Fbc) { return (uint8_t)Fbc; }
+static inline uint8_t MtkCamFbcWriteCount(uint32_t Fbc) { return (uint8_t)(Fbc >> 8); }
+static inline uint32_t MtkCamFbcQueued(uint32_t Fbc) { return (Fbc >> 16) & 0x1FFu; }
+
+enum {
+    MtkCamFbcAfterReset,
+    MtkCamFbcBeforeArm,
+    MtkCamFbcAfterArm,
+    MtkCamFbcBeforeView,
+    MtkCamFbcStartSteps
+};
+
 /* State at the first IMGO error of an attempt. ReadMask says which of
  * the passive status registers were readable. InterruptStatus is taken
  * from the existing, single, read-to-acknowledge operation. */
@@ -167,6 +187,8 @@ typedef struct {
     uint32_t MaskedErrors;    /* owned by the synchronized ISR during capture */
     volatile uint32_t CaptureErrors; /* raw error bits from ISR, retained until next capture */
     MTK_CAM_DMA_FAULT FirstDmaFault;  /* ISR writes; consumed only after Stop fences it */
+    uint32_t StartFbc[MtkCamFbcStartSteps];
+    uint8_t StartFbcValid;            /* samples reached before the viewfinder went live */
 } MTK_CAM_SOC;
 
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *Soc, const MTK_CAM_SOC_IO *Io);
@@ -191,19 +213,19 @@ MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *Stream);
 MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *Soc, const MTK_CAM_STREAM *Stream);
 /* Program CAMSV and queue the first buffer with the viewfinder and IRQ off.
  * Publish the matching CPU-side buffer ownership before EnableCapture. */
-MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
+MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *Soc, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample);
 MTK_CAM_STATUS MtkCamSocEnableCapture(MTK_CAM_SOC *Soc);
 /* Combined form for a caller that owns the first buffer already. */
-MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
+MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample);
 /* Queues the buffer at Address (below 4 GiB, 16-byte aligned, image and
- * frame header) for the next frame that starts. *Frame is the frame counter
- * right after that. Without a queued buffer CAMSV drops the frame. */
-MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
-/* Buffers queued and not filled yet, and the 8-bit counter of started frames. */
-MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *Soc, uint32_t *Count, uint8_t *Frame);
+ * frame header) for the next frame that starts. Sample records the hardware
+ * state after the submission. Without a queued buffer CAMSV drops the frame. */
+MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address, MTK_CAM_DMA_SAMPLE *Sample);
+/* Read the controller without acknowledging CAMSV interrupt status. */
+MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *Soc, MTK_CAM_DMA_SAMPLE *Sample);
 /* Read current FBC/TG progress without acknowledging an interrupt.
  * Retry once if the counter advance straddles the read. */
-MTK_CAM_STATUS MtkCamSocSampleProgress(MTK_CAM_SOC *Soc, uint32_t *Count, uint8_t *Frame);
+MTK_CAM_STATUS MtkCamSocSampleProgress(MTK_CAM_SOC *Soc, MTK_CAM_DMA_SAMPLE *Sample);
 /* Why the running capture delivered no frame: MtkCamNoSignal when the port
  * saw no packet, else MtkCamNoFrame. Recorded as a failure. */
 MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *Soc);
@@ -215,7 +237,7 @@ MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *Soc);
 uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *Soc);
 /* Interrupt evidence belongs to one TG epoch. A status sampled while the
  * TG advances is still acknowledged, but its DMA progress is unresolved. */
-MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *Soc, uint32_t *Flags, uint32_t *Count, uint8_t *Frame);
+MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *Soc, uint32_t *Flags, MTK_CAM_DMA_SAMPLE *Sample);
 /* Non-acknowledging size registers from a running stream. A bit in the
  * return value marks each readable word. Caller serializes with Stop. */
 unsigned MtkCamSocFrameSizes(MTK_CAM_SOC *Soc, uint32_t Sizes[2]);

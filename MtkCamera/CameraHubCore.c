@@ -111,12 +111,14 @@ static void ResetRing(MTK_HUB *H)
     for (I = 0; I < H->BufferCount; I++)
         if (H->Buffer[I].State != MtkHubBufferClient) H->Buffer[I].State = MtkHubBufferFree;
     H->ArmedBuffer = H->ActiveBuffer = H->ReadyBuffer = NONE;
-    H->RingPoisoned = H->EventSampleValid = H->TgPhaseMask = H->FrameOpen = 0;
-    H->ArmedFrameOpen = H->ArmedCounted = H->HaveQueueBaseline = H->HaveEventTime = 0;
-    H->RetiredDonePending = 0;
-    H->LastQueued = H->ArmsSinceEvent = 0;
-    H->ArmedSequence = 0;
-    H->LastEventTime = 0;
+    H->RingPoisoned = H->HaveEventTime = 0;
+    H->ArmReadPending = H->ArmReadSeen = 0;
+    H->PendingBuffer = NONE;
+    H->PendingDoneSeen = H->PendingCompleteSeen = 0;
+    H->FbcOutstanding = H->LastRead = H->LastWrite = 0;
+    H->ArmReadBefore = H->ArmReadAfter = 0;
+    H->LastQueued = 0;
+    H->PendingTime = H->LastEventTime = 0;
 }
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount)
@@ -253,6 +255,13 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
      * The 1600-byte rows consist entirely of whole 64-byte cache lines. */
     if (Slot == MTK_SENSOR_SLOT_REAR && D->Id == OV13855_SENSOR_ID && D->Width == 2112u && D->Height == 1568u)
         *Width = 1280u;
+    /* The front portrait crops fit inside a centred 1536-pixel window.
+     * Each group of 512 RAW10 pixels is 640 bytes, a whole number of
+     * 128-byte bursts. A completed line and the next DMA address now
+     * advance by the same 1920 bytes. The native 1632-pixel line is
+     * 2040 bytes and required a separate 2048-byte pitch. */
+    if (Slot == MTK_SENSOR_SLOT_FRONT && D->Width == 1632u && D->Height == 1224u)
+        *Width = D->Width & ~511u;
     *Stride = (*Width * 10u / 8u + 15u) & ~15u;
     if ((uint64_t)*Stride * D->Height > UINT32_MAX) return MtkHubInvalid;
     *Bytes = *Stride * D->Height;
@@ -290,7 +299,9 @@ static void PowerDown(MTK_HUB *H, unsigned Slot)
  * observe a complete ring state. */
 static MTK_HUB_STATUS StartCapture(MTK_HUB *H, unsigned Slot)
 {
-    MTK_HUB_BUFFER *B; uint8_t I = 0;
+    MTK_HUB_BUFFER *B;
+    MTK_CAM_DMA_SAMPLE Sample = {0};
+    uint8_t I = 0;
     H->Io.Lock(H->Io.Context);
     ResetRing(H);
     H->Sequence = H->LastAcquired = 0; H->PendValid = 0;
@@ -300,7 +311,9 @@ static MTK_HUB_STATUS StartCapture(MTK_HUB *H, unsigned Slot)
     B = &H->Buffer[I];
     H->Io.Unlock(H->Io.Context);
 
-    if (MtkCamSocPrepareCapture(&H->Soc, B->Physical, &H->ArmedFrame) != MtkCamOk) {
+    if (MtkCamSocPrepareCapture(&H->Soc, B->Physical, &Sample) != MtkCamOk ||
+        MtkCamFbcReadCount(Sample.Fbc) != 1u || MtkCamFbcWriteCount(Sample.Fbc) != 0u ||
+        MtkCamFbcQueued(Sample.Fbc) > 1u) {
         H->Io.Lock(H->Io.Context);
         B->State = MtkHubBufferQuarantined; B->Bad = 1;
         H->RingPoisoned = 1;
@@ -310,10 +323,15 @@ static MTK_HUB_STATUS StartCapture(MTK_HUB *H, unsigned Slot)
 
     H->Io.Lock(H->Io.Context);
     B->State = MtkHubBufferArmed; B->Bad = 0; B->Sequence = 1;
-    H->ArmedBuffer = I; H->ArmedSequence = 1; H->ArmedFrameOpen = 0;
-    H->ArmedCounted = 0; H->ArmsSinceEvent = 0;
-    H->LastFrame = H->ArmedFrame; H->TgPhaseMask = TG_PHASE_BOTH;
-    H->EventSampleValid = 1; H->HaveQueueBaseline = 0; H->HaveEventTime = 0;
+    H->ArmedBuffer = I;
+    H->ArmReadPending = 0; H->ArmReadSeen = 1;
+    H->ArmReadBefore = 0; H->ArmReadAfter = 1;
+    H->FbcOutstanding = 1;
+    H->LastRead = MtkCamFbcReadCount(Sample.Fbc);
+    H->LastWrite = MtkCamFbcWriteCount(Sample.Fbc);
+    H->LastQueued = MtkCamFbcQueued(Sample.Fbc);
+    H->PendingBuffer = NONE; H->PendingDoneSeen = H->PendingCompleteSeen = 0;
+    H->HaveEventTime = 0;
     H->RingSlot = (uint8_t)Slot; H->Streaming = 1;
     H->Io.Unlock(H->Io.Context);
 
@@ -468,61 +486,72 @@ static void PoisonRing(MTK_HUB *H)
         H->Buffer[H->ArmedBuffer].State = MtkHubBufferQuarantined;
         H->Buffer[H->ArmedBuffer].Bad = 1;
     }
-    H->ActiveBuffer = H->ArmedBuffer = NONE;
-    H->FrameOpen = 0;
+    if (H->PendingBuffer != NONE) {
+        H->Buffer[H->PendingBuffer].State = MtkHubBufferQuarantined;
+        H->Buffer[H->PendingBuffer].Bad = 1;
+    }
+    H->ActiveBuffer = H->ArmedBuffer = H->PendingBuffer = NONE;
+    H->PendingDoneSeen = H->PendingCompleteSeen = 0;
+    H->ArmReadPending = H->ArmReadSeen = 0;
 }
 
-static uint8_t PhaseCandidate(uint8_t Delta, int HasSof, int HasDone, int WasFrameOpen)
+static int Finish(MTK_HUB *H, uint8_t Index, int64_t Time)
 {
-    if (HasSof && HasDone) return Delta == 1 ? TG_PHASE_BOTH : 0;
-    /* An SOF-only record can include the EOF counter step of an open frame.
-     * FBC must then prove that any prior DMA address retired. */
-    if (HasSof && Delta == 1) return WasFrameOpen ? TG_PHASE_BOTH : TG_PHASE_SOF;
-    if (HasSof) return Delta == 0 ? TG_PHASE_EOF : 0;
-    if (HasDone) return Delta == 0 ? TG_PHASE_SOF : Delta == 1 ? TG_PHASE_EOF : 0;
-    return Delta == 0 ? TG_PHASE_BOTH : 0;
+    MTK_HUB_BUFFER *B = &H->Buffer[Index];
+    if (B->Bad) {
+        B->State = MtkHubBufferFree;
+        H->Discarded++;
+        return 0;
+    }
+    if (H->ReadyBuffer != NONE) H->Buffer[H->ReadyBuffer].State = MtkHubBufferFree;
+    B->State = MtkHubBufferReady; B->Time = Time;
+    H->ReadyBuffer = Index;
+    H->Published++;
+    return 1;
 }
 
-static int ArmedTokenMatches(const MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event,
-    uint8_t PhaseMask, int HasDone)
+static void ActivateArmed(MTK_HUB *H, uint8_t Index)
 {
-    uint8_t Distance = (uint8_t)(Event->Frame - H->ArmedFrame);
-    uint8_t Phase;
-    if (H->ArmedSequence != H->Sequence + 1u) return 0;
-    for (Phase = TG_PHASE_SOF; Phase <= TG_PHASE_EOF; Phase <<= 1) {
-        uint8_t Expected;
-        if (!(PhaseMask & Phase)) continue;
-        /* A SOF-count TG advances at the target start. An EOF-count TG may
-         * first count the frame that was already open when this address was
-         * armed; a combined SOF/DONE snapshot can also finish the target. */
-        Expected = Phase == TG_PHASE_SOF ? 1u :
-            (uint8_t)(H->ArmedFrameOpen || HasDone ? 1u : 0u);
-        if (Distance == Expected) return 1;
+    MTK_HUB_BUFFER *B = &H->Buffer[Index];
+    if (H->PendValid && B->Sequence >= H->PendFrom) {
+        H->CurLines = H->PendLines; H->CurGain = H->PendGain; H->PendValid = 0;
+    }
+    B->State = MtkHubBufferActive;
+    B->Sequence = H->Sequence;
+    B->Lines = H->CurLines; B->Gain = H->CurGain;
+    H->ActiveBuffer = Index;
+    H->ArmedBuffer = NONE;
+    H->ArmReadPending = H->ArmReadSeen = 0;
+}
+
+static int PendingUpdate(MTK_HUB *H, uint8_t Index, int Done, int Complete, int64_t Time)
+{
+    if (H->PendingBuffer != NONE && H->PendingBuffer != Index) return -1;
+    if (H->PendingBuffer == NONE) {
+        H->PendingBuffer = Index;
+        H->PendingDoneSeen = H->PendingCompleteSeen = 0;
+        H->PendingTime = 0;
+    }
+    H->Buffer[Index].State = MtkHubBufferPending;
+    if (Done && !H->PendingDoneSeen) H->PendingTime = Time;
+    if (Done) H->PendingDoneSeen = 1;
+    if (Complete) H->PendingCompleteSeen = 1;
+    if (H->PendingDoneSeen && H->PendingCompleteSeen) {
+        uint8_t Ready = H->PendingBuffer;
+        int64_t DoneTime = H->PendingTime;
+        H->PendingBuffer = NONE;
+        H->PendingDoneSeen = H->PendingCompleteSeen = 0;
+        H->PendingTime = 0;
+        return Finish(H, Ready, DoneTime);
     }
     return 0;
 }
 
-static void ActivateArmed(MTK_HUB *H)
+static uint32_t OwnedOutstanding(const MTK_HUB *H, int ArmVisible)
 {
-    MTK_HUB_BUFFER *B = &H->Buffer[H->ArmedBuffer];
-    if (H->PendValid && B->Sequence >= H->PendFrom) {
-        H->CurLines = H->PendLines; H->CurGain = H->PendGain; H->PendValid = 0;
-    }
-    B->State = MtkHubBufferActive; B->Lines = H->CurLines; B->Gain = H->CurGain;
-    H->ActiveBuffer = H->ArmedBuffer; H->ArmedBuffer = NONE;
-    H->ArmedSequence = 0; H->ArmedFrameOpen = H->ArmedCounted = 0;
-}
-
-static int Finish(MTK_HUB *H, int64_t Time)
-{
-    MTK_HUB_BUFFER *B = &H->Buffer[H->ActiveBuffer]; uint8_t I = H->ActiveBuffer;
-    H->ActiveBuffer = NONE;
-    if (B->Bad) { B->State = MtkHubBufferFree; H->Discarded++; return 0; }
-    if (H->ReadyBuffer != NONE) H->Buffer[H->ReadyBuffer].State = MtkHubBufferFree;
-    B->State = MtkHubBufferReady; B->Time = Time;
-    H->ReadyBuffer = I;
-    H->Published++;
-    return 1;
+    return (H->ActiveBuffer != NONE) +
+        (H->PendingBuffer != NONE && !H->PendingCompleteSeen) +
+        (H->ArmedBuffer != NONE && ArmVisible);
 }
 
 static int ProcessEventCore(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event,
@@ -530,16 +559,16 @@ static int ProcessEventCore(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event,
 {
     const uint32_t KnownFlags = MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE | MTK_CAM_IRQ_ERROR |
         MTK_CAM_IRQ_OVERRUN | MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_PROGRESS_LOST;
-    int HasSof, HasDone, Fault, WasFrameOpen, WasArmed, WasArmedCounted;
-    int StartedArmed, FinishedBuffers, Published = 0;
-    uint8_t OldActive, OldArmed, StartedIndex = NONE, CompletedIndex = NONE;
-    uint8_t NextActive, NextArmed, NextFrameOpen;
-    uint64_t NextSequence;
-    uint32_t ArmsSinceEvent;
-    uint8_t Delta, Candidate, PhaseMask;
+    uint8_t Read, Write, ReadDelta, WriteDelta, OldActive, OldArmed, OldPending;
+    uint8_t ArmVisible = 0, StartIndex = NONE, CompleteTarget = NONE, DoneTarget = NONE;
+    uint8_t Target = NONE;
+    uint32_t Queued, NewOutstanding, KnownOutstanding, PublishedBefore;
+    int HasSof, HasDone, Fault, Published = 0, Expected;
+    int Result;
 
     if (!Ready(H) || !Event) return 0;
     H->Io.Lock(H->Io.Context);
+    PublishedBefore = H->Published;
     if (!H->Streaming) goto Out;
     H->Sofs += SofCount; H->Dones += DoneCount;
     H->Errors += (Event->Flags & MTK_CAM_IRQ_ERROR) != 0;
@@ -550,132 +579,156 @@ static int ProcessEventCore(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event,
     HasDone = (Event->Flags & MTK_CAM_IRQ_DONE) != 0;
     Fault = (Event->Flags & (MTK_CAM_IRQ_ERROR | MTK_CAM_IRQ_OVERRUN)) != 0;
     if ((Event->Flags & ~KnownFlags) || (Event->Flags & MTK_CAM_IRQ_PROGRESS_LOST) ||
-        Event->SampleValid != 1u || !H->EventSampleValid ||
+        Event->SampleValid != 1u ||
         (H->HaveEventTime && Event->Time < H->LastEventTime)) {
         PoisonRing(H);
         goto Out;
     }
 
-    /* A delayed DONE can arrive after a later SOF already established and
-     * retired the prior address from FBC. Ignore only a no-progress duplicate;
-     * any count or TG movement remains a real completion candidate. */
-    if (HasDone && !HasSof && H->RetiredDonePending &&
-        Event->Queued == H->LastQueued && Event->Frame == H->LastFrame) {
-        HasDone = 0;
-        H->RetiredDonePending = 0;
-    }
-
-    WasFrameOpen = H->FrameOpen;
-    Delta = (uint8_t)(Event->Frame - H->LastFrame);
-    Candidate = PhaseCandidate(Delta, HasSof, HasDone, WasFrameOpen);
-    PhaseMask = (uint8_t)(H->TgPhaseMask & Candidate);
-    if (!Candidate || !PhaseMask ||
-        (HasSof && H->ArmedBuffer != NONE && !ArmedTokenMatches(H, Event, PhaseMask, HasDone))) {
+    Read = MtkCamFbcReadCount(Event->Fbc);
+    Write = MtkCamFbcWriteCount(Event->Fbc);
+    Queued = MtkCamFbcQueued(Event->Fbc);
+    ReadDelta = (uint8_t)(Read - H->LastRead);
+    WriteDelta = (uint8_t)(Write - H->LastWrite);
+    if (ReadDelta > 1u || WriteDelta > 1u) {
         PoisonRing(H);
         goto Out;
     }
 
-    WasArmed = H->ArmedBuffer != NONE;
-    WasArmedCounted = H->ArmedCounted;
-    ArmsSinceEvent = H->ArmsSinceEvent;
-    OldActive = H->ActiveBuffer; OldArmed = H->ArmedBuffer;
-    if (ArmsSinceEvent > 1u || (!WasFrameOpen && OldActive != NONE) ||
-        (HasDone && !WasFrameOpen && !HasSof && (H->ActiveBuffer != NONE || WasArmed)) ||
-        (Fault && !HasSof && !HasDone && !WasFrameOpen && WasArmed)) {
+    if (ReadDelta) {
+        if (H->ArmedBuffer == NONE || !H->ArmReadPending || H->ArmReadSeen ||
+            H->LastRead != H->ArmReadBefore || Read != H->ArmReadAfter) {
+            PoisonRing(H);
+            goto Out;
+        }
+        H->ArmReadPending = 0;
+        H->ArmReadSeen = 1;
+        ArmVisible = 1;
+    } else if (H->ArmedBuffer != NONE) {
+        if (H->ArmReadSeen) {
+            if (Read != H->ArmReadAfter) { PoisonRing(H); goto Out; }
+            ArmVisible = 1;
+        } else if (H->ArmReadPending && Read == H->ArmReadBefore) {
+            ArmVisible = 0;    /* this snapshot predates the RCNT strobe */
+        } else {
+            PoisonRing(H);
+            goto Out;
+        }
+    } else if (H->ArmReadPending || H->ArmReadSeen) {
         PoisonRing(H);
         goto Out;
     }
 
-    /* A new SOF closes the previous frame even if its DONE record is still
-     * queued behind this snapshot. FBC must prove that an old DMA buffer left
-     * the queue before ownership is committed below. A dropped frame has no
-     * buffer to finish and can close at the next SOF. */
-    NextActive = OldActive; NextArmed = OldArmed;
-    NextFrameOpen = WasFrameOpen; NextSequence = H->Sequence;
+    Expected = (int)H->FbcOutstanding + (int)ReadDelta - (int)WriteDelta;
+    if (Expected < 0 || Expected > 2 ||
+        (uint8_t)(Read - Write) != (uint8_t)Expected || Queued > (uint32_t)Expected) {
+        PoisonRing(H);
+        goto Out;
+    }
+    NewOutstanding = (uint32_t)Expected;
+
+    OldActive = H->ActiveBuffer;
+    OldArmed = H->ArmedBuffer;
+    OldPending = H->PendingBuffer;
+
+    if (WriteDelta) {
+        if (OldPending != NONE && !H->PendingCompleteSeen)
+            CompleteTarget = OldPending;
+        else if (OldActive != NONE)
+            CompleteTarget = OldActive;
+        else if (OldArmed != NONE && ArmVisible)
+            CompleteTarget = OldArmed;
+        else {
+            PoisonRing(H);
+            goto Out;
+        }
+    }
+    if (HasDone) {
+        if (OldPending != NONE && !H->PendingDoneSeen)
+            DoneTarget = OldPending;
+        else if (OldActive != NONE)
+            DoneTarget = OldActive;
+        else if (HasSof && OldArmed != NONE && ArmVisible)
+            DoneTarget = OldArmed;
+    }
+
+    if (HasSof && OldActive != NONE &&
+        CompleteTarget != OldActive && DoneTarget != OldActive) {
+        PoisonRing(H);
+        goto Out;
+    }
+    if (HasSof && OldArmed != NONE && ArmVisible &&
+        (OldActive == NONE || CompleteTarget == OldActive || DoneTarget == OldActive))
+        StartIndex = OldArmed;
+
+    if (Fault) {
+        if (OldPending != NONE) H->Buffer[OldPending].Bad = 1;
+        if (OldActive != NONE) H->Buffer[OldActive].Bad = 1;
+        if (StartIndex != NONE) H->Buffer[StartIndex].Bad = 1;
+    }
+
     if (HasSof) {
-        if (WasFrameOpen) {
-            CompletedIndex = OldActive;
-            NextActive = NONE;
-        }
-        NextSequence++;
-        StartedIndex = OldArmed;
-        NextArmed = NONE;
-        NextActive = StartedIndex;
-        NextFrameOpen = 1;
-        if (HasDone && !WasFrameOpen) {
-            CompletedIndex = StartedIndex;
-            NextActive = NONE;
-            NextFrameOpen = 0;
-        }
-    } else if (HasDone && WasFrameOpen) {
-        CompletedIndex = OldActive;
-        NextActive = NONE;
-        NextFrameOpen = 0;
+        H->Sequence++;
+        if (OldActive != NONE &&
+            (CompleteTarget == OldActive || DoneTarget == OldActive))
+            H->ActiveBuffer = NONE;
+        if (StartIndex != NONE)
+            ActivateArmed(H, StartIndex);
+        else if (H->ActiveBuffer == NONE)
+            H->NoBuffer++;
     }
-    StartedArmed = StartedIndex != NONE;
-    FinishedBuffers = CompletedIndex != NONE;
 
-    /* The count can include an address as soon as RCNT is committed or only
-     * when that address is consumed at SOF. Accept exactly those two observed
-     * behaviors, while requiring every completed known buffer to leave FBC. */
-    if (H->HaveQueueBaseline) {
-        int64_t AddMin = 0, AddMax = 0;
-        int64_t Min, Max;
-        if (ArmsSinceEvent) {
-            if (StartedArmed) AddMin = AddMax = 1;
-            else AddMax = 1;
-        } else if (WasArmed && !WasArmedCounted && StartedArmed) {
-            AddMin = AddMax = 1;
-        }
-        Min = (int64_t)H->LastQueued + AddMin - FinishedBuffers;
-        Max = (int64_t)H->LastQueued + AddMax - FinishedBuffers;
-        if (Min < 0 || Event->Queued < (uint64_t)Min || Event->Queued > (uint64_t)Max) {
-            PoisonRing(H);
-            goto Out;
-        }
+    if (OldPending != NONE) {
+        Result = PendingUpdate(H, OldPending,
+            DoneTarget == OldPending, CompleteTarget == OldPending, Event->Time);
+        if (Result < 0) { PoisonRing(H); goto Out; }
+        Published |= Result;
     }
-    {
-        uint32_t ActiveCount = NextActive != NONE;
-        uint32_t MaxQueued = ActiveCount + (NextArmed != NONE);
-        if (Event->Queued < ActiveCount || Event->Queued > MaxQueued) {
-            PoisonRing(H);
-            goto Out;
+
+    if (CompleteTarget != NONE && CompleteTarget != OldPending)
+        Target = CompleteTarget;
+    if (DoneTarget != NONE && DoneTarget != OldPending) {
+        if (Target != NONE && Target != DoneTarget) { PoisonRing(H); goto Out; }
+        Target = DoneTarget;
+    }
+    if (Target != NONE) {
+        int Done = DoneTarget == Target;
+        int Complete = CompleteTarget == Target;
+        if (Fault) H->Buffer[Target].Bad = 1;
+        if (Target == OldArmed && Target != StartIndex) H->Buffer[Target].Bad = 1;
+        if (Target == StartIndex || (Target == OldActive && !HasSof)) H->ActiveBuffer = NONE;
+        if (Target == OldArmed) {
+            H->ArmedBuffer = NONE;
+            H->ArmReadPending = H->ArmReadSeen = 0;
+        }
+        if (Target == OldArmed && Target != StartIndex && Complete) {
+            /* WCNT proves retirement, but no processed SOF made this a known
+             * active frame. Drop it safely instead of assigning metadata. */
+            H->Buffer[Target].State = MtkHubBufferFree;
+            H->Discarded++;
+        } else {
+            Result = PendingUpdate(H, Target, Done, Complete, Event->Time);
+            if (Result < 0) { PoisonRing(H); goto Out; }
+            Published |= Result;
         }
     }
 
-    /* Only after the FBC checks may an address be freed or published.
-     * A retired address with no corresponding DONE is discarded. */
-    if (OldActive != NONE && (Fault || (HasSof && !HasDone)))
-        H->Buffer[OldActive].Bad = 1;
-    if (OldActive != NONE && CompletedIndex == OldActive) {
-        Published = Finish(H, Event->Time);
-        if (!HasDone) H->RetiredDonePending = 1;
+    KnownOutstanding = OwnedOutstanding(H, ArmVisible);
+    if (KnownOutstanding != NewOutstanding) {
+        PoisonRing(H);
+        goto Out;
     }
-    H->Sequence = NextSequence;
-    if (StartedIndex != NONE) {
-        H->Buffer[StartedIndex].Bad = (uint8_t)Fault;
-        H->Buffer[StartedIndex].Sequence = NextSequence;
-        ActivateArmed(H);
-        if (CompletedIndex == StartedIndex) Published = Finish(H, Event->Time);
-    } else if (HasSof) {
-        H->NoBuffer++;
-    }
-    H->FrameOpen = NextFrameOpen;
-    H->ArmedCounted = H->ArmedBuffer != NONE &&
-        Event->Queued == ((H->ActiveBuffer != NONE) + 1u);
-    if (H->ArmedBuffer == NONE) {
-        H->ArmedSequence = 0; H->ArmedFrameOpen = 0;
-    }
-    H->TgPhaseMask = PhaseMask;
-    H->LastFrame = Event->Frame;
-    H->LastQueued = Event->Queued;
-    H->ArmsSinceEvent = 0;
-    H->HaveQueueBaseline = 1;
-    H->EventSampleValid = 1;
-    H->LastEventTime = Event->Time;
-    H->HaveEventTime = 1;
-    if (HasDone) H->RetiredDonePending = 0;
+
+    H->FbcOutstanding = (uint8_t)NewOutstanding;
+    H->LastRead = Read; H->LastWrite = Write; H->LastQueued = Queued;
+    H->LastEventTime = Event->Time; H->HaveEventTime = 1;
 Out:
+    /* No ready buffer survives poison. Do not wake a client or count a
+     * publication that a later invariant invalidated under this lock. */
+    if (H->RingPoisoned) {
+        H->Published = PublishedBefore;
+        Published = 0;
+    }
     H->Io.Unlock(H->Io.Context);
     return Published;
 }
@@ -691,45 +744,71 @@ int MtkCamHubProcessEvent(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event)
 
 int MtkCamHubRefill(MTK_HUB *H)
 {
-    uint32_t Count; uint8_t Frame, I = 0, ArmedFrame; MTK_HUB_BUFFER *B;
+    MTK_CAM_DMA_SAMPLE Before, After;
+    uint8_t I = 0;
+    MTK_HUB_BUFFER *B;
+    uint32_t NewOutstanding;
+    uint8_t ReadDelta, WriteDelta;
     if (!Ready(H)) return 1;
     H->Io.Lock(H->Io.Context);
     if (!H->Streaming) { H->Io.Unlock(H->Io.Context); return 0; }
     if (H->RingPoisoned) { H->Io.Unlock(H->Io.Context); return 1; }
     if (H->ArmedBuffer != NONE) { H->Io.Unlock(H->Io.Context); return 0; }
 
-    /* A pending interrupt can advance hardware after the FIFO empty
-     * check. Defer the arm until the live progress matches the last event. */
-    if (!H->HaveQueueBaseline || H->ArmsSinceEvent ||
-        MtkCamSocSampleProgress(&H->Soc, &Count, &Frame) != MtkCamOk ||
-        Frame != H->LastFrame || Count != H->LastQueued) {
+    /* Before the first clean frame retires, keep the one-address startup
+     * transaction isolated. Later, one active plus one armed address sustains
+     * the proven alternating DMA path. */
+    if ((!H->Published && H->FbcOutstanding != 0u) || H->FbcOutstanding >= 2u) {
+        H->Io.Unlock(H->Io.Context);
+        return 0;
+    }
+
+    /* Refill only at a drained FIFO boundary. If any counter moved after the
+     * last immutable snapshot, let its event be processed first. */
+    if (MtkCamSocSampleProgress(&H->Soc, &Before) != MtkCamOk ||
+        MtkCamFbcReadCount(Before.Fbc) != H->LastRead ||
+        MtkCamFbcWriteCount(Before.Fbc) != H->LastWrite ||
+        MtkCamFbcQueued(Before.Fbc) != H->LastQueued) {
         H->Io.Unlock(H->Io.Context);
         return 0;
     }
     while (I < H->BufferCount && H->Buffer[I].State != MtkHubBufferFree) I++;
     if (I == H->BufferCount) { H->Io.Unlock(H->Io.Context); return 0; }
     B = &H->Buffer[I];
-    if (MtkCamSocArm(&H->Soc, B->Physical, &ArmedFrame) != MtkCamOk) {
+
+    if (MtkCamSocArm(&H->Soc, B->Physical, &After) != MtkCamOk) {
         H->ArmFailures++;
         B->State = MtkHubBufferQuarantined; B->Bad = 1;
         PoisonRing(H);
         H->Io.Unlock(H->Io.Context);
         return 1;
     }
-    if (ArmedFrame != Frame) {
+    ReadDelta = (uint8_t)(MtkCamFbcReadCount(After.Fbc) - MtkCamFbcReadCount(Before.Fbc));
+    WriteDelta = (uint8_t)(MtkCamFbcWriteCount(After.Fbc) - MtkCamFbcWriteCount(Before.Fbc));
+    if (WriteDelta > H->FbcOutstanding) {
         H->ArmFailures++;
         B->State = MtkHubBufferQuarantined; B->Bad = 1;
         PoisonRing(H);
         H->Io.Unlock(H->Io.Context);
         return 1;
     }
+    NewOutstanding = (uint32_t)H->FbcOutstanding + ReadDelta - WriteDelta;
+    if (ReadDelta != 1u || WriteDelta > 1u || NewOutstanding > 2u ||
+        (uint8_t)(MtkCamFbcReadCount(After.Fbc) - MtkCamFbcWriteCount(After.Fbc)) != NewOutstanding ||
+        MtkCamFbcQueued(After.Fbc) > NewOutstanding) {
+        H->ArmFailures++;
+        B->State = MtkHubBufferQuarantined; B->Bad = 1;
+        PoisonRing(H);
+        H->Io.Unlock(H->Io.Context);
+        return 1;
+    }
+
     B->State = MtkHubBufferArmed; B->Bad = 0;
-    H->ArmedBuffer = I; H->ArmedFrame = ArmedFrame;
-    H->ArmedSequence = H->Sequence + 1u;
-    B->Sequence = H->ArmedSequence;
-    H->ArmedFrameOpen = H->FrameOpen;
-    H->ArmedCounted = 0;
-    H->ArmsSinceEvent = 1;
+    H->ArmedBuffer = I;
+    H->ArmReadBefore = MtkCamFbcReadCount(Before.Fbc);
+    H->ArmReadAfter = MtkCamFbcReadCount(After.Fbc);
+    H->ArmReadPending = 1; H->ArmReadSeen = 0;
+    B->Sequence = H->Sequence + 1u;
     H->Io.Unlock(H->Io.Context);
     return 0;
 }
@@ -737,10 +816,9 @@ int MtkCamHubRefill(MTK_HUB *H)
 int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, int64_t Time)
 {
     MTK_HUB_DMA_EVENT Event = {0};
+    MTK_CAM_DMA_SAMPLE Sample;
     int Published;
     if (!Ready(H)) return 0;
-    /* Counts above one have no per-interrupt snapshots and therefore no
-     * recoverable causal order. Preserve their diagnostics and fail closed. */
     if (Sofs > 1u || Dones > 1u ||
         (Sofs && !(Flags & MTK_CAM_IRQ_SOF)) || (Dones && !(Flags & MTK_CAM_IRQ_DONE))) {
         H->Io.Lock(H->Io.Context);
@@ -754,14 +832,15 @@ int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, in
         return 0;
     }
     if (!Sofs && !Dones && !(Flags & (MTK_CAM_IRQ_ERROR | MTK_CAM_IRQ_OVERRUN |
-        MTK_CAM_IRQ_PROGRESS_LOST))) return 0;
-    if (!Sofs) Flags &= ~MTK_CAM_IRQ_SOF;
-    if (!Dones) Flags &= ~MTK_CAM_IRQ_DONE;
+        MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_PROGRESS_LOST))) return 0;
     Event.Flags = Flags;
     Event.Time = Time;
-    if (MtkCamSocQueue(&H->Soc, &Event.Queued, &Event.Frame) == MtkCamOk) Event.SampleValid = 1;
+    if (MtkCamSocQueue(&H->Soc, &Sample) == MtkCamOk) {
+        Event.Fbc = Sample.Fbc;
+        Event.SampleValid = 1;
+    }
     Published = ProcessEventCore(H, &Event, Sofs, Dones);
-    (void)MtkCamHubRefill(H);
+    if (MtkCamHubRefill(H)) return 0;
     return Published;
 }
 

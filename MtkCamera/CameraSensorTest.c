@@ -209,24 +209,6 @@ static void CheckTableWriteOrder(const MTK_SENSOR_TABLE *T, unsigned *Position)
     *Position = P;
 }
 
-static void CheckOv08d10ResetSettle(void)
-{
-    unsigned I, Resets = 0;
-    for (I = 0; I < E.Count; I++) {
-        unsigned Register;
-        if (E.Log[I].Kind != 1 || (E.Log[I].B >> 16) != 0x0E) continue;
-        Register = E.Log[I].B & 0xFFFFu;
-        if (E.Fitted->RegisterBytes == 1) Register &= 0xFFu;
-        if (Register != 0x20) continue;
-        CHECK(I + 2u < E.Count && E.Log[I + 1u].Kind == 3 &&
-              E.Log[I + 1u].A == 3000u && E.Log[I + 2u].Kind == 1 &&
-              (E.Log[I + 2u].B & 0xFFu) == 0x20u &&
-              (E.Log[I + 2u].B >> 16) == 0x0Bu);
-        Resets++;
-    }
-    CHECK(Resets == 2);
-}
-
 static uint64_t TableDelayUs(const MTK_SENSOR_TABLE *T)
 {
     unsigned I; uint64_t N = 0;
@@ -253,9 +235,7 @@ static void TestOpen(void)
         CHECK(Writes == Expected && Reads == (D->ModeRmw ? D->ModeRmw->Count : 0u));
         for (I = 0; I < D->PowerSteps; I++) PowerDelay += D->Power[I].DelayMs * 1000u;
         CHECK(E.DelayUs == PowerDelay + TableDelayUs(D->BeforeId) + TableDelayUs(D->Init) + TableDelayUs(D->Mode) +
-            TableDelayUs(D->ModePost) + TableDelayUs(D->StreamOff) +
-            (D->ExposureKind == MtkSensorExposureOv08d10 ? 6000u : 0u));
-        if (D->ExposureKind == MtkSensorExposureOv08d10) CheckOv08d10ResetSettle();
+            TableDelayUs(D->ModePost) + TableDelayUs(D->StreamOff));
         Order = 0;
         CheckTableWriteOrder(D->BeforeId, &Order);
         CheckTableWriteOrder(D->Init, &Order);

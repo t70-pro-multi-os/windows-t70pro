@@ -122,16 +122,17 @@ int MtkIspMeasureRowBias(const MTK_ISP_RAW_FRAME *Raw, uint32_t BlackLevel, MTK_
     int32_t Groups[4][2][2] = {0};
     if (!Bias) return 0;
     *Bias = (MTK_ISP_ROW_BIAS){0};
-    if (!Raw || !Raw->Data || Raw->Width != 1632 || Raw->Height != 1224 ||
+    if (!Raw || !Raw->Data || (Raw->Width != 1536u && Raw->Width != 1632u) || Raw->Height != 1224u ||
         (Raw->Layout != MtkIspRawPacked10 && Raw->Layout != MtkIspRawMipi10) ||
         Raw->Stride < MtkIspRawRowBytes(Raw->Layout, Raw->Width) ||
         (uint64_t)Raw->Stride * Raw->Height > Raw->Bytes || BlackLevel > 256u) return 0;
     Bias->Black = (uint16_t)BlackLevel;
+    const uint32_t ColumnStep = (Raw->Width / 32u) & ~1u;
     for (uint32_t Y = 0; Y + MTK_ISP_ROW_PERIOD <= Raw->Height; Y += MTK_ISP_ROW_PERIOD) {
         for (uint32_t K = 0; K < 32u; ++K) {
             /* Vary the columns sampled between blocks, keeping each
              * vertical span on one colour site. */
-            uint32_t X = 16u + 50u * K + ((Y / MTK_ISP_ROW_PERIOD * 14u) & 30u);
+            uint32_t X = 16u + ColumnStep * K + ((Y / MTK_ISP_ROW_PERIOD * 14u) & 30u);
             uint32_t Zone = (X >= Raw->Width / 2u) + 2u * (Y >= Raw->Height / 2u);
             for (uint32_t P = 0; P < 2u; ++P) {
                 for (uint32_t C = 0; C < 2u; ++C) {
@@ -288,18 +289,23 @@ static int32_t EstimatePeriodicRampQ12(const int64_t BlockSum[MTK_ISP_MAX_OUTPUT
 static int FinishPeriodic(const int64_t TotalQ12[MTK_ISP_ROW_PERIOD],
     const uint32_t Count[MTK_ISP_ROW_PERIOD], MTK_ISP_PERIODIC_COMPONENT *Component)
 {
-    int64_t Cos = 0, Sin = 0;
+    int64_t Cos = 0, Sin = 0, Cos10 = 0, Sin10 = 0;
     uint32_t Samples = 0;
     for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
         if (!Count[I]) return 0;
         int64_t MeanQ12 = RoundRatio64(TotalQ12[I], Count[I]);
         Cos += MeanQ12 * PeriodCosQ10[I];
         Sin += MeanQ12 * PeriodSinQ10[I];
+        const uint32_t Phase10 = (2u * I) % MTK_ISP_ROW_PERIOD;
+        Cos10 += MeanQ12 * PeriodCosQ10[Phase10];
+        Sin10 += MeanQ12 * PeriodSinQ10[Phase10];
         Samples += Count[I];
     }
     /* (2 / period) * Q10 basis * Q12 values converted to Q8. */
     Component->CosQ8 = (int32_t)RoundRatio64(Cos, 163840);
     Component->SinQ8 = (int32_t)RoundRatio64(Sin, 163840);
+    Component->Period10CosQ8 = (int32_t)RoundRatio64(Cos10, 163840);
+    Component->Period10SinQ8 = (int32_t)RoundRatio64(Sin10, 163840);
     Component->Samples = Samples;
     return 1;
 }
@@ -434,12 +440,12 @@ int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width
 
 static uint32_t RenderWidth(const MTK_ISP_GEOMETRY *G)
 {
-    return G->Rotation == MtkIspRotationNone ? G->OutputWidth : G->OutputHeight;
+    return MtkIspRotationSwapsAxes(G->Rotation) ? G->OutputHeight : G->OutputWidth;
 }
 
 static uint32_t RenderHeight(const MTK_ISP_GEOMETRY *G)
 {
-    return G->Rotation == MtkIspRotationNone ? G->OutputHeight : G->OutputWidth;
+    return MtkIspRotationSwapsAxes(G->Rotation) ? G->OutputWidth : G->OutputHeight;
 }
 
 static void BuildGamma(uint8_t *Gamma)
@@ -500,7 +506,7 @@ MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
         G->CropY > RawHeight || G->CropHeight > RawHeight - G->CropY ||
         !G->OutputWidth || !G->OutputHeight || ((G->OutputWidth | G->OutputHeight) & 1u) ||
         G->OutputWidth > MTK_ISP_MAX_OUTPUT_WIDTH || G->OutputHeight > MTK_ISP_MAX_OUTPUT_HEIGHT ||
-        (uint32_t)G->Rotation > (uint32_t)MtkIspRotationCounterClockwise90 ||
+        (uint32_t)G->Rotation > (uint32_t)MtkIspRotation180 ||
         (G->Format != MtkIspNv12 && G->Format != MtkIspYuy2) || G->Bt709 > 1u ||
         G->WhiteLevel > 1023u || G->BlackLevel >= G->WhiteLevel ||
         (uint32_t)G->WhiteLevel - G->BlackLevel < 64u)
@@ -843,24 +849,27 @@ MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *
     }
     const YUV_COEFFICIENTS *K = G->Bt709 ? &Bt709 : &Bt601;
     for (uint32_t I = 0; I < 5; ++I) Scratch->LineId[I] = 0;
-    if (G->Rotation != MtkIspRotationNone) {
+    if (MtkIspRotationSwapsAxes(G->Rotation)) {
         ConvertRotated(Plan, Raw, Output, FirstRow, Rows, Scratch, K);
         return MtkIspOk;
     }
+    const int Flip = G->Rotation == MtkIspRotation180;
+    const uint32_t FirstPixel = Flip ? 3u : 0u, SecondPixel = Flip ? 0u : 3u;
     for (uint32_t Y = FirstRow; Y < FirstRow + Rows; Y += 2u) {
         uint8_t *Top = Scratch->Rgb[0], *Bottom = Scratch->Rgb[1];
-        OutputRow(Plan, Raw, Y, Scratch, Top);
-        OutputRow(Plan, Raw, Y + 1u, Scratch, Bottom);
+        OutputRow(Plan, Raw, Flip ? H - 1u - Y : Y, Scratch, Top);
+        OutputRow(Plan, Raw, Flip ? H - 2u - Y : Y + 1u, Scratch, Bottom);
         if (G->Format == MtkIspNv12) {
             uint8_t *L0 = Output->Plane0 + (size_t)Output->Stride0 * Y;
             uint8_t *L1 = L0 + Output->Stride0;
             uint8_t *Uv = Output->Plane1 + (size_t)Output->Stride1 * (Y / 2u);
             for (uint32_t X = 0; X < W; X += 2u) {
-                const uint8_t *P = Top + 3u * X, *Q = Bottom + 3u * X;
-                L0[X] = Luma(K, P);
-                L0[X + 1u] = Luma(K, P + 3);
-                L1[X] = Luma(K, Q);
-                L1[X + 1u] = Luma(K, Q + 3);
+                uint32_t Src = Flip ? W - 2u - X : X;
+                const uint8_t *P = Top + 3u * Src, *Q = Bottom + 3u * Src;
+                L0[X] = Luma(K, P + FirstPixel);
+                L0[X + 1u] = Luma(K, P + SecondPixel);
+                L1[X] = Luma(K, Q + FirstPixel);
+                L1[X + 1u] = Luma(K, Q + SecondPixel);
                 Chroma(K, P[0] + P[3] + Q[0] + Q[3], P[1] + P[4] + Q[1] + Q[4],
                        P[2] + P[5] + Q[2] + Q[5], &Uv[X], &Uv[X + 1u]);
             }
@@ -869,9 +878,9 @@ MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *
                 const uint8_t *Rgb = Half ? Bottom : Top;
                 uint8_t *Line = Output->Plane0 + (size_t)Output->Stride0 * (Y + Half);
                 for (uint32_t X = 0; X < W; X += 2u) {
-                    const uint8_t *P = Rgb + 3u * X;
-                    Line[2u * X] = Luma(K, P);
-                    Line[2u * X + 2u] = Luma(K, P + 3);
+                    const uint8_t *P = Rgb + 3u * (Flip ? W - 2u - X : X);
+                    Line[2u * X] = Luma(K, P + FirstPixel);
+                    Line[2u * X + 2u] = Luma(K, P + SecondPixel);
                     Chroma(K, 2 * (P[0] + P[3]), 2 * (P[1] + P[4]), 2 * (P[2] + P[5]),
                            &Line[2u * X + 1u], &Line[2u * X + 3u]);
                 }

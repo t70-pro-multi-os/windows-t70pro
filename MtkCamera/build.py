@@ -38,7 +38,7 @@ def check_inf():
     inf.optionxform = str
     inf.read(HUB_INF)
     if (inf["Version"]["Class"] != "System"
-            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.4.0"
+            or inf["Version"]["DriverVer"] != "12/30/2026,0.2.0.0"
             or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
             or dict(inf["Models.NTarm64.10.0...26100"]) != {
                 "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
@@ -100,12 +100,27 @@ def check_decoder(work):
     timeline = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
     if 'dma-timeline' not in timeline or 'attempt 1, interrupt FIFO overflow' not in timeline:
         raise SystemExit('decode-camera-diag.py: interrupted DMA timeline')
+    struct.pack_into('<I4B2I', interrupted, 0x130 + 4*16, 1004, 19, 0, 9, 0x12, 0xC00000B5, 0x00020002)
+    startup = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
+    if 'attempt 2, after first address, submitted 2, retired 0, queued 2, dropped 0' not in startup:
+        raise SystemExit('decode-camera-diag.py: initial FBC submission')
     legacy = bytearray.fromhex(record)[:0x230]
     struct.pack_into("<II", legacy, 4, 1, len(legacy))
     previous = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", legacy.hex()))
     if previous["Slots"] != decoded["Slots"][:2] or previous["Events"] != events:
         raise SystemExit("decode-camera-diag.py: legacy record")
-    return f"{len(expected)} record fields, the event ring, and the original two-slot record decode as laid out"
+    fields = [0] * 20
+    fields[0] = 0x5608
+    legacy_frame = struct.pack("<Qq20I4i3I4x", 1, 0, *fields, 512, 0, 256, 0, 1200, 1200, 0)
+    for version, frame in ((1, legacy_frame), (2, legacy_frame + struct.pack("<4i", 2048, 0, 1024, 0))):
+        report = struct.pack("<4I", 0x31444C4D, version, 16 + 6 * len(frame), 3) + frame * 6
+        decoded = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", "--raw-luma", report.hex()))
+        sample = decoded["Frames"][0]
+        if sample["RawAmplitude"] != 2 or sample["LumaAmplitude"] != 1:
+            raise SystemExit("decode-camera-diag.py: original 20-position coefficients")
+        if version == 2 and (sample["Raw10Amplitude"] != 8 or sample["Luma10Amplitude"] != 4):
+            raise SystemExit("decode-camera-diag.py: 10-position coefficients")
+    return f"{len(expected)} record fields, the event ring, legacy hub records and both RAW/luma layouts decode"
 
 
 def main():

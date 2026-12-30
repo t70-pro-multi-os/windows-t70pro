@@ -1623,6 +1623,36 @@ static void TestFirmwareDmaPool(void)
     }
 }
 
+/* The real rear fault first reported RCNT=2 and FBC_CNT=2. Reject the
+ * same discrepancy before this driver can turn on the producer. */
+static void TestFirstDmaSubmission(void)
+{
+    PMTK_CAMERA_CLIENT Rear = NULL;
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    M.DuplicateArm = 1;
+    CHECK(Itf.Start(Rear) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(Ctx->Hub.FailedStage == MtkHubStageCapture && Ctx->Hub.Soc.FailedStage == MtkCamStageCamsvPrime);
+    CHECK(Ctx->Hub.Published == 0 && Ctx->Starts == 1 && !CamDomainOn() && AllLow() && !M.Hang);
+    unsigned Samples = 0;
+    for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+        const MTK_CAMERA_HUB_DIAG_EVENT *Event = &Record()->Events[I];
+        if (Event->Kind == MtkCameraHubEventFbcStartup && Event->Detail == MtkCamFbcAfterArm) {
+            CHECK(Event->Value == 0x00020002u);
+            ++Samples;
+        }
+    }
+    CHECK(Samples == 1);
+    M.DuplicateArm = 0;
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Hub.Published == 1 && !M.Hang);
+    Itf.Close(Rear);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestOutputRetry(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
@@ -2161,6 +2191,7 @@ int main(void)
     TestDeferredBuffers();
     TestFirmwareDmaPool();
     TestNoFrames();
+    TestFirstDmaSubmission();
     TestOutputRetry();
     TestInterleavings();
     TestIrqTimelineOverflow();

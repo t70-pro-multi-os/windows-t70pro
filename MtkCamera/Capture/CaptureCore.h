@@ -119,13 +119,13 @@ typedef struct {
 } MTK_CAPTURE_SAMPLE;
 
 #define MTK_CAPTURE_RAW_LUMA_DIAG_MAGIC 0x31444C4Du /* MLD1 */
-#define MTK_CAPTURE_RAW_LUMA_DIAG_VERSION 1u
+#define MTK_CAPTURE_RAW_LUMA_DIAG_VERSION 2u
 #define MTK_CAPTURE_RAW_LUMA_DIAG_MIN_RECORDS 3u
 #define MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS 6u
 #define MTK_CAPTURE_RAW_LUMA_DIAG_FRAME_STEP 4u
 
-/* Numeric-only snapshot of one converted front frame. The two signed
- * coefficient pairs encode amplitude and phase in Q8 input/output codes. */
+/* Numeric-only snapshot of one converted front frame. The signed
+ * coefficient pairs describe 20- and 10-position RAW and luma components. */
 typedef struct {
     uint64_t Sequence;
     int64_t Time;
@@ -135,7 +135,8 @@ typedef struct {
     uint32_t CropX, CropY, CropWidth, CropHeight;
     uint32_t OutputWidth, OutputHeight, OutputStride, OutputFormat, OutputPlane1Offset;
     int32_t RawCosQ8, RawSinQ8, LumaCosQ8, LumaSinQ8;
-    uint32_t RawSamples, LumaSamples, RowBiasApplied;
+    uint32_t RawSamples, LumaSamples, RowBiasApplied, Reserved;
+    int32_t Raw10CosQ8, Raw10SinQ8, Luma10CosQ8, Luma10SinQ8;
 } MTK_CAPTURE_RAW_LUMA_DIAG_RECORD;
 
 typedef struct {
@@ -199,6 +200,7 @@ typedef struct {
 
 typedef struct {
     MTK_CAPTURE_SENSOR Sensor;
+    int32_t Roll;                 /* explicit clockwise client roll, in degrees */
     MTK_CAPTURE_SIZE Sizes[MTK_CAPTURE_MAX_SIZES];
     uint32_t SizeCount;
     const MTK_CAPTURE_OPS *Ops;
@@ -257,6 +259,9 @@ MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin,
  * start to its ready signal; other failures leave the old state. The last pin
  * to Stop stops the stream and clears any deferred start. */
 MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_CAPTURE_PIN_STATE State);
+/* Client roll composes with the installed camera angle. Connected media
+ * keeps its dimensions and stride when the angle changes. */
+MTK_CAPTURE_STATUS MtkCaptureSetRoll(MTK_CAPTURE_ENGINE *Engine, int32_t Degrees);
 int MtkCaptureActive(const MTK_CAPTURE_ENGINE *Engine);
 /* Last filter closed: close the hub client and reset flash and torch. */
 void MtkCaptureRelease(MTK_CAPTURE_ENGINE *Engine);

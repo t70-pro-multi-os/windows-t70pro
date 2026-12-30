@@ -183,10 +183,13 @@ static int Late(uint32_t Sofs, uint32_t Dones)
 static MTK_HUB_DMA_EVENT Snapshot(void)
 {
     MTK_HUB_DMA_EVENT Event = {0};
+    MTK_CAM_DMA_SAMPLE Sample;
     Event.Flags = MtkCamSocInterrupt(&Hub.Soc);
     Event.Time = E.Now;
-    if (MtkCamSocQueue(&Hub.Soc, &Event.Queued, &Event.Frame) == MtkCamOk)
+    if (MtkCamSocQueue(&Hub.Soc, &Sample) == MtkCamOk) {
+        Event.Fbc = Sample.Fbc;
         Event.SampleValid = 1;
+    }
     return Event;
 }
 static void Raise(uint32_t Bits) { *Cr(MtkCamCamsv, 0x1C) |= Bits; }
@@ -328,9 +331,8 @@ static void TestInitialize(void)
     Bad = Io; Bad.Soc.LeaseWrite = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
     Board();
     CHECK(offsetof(MTK_HUB_DMA_EVENT, Flags) == 0);
-    CHECK(offsetof(MTK_HUB_DMA_EVENT, Queued) == 4);
-    CHECK(offsetof(MTK_HUB_DMA_EVENT, Frame) == 8);
-    CHECK(offsetof(MTK_HUB_DMA_EVENT, SampleValid) == 9);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, Fbc) == 4);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, SampleValid) == 8);
     CHECK(offsetof(MTK_HUB_DMA_EVENT, Time) == 16 && sizeof(MTK_HUB_DMA_EVENT) == 24);
     for (I = 0; I < BUFFERS; I++) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
     CHECK(MtkCamHubSetBuffers(&Hub, 3, BUFFER_BYTES, Va, Pa) == MtkHubInvalid);
@@ -361,7 +363,7 @@ static void TestProbe(void)
     CHECK(strcmp(Hub.Sensor[1].Desc->Name, "ov8856") == 0 && Hub.Sensor[1].Address == 0x21);
     CHECK(AllOff());
     CHECK(MtkCamHubMode(&Hub, 0, &W, &H, &S, &B) == MtkHubOk && W == 2104 && H == 1560 && S == 2640 && B == 2640u * 1560u);
-    CHECK(MtkCamHubMode(&Hub, 1, &W, &H, &S, &B) == MtkHubOk && W == 1632 && H == 1224 && S == 2048);
+    CHECK(MtkCamHubMode(&Hub, 1, &W, &H, &S, &B) == MtkHubOk && W == 1536 && H == 1224 && S == 1920);
 
     /* The second candidates answer in their own slots. */
     Board();
@@ -412,10 +414,13 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk);
         CHECK(Hub.Route[1].Lanes == 2 && Hub.Route[1].Port == 0 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 1, &Held, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
-        CHECK(Bytes == 2048u * 1224u);
+        CHECK(Bytes == 1920u * 1224u);
         CHECK((*Cr(MtkCamSeninf, 0xD04) & 0x30F) == 0x208 && *Cr(MtkCamSeninf, 0xA00) == 3);
         CHECK((*Cr(MtkCamCamsv, 0x130) & 0x12003u) == 0x12001u && (*Cr(MtkCamCamsv, 0x04c) & 0x7f) == 0x49);
-        CHECK(*Cr(MtkCamCamsv, 0x138) == 1632u << 16 && Hub.Stream.GrabX == 0);
+        CHECK(*Cr(MtkCamCamsv, 0x138) == 1536u << 16 && Hub.Stream.GrabX == 48u);
+        CHECK((*Cr(MtkCamSeninf, 0xD28) & 0x0FFF0FFFu) == (197u << 16 | 6u));
+        CHECK(*Cr(MtkCamSeninf, 0xD04) & (1u << 28));
+        CHECK(*Cr(MtkCamCamsv, 0x430) == 1919u && *Cr(MtkCamCamsv, 0x438) == (0x08070000u | 1920u));
         CHECK(!(*Cr(MtkCamSeninf, 0x2D04) & (1u << 28)));
         CHECK(Hub.RouteTries == 256u + 2u * I && Hub.CaptureTries == Hub.RouteTries);
         CheckFrame(Held, 1);
@@ -464,9 +469,9 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
     }
     /* The front-only allocation is page-aligned. IMGO writes the frame
      * header after the pixels. Reject it before power-up if it cannot fit. */
-    CHECK(MtkCamHubSetBuffers(&Hub, 5, 2048u * 1224u, Mem, Pa) == MtkHubOk);
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, 1920u * 1224u, Mem, Pa) == MtkHubOk);
     CHECK(MtkCamHubStart(&Hub, 1) == MtkHubInvalid && AllOff());
-    CHECK(MtkCamHubSetBuffers(&Hub, 5, 2048u * 1224u + MTK_CAM_FRAME_HEADER_BYTES, Mem, Pa) == MtkHubOk);
+    CHECK(MtkCamHubSetBuffers(&Hub, 5, 1920u * 1224u + MTK_CAM_FRAME_HEADER_BYTES, Mem, Pa) == MtkHubOk);
     CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk && Take(1) == 1);
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
 }
@@ -702,8 +707,8 @@ static void TestOrderedOwnership(void)
     Sof(); SofEvent = Snapshot();
     E.Now++;
     Done(); Newer = Snapshot();
-    CHECK(MtkCamHubProcessEvent(&Hub, &Newer) == 0 && Hub.RingPoisoned);
-    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0);
+    CHECK(MtkCamHubProcessEvent(&Hub, &Newer) == 0 && !Hub.RingPoisoned && Nothing());
+    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0 && Hub.RingPoisoned);
     CHECK(MtkCamHubRefill(&Hub) != 0 && Nothing());
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
 
@@ -713,6 +718,91 @@ static void TestOrderedOwnership(void)
     Sof(); Done(); Sof();
     CHECK(Late(2, 1) == 0 && Hub.RingPoisoned && Nothing());
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
+}
+
+/* SW DONE and WCNT can be observed on opposite sides of the same
+ * completion. Neither alone may publish; their ordered pair must. */
+static void TestFbcCounterOrder(void)
+{
+    MTK_HUB_DMA_EVENT Start, EarlyDone, LateWrite, LateDone;
+    uint32_t Index; uint64_t Sequence;
+
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Sequence == 1 && MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+
+    /* SW DONE first: hold the known active address until WCNT later retires it. */
+    Sof(); Start = Snapshot();
+    CHECK((Start.Flags & MTK_CAM_IRQ_SOF) && MtkCamHubProcessEvent(&Hub, &Start) == 0);
+    EarlyDone = Start;
+    EarlyDone.Flags = MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_DONE;
+    EarlyDone.Time = ++E.Now;
+    CHECK(MtkCamHubProcessEvent(&Hub, &EarlyDone) == 0);
+    CHECK(Hub.PendingBuffer != MTK_HUB_NO_BUFFER && Hub.PendingDoneSeen &&
+        !Hub.PendingCompleteSeen && Nothing());
+    Done(); LateWrite = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &LateWrite) == 1 && !Hub.RingPoisoned);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Sequence == 2 && MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+
+    /* WCNT first: completion is safe but stays unpublished until the later
+     * clean SW DONE identifies that same pending address. */
+    CHECK(MtkCamHubRefill(&Hub) == 0);
+    Sof(); Start = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &Start) == 0);
+    Done(); LateWrite = Snapshot();
+    LateWrite.Flags &= ~MTK_CAM_IRQ_DONE;
+    CHECK(MtkCamHubProcessEvent(&Hub, &LateWrite) == 0);
+    CHECK(Hub.PendingBuffer != MTK_HUB_NO_BUFFER && !Hub.PendingDoneSeen &&
+        Hub.PendingCompleteSeen && Nothing());
+    LateDone = LateWrite;
+    LateDone.Flags |= MTK_CAM_IRQ_DONE;
+    LateDone.Time = ++E.Now;
+    CHECK(MtkCamHubProcessEvent(&Hub, &LateDone) == 1 && !Hub.RingPoisoned);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Sequence == 3 && MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
+}
+
+/* RCNT and WCNT wrap independently at eight bits while ordered ownership
+ * remains continuous across 260 additional frames. */
+static void TestFbcCounterWrap(void)
+{
+    uint32_t Index; uint64_t Sequence;
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Sequence == 1 && MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+    for (unsigned I = 0; I < 260; ++I) {
+        CHECK(EmitFrame() == 1);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+        CHECK(Sequence == (uint64_t)I + 2u);
+        CheckFrame(Index, Sequence);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+    }
+    CHECK(!Hub.RingPoisoned && Hub.FbcOutstanding == 1);
+    CHECK(M.FbcRead == 6 && M.FbcWrite == 5);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
+}
+
+/* The controller evidence observed 0x00020002 for one first address. Preserve
+ * that exact sample and fail startup before any frame can be published. */
+static void TestDuplicateFirstSubmission(void)
+{
+    uint32_t Index; uint64_t Sequence;
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
+    M.DuplicateArm = 1;
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubSocFailed);
+    CHECK(Hub.Soc.StartFbc[MtkCamFbcAfterArm] == 0x00020002u);
+    CHECK(Hub.Active == -1 && !Hub.Streaming && !MtkCamHubHeld(&Hub) && AllOff());
+
+    M.DuplicateArm = 0;
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Sequence == 1 && MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
 }
 
 /* Exposure written during frame k reaches frames from k + 2 on. */
@@ -878,6 +968,9 @@ int main(void)
     TestHeld();
     TestEvents();
     TestOrderedOwnership();
+    TestFbcCounterOrder();
+    TestFbcCounterWrap();
+    TestDuplicateFirstSubmission();
     TestExposure();
     TestFailures();
     TestFlash();

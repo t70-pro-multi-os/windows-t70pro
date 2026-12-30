@@ -456,23 +456,23 @@ static const EXPECT StockCamsv[] = {
 
 static void TestCapture(void)
 {
-    MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); uint32_t Count; uint8_t Frame;
+    MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); MTK_CAM_DMA_SAMPLE Sample;
     MTK_CAM_SOC_IO Fenced = Io;
     Fenced.Context = &S; Fenced.Fence = Fence;
     Reset(); MtkCamSocInitialize(&S, &Fenced); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
     M.TgFrame = 77; FenceCalls = 0;
-    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamInvalid);
     CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
     unsigned Before = M.LogCount;
-    CHECK(MtkCamSocStartCapture(&S, 0x80000008u, &Frame) == MtkCamInvalid);
-    CHECK(MtkCamSocStartCapture(&S, 0xFFFF0000u, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocStartCapture(&S, 0x80000008u, &Sample) == MtkCamInvalid);
+    CHECK(MtkCamSocStartCapture(&S, 0xFFFF0000u, &Sample) == MtkCamInvalid);
     /* The image would fit below 4 GiB, its frame header would not. */
-    CHECK(MtkCamSocStartCapture(&S, 0u - 2640u * 1560u, &Frame) == MtkCamInvalid);
-    CHECK(MtkCamSocStartCapture(&S, 0, &Frame) == MtkCamInvalid);
-    CHECK(MtkCamSocArm(&S, 0x80000000u, &Frame) == MtkCamInvalid && MtkCamSocQueue(&S, &Count, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocStartCapture(&S, 0u - 2640u * 1560u, &Sample) == MtkCamInvalid);
+    CHECK(MtkCamSocStartCapture(&S, 0, &Sample) == MtkCamInvalid);
+    CHECK(MtkCamSocArm(&S, 0x80000000u, &Sample) == MtkCamInvalid && MtkCamSocQueue(&S, &Sample) == MtkCamInvalid);
     CHECK(M.LogCount == Before && !CamsvRuns());
     for (unsigned I = 0; I < 0x1000; I += 4) if (I != 0x16C) *Cr(MtkCamCamsv, I) = GARBAGE;
-    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk && S.Streaming && Frame == 77);
+    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk && S.Streaming && Sample.Frame == 77);
     SAME(MtkCamCamsv, 0, StockCamsv);
     CHECK(CamsvRuns() && M.Queued == 1);
     /* Reset, program, enable the FBC and the DMA with its frame header
@@ -480,26 +480,31 @@ static void TestCapture(void)
     {
         unsigned Rst = Find(0, MtkCamCamsv, 0x20, 4, Before), Fbc = Find(0, MtkCamCamsv, 0xA00, 0x8C00, Before);
         unsigned Base = FindAny(0, MtkCamCamsv, 0x420, Before), Inc = FindAny(0, MtkCamCamsv, 0x2C, Before);
-        unsigned Imgo = Find(0, MtkCamCamsv, 0x10, *Cr(MtkCamCamsv, 0x10), Fbc), Fh = Find(0, MtkCamCamsv, 0x800, 1, Fbc);
+        unsigned Imgo = Find(0, MtkCamCamsv, 0x10, *Cr(MtkCamCamsv, 0x10) & ~(1u << 30), Fbc);
+        unsigned Fh = Find(0, MtkCamCamsv, 0x800, 1, Fbc);
         unsigned FhBase = FindAny(0, MtkCamCamsv, 0x804, Before);
-        CHECK(Fbc < Imgo && Imgo < Fh && Fh < Base && Base < FhBase && FhBase < Inc);
+        unsigned Commit = Find(0, MtkCamCamsv, 0x10, *Cr(MtkCamCamsv, 0x10), Imgo);
+        unsigned Clock = FindAny(0, MtkCamCamsv, 0x30, Before);
+        unsigned FbcReset = Find(0, MtkCamCamsv, 0xA00, 0x900u, Rst);
+        CHECK(Clock < Rst && Rst < FbcReset && FbcReset < Fbc);
+        CHECK(Fbc < Imgo && Fbc < Fh && Imgo < Base && Fh < FhBase && Base < FhBase && FhBase < Commit && Commit < Inc);
         CHECK(Find(0, MtkCamCamsv, 0x18, 0, Before) < Base);
         CHECK(Inc < Find(0, MtkCamCamsv, 0x18, 0x31871u, Before));
         CHECK(*Cr(MtkCamCamsv, 0x1C) == 0);
-        CHECK(Rst < Fbc && Fbc < Base && Base < Inc && Inc < FindAny(0, MtkCamCamsv, 0x30, Before));
-        CHECK(FindAny(0, MtkCamCamsv, 0x30, Before) < Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc));
+        CHECK(FindAny(0, MtkCamCamsv, 0x30, Inc) == ~0u && FindAny(0, MtkCamCamsv, 0x10, Inc) == ~0u);
+        CHECK(Inc < Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc));
         CHECK(Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc) == M.LogCount - 1);
     }
     /* Queue the next buffer; the count and the frame counter. */
-    CHECK(MtkCamSocArm(&S, 0x80400000u, &Frame) == MtkCamOk && *Cr(MtkCamCamsv, 0x420) == 0x80400000u && M.Queued == 2);
+    CHECK(MtkCamSocArm(&S, 0x80400000u, &Sample) == MtkCamOk && *Cr(MtkCamCamsv, 0x420) == 0x80400000u && M.Queued == 2);
     CHECK(*Cr(MtkCamCamsv, 0x804) == 0x80400000u + 2640 * 1560);
-    CHECK(MtkCamSocArm(&S, 0x80400001u, &Frame) == MtkCamInvalid && M.Queued == 2);
-    CHECK(MtkCamSocArm(&S, 0u - 2640u * 1560u - 48u, &Frame) == MtkCamInvalid && M.Queued == 2);
+    CHECK(MtkCamSocArm(&S, 0x80400001u, &Sample) == MtkCamInvalid && M.Queued == 2);
+    CHECK(MtkCamSocArm(&S, 0u - 2640u * 1560u - 48u, &Sample) == MtkCamInvalid && M.Queued == 2);
     CamsvSof();
     CHECK(M.Latched == 0x80400000u && M.LatchedHeader == 0x80400000u + 2640 * 1560);
-    CHECK(MtkCamSocQueue(&S, &Count, &Frame) == MtkCamOk && Count == 2 && Frame == 78);
+    CHECK(MtkCamSocQueue(&S, &Sample) == MtkCamOk && Sample.Fbc == 0x00020002u && Sample.Frame == 78);
     CamsvDone();
-    CHECK(MtkCamSocQueue(&S, &Count, &Frame) == MtkCamOk && Count == 1 && Frame == 78);
+    CHECK(MtkCamSocQueue(&S, &Sample) == MtkCamOk && Sample.Fbc == 0x00010102u && Sample.Frame == 78);
     /* Interrupt decode; the status read clears it. Every read status is
      * claimed, even VS1 (bit 0) or HW pass1 done (bit 11) with no event;
      * only an empty one is not. */
@@ -547,13 +552,13 @@ static void TestCapture(void)
     *Cr(MtkCamCamsv, 0x1C) = (1u << 6);
     CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x1C) == (1u << 6));
     *Cr(MtkCamCamsv, 0x1C) = 0;
-    CHECK(MtkCamSocArm(&S, 0x80000000u, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocArm(&S, 0x80000000u, &Sample) == MtkCamInvalid);
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
     /* Stock ISP_StopSVHW: neither a TG nor a DMA that never idles stops the
      * reset, CMOS off, clock and power steps. Stop reports the timeout. */
     for (unsigned Dma = 0; Dma < 2; Dma++) {
         Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
-        CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk && MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk);
+        CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk && MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
         if (Dma) M.DmaBusy = 1; else M.TgBusyUs = 1000000000u;
         Before = M.LogCount;
         CHECK(MtkCamSocStop(&S) == MtkCamTimeout && !S.Streaming);
@@ -581,8 +586,7 @@ static void TestPhasedCapture(void)
 {
     MTK_CAM_SOC S;
     MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1};
-    uint32_t Count;
-    uint8_t Frame;
+    MTK_CAM_DMA_SAMPLE Sample;
 
     Reset();
     CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
@@ -590,35 +594,102 @@ static void TestPhasedCapture(void)
     CHECK(MtkCamSocEnableCapture(&S) == MtkCamInvalid);
     unsigned Setup = M.LogCount;
     *Cr(MtkCamCamsv, 0x10) = 1u << 4;
-    CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Frame) == MtkCamOk);
-    CHECK(Find(0, MtkCamCamsv, 0x10, 0x40000005u, Setup) <
+    CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
+    CHECK(Find(0, MtkCamCamsv, 0x10, 0, Setup) <
           Find(0, MtkCamCamsv, 0x430, 1599u, Setup));
     CHECK(S.DmaPhase == MtkCamDmaArmed && !S.Streaming && M.Queued == 1);
     CHECK(!(*Cr(MtkCamCamsv, 0x134) & 1u) && !*Cr(MtkCamCamsv, 0x18));
     *Cr(MtkCamCamsv, 0x1C) = 1u << 12;
     CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x1C) == (1u << 12));
-    CHECK(MtkCamSocSampleProgress(&S, &Count, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocSampleProgress(&S, &Sample) == MtkCamInvalid);
     CHECK(MtkCamSocEnableCapture(&S) == MtkCamOk && S.Streaming && S.DmaPhase == MtkCamDmaRunning);
     CHECK(!*Cr(MtkCamCamsv, 0x1C) && (*Cr(MtkCamCamsv, 0x134) & 1u));
-    CHECK(MtkCamSocSampleProgress(&S, &Count, &Frame) == MtkCamOk && Count == 1);
+    CHECK(MtkCamSocSampleProgress(&S, &Sample) == MtkCamOk && Sample.Fbc == 0x00010001u);
     uint32_t Flags;
     S.Io.Read = ReadIrqProgress;
     *Cr(MtkCamCamsv, 0x1C) = 1u << 6;
-    CHECK(MtkCamSocSampleInterrupt(&S, &Flags, &Count, &Frame) == MtkCamOk);
-    CHECK(Flags == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF) && Count == 1 && Frame == M.TgFrame);
+    CHECK(MtkCamSocSampleInterrupt(&S, &Flags, &Sample) == MtkCamOk);
+    CHECK(Flags == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF) && Sample.Fbc == 0x00010001u && Sample.Frame == M.TgFrame);
     AdvanceTgDuringAck = 1;
     *Cr(MtkCamCamsv, 0x1C) = 1u << 12;
-    CHECK(MtkCamSocSampleInterrupt(&S, &Flags, &Count, &Frame) == MtkCamTimeout);
+    CHECK(MtkCamSocSampleInterrupt(&S, &Flags, &Sample) == MtkCamTimeout);
     CHECK(Flags == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_DONE) && !*Cr(MtkCamCamsv, 0x1C));
     AdvanceTgDuringAck = 0;
     S.Io.Read = CamRead;
     M.FailWriteAt = 3;
     M.Writes = 0;
-    CHECK(MtkCamSocArm(&S, 0x81000000u, &Frame) == MtkCamIoError && S.DmaPhase == MtkCamDmaPoisoned);
+    CHECK(MtkCamSocArm(&S, 0x81000000u, &Sample) == MtkCamIoError && S.DmaPhase == MtkCamDmaPoisoned);
     M.FailWriteAt = 0;
-    CHECK(MtkCamSocArm(&S, 0x82000000u, &Frame) == MtkCamInvalid);
+    CHECK(MtkCamSocArm(&S, 0x82000000u, &Sample) == MtkCamInvalid);
     CHECK(MtkCamSocStop(&S) == MtkCamOk && S.DmaPhase == MtkCamDmaIdle && !M.Queued);
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+}
+
+/* The physical rear reported RCNT=2 and FBC_CNT=2 in its first IRQ.
+ * No extra submission during startup may reach a running viewfinder. */
+static void TestFirstSubmission(void)
+{
+    const MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1};
+    for (unsigned Failure = 0; Failure < 4; ++Failure) {
+        MTK_CAM_SOC S;
+        MTK_CAM_DMA_SAMPLE Sample;
+        Reset();
+        CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
+        CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+        M.QueueOnEnable = Failure == 0;
+        M.DuplicateArm = Failure == 1;
+        unsigned Setup = M.LogCount;
+        if (Failure >= 2) {
+            CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
+            CHECK(Sample.Fbc == 0x00010001u);
+            M.FbcRead = Failure == 2 ? 2u : 0u;
+            M.Queued = M.FbcRead;
+            CHECK(MtkCamSocEnableCapture(&S) == MtkCamIoError);
+        } else {
+            CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamIoError);
+            CHECK(MtkCamSocEnableCapture(&S) == MtkCamInvalid);
+        }
+        CHECK(!S.Streaming && !CamsvRuns() && !*Cr(MtkCamCamsv, 0x18));
+        CHECK(S.FailedStage == MtkCamStageCamsvPrime);
+        CHECK(S.FailedValue == (Failure == 0 ? 0x00010001u : Failure == 3 ? 0u : 0x00020002u));
+        CHECK(S.StartFbcValid == ((1u << (Failure < 2 ? Failure + 2u : 4u)) - 1u));
+        if (Failure == 0) CHECK(FindAny(0, MtkCamCamsv, 0x2C, Setup) == ~0u);
+        CHECK(MtkCamSocStop(&S) == MtkCamOk && !S.DmaMayWrite);
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    }
+}
+
+static void TestDisabledFbc(void)
+{
+    MTK_CAM_SOC S;
+    MTK_CAM_STREAM T = Stream4();
+    MTK_CAM_DMA_SAMPLE Sample;
+    Reset();
+    CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
+    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
+    *Cr(MtkCamCamsv, 0xA00) &= ~(1u << 15);
+    unsigned Before = M.LogCount;
+    CHECK(MtkCamSocArm(&S, 0x80400000u, &Sample) == MtkCamIoError);
+    CHECK(M.LogCount == Before && S.DmaPhase == MtkCamDmaPoisoned && S.DmaMayWrite);
+    CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk);
+}
+
+static void TestUncommittedLayout(void)
+{
+    MTK_CAM_SOC S;
+    MTK_CAM_STREAM T = Stream4();
+    MTK_CAM_DMA_SAMPLE Sample;
+    Reset();
+    CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
+    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+    M.IgnoreDmaStride = 1;
+    unsigned Setup = M.LogCount;
+    CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamIoError);
+    CHECK(S.FailedStage == MtkCamStageCamsvPrime && S.FailedValue == 0x438u);
+    CHECK(FindAny(0, MtkCamCamsv, 0x2C, Setup) == ~0u && !M.Queued);
+    CHECK(!*Cr(MtkCamCamsv, 0x18) && !(*Cr(MtkCamCamsv, 0x134) & 1u));
+    CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
 }
 
 static uint32_t Snap(const MTK_CAM_REGISTER *R, uint32_t Address)
@@ -630,14 +701,14 @@ static uint32_t Snap(const MTK_CAM_REGISTER *R, uint32_t Address)
 
 static void TestSnapshot(void)
 {
-    MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES]; uint8_t Frame;
+    MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES]; MTK_CAM_DMA_SAMPLE Sample;
     Reset(); MtkCamSocInitialize(&S, &Io);
     /* Unpowered: only the shared SoC pages are read. */
     MtkCamSocSnapshot(&S, R);
     CHECK(!M.Hang && Snap(R, 0x1000616C) == 1u << 21 && Snap(R, 0x100012EC) == 0xF && Snap(R, 0x1A000000) == ~0u);
     CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
     T.Route.Port = 2;
-    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk && MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk);
+    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk && MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
     *Cr(MtkCamCamsv, 0x1C) = 1u << 11;
     MtkCamSocSnapshot(&S, R);
     CHECK((Snap(R, 0x1000616C) >> 23 & 1) && Snap(R, 0x10000060) == *L(MtkCamLeaseTopckgen, 0x060));
@@ -645,7 +716,7 @@ static void TestSnapshot(void)
     CHECK((Snap(R, 0x11C80000 + 0x8000) & 3) == 3 && (Snap(R, 0x11C80000 + 0x9000) & 3) == 3);
     CHECK(Snap(R, 0x11C80000 + 0xA020) == *Cr(MtkCamPhy, 0xA020));
     CHECK((Snap(R, 0x1A004000 + 0x068) & 3) == 1 && Snap(R, 0x1A008000 + 0xA00) == 0xF && Snap(R, 0x1A004404) == 4u << 8);
-    CHECK(Snap(R, 0x1A092420) == 0x80000000u && Snap(R, 0x1A092A04) == 1u << 16);
+    CHECK(Snap(R, 0x1A092420) == 0x80000000u && Snap(R, 0x1A092A04) == 0x00010001u);
     CHECK(*Cr(MtkCamCamsv, 0x1C) == 1u << 11); /* read-to-clear status untouched */
     CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk);
 }
@@ -661,13 +732,13 @@ static void TestT70ImgoLayouts(void)
 
     for (unsigned I = 0; I < sizeof(Streams) / sizeof(Streams[0]); ++I) {
         MTK_CAM_SOC S;
-        uint8_t Frame;
+        MTK_CAM_DMA_SAMPLE Sample;
         const MTK_CAM_STREAM *T = &Streams[I];
         Reset();
         CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk);
         CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
         CHECK(MtkCamSocStartReceiver(&S, T) == MtkCamOk);
-        CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk);
+        CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk);
         MtkCamSocSnapshot(&S, R);
 
         CHECK(Snap(R, 0x1A092014u) == 1u && Snap(R, 0x1A09204Cu) == 0x49u);
@@ -691,7 +762,7 @@ static void TestLargeCamsvBandwidth(void)
     MTK_CAM_SOC_IO Large = Io;
     MTK_CAM_SOC Soc;
     MTK_CAM_REGISTER Reg[MTK_CAM_SNAPSHOT_ENTRIES];
-    uint8_t Frame;
+    MTK_CAM_DMA_SAMPLE Sample;
 
     Large.Camsv = MtkCamsv4;
     Reset();
@@ -699,7 +770,7 @@ static void TestLargeCamsvBandwidth(void)
     CHECK(MtkCamSocInitialize(&Soc, &Large) == MtkCamOk);
     CHECK(MtkCamSocPowerOn(&Soc) == MtkCamOk);
     CHECK(MtkCamSocStartReceiver(&Soc, &Rear) == MtkCamOk);
-    CHECK(MtkCamSocStartCapture(&Soc, 0x80000000u, &Frame) == MtkCamOk);
+    CHECK(MtkCamSocStartCapture(&Soc, 0x80000000u, &Sample) == MtkCamOk);
     CHECK(CamsvRuns());
     M.Camsv = MtkCamsv2;
     CHECK(!CamsvRuns());
@@ -720,7 +791,7 @@ int main(void)
 {
     TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
-    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture();
+    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestUncommittedLayout();
     TestSnapshot(); TestT70ImgoLayouts();
     printf("camera SoC: %u checks passed\n", Checks);
     return 0;

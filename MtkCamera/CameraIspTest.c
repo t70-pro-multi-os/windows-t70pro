@@ -236,8 +236,8 @@ static void TestFrontNeutralEdges(void)
                         Edge.Width, Edge.Height, 16u, 64u, FrontNeutralEdge, &Edge, &Raw);
                     MTK_ISP_PIXEL_FORMAT PixelFormat = (MTK_ISP_PIXEL_FORMAT)Format;
                     MTK_ISP_ROTATION Turn = (MTK_ISP_ROTATION)Rotation;
-                    uint32_t OutW = Turn == MtkIspRotationNone ? Edge.Width : Edge.Height;
-                    uint32_t OutH = Turn == MtkIspRotationNone ? Edge.Height : Edge.Width;
+                    uint32_t OutW = MtkIspRotationSwapsAxes((MTK_ISP_ROTATION)Turn) ? Edge.Height : Edge.Width;
+                    uint32_t OutH = MtkIspRotationSwapsAxes((MTK_ISP_ROTATION)Turn) ? Edge.Width : Edge.Height;
                     MTK_ISP_GEOMETRY G = Geometry(Edge.Width, Edge.Height, OutW, OutH, PixelFormat);
                     G.Rotation = Turn;
                     G.Bt709 = 1u;
@@ -383,9 +383,12 @@ static void Transformed(uint32_t X, uint32_t Y, uint32_t Rgb[3], const void *Con
     if (T->Rotation == MtkIspRotationClockwise90) {
         SourceX = Y;
         SourceY = T->Height - 1u - X;
-    } else {
+    } else if (T->Rotation == MtkIspRotationCounterClockwise90) {
         SourceX = T->Width - 1u - Y;
         SourceY = X;
+    } else {
+        SourceX = T->Width - 1u - X;
+        SourceY = T->Height - 1u - Y;
     }
     T->Scene(SourceX, SourceY, Rgb, T->Context);
 }
@@ -405,8 +408,10 @@ static MTK_ISP_BAYER TransformedBayer(MTK_ISP_BAYER Order, uint32_t W, uint32_t 
         int Match = 1;
         for (uint32_t Y = 0; Y < 2u && Match; ++Y) {
             for (uint32_t X = 0; X < 2u; ++X) {
-                uint32_t SourceX = Rotation == MtkIspRotationClockwise90 ? Y : W - 1u - Y;
-                uint32_t SourceY = Rotation == MtkIspRotationClockwise90 ? H - 1u - X : X;
+                uint32_t SourceX = Rotation == MtkIspRotationClockwise90 ? Y :
+                    W - 1u - (Rotation == MtkIspRotation180 ? X : Y);
+                uint32_t SourceY = Rotation == MtkIspRotationCounterClockwise90 ? X :
+                    H - 1u - (Rotation == MtkIspRotation180 ? Y : X);
                 if (BayerColour((MTK_ISP_BAYER)Candidate, X, Y) != BayerColour(Order, SourceX, SourceY)) {
                     Match = 0;
                     break;
@@ -425,14 +430,17 @@ static void RotatedOutputMatchesDirectRender(void)
     MTK_ISP_RAW_FRAME Raw, TurnedRaw;
     uint8_t *Data = MakeRaw(MtkIspRawMipi10, Order, 64, 48, 7, 64, Ramp, NULL, &Raw);
     for (uint32_t Rotation = MtkIspRotationClockwise90;
-         Rotation <= MtkIspRotationCounterClockwise90; ++Rotation) {
+         Rotation <= MtkIspRotation180; ++Rotation) {
         TRANSFORMED_SCENE View = {Ramp, NULL, Raw.Width, Raw.Height, (MTK_ISP_ROTATION)Rotation};
-        uint8_t *TurnedData = MakeRaw(MtkIspRawMipi10, TransformedBayer(Order, Raw.Width, Raw.Height,
-            (MTK_ISP_ROTATION)Rotation), Raw.Height, Raw.Width, 11, 64, Transformed, &View, &TurnedRaw);
+        int Swap = MtkIspRotationSwapsAxes(View.Rotation);
+        uint8_t *TurnedData = MakeRaw(MtkIspRawMipi10,
+            TransformedBayer(Order, Raw.Width, Raw.Height, View.Rotation),
+            Swap ? Raw.Height : Raw.Width, Swap ? Raw.Width : Raw.Height, 11, 64,
+            Transformed, &View, &TurnedRaw);
         for (uint32_t Binned = 0; Binned < 2u; ++Binned) {
             uint32_t RenderWidth = Binned ? 8u : 64u;
             uint32_t RenderHeight = Binned ? 6u : 48u;
-            uint32_t W = RenderHeight, H = RenderWidth;
+            uint32_t W = Swap ? RenderHeight : RenderWidth, H = Swap ? RenderWidth : RenderHeight;
             for (uint32_t Format = MtkIspNv12; Format <= MtkIspYuy2; ++Format) {
                 MTK_ISP_GEOMETRY Rotated = Geometry(Raw.Width, Raw.Height, W, H,
                     (MTK_ISP_PIXEL_FORMAT)Format);
@@ -887,8 +895,68 @@ static void AutoExposure(void)
     CHECK(!R.Changed);
 }
 
+/* Reproduce a RAW10 row advance of 2040 bytes under a 2048-byte reader
+ * pitch. Eight bytes per row cycle through the five-byte pack and the
+ * two Bayer row phases. Rotation puts that ten-position beat in columns. */
+static void FrontPitchRegression(void)
+{
+    static const uint32_t Colour[3] = {8u, 64u, 40u};
+    static const uint32_t RawWidth[] = {1632u, 1536u};
+    enum {RawHeight = 124, OutWidth = 120, OutHeight = 96};
+    uint32_t Spread[2] = {0};
+    for (unsigned Mode = 0; Mode < 2u; ++Mode) {
+        MTK_ISP_RAW_FRAME Raw;
+        uint8_t *Tight = MakeRaw(MtkIspRawPacked10, MtkIspBayerBggr, RawWidth[Mode], RawHeight,
+            0, 64, Flat, Colour, &Raw);
+        uint8_t *Padded = NULL;
+        if (Mode == 0) {
+            CHECK(Raw.Stride == 2040u);
+            Padded = calloc(2048u, RawHeight);
+            CHECK(Padded);
+            memcpy(Padded, Tight, Raw.Bytes);
+            Raw.Data = Padded;
+            Raw.Stride = 2048u;
+            Raw.Bytes = Raw.Stride * Raw.Height;
+        } else {
+            CHECK(Raw.Stride == 1920u);
+        }
+        MTK_ISP_GEOMETRY G = Geometry(Raw.Width, Raw.Height, OutWidth, OutHeight, MtkIspNv12);
+        G.CropX = (Raw.Width - OutHeight) / 2u;
+        G.CropY = 2u;
+        G.CropWidth = OutHeight;
+        G.CropHeight = OutWidth;
+        G.Rotation = MtkIspRotationCounterClockwise90;
+        CHECK(MtkIspPlan(&Plan, &G, &Identity, Raw.Width, Raw.Height) == MtkIspOk);
+        FRAME F;
+        Allocate(&F, MtkIspNv12, OutWidth, OutHeight, 0);
+        CHECK(MtkIspConvert(&Plan, &Raw, &F.Out, 0, OutHeight, &Scratch) == MtkIspOk);
+        uint32_t Sum[10] = {0}, Count[10] = {0}, Min = 255u, Max = 0;
+        for (uint32_t Y = 8; Y < OutHeight - 8u; ++Y)
+            for (uint32_t X = 10; X < OutWidth - 10u; ++X) {
+                Sum[X % 10u] += F.Out.Plane0[(size_t)Y * F.Out.Stride0 + X];
+                Count[X % 10u]++;
+            }
+        for (unsigned I = 0; I < 10u; ++I) {
+            uint32_t Average = Sum[I] / Count[I];
+            if (Average < Min) Min = Average;
+            if (Average > Max) Max = Average;
+        }
+        Spread[Mode] = Max - Min;
+        MTK_ISP_PERIODIC_COMPONENT Pattern;
+        CHECK(MtkIspMeasureOutputLumaPeriodic(&F.Out, OutWidth, OutHeight, MtkIspNv12, &Pattern));
+        const double Amplitude10 = hypot(Pattern.Period10CosQ8, Pattern.Period10SinQ8) / 256.0;
+        CHECK(Mode == 0 ? Amplitude10 > 8.0 : Amplitude10 <= 0.5);
+        free(F.Buffer);
+        free(Padded);
+        free(Tight);
+    }
+    printf("RAW10 pitch fixture 10-column luma spread: %u mismatched, %u equal-pitch\n", Spread[0], Spread[1]);
+    CHECK(Spread[0] > 24u && Spread[1] <= 1u);
+}
+
 int main(void)
 {
+    FrontPitchRegression();
     TestFrontNeutralEdges();
     FlatFieldAllLayouts();
     LayoutInvariance();

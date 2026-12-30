@@ -27,6 +27,7 @@ static const GUID CaptureCategories[] = {
     CAPTURE_GUID(STATIC_KSCATEGORY_CAPTURE), CAPTURE_GUID(STATIC_KSCATEGORY_VIDEO), CAPTURE_GUID(STATIC_KSCATEGORY_VIDEO_CAMERA)
 };
 static const GUID CaptureVideoControl = CAPTURE_GUID(STATIC_PROPSETID_VIDCAP_VIDEOCONTROL);
+static const GUID CaptureCameraControl = CAPTURE_GUID(STATIC_PROPSETID_VIDCAP_CAMERACONTROL);
 static const GUID CaptureExtendedControl = CAPTURE_GUID(STATIC_KSPROPERTYSETID_ExtendedCameraControl);
 
 typedef struct {
@@ -750,6 +751,54 @@ static NTSTATUS CaptureGetFrameRates(PIRP Irp, PKSIDENTIFIER Request, PVOID Data
     return STATUS_SUCCESS;
 }
 
+/* Explicit client roll is applied on top of the board's mount correction.
+ * Windows Camera can use the platform orientation sensor and the ACPI panel
+ * information with the default zero roll. */
+static const KSPROPERTY_STEPPING_LONG CaptureRollRange = {
+    .SteppingDelta = 90,
+    .Bounds = {.SignedMinimum = -180, .SignedMaximum = 180}
+};
+static const LONG CaptureRollDefault = 0;
+static const KSPROPERTY_MEMBERSLIST CaptureRollMembers[] = {
+    {{KSPROPERTY_MEMBER_STEPPEDRANGES, sizeof(CaptureRollRange), 1, 0}, &CaptureRollRange},
+    {{KSPROPERTY_MEMBER_VALUES, sizeof(CaptureRollDefault), 1, KSPROPERTY_MEMBER_FLAG_DEFAULT}, &CaptureRollDefault}
+};
+static const KSPROPERTY_VALUES CaptureRollValues = {
+    .PropTypeSet = {.Set = CAPTURE_GUID(STATIC_KSPROPTYPESETID_General), .Id = VT_I4},
+    .MembersListCount = SIZEOF_ARRAY(CaptureRollMembers),
+    .MembersList = CaptureRollMembers
+};
+
+static NTSTATUS CaptureGetRoll(PIRP Irp, PKSIDENTIFIER Request, PVOID Data)
+{
+    CAPTURE_DEVICE *Dev = CaptureFromIrp(Irp);
+    KSPROPERTY_CAMERACONTROL_S *Out = Data;
+    if (!Dev || !Dev->Engine) return STATUS_INVALID_DEVICE_STATE;
+    CaptureLock(Dev);
+    LONG Angle = Dev->Engine->Roll;
+    CaptureUnlock(Dev);
+    *Out = (KSPROPERTY_CAMERACONTROL_S){
+        .Property = *Request, .Value = Angle,
+        .Flags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL,
+        .Capabilities = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL
+    };
+    Irp->IoStatus.Information = sizeof(*Out);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CaptureSetRoll(PIRP Irp, PKSIDENTIFIER Request, PVOID Data)
+{
+    CAPTURE_DEVICE *Dev = CaptureFromIrp(Irp);
+    const KSPROPERTY_CAMERACONTROL_S *In = Data;
+    UNREFERENCED_PARAMETER(Request);
+    if (!Dev || !Dev->Engine) return STATUS_INVALID_DEVICE_STATE;
+    if (In->Flags & ~KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL) return STATUS_INVALID_PARAMETER;
+    CaptureLock(Dev);
+    NTSTATUS Status = CaptureNtStatus(MtkCaptureSetRoll(Dev->Engine, In->Value));
+    CaptureUnlock(Dev);
+    return Status;
+}
+
 /* ---- KSPROPERTYSETID_ExtendedCameraControl (filter scope) --------------- */
 
 static ULONGLONG CaptureFlashFlags(MTK_CAPTURE_FLASH_MODE Mode)
@@ -861,6 +910,12 @@ static const KSPROPERTY_ITEM CaptureVideoControlItems[] = {
         sizeof(KSPROPERTY_VIDEOCONTROL_MODE_S), CaptureSetMode),
 };
 
+static const KSPROPERTY_ITEM CaptureCameraControlItems[] = {
+    {.PropertyId = KSPROPERTY_CAMERACONTROL_ROLL, .GetPropertyHandler = CaptureGetRoll,
+     .MinProperty = sizeof(KSPROPERTY), .MinData = sizeof(KSPROPERTY_CAMERACONTROL_S),
+     .SetPropertyHandler = CaptureSetRoll, .Values = &CaptureRollValues},
+};
+
 static const KSPROPERTY_ITEM CaptureExtendedItems[] = {
     CAPTURE_PROPERTY(KSPROPERTY_CAMERACONTROL_EXTENDED_TORCHMODE, CaptureGetTorch, sizeof(KSPROPERTY),
         sizeof(CAPTURE_EXTENDED), CaptureSetTorch),
@@ -871,13 +926,15 @@ static const KSPROPERTY_ITEM CaptureExtendedItems[] = {
 static const KSPROPERTY_SET CapturePropertySets[] = {
     DEFINE_KSPROPERTY_SET(&CaptureVideoControl, SIZEOF_ARRAY(CaptureVideoControlItems), CaptureVideoControlItems,
         0, NULL),
+    DEFINE_KSPROPERTY_SET(&CaptureCameraControl, SIZEOF_ARRAY(CaptureCameraControlItems), CaptureCameraControlItems,
+        0, NULL),
     DEFINE_KSPROPERTY_SET(&CaptureExtendedControl, SIZEOF_ARRAY(CaptureExtendedItems), CaptureExtendedItems,
         0, NULL),
 };
 
 /* Flash and torch exist only on a slot the LED serves. */
 static const KSAUTOMATION_TABLE CaptureFilterAutomation = {
-    1, sizeof(KSPROPERTY_ITEM), CapturePropertySets,
+    2, sizeof(KSPROPERTY_ITEM), CapturePropertySets,
     DEFINE_KSAUTOMATION_METHODS_NULL,
     DEFINE_KSAUTOMATION_EVENTS_NULL
 };
