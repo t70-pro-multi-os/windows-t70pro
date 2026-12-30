@@ -115,7 +115,8 @@ typedef enum {
   MtkCameraHubEventGeometry = 16, /* first good stream, Detail 0 SENINF or 1 CAMSV, Value measured size */
   MtkCameraHubEventDmaTail = 17,  /* failed rear attempt, Value changed bytes | length per buffer << 16 */
   MtkCameraHubEventDmaTimeline = 18, /* hardware progress could not be reconciled, Value reason */
-  MtkCameraHubEventFbcStartup = 19 /* raw FBC_CTL2, Detail attempt << 4 | step */
+  MtkCameraHubEventFbcStartup = 19, /* raw FBC_CTL2, Detail attempt << 4 | step */
+  MtkCameraHubEventMainIspResources = 20 /* CAM A GSIV | CAM B GSIV << 16, Status CIRS validation */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

@@ -44,6 +44,13 @@
 #define HUB_DRAM_START 0x40000000u
 #define HUB_DMA_LIMIT UINT64_C(0x100000000)
 #define HUB_DMA_RESOURCE_BYTES 14u
+#define HUB_MEMORY32_FIXED_BYTES 12u
+#define HUB_EXTENDED_INTERRUPT_BYTES 9u
+#define HUB_MAIN_ISP_WINDOWS 8u
+#define HUB_MAIN_ISP_INTERRUPTS 2u
+#define HUB_MAIN_ISP_RESOURCE_BYTES \
+  (HUB_MAIN_ISP_WINDOWS * HUB_MEMORY32_FIXED_BYTES + \
+   HUB_MAIN_ISP_INTERRUPTS * HUB_EXTENDED_INTERRUPT_BYTES + 2u)
 #define HUB_FLASH_MAX_MS 1000u
 #define HUB_TARGET_TIMEOUT_MS 50
 
@@ -1573,7 +1580,7 @@ static NTSTATUS HubReadAcpiBuffer(HUB_DEVICE *D, const char Method[4], UCHAR *Da
   ACPI_EVAL_INPUT_BUFFER In = {0};
   union {
     ACPI_EVAL_OUTPUT_BUFFER Header;
-    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + HUB_DMA_RESOURCE_BYTES];
+    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + HUB_MAIN_ISP_RESOURCE_BYTES];
   } Reply = {0};
   const ACPI_EVAL_OUTPUT_BUFFER *Out = &Reply.Header;
   const ULONG Start = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data);
@@ -1615,6 +1622,44 @@ static ULONG HubReadLe32(const UCHAR *Data) {
   return (ULONG)Data[0] | (ULONG)Data[1] << 8 | (ULONG)Data[2] << 16 | (ULONG)Data[3] << 24;
 }
 
+/* A zero EndTag checksum means that the ACPI template is unchecked. */
+static BOOLEAN HubResourceEndTagValid(const UCHAR *Resource, ULONG Bytes) {
+  if (Resource[Bytes - 2] != 0x79) return FALSE;
+  if (!Resource[Bytes - 1]) return TRUE;
+  UCHAR Sum = 0;
+  for (ULONG I = 0; I < Bytes; ++I) Sum = (UCHAR)(Sum + Resource[I]);
+  return Sum == 0;
+}
+
+/* CIRS describes the main acquisition engines. These are firmware
+ * reservations, distinct from the translated resources assigned to CAMS.
+ * Discovery records the validated interrupts without touching the registers. */
+static NTSTATUS HubReadMainIspResources(HUB_DEVICE *D, ULONG *Interrupts) {
+  static const ULONG Window[HUB_MAIN_ISP_WINDOWS][2] = {
+    {0x1A030000u, 0x8000u}, {0x1A038000u, 0x8000u}, {0x1A04F000u, 0x1000u}, {0x1A00F000u, 0x1000u},
+    {0x1A050000u, 0x8000u}, {0x1A058000u, 0x8000u}, {0x1A06F000u, 0x1000u}, {0x1A010000u, 0x1000u}
+  };
+  static const ULONG Gsiv[HUB_MAIN_ISP_INTERRUPTS] = {384u, 385u};
+  UCHAR Resource[HUB_MAIN_ISP_RESOURCE_BYTES];
+  *Interrupts = 0;
+  NTSTATUS Status = HubReadAcpiBuffer(D, "CIRS", Resource, sizeof(Resource));
+  if (!NT_SUCCESS(Status)) return Status;
+  const UCHAR *Descriptor = Resource;
+  for (ULONG I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I, Descriptor += HUB_MEMORY32_FIXED_BYTES) {
+    if (Descriptor[0] != 0x86 || Descriptor[1] != 9 || Descriptor[2] != 0 || Descriptor[3] != 1 ||
+        HubReadLe32(Descriptor + 4) != Window[I][0] || HubReadLe32(Descriptor + 8) != Window[I][1])
+      return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  for (ULONG I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I, Descriptor += HUB_EXTENDED_INTERRUPT_BYTES) {
+    if (Descriptor[0] != 0x89 || Descriptor[1] != 6 || Descriptor[2] != 0 ||
+        Descriptor[3] != 1 || Descriptor[4] != 1 || HubReadLe32(Descriptor + 5) != Gsiv[I])
+      return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  if (!HubResourceEndTagValid(Resource, sizeof(Resource))) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  *Interrupts = Gsiv[0] | (Gsiv[1] << 16);
+  return STATUS_SUCCESS;
+}
+
 /* CDMA returns the same Memory32Fixed descriptor that the camera's
  * PNP0C02 firmware reservation publishes. Do not map ordinary RAM,
  * even if a malformed table declares it as camera memory. */
@@ -1626,18 +1671,10 @@ static NTSTATUS HubMapDmaPool(HUB_DEVICE *D) {
   ULONG Base = HubReadLe32(Resource + 4);
   ULONG Length = HubReadLe32(Resource + 8);
   if (Resource[0] != 0x86 || Resource[1] != 9 || Resource[2] != 0 ||
-      Resource[3] != 1 || Resource[12] != 0x79 ||
+      Resource[3] != 1 || !HubResourceEndTagValid(Resource, sizeof(Resource)) ||
       Length != HUB_DMA_POOL_BYTES || (Base & (PAGE_SIZE - 1u)) ||
       Base < HUB_DRAM_START || (ULONGLONG)Base + Length > HUB_DMA_LIMIT)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
-
-  /* An ACPI EndTag checksum of zero denotes an unchecked template. */
-  if (Resource[13]) {
-    UCHAR Sum = 0;
-    for (unsigned I = 0; I < sizeof(Resource); ++I)
-      Sum = (UCHAR)(Sum + Resource[I]);
-    if (Sum) return STATUS_DEVICE_CONFIGURATION_ERROR;
-  }
 
   PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
   if (!Ranges) return STATUS_INSUFFICIENT_RESOURCES;
@@ -1696,6 +1733,9 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     for (Slot = 0; Slot < MTK_CAMERA_SLOTS; ++Slot)
       if (D->Hub.Soc.CsiTrim[Slot]) TrimPorts |= 1u << Slot;
     HubDiagEvent(D, MtkCameraHubEventCsiTrim, 0xFF, 0, Trim, TrimPorts);
+    ULONG MainIspInterrupts;
+    NTSTATUS MainIsp = HubReadMainIspResources(D, &MainIspInterrupts);
+    HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 0, MainIsp, MainIspInterrupts);
     NTSTATUS Pool = HubMapDmaPool(D);
     HubDiagEvent(D, MtkCameraHubEventDmaPool, 0xFF, 0, Pool,
                  NT_SUCCESS(Pool) ? HUB_DMA_POOL_BYTES : 0);

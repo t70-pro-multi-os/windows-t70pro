@@ -100,6 +100,10 @@ def check_decoder(work):
     startup = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
     if 'attempt 2, after first address, submitted 2, retired 0, queued 2, dropped 0' not in startup:
         raise SystemExit('decode-camera-diag.py: initial FBC submission')
+    struct.pack_into('<I4B2I', interrupted, 0x130 + 4*16, 1004, 20, 0xff, 9, 0, 0, 384 | 385 << 16)
+    isp = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
+    if 'main-isp-resources' not in isp or 'CAM A GSIV 384, CAM B GSIV 385' not in isp:
+        raise SystemExit('decode-camera-diag.py: primary ISP resource handoff')
     legacy = bytearray.fromhex(record)[:0x230]
     struct.pack_into("<II", legacy, 4, 1, len(legacy))
     previous = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", legacy.hex()))

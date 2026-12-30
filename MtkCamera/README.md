@@ -63,6 +63,12 @@ The method returns only the camera trim words from LK devinfo. Missing
 or invalid calibration keeps the vendor defaults. Hub diagnostic event
 14 reports the ACPI result and which CSI ports have a trim.
 
+The firmware reserves CAM A/B, their inner registers, RAW clock controls,
+larb16/17 and GSIV384/385 in a separate ACPI device. CAMS.CIRS supplies
+that resource template to the hub for discovery. Event 20 reports template
+validation and the two interrupt numbers. This discovery performs no ISP
+register access and reserves no additional resources on CAMS.
+
 ### DMA buffer lifetime
 
 Hub 0.1.3.12 asked Windows for its ring at the first stream request.

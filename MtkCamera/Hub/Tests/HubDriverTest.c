@@ -95,6 +95,11 @@ static const uint32_t FirmwareBase = 0xA0000000u;
 static uint8_t *FirmwarePool;
 static PPHYSICAL_MEMORY_RANGE FirmwareRanges;
 static unsigned FirmwareMapAttempts, DmaPoolQueries;
+static enum {
+    IspAbsent, IspValid, IspChecked, IspTruncated, IspBadWindow, IspBadInterrupt,
+    IspDuplicateInterrupt, IspBadChecksum
+} IspReply;
+static unsigned MainIspQueries;
 
 static MTK_CAMERA_HUB_DIAG_RECORD *Record(void) { return (MTK_CAMERA_HUB_DIAG_RECORD *)Written; }
 
@@ -649,6 +654,43 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
                 *Bytes = Reply->Length;
                 return STATUS_SUCCESS;
             }
+            if (!memcmp(Request->MethodName, "CIRS", 4)) {
+                static const uint8_t Expected[] = {
+                    0x86, 0x09, 0, 1, 0, 0, 0x03, 0x1a, 0, 0x80, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0x80, 0x03, 0x1a, 0, 0x80, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0xf0, 0x04, 0x1a, 0, 0x10, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0xf0, 0x00, 0x1a, 0, 0x10, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0, 0x05, 0x1a, 0, 0x80, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0x80, 0x05, 0x1a, 0, 0x80, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0xf0, 0x06, 0x1a, 0, 0x10, 0, 0,
+                    0x86, 0x09, 0, 1, 0, 0, 0x01, 0x1a, 0, 0x10, 0, 0,
+                    0x89, 0x06, 0, 1, 1, 0x80, 0x01, 0, 0,
+                    0x89, 0x06, 0, 1, 1, 0x81, 0x01, 0, 0,
+                    0x79, 0
+                };
+                _Static_assert(sizeof(Expected) == HUB_MAIN_ISP_RESOURCE_BYTES, "stock main ISP resource length");
+                ++MainIspQueries;
+                if (IspReply == IspAbsent) return STATUS_OBJECT_NAME_NOT_FOUND;
+                CHECK(Out->BufferType.Length >= Start + sizeof(Expected));
+                uint8_t *Resource = (uint8_t *)Reply + Start;
+                memcpy(Resource, Expected, sizeof(Expected));
+                if (IspReply == IspBadWindow) Resource[4] ^= 1u;
+                if (IspReply == IspBadInterrupt) Resource[96 + 3] ^= 2u;
+                if (IspReply == IspDuplicateInterrupt) Resource[105 + 5] = 0x80;
+                if (IspReply == IspBadChecksum || IspReply == IspChecked) {
+                    unsigned Sum = 0;
+                    for (unsigned I = 0; I < sizeof(Expected) - 1; ++I) Sum += Resource[I];
+                    Resource[sizeof(Expected) - 1] = (uint8_t)(0u - Sum);
+                    if (IspReply == IspBadChecksum) Resource[sizeof(Expected) - 1] ^= 1u;
+                }
+                Reply->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+                Reply->Count = 1;
+                Reply->Argument[0].Type = ACPI_METHOD_ARGUMENT_BUFFER;
+                Reply->Argument[0].DataLength = IspReply == IspTruncated ? sizeof(Expected) - 1 : sizeof(Expected);
+                Reply->Length = Start + sizeof(Expected);
+                *Bytes = Reply->Length;
+                return STATUS_SUCCESS;
+            }
             CHECK(!memcmp(Request->MethodName, "CTRM", 4));
             ++TrimQueries;
             if (!TrimReply) return STATUS_NOT_SUPPORTED;
@@ -1027,6 +1069,7 @@ static void Fresh(void)
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     TrimReply = TrimQueries = 0;
+    IspReply = IspAbsent; MainIspQueries = 0;
     PresenceClient = NULL;
     InterruptAtTimeout = DroppedOutput = ChangeDmaTail = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
@@ -1094,6 +1137,39 @@ static void TestCsiCalibration(void)
             }
         }
         CHECK(found == 1 && !M.Hang);
+        CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    }
+}
+
+static void TestMainIspDiscovery(void)
+{
+    static const NTSTATUS Expected[] = {
+        [IspAbsent] = STATUS_OBJECT_NAME_NOT_FOUND,
+        [IspValid] = STATUS_SUCCESS,
+        [IspChecked] = STATUS_SUCCESS,
+        [IspTruncated] = STATUS_DEVICE_PROTOCOL_ERROR,
+        [IspBadWindow] = STATUS_DEVICE_CONFIGURATION_ERROR,
+        [IspBadInterrupt] = STATUS_DEVICE_CONFIGURATION_ERROR,
+        [IspDuplicateInterrupt] = STATUS_DEVICE_CONFIGURATION_ERROR,
+        [IspBadChecksum] = STATUS_DEVICE_CONFIGURATION_ERROR
+    };
+    for (unsigned Case = IspAbsent; Case <= IspBadChecksum; ++Case) {
+        Fresh();
+        Resources(HUB_BASE_GPIO, 0, 0);
+        IspReply = Case;
+        CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+        CHECK(MainIspQueries == 1 && Mapped == (1u << MtkCamRegions) - 1u);
+        unsigned Found = 0;
+        const MTK_CAMERA_HUB_DIAG_RECORD *RecordData = Record();
+        for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+            const MTK_CAMERA_HUB_DIAG_EVENT *Event = &RecordData->Events[I];
+            if (Event->Kind == MtkCameraHubEventMainIspResources) {
+                ++Found;
+                CHECK(Event->Status == (uint32_t)Expected[Case]);
+                CHECK(Event->Value == (NT_SUCCESS(Expected[Case]) ? (384u | (385u << 16)) : 0u));
+            }
+        }
+        CHECK(Found == 1 && !M.Hang);
         CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
     }
 }
@@ -2182,6 +2258,7 @@ int main(void)
     (void)Io;
     TestLargeCamsvResources();
     TestCsiCalibration();
+    TestMainIspDiscovery();
     TestHappyPath();
     TestAuxiliary();
     TestGpioStartupFailures();
