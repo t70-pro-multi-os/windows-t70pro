@@ -304,6 +304,13 @@ unsuccessful restart preserves the initial attempt after the final
 snapshot in the same value. Check the first half for the most recent
 registers. Successful frames generate no register snapshots.
 
+`MtkCameraHubDmaFault` records the first IMGO interrupt of each failed
+first-frame attempt. It stores timing and buffer-control registers from
+the first fault, so a repeated assertion near shutdown cannot replace
+the original values. The record contains two attempts in chronological
+order, a boot-relative timestamp and the start count. The raw interrupt
+status comes from the same read that acknowledged the interrupt.
+
 ## Physical checks
 
 - which sensor each slot carries;

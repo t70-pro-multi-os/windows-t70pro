@@ -127,6 +127,18 @@ typedef struct {
 #define MTK_CAM_IRQ_OVERRUN 0x8u
 #define MTK_CAM_IRQ_CLAIMED 0x10u
 
+/* State at the first IMGO error of an attempt. ReadMask says which of
+ * the passive status registers were readable. InterruptStatus is taken
+ * from the existing, single, read-to-acknowledge operation. */
+enum {
+    MtkCamDmaFaultTgSize, MtkCamDmaFaultTgState, MtkCamDmaFaultFbc,
+    MtkCamDmaFaultImageAddress, MtkCamDmaFaultHeaderAddress, MtkCamDmaFaultFields
+};
+typedef struct {
+    uint32_t InterruptStatus, ReadMask;
+    uint32_t Value[MtkCamDmaFaultFields];
+} MTK_CAM_DMA_FAULT;
+
 typedef struct {
     uint32_t Signature;
     MTK_CAM_SOC_IO Io;
@@ -143,6 +155,7 @@ typedef struct {
     uint32_t CamsvStatus;     /* last INT_STATUS read by the interrupt path */
     uint32_t MaskedErrors;    /* owned by the synchronized ISR during capture */
     volatile uint32_t CaptureErrors; /* raw error bits from ISR, retained until next capture */
+    MTK_CAM_DMA_FAULT FirstDmaFault;  /* ISR writes; consumed only after Stop fences it */
 } MTK_CAM_SOC;
 
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *Soc, const MTK_CAM_SOC_IO *Io);

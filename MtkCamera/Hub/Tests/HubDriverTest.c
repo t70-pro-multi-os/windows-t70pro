@@ -76,6 +76,8 @@ static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
 static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
 static MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
 static unsigned RegisterSets;
+static HUB_DMA_FAULT_RECORD WrittenDmaFault;
+static unsigned DmaFaultWrites;
 static unsigned Writes, Flushes, KeyOpen, RegisterWrites;
 static uint32_t WriteStage[256], WriteReason[256];
 static int WatchLease; static uint32_t StageAtLease;
@@ -313,6 +315,12 @@ NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG Index, ULONG Type
         memset(Registers, 0, sizeof(Registers));
         if (Bytes <= sizeof(Registers)) memcpy(Registers, Data, Bytes);
         ++RegisterWrites;
+        return STATUS_SUCCESS;
+    }
+    if (Named(Name, L"MtkCameraHubDmaFault")) {
+        CHECK(Bytes == sizeof(WrittenDmaFault));
+        if (Bytes == sizeof(WrittenDmaFault)) memcpy(&WrittenDmaFault, Data, Bytes);
+        ++DmaFaultWrites;
         return STATUS_SUCCESS;
     }
     CHECK(Named(Name, L"MtkCameraHubDiag") && Bytes == sizeof(Written));
@@ -1013,7 +1021,8 @@ static void Fresh(void)
     LensWrites = LensPosition = LensInit = FailLens = 0;
     SceneFocus = SceneHigh = SceneLow = 0;
     FailFirstWrite = -1;
-    Writes = Flushes = RegisterWrites = 0; memset(Written, 0, sizeof(Written));
+    Writes = Flushes = RegisterWrites = DmaFaultWrites = 0; memset(Written, 0, sizeof(Written));
+    memset(&WrittenDmaFault, 0, sizeof(WrittenDmaFault));
     memset(WriteStage, 0, sizeof(WriteStage)); memset(WriteReason, 0, sizeof(WriteReason));
     ItfAdded = DevInterface = 0; ReadyCalls = Frames = Dpcs = 0;
     Fences = 0; FenceStreaming = -1; FenceIntEn = 0xFFFFFFFFu;
@@ -1983,6 +1992,15 @@ static void TestLargeCamsvResources(void)
             DroppedOutput = 2;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !CamDomainOn());
             CHECK(Record()->StartFailures == 2 && RegisterWrites == 1 && RegisterSets == 2 && !Record()->Published);
+            CHECK(DmaFaultWrites == 1 && WrittenDmaFault.Version == 1 &&
+                  WrittenDmaFault.Starts == 2 && WrittenDmaFault.Slot == MTK_CAMERA_SLOT_REAR);
+            for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
+                const MTK_CAM_DMA_FAULT *Fault = &WrittenDmaFault.Attempts[Attempt];
+                CHECK(Fault->InterruptStatus == MTK_CAM_SV_IMGO_ERROR);
+                CHECK(Fault->ReadMask == (1u << MtkCamDmaFaultFields) - 1u);
+                CHECK(Fault->Value[MtkCamDmaFaultHeaderAddress] -
+                      Fault->Value[MtkCamDmaFaultImageAddress] == Info.Bytes);
+            }
             unsigned FirstMux = 0, FirstPack = 0;
             for (unsigned I = MTK_CAM_SNAPSHOT_ENTRIES; I < ARRAYSIZE(Registers); ++I) {
                 if (Registers[I].Address == 0x1A004570u) FirstMux = Registers[I].Value & 3u;
@@ -1996,12 +2014,19 @@ static void TestLargeCamsvResources(void)
             CHECK(Register(0x1A006D28u) == 0x00D30034u && Register(0x1A00443Cu) == 0x002b0003u);
             /* Both packet-count traces must leave the full vertical grab intact. */
             CHECK(!Ctx->Hub.RearFourPixels && Register(0x1A09413Cu) == 0x06200000u);
-            *Cr(MtkCamSeninf, 0x2d30) = 0x06200840;
-            *Cr(MtkCamCamsv, 0x168) = 0x08400621;
+            *Cr(MtkCamSeninf, 0x2d30) = 0x06200500;
+            *Cr(MtkCamCamsv, 0x168) = 0x05000621;
             M.PacketCounters = 0x06200621;
             DroppedOutput = 2;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
             CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
+            CHECK(DmaFaultWrites == 2 && WrittenDmaFault.Starts == 4);
+            for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
+                const MTK_CAM_DMA_FAULT *Fault = &WrittenDmaFault.Attempts[Attempt];
+                CHECK((Fault->InterruptStatus & MTK_CAM_SV_IMGO_ERROR) != 0);
+                CHECK(Fault->Value[MtkCamDmaFaultTgSize] == 0x05000621u);
+                CHECK(Fault->Value[MtkCamDmaFaultFbc] != 0);
+            }
             M.PacketCounters = 0x06210621;
             DroppedOutput = 2;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);

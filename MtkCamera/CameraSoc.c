@@ -645,6 +645,7 @@ MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *
     S = CamsvReset(C); if (S != MtkCamOk) return S;
     Stage(C, MtkCamStageCamsv);
     C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
+    C->FirstDmaFault = (MTK_CAM_DMA_FAULT){0};
     C->Streaming = 1; /* Stop must undo the TG from here */
     S = APPLY(C, MtkCamCamsv, 0, Top);
     /* NORMALSV_TG_CTRL::_config (0x109f0c): [start, start + width).
@@ -714,6 +715,23 @@ MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *C)
     return Fail(C, MtkCamNoFrame, V);
 }
 
+static void CaptureFirstDmaFault(MTK_CAM_SOC *C, uint32_t Status)
+{
+    static const uint16_t Offset[MtkCamDmaFaultFields] = {
+        [MtkCamDmaFaultTgSize] = SV_TG_FRMSIZE_ST,
+        [MtkCamDmaFaultTgState] = SV_TG_INTER_ST,
+        [MtkCamDmaFaultFbc] = SV_FBC_CTL2,
+        [MtkCamDmaFaultImageAddress] = SV_IMGO_BASE,
+        [MtkCamDmaFaultHeaderAddress] = SV_IMGO_FH_BASE
+    };
+    MTK_CAM_DMA_FAULT *F = &C->FirstDmaFault;
+    if (F->InterruptStatus) return;
+    F->InterruptStatus = Status;
+    for (unsigned I = 0; I < MtkCamDmaFaultFields; ++I)
+        if (Rd(C, MtkCamCamsv, Offset[I], &F->Value[I]) == MtkCamOk)
+            F->ReadMask |= 1u << I;
+}
+
 /* The CAMSV line is level triggered and exclusive. Streaming is the only
  * proof that the CAMSV is clocked; Stop masks and acknowledges the interrupt
  * before it clears Streaming, then fences this routine. Any status read is an
@@ -734,6 +752,7 @@ uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *C)
         uint32_t Gate = Faults & ~C->MaskedErrors;
         uint32_t Restore = !Faults && (V & SV_INT_SOF) ? C->MaskedErrors : 0;
         C->CaptureErrors |= Faults;
+        if (Faults & MTK_CAM_SV_IMGO_ERROR) CaptureFirstDmaFault(C, V);
         if (Gate || Restore) {
             uint32_t En, Seen;
             if (Rd(C, MtkCamCamsv, SV_INT_EN, &En) != MtkCamOk) goto Mask;

@@ -136,6 +136,12 @@ static EVT_WDF_IO_TARGET_QUERY_REMOVE HubSpmQueryRemove;
 
 static const WCHAR HubDiagValueName[] = L"MtkCameraHubDiag";
 static const WCHAR HubRegistersValueName[] = L"MtkCameraHubRegisters";
+static const WCHAR HubDmaFaultValueName[] = L"MtkCameraHubDmaFault";
+typedef struct {
+  uint32_t Version, Size, Slot, MsSinceBoot, Starts;
+  MTK_CAM_DMA_FAULT Attempts[2];  /* original attempt first */
+} HUB_DMA_FAULT_RECORD;
+_Static_assert(sizeof(HUB_DMA_FAULT_RECORD) == 76, "first DMA fault record");
 
 /* ---- Time and cache ------------------------------------------------------ */
 
@@ -892,11 +898,16 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
     D->StartingSlotBit = 1u << Client->Slot;
     const ULONG RegisterBytes = MTK_CAM_SNAPSHOT_ENTRIES * sizeof(MTK_CAM_REGISTER);
     BOOLEAN RetriedWithSnapshot = FALSE;
+    HUB_DMA_FAULT_RECORD DmaFault = {.Version = 1, .Size = sizeof(DmaFault), .Slot = Client->Slot};
     for (ULONG Attempt = 0; ; ++Attempt) {
       KeClearEvent(&D->FrameEvent);
       ++D->Starts;
       R = MtkCamHubStart(&D->Hub, Client->Slot);
       Status = HubStatus(R);
+      /* A first-frame failure goes through Stop and fences the ISR.
+       * A failure before capture could still have the last attempt's sample. */
+      if (R != MtkHubOk && D->Hub.FailedStage == MtkHubStageFirstFrame)
+        DmaFault.Attempts[Attempt] = D->Hub.Soc.FirstDmaFault;
       /* An IMGO fault may consume the first output without DONE. Give
        * normal frames the whole wait first. Only retry a frame timeout
        * after the first attempt has fenced the ISR and DPC, stopped the
@@ -935,6 +946,11 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
         HubSetValue(D, HubRegistersValueName, D->Hub.Registers, RetriedWithSnapshot ? 2u * RegisterBytes : RegisterBytes);
       else if (RetriedWithSnapshot)
         HubSetValue(D, HubRegistersValueName, &D->Hub.Registers[MTK_CAM_SNAPSHOT_ENTRIES], RegisterBytes);
+    }
+    if (DmaFault.Attempts[0].InterruptStatus || DmaFault.Attempts[1].InterruptStatus) {
+      DmaFault.MsSinceBoot = HubNowMs();
+      DmaFault.Starts = D->Starts;
+      (void)HubSetValue(D, HubDmaFaultValueName, &DmaFault, sizeof(DmaFault));
     }
     HubDiagEvent(D, MtkCameraHubEventStart, (UCHAR)Client->Slot, (UCHAR)R, Status,
                  D->Hub.Route[Client->Slot].Port | (MtkCamsvConfig[D->Camsv].Mux << 16) | (MTK_CAMERA_HUB_DIAG_LAYOUT << 24));
