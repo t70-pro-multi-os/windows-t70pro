@@ -478,7 +478,7 @@ WDFOBJECT WdfDpcGetParentObject(WDFDPC D) { CHECK(D == FrameDpc); return FrameDp
 BOOLEAN WdfDpcEnqueue(WDFDPC D)
 {
     BOOLEAN WasQueued = (BOOLEAN)FrameDpc->DpcQueued;
-    CHECK(D == FrameDpc && Irql > DISPATCH_LEVEL);
+    CHECK(D == FrameDpc && Irql >= DISPATCH_LEVEL);
     FrameDpc->DpcQueued = 1;
     return !WasQueued;
 }
@@ -966,7 +966,7 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
         /* A DONE can arrive after the wait times out but before Stop
          * masks the device. Leave its DPC pending until after cleanup. */
         CHECK(RunIsr(1u << 12));
-        CHECK(FrameDpc->DpcQueued && Ctx->PendingEvents);
+        CHECK(FrameDpc->DpcQueued && Ctx->IrqHead != Ctx->IrqTail);
     }
     if (E->Signaled) {
         if (E->Type == SynchronizationEvent) E->Signaled = 0;
@@ -1244,6 +1244,11 @@ static void TestHappyPath(void)
     /* An unreadable status masks the CAMSV source and reports the error. */
     I = Ctx->Hub.Errors;
     CHECK(RunIsr(0xFFFFFFFFu) && *Cr(MtkCamCamsv, 0x18) == 0 && FrameDpc->DpcQueued);
+    RunDpcs();
+    CHECK(Ctx->Hub.Errors == I + 1 && Ctx->OutputFault == HubOutputProgressLost);
+    Irql = DISPATCH_LEVEL;
+    CHECK(WdfDpcEnqueue(FrameDpc));
+    Irql = PASSIVE_LEVEL;
     RunDpcs();
     CHECK(Ctx->Hub.Errors == I + 1);
 
@@ -1648,7 +1653,7 @@ static void TestOutputRetry(void)
     DroppedOutput = 3;
     CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT);
     CHECK(DroppedOutput == 1 && Ctx->Starts == 4 && Ctx->StartFailures == 3);
-    CHECK(!Ctx->Hub.Soc.PowerStarted && !Ctx->PendingEvents && !M.Hang && AllLow());
+    CHECK(!Ctx->Hub.Soc.PowerStarted && Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqFault && !M.Hang && AllLow());
     DroppedOutput = 0;
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS && SimulateFrame());
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS);
@@ -1690,7 +1695,7 @@ static void TestOutputRetry(void)
     DroppedOutput = 1;
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_IO_TIMEOUT);
     CHECK(Ctx->Starts == Before + 1 && AllLow() && !M.Hang && !Ctx->OutputFault);
-    CHECK(!FrameDpc->DpcQueued && !Ctx->PendingEvents && !CamDomainOn());
+    CHECK(!FrameDpc->DpcQueued && Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqFault && !CamDomainOn());
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS && !Ctx->Restarted && Ctx->SequenceBase == 0);
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS && F.Sequence == 1);
     Itf.ReleaseFrame(Rear, F.Index);
@@ -1713,7 +1718,7 @@ static void TestNoFrames(void)
     InterruptAtTimeout = 1;
     S = Itf.Start(Rear);
     InterruptAtTimeout = 0;
-    CHECK(!FrameDpc->DpcQueued && !Ctx->PendingEvents && !Ctx->PendingTime && !Ctx->FrameEvent.Signaled);
+    CHECK(!FrameDpc->DpcQueued && Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqFault && !Ctx->IrqDrain && !Ctx->FrameEvent.Signaled);
     CHECK(S == STATUS_IO_TIMEOUT && RegisterWrites == 1 && RegisterSets == 1 && Register(0x1A006ADC) != 0);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && AllLow() && !CamDomainOn() && !M.Hang);
     CHECK(Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageFirstFrame);
@@ -1828,6 +1833,40 @@ static int Interleave(int Kind, int At)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
     if (Failures != Before) fprintf(stderr, "  (interleaving %d after interlocked operation %d)\n", Kind, At);
     return Slipped;
+}
+
+static void TestIrqTimelineOverflow(void)
+{
+    PMTK_CAMERA_CLIENT Rear = NULL;
+    MTK_CAMERA_FRAME Frame;
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+    CHECK(Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS);
+    Itf.ReleaseFrame(Rear, Frame.Index);
+    uint32_t Published = Ctx->Hub.Published;
+    Sof();
+    Done(0xB2);
+    /* Simulate a starved DPC. Some status is readable before the gap;
+     * the consumer must still reject the incomplete timeline. */
+    for (unsigned I = 0; I < HUB_DMA_IRQ_CAPACITY + 2u; ++I)
+        CHECK(RunIsr(1u << 6));
+    CHECK(Ctx->IrqFault == HubDmaTimelineOverflow);
+    CHECK((uint32_t)(Ctx->IrqHead - Ctx->IrqTail) == HUB_DMA_IRQ_CAPACITY);
+    RunDpcs();
+    CHECK(Ctx->OutputFault && Ctx->Hub.Published == Published);
+    CHECK(Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqDrain);
+    CHECK(Itf.Stop(Rear) == STATUS_SUCCESS && !Ctx->IrqFault);
+    CHECK(Ctx->IrqHead == 0 && Ctx->IrqTail == 0);
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+    CHECK(Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS && Frame.Data[0] == 0x3C);
+    Itf.ReleaseFrame(Rear, Frame.Index);
+    Itf.Close(Rear);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
 static void TestInterleavings(void)
@@ -2072,7 +2111,7 @@ static void TestLargeCamsvResources(void)
                 }
             }
             CHECK(TailEvents == 2);
-            CHECK(!CamDomainOn() && !Ctx->PendingEvents && !Ctx->OutputFault);
+            CHECK(!CamDomainOn() && Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqFault && !Ctx->OutputFault);
             DroppedOutput = 1;
             CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
             CHECK(Ctx->Hub.RearFourPixels && *Cr(MtkCamCamsv, 0x13C) == 0x06200000u);
@@ -2124,6 +2163,7 @@ int main(void)
     TestNoFrames();
     TestOutputRetry();
     TestInterleavings();
+    TestIrqTimelineOverflow();
     TestFlashPulses();
     if (Dev) free(Dev->Context);
     if (Failures) {

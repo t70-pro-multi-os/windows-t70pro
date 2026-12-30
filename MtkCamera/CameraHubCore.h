@@ -15,13 +15,15 @@
  * run concurrently with them at up to DISPATCH_LEVEL; the core takes the
  * ring lock (Io.Lock/Unlock) around every ring access itself.
  *
- * Buffer ownership follows the CAMSV frame buffer control. A buffer queued
- * for the next frame is Armed; it is Active once the frame counter has moved
- * on, which latched its address, and finished when the hardware no longer
- * counts it as queued. CAMSV drops a frame that starts with no buffer
- * queued. A finished frame is Ready until the client takes it, and a taken
- * frame is the client's until it is released. Only the newest finished frame
- * stays Ready. */
+ * Buffer ownership follows ordered CAMSV interrupt snapshots. A submitted
+ * buffer stays Armed until an observed start establishes that its address
+ * could have latched; it stays unavailable until a matching completion is
+ * observed. Invalid, inconsistent or out-of-order evidence quarantines all
+ * possibly DMA-owned buffers until Stop has fenced the device. CAMSV drops a
+ * frame that starts with no buffer queued. A clean completed frame is Ready
+ * until the client takes it, and a taken frame remains the client's until
+ * release, including across Stop. Only the newest clean completed frame stays
+ * Ready. */
 
 /* Two 200 ms intervals as in the stock waitBufReady path. */
 #define MTK_HUB_FRAME_WAIT_US 400000u
@@ -89,7 +91,8 @@ typedef enum {
     MtkHubBufferArmed,
     MtkHubBufferActive,
     MtkHubBufferReady,
-    MtkHubBufferClient
+    MtkHubBufferClient,
+    MtkHubBufferQuarantined
 } MTK_HUB_BUFFER_STATE;
 
 typedef struct {
@@ -102,6 +105,17 @@ typedef struct {
     int64_t Time;
     uint32_t Lines, Gain;    /* exposure in effect, gain in Q10 */
 } MTK_HUB_BUFFER;
+
+/* One CAMSV interrupt-status read paired with the FBC and TG values sampled
+ * for that same interrupt. Keep this field order and natural alignment for
+ * the WDF snapshot FIFO. SampleValid is zero if either register read failed. */
+typedef struct {
+    uint32_t Flags;
+    uint32_t Queued;
+    uint8_t Frame;
+    uint8_t SampleValid;
+    int64_t Time;
+} MTK_HUB_DMA_EVENT;
 
 struct _MTK_HUB;
 typedef struct {
@@ -157,6 +171,15 @@ typedef struct _MTK_HUB {
     /* Newest snapshot first. A failed retry can retain the first
      * attempt in the second half without another registry write. */
     MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
+    /* Ordered DMA accounting. Appended so existing diagnostic field offsets
+     * remain fixed. TgPhaseMask learns whether this TG revision counts SOF or
+     * EOF; both remain possible until an unambiguous event is observed. */
+    uint8_t RingPoisoned, EventSampleValid, TgPhaseMask, FrameOpen;
+    uint8_t ArmedFrameOpen, ArmedCounted, HaveQueueBaseline, HaveEventTime;
+    uint8_t RetiredDonePending;
+    uint32_t LastQueued, ArmsSinceEvent;
+    uint64_t ArmedSequence;
+    int64_t LastEventTime;
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
@@ -181,19 +204,24 @@ MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H);
 MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, uint32_t *Height,
     uint32_t *Stride, uint32_t *Bytes);
 /* Power, sensor, receiver, capture and then the sensor stream, as the stock
- * HAL orders them, and waits for the first frame. On failure everything is
- * off again. */
+ * HAL orders them, and waits for the first frame. Failed starts enter
+ * the same cleanup path as Stop. */
 MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot);
 MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H);
 /* Lines and gain in Q10 for the next frames, clamped by the sensor. */
 MTK_HUB_STATUS MtkCamHubSetExposure(MTK_HUB *H, uint32_t Lines, uint32_t GainQ10);
 MTK_HUB_STATUS MtkCamHubFlash(MTK_HUB *H, int On);
 
-/* Interrupt path: the ISR reads MtkCamSocInterrupt(&H->Soc) and counts the
- * SOF and DONE interrupts; the DPC passes the counts it took and, in Flags,
- * whether MTK_CAM_IRQ_ERROR or MTK_CAM_IRQ_OVERRUN came with them. Which
- * frames started and finished is read from the hardware counters; frames
- * finish only with a DONE. Returns nonzero when a frame was published. */
+/* Ordered interrupt path. Process exactly one FIFO snapshot, without reading
+ * live registers or queuing another address. Returns nonzero when a clean
+ * frame was published. After the caller drains its ordered snapshot FIFO, it
+ * calls Refill once at that drain boundary. A nonzero Refill result means the
+ * ring is poisoned and the stream must recover through Stop/fence. */
+int MtkCamHubProcessEvent(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event);
+int MtkCamHubRefill(MTK_HUB *H);
+/* Legacy simulation adapter: samples the live SoC state, processes at most
+ * one unambiguous event, then refills. Production must use ProcessEvent with
+ * the per-interrupt snapshots and call Refill only after draining them. */
 int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, int64_t Time);
 /* Newest ready frame to the client (invalidated for CPU reads). */
 MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, unsigned Slot, uint32_t *Index, uint32_t *Bytes,

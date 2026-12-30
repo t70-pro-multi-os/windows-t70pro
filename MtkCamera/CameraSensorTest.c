@@ -184,6 +184,49 @@ static unsigned TableWrites(const MTK_SENSOR_TABLE *T)
     for (I = 0; I < T->Count; I++) N += T->Regs[I].Address != MTK_SENSOR_REG_DELAY;
     return N;
 }
+
+/* Check the actual bus write order against the local stock-derived table.
+ * Read/modify/write operations may add writes between table entries. */
+static void CheckTableWriteOrder(const MTK_SENSOR_TABLE *T, unsigned *Position)
+{
+    unsigned I, P = *Position;
+    if (!T) return;
+    for (I = 0; I < T->Count; I++) {
+        unsigned Register, Value;
+        if (T->Regs[I].Address == MTK_SENSOR_REG_DELAY) continue;
+        do {
+            if (P >= E.Count) break;
+            Register = E.Log[P].B & 0xFFFFu;
+            if (E.Fitted->RegisterBytes == 1) Register &= 0xFFu;
+            Value = E.Log[P].B >> 16;
+            if (E.Log[P].Kind == 1 && Register == T->Regs[I].Address &&
+                Value == (T->Regs[I].Value & 0xFFu)) break;
+            P++;
+        } while (P < E.Count);
+        CHECK(P < E.Count);
+        P++;
+    }
+    *Position = P;
+}
+
+static void CheckOv08d10ResetSettle(void)
+{
+    unsigned I, Resets = 0;
+    for (I = 0; I < E.Count; I++) {
+        unsigned Register;
+        if (E.Log[I].Kind != 1 || (E.Log[I].B >> 16) != 0x0E) continue;
+        Register = E.Log[I].B & 0xFFFFu;
+        if (E.Fitted->RegisterBytes == 1) Register &= 0xFFu;
+        if (Register != 0x20) continue;
+        CHECK(I + 2u < E.Count && E.Log[I + 1u].Kind == 3 &&
+              E.Log[I + 1u].A == 3000u && E.Log[I + 2u].Kind == 1 &&
+              (E.Log[I + 2u].B & 0xFFu) == 0x20u &&
+              (E.Log[I + 2u].B >> 16) == 0x0Bu);
+        Resets++;
+    }
+    CHECK(Resets == 2);
+}
+
 static uint64_t TableDelayUs(const MTK_SENSOR_TABLE *T)
 {
     unsigned I; uint64_t N = 0;
@@ -196,7 +239,7 @@ static void TestOpen(void)
 {
     for (unsigned Slot = 0; Slot < 2; Slot++) for (unsigned C = 0; C < 2; C++) {
         const MTK_SENSOR_DESC *D = MtkSensorCandidate(Slot, C); MTK_SENSOR S;
-        unsigned Writes = 0, Reads = 0, I, Expected, PowerDelay = 0, N, Count;
+        unsigned Writes = 0, Reads = 0, I, Expected, PowerDelay = 0, N, Count, Order;
         Fit(D, D->Addresses[0]);
         if (D->ModeRmw) for (I = 0; I < D->ModeRmw->Count; I++) E.Regs[D->ModeRmw->Ops[I].Address] = 0xFF;
         CHECK(MtkSensorAttach(&S, &Io, D, D->Addresses[0]) == MtkSensorOk);
@@ -210,7 +253,15 @@ static void TestOpen(void)
         CHECK(Writes == Expected && Reads == (D->ModeRmw ? D->ModeRmw->Count : 0u));
         for (I = 0; I < D->PowerSteps; I++) PowerDelay += D->Power[I].DelayMs * 1000u;
         CHECK(E.DelayUs == PowerDelay + TableDelayUs(D->BeforeId) + TableDelayUs(D->Init) + TableDelayUs(D->Mode) +
-            TableDelayUs(D->ModePost) + TableDelayUs(D->StreamOff));
+            TableDelayUs(D->ModePost) + TableDelayUs(D->StreamOff) +
+            (D->ExposureKind == MtkSensorExposureOv08d10 ? 6000u : 0u));
+        if (D->ExposureKind == MtkSensorExposureOv08d10) CheckOv08d10ResetSettle();
+        Order = 0;
+        CheckTableWriteOrder(D->BeforeId, &Order);
+        CheckTableWriteOrder(D->Init, &Order);
+        CheckTableWriteOrder(D->Mode, &Order);
+        CheckTableWriteOrder(D->ModePost, &Order);
+        CheckTableWriteOrder(D->StreamOff, &Order);
         /* Read-modify-write keeps the unmasked bits and sets the stock value. */
         for (N = 0, I = 0; N < E.Count; N++) {
             const MTK_SENSOR_RMW *R;
@@ -232,6 +283,8 @@ static void TestOpen(void)
         }
         Count = E.Count;
         CHECK(MtkSensorStream(&S, 1) == MtkSensorOk && S.Streaming);
+        Order = Count;
+        CheckTableWriteOrder(D->StreamOn, &Order);
         for (I = Count, N = 0; I < E.Count; I++) N += E.Log[I].Kind == 1;
         CHECK(N == TableWrites(D->StreamOn));
         CHECK(MtkSensorClose(&S) == MtkSensorOk && !S.Powered && !S.Opened && AllLow());
@@ -323,6 +376,75 @@ static void TestExposure(void)
     CHECK(MtkSensorClose(&S) == MtkSensorIoError && !S.Powered && AllLow());
 }
 
+static void TestFaultRecovery(void)
+{
+    const MTK_SENSOR_DESC *D = MtkSensorCandidate(MTK_SENSOR_SLOT_FRONT, 1);
+    MTK_SENSOR S;
+    unsigned Order, AppliedFrameLength, TransfersBeforeRetry;
+
+    /* A failed configure followed by a failed all-low rollback leaves the
+     * last-known powered bit intact and blocks reuse until cleanup succeeds. */
+    Fit(D, D->Addresses[0]);
+    CHECK(MtkSensorAttach(&S, &Io, D, D->Addresses[0]) == MtkSensorOk);
+    E.FailAt = 1;
+    E.FailPinAt = D->PowerSteps + 1u;
+    CHECK(MtkSensorOpen(&S) == MtkSensorIoError && S.Powered && !S.Opened &&
+          S.PowerDirty && S.ConfigDirty && S.CleanupPending &&
+          S.CleanupStatus == MtkSensorIoError && S.CleanupStep == MtkSensorStepPowerOff);
+    E.FailAt = 0;
+    E.FailPinAt = 0;
+    CHECK(MtkSensorOpen(&S) == MtkSensorOk && S.Powered && S.Opened &&
+          !S.PowerDirty && !S.ConfigDirty && !S.CleanupPending);
+
+    /* A start can fail after its page select. The next start first replays
+     * the complete stock standby table, then retries stream-on. */
+    E.FailAt = E.Transfers + 2u;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorIoError && !S.Streaming &&
+          S.StreamDirty && S.CleanupPending);
+    E.FailAt = 0;
+    Order = E.Count;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorOk && S.Streaming && !S.StreamDirty);
+    CheckTableWriteOrder(D->StreamOff, &Order);
+    CheckTableWriteOrder(D->StreamOn, &Order);
+
+    /* A failed stop never claims that the sensor stopped. A later stop is
+     * idempotent and clears the dirty state only after the whole table works. */
+    E.FailAt = E.Transfers + 2u;
+    CHECK(MtkSensorStream(&S, 0) == MtkSensorIoError && S.Streaming && S.StreamDirty);
+    E.FailAt = 0;
+    CHECK(MtkSensorStream(&S, 0) == MtkSensorOk && !S.Streaming && !S.StreamDirty);
+
+    CHECK(MtkSensorSetExposure(&S, 400, 1024) == MtkSensorOk);
+    AppliedFrameLength = S.FrameLength;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorOk && S.Streaming);
+    E.FailAt = E.Transfers + 4u;
+    CHECK(MtkSensorSetExposure(&S, 700, 2048) == MtkSensorIoError && S.Streaming &&
+          S.ExposureDirty && S.Lines == 400 && S.Gain == 64 && S.FrameLength == AppliedFrameLength);
+
+    /* Fail the replay during the next start. Streaming remains off, while
+     * the pending exposure stays available for a complete later retry. */
+    E.FailAt = E.Transfers + 6u;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorIoError && !S.Streaming &&
+          !S.StreamDirty && S.ExposureDirty && S.CleanupPending);
+    E.FailAt = 0;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorOk && S.Streaming &&
+          !S.ExposureDirty && S.Lines == 700 && S.Gain == 128 &&
+          S.FrameLength == AppliedFrameLength);
+
+    /* If both stream-off and power-off fail, the next close retries GPIO
+     * cleanup without issuing I2C against a power-uncertain sensor. */
+    E.FailAt = E.Transfers + 2u;
+    E.FailPinAt = E.PinCalls + 1u;
+    CHECK(MtkSensorClose(&S) == MtkSensorIoError && S.Powered && S.Opened &&
+          S.Streaming && S.PowerDirty && S.StreamDirty && S.CleanupPending);
+    E.FailAt = 0;
+    E.FailPinAt = 0;
+    TransfersBeforeRetry = E.Transfers;
+    CHECK(MtkSensorClose(&S) == MtkSensorOk && E.Transfers == TransfersBeforeRetry &&
+          !S.Powered && !S.Opened && !S.Streaming && !S.PowerDirty &&
+          !S.StreamDirty && !S.CleanupPending && AllLow());
+}
+
 static void TestAuxProbe(void)
 {
     const MTK_SENSOR_DESC *QVGA = MtkSensorCandidate(MTK_SENSOR_SLOT_AUX_REAR, 0);
@@ -378,7 +500,11 @@ static void TestAuxProbe(void)
     Fit(0, 0);
     E.FailPinAt = QVGA->PowerSteps + 1u;
     CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorIoError &&
-          !S.Desc && E.Reads40 == 2 && !E.Reads21);
+          S.Desc == QVGA && S.ProbeCleanupOnly && S.Powered && S.PowerDirty && S.CleanupPending &&
+          E.Reads40 == 2 && !E.Reads21);
+    E.FailPinAt = 0;
+    CHECK(MtkSensorClose(&S) == MtkSensorOk && !S.Powered && !S.PowerDirty && AllLow());
+    CHECK(MtkSensorOpen(&S) == MtkSensorState);
 }
 
 static void TestAuxVga(void)
@@ -464,7 +590,7 @@ static void TestLimits(void)
 
 int main(void)
 {
-    TestDescriptors(); TestProbe(); TestOpen(); TestExposure(); TestLimits();
+    TestDescriptors(); TestProbe(); TestOpen(); TestExposure(); TestFaultRecovery(); TestLimits();
     TestAuxProbe(); TestAuxVga();
     printf("camera sensors: %u checks passed\n", Checks);
     return 0;

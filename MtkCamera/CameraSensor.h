@@ -128,13 +128,25 @@ typedef struct {
     MTK_SENSOR_IO Io;
     uint8_t Address;
     uint8_t Powered, Opened, Streaming;
+    /* A dirty flag means the last bus/GPIO operation may have changed only
+     * part of the hardware state. Calls that depend on that state must first
+     * complete the relevant cleanup sequence. */
+    uint8_t PowerDirty, ConfigDirty, StreamDirty, ExposureDirty;
+    uint8_t ProbeCleanupOnly; /* Desc is retained only so failed probe power-off can be retried. */
+    uint8_t CleanupPending;
     uint32_t FrameLength;    /* lines, as last written */
     uint32_t Lines;          /* exposure as last written */
     uint32_t Gain;           /* MediaTek units as last written */
+    /* A failed exposure write retains the requested, normalized values here
+     * so the next stream start can replay the full stock commit sequence. */
+    uint32_t PendingFrameLength, PendingLines, PendingGain;
     /* Diagnostics */
     uint8_t Step, FailedStep;
     uint16_t FailedRegister;
     MTK_SENSOR_STATUS FailedStatus;
+    uint8_t CleanupStep;
+    uint16_t CleanupRegister;
+    MTK_SENSOR_STATUS CleanupStatus;
     uint32_t ProbedIds[MTK_SENSOR_CANDIDATES]; /* last ID read per candidate, 0xFFFFFFFF on no answer */
 } MTK_SENSOR;
 
@@ -153,15 +165,17 @@ MTK_SENSOR_STATUS MtkSensorAttach(MTK_SENSOR *S, const MTK_SENSOR_IO *Io,
 
 /* Power sequence, init table, preview mode, then stream off: the sensor is
  * configured and in standby. AUX checks the ID again after power-on.
- * A failed open unwinds power; detection-only candidates return Unsupported. */
+ * A retry first completes any uncertain power cleanup; detection-only
+ * candidates return Unsupported. */
 MTK_SENSOR_STATUS MtkSensorOpen(MTK_SENSOR *S);
 MTK_SENSOR_STATUS MtkSensorStream(MTK_SENSOR *S, int On);
 /* Exposure in lines and analog gain in Q10 (1024 = 1x), clamped and
  * encoded as the stock set_shutter()/set_gain() do. Sensors with frame
  * length control can stretch it; GC030A uses the nominal frame budget. */
 MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t GainQ10);
-/* Stream off if needed, then the power sequence backwards. Always leaves
- * Powered clear; returns the first failure. */
+/* Stream off if needed, then the power sequence backwards. Powered and the
+ * other active flags clear only after every power-off GPIO succeeds. Dirty
+ * state remains retryable when cleanup fails; returns the first failure. */
 MTK_SENSOR_STATUS MtkSensorClose(MTK_SENSOR *S);
 
 /* AE limits of the preview mode; the slow limit lets the frame stretch to

@@ -38,7 +38,7 @@ def check_inf():
     inf.optionxform = str
     inf.read(HUB_INF)
     if (inf["Version"]["Class"] != "System"
-            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.3.14"
+            or inf["Version"]["DriverVer"] != "12/30/2026,0.1.4.0"
             or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
             or dict(inf["Models.NTarm64.10.0...26100"]) != {
                 "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
@@ -96,6 +96,10 @@ def check_decoder(work):
     recovery = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
     if 'FirstFrame' not in recovery or 'retry 0x00010000 IMGO_ERR' not in recovery:
         raise SystemExit('decode-camera-diag.py: CAMSV output retry')
+    struct.pack_into('<I4B2I', interrupted, 0x130 + 4*16, 1004, 18, 0, 9, 0, 0xC00000B5, 1)
+    timeline = wdk.run(sys.executable, '-I', DECODER, interrupted.hex())
+    if 'dma-timeline' not in timeline or 'attempt 1, interrupt FIFO overflow' not in timeline:
+        raise SystemExit('decode-camera-diag.py: interrupted DMA timeline')
     legacy = bytearray.fromhex(record)[:0x230]
     struct.pack_into("<II", legacy, 4, 1, len(legacy))
     previous = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", legacy.hex()))

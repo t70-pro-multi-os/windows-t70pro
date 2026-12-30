@@ -113,7 +113,8 @@ typedef enum {
   MtkCameraHubEventCsiTrim = 14, /* Status ACPI evaluation result, Value bit mask of trimmed CSI ports */
   MtkCameraHubEventDmaPool = 15, /* Status firmware reservation result, Value bytes mapped */
   MtkCameraHubEventGeometry = 16, /* first good stream, Detail 0 SENINF or 1 CAMSV, Value measured size */
-  MtkCameraHubEventDmaTail = 17   /* failed rear attempt, Value changed bytes | length per buffer << 16 */
+  MtkCameraHubEventDmaTail = 17,  /* failed rear attempt, Value changed bytes | length per buffer << 16 */
+  MtkCameraHubEventDmaTimeline = 18 /* hardware progress could not be reconciled, Value reason */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

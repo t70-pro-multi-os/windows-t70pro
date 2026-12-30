@@ -4,6 +4,7 @@
 
 #define LANE_MBPS(P) ((uint32_t)((uint64_t)((P##_PREVIEW_PIXEL_RATE) ? (P##_PREVIEW_PIXEL_RATE) : \
     (P##_PREVIEW_PCLK)) * (P##_RAW_BITS) / (P##_LANES) / 1000000u))
+#define OV08D10_RESET_SETTLE_US 3000u
 
 static const MTK_SENSOR_POWER_STEP Ov13b10Power[] = OV13B10_POWER_ON;
 static const MTK_SENSOR_POWER_STEP Ov13855Power[] = OV13855_POWER_ON;
@@ -94,6 +95,34 @@ static MTK_SENSOR_STATUS Fail(MTK_SENSOR *S, MTK_SENSOR_STATUS Status, uint16_t 
     return Status;
 }
 
+static void BeginOperation(MTK_SENSOR *S)
+{
+    S->FailedStatus = MtkSensorOk;
+    S->FailedStep = MtkSensorStepNone;
+    S->FailedRegister = 0;
+}
+
+static void UpdateCleanupPending(MTK_SENSOR *S)
+{
+    S->CleanupPending = (uint8_t)(S->PowerDirty || S->ConfigDirty ||
+        S->StreamDirty || S->ExposureDirty);
+    if (!S->CleanupPending) {
+        S->CleanupStatus = MtkSensorOk;
+        S->CleanupStep = MtkSensorStepNone;
+        S->CleanupRegister = 0;
+    }
+}
+
+static void CleanupFailed(MTK_SENSOR *S, uint16_t Register)
+{
+    if (S->CleanupStatus == MtkSensorOk) {
+        S->CleanupStatus = MtkSensorIoError;
+        S->CleanupStep = S->Step;
+        S->CleanupRegister = Register;
+    }
+    S->CleanupPending = 1;
+}
+
 static void DelayMs(MTK_SENSOR *S, uint32_t Ms)
 {
     if (Ms) S->Io.DelayUs(S->Io.Context, Ms * 1000u);
@@ -126,6 +155,12 @@ static MTK_SENSOR_STATUS RunTable(MTK_SENSOR *S, const MTK_SENSOR_TABLE *T)
         if (T->Regs[I].Address == MTK_SENSOR_REG_DELAY) { DelayMs(S, T->Regs[I].Value); continue; }
         R = Write(S, T->Regs[I].Address, (uint8_t)T->Regs[I].Value);
         if (R != MtkSensorOk) return R;
+        /* The local kernel OV08D10 start sequence uses usleep_range(3000,
+         * 4000) between these same soft-reset writes. Use its proven minimum
+         * while preserving the T70 table's register order. */
+        if (S->Desc->ExposureKind == MtkSensorExposureOv08d10 &&
+            T->Regs[I].Address == 0x20 && T->Regs[I].Value == 0x0E)
+            S->Io.DelayUs(S->Io.Context, OV08D10_RESET_SETTLE_US);
     }
     return MtkSensorOk;
 }
@@ -147,12 +182,16 @@ static MTK_SENSOR_STATUS PowerOn(MTK_SENSOR *S)
 {
     const MTK_SENSOR_DESC *D = S->Desc; uint32_t I;
     S->Step = MtkSensorStepPowerOn;
-    S->Powered = 1;
+    S->PowerDirty = 1;
+    UpdateCleanupPending(S);
     for (I = 0; I < D->PowerSteps; I++) {
         if (S->Io.SetPin(S->Io.Context, (MTK_SENSOR_PIN)D->Power[I].Pin, D->Power[I].High))
             return Fail(S, MtkSensorIoError, (uint16_t)(0x100u | D->Power[I].Pin));
         DelayMs(S, D->Power[I].DelayMs);
     }
+    S->Powered = 1;
+    S->PowerDirty = 0;
+    UpdateCleanupPending(S);
     return MtkSensorOk;
 }
 
@@ -161,14 +200,23 @@ static MTK_SENSOR_STATUS PowerOn(MTK_SENSOR *S)
 static MTK_SENSOR_STATUS PowerOff(MTK_SENSOR *S)
 {
     const MTK_SENSOR_DESC *D = S->Desc; uint32_t I; MTK_SENSOR_STATUS R = MtkSensorOk;
-    if (!S->Powered) return MtkSensorOk;
+    if (!S->Powered && !S->PowerDirty) return MtkSensorOk;
     S->Step = MtkSensorStepPowerOff;
+    S->PowerDirty = 1;
+    UpdateCleanupPending(S);
     for (I = D->PowerSteps; I-- > 0;) {
-        if (S->Io.SetPin(S->Io.Context, (MTK_SENSOR_PIN)D->Power[I].Pin, 0) && R == MtkSensorOk)
-            R = Fail(S, MtkSensorIoError, (uint16_t)(0x100u | D->Power[I].Pin));
+        if (S->Io.SetPin(S->Io.Context, (MTK_SENSOR_PIN)D->Power[I].Pin, 0)) {
+            uint16_t Register = (uint16_t)(0x100u | D->Power[I].Pin);
+            if (R == MtkSensorOk) R = Fail(S, MtkSensorIoError, Register);
+            CleanupFailed(S, Register);
+        }
         DelayMs(S, D->Power[I].DelayMs);
     }
+    if (R != MtkSensorOk) return R;
     S->Powered = S->Opened = S->Streaming = 0;
+    S->PowerDirty = S->ConfigDirty = S->StreamDirty = S->ExposureDirty = 0;
+    S->PendingFrameLength = S->PendingLines = S->PendingGain = 0;
+    UpdateCleanupPending(S);
     return R;
 }
 
@@ -226,8 +274,16 @@ MTK_SENSOR_STATUS MtkSensorProbe(MTK_SENSOR *S, const MTK_SENSOR_IO *Io, unsigne
     for (C = 0; C < MTK_SENSOR_CANDIDATES; C++) Probed[C] = 0xFFFFFFFFu;
     for (C = 0; C < MTK_SENSOR_CANDIDATES; C++) {
         const MTK_SENSOR_DESC *D = MtkSensorCandidate(Slot, C);
-        MtkSensorAttach(S, Io, D, D->Addresses[0]);
-        if (PowerOn(S) == MtkSensorOk && RunTable(S, D->BeforeId) == MtkSensorOk) {
+        MTK_SENSOR_STATUS R, Off;
+        uint8_t Found = D->Addresses[0];
+        int Matched = 0;
+
+        R = MtkSensorAttach(S, Io, D, D->Addresses[0]);
+        if (R != MtkSensorOk) return R;
+        S->ProbeCleanupOnly = 1;
+        R = PowerOn(S);
+        if (R == MtkSensorOk) R = RunTable(S, D->BeforeId);
+        if (R == MtkSensorOk) {
             S->Step = MtkSensorStepIdentify;
             for (A = 0; A < D->AddressCount; A++) {
                 S->Address = D->Addresses[A];
@@ -235,26 +291,37 @@ MTK_SENSOR_STATUS MtkSensorProbe(MTK_SENSOR *S, const MTK_SENSOR_IO *Io, unsigne
                     if (!ReadId(S, &Id)) continue;
                     Probed[C] = Id;
                     if (Id == D->Id) {
-                        uint8_t Found = S->Address;
-                        MTK_SENSOR_STATUS R = PowerOff(S);
-                        if (R != MtkSensorOk) return R;
-                        S->Address = Found;
-                        S->FailedStatus = MtkSensorOk;
-                        for (T = 0; T < MTK_SENSOR_CANDIDATES; T++) S->ProbedIds[T] = Probed[T];
-                        return MtkSensorOk;
+                        Found = S->Address;
+                        Matched = 1;
+                        break;
                     }
                 }
+                if (Matched) break;
             }
-        } else if (First == MtkSensorOk) {
-            First = S->FailedStatus;
         }
-        if (PowerOff(S) != MtkSensorOk) {
-            if (First == MtkSensorOk) First = MtkSensorIoError;
-            /* The AUX candidates share their switched rails. */
-            if (Slot == MTK_SENSOR_SLOT_AUX_REAR) break;
+
+        if (R != MtkSensorOk && First == MtkSensorOk) First = R;
+        Off = PowerOff(S);
+        if (Off != MtkSensorOk) {
+            S->Desc = D;
+            if (Matched) {
+                S->Address = Found;
+                S->ProbeCleanupOnly = 0;
+            }
+            for (T = 0; T < MTK_SENSOR_CANDIDATES; T++) S->ProbedIds[T] = Probed[T];
+            return R != MtkSensorOk ? R : Off;
+        }
+        if (Matched) {
+            S->Desc = D;
+            S->Address = Found;
+            S->ProbeCleanupOnly = 0;
+            S->FailedStatus = MtkSensorOk;
+            for (T = 0; T < MTK_SENSOR_CANDIDATES; T++) S->ProbedIds[T] = Probed[T];
+            return MtkSensorOk;
         }
     }
     S->Desc = 0;
+    S->ProbeCleanupOnly = 0;
     for (C = 0; C < MTK_SENSOR_CANDIDATES; C++) S->ProbedIds[C] = Probed[C];
     return First == MtkSensorOk ? MtkSensorNotFound : First;
 }
@@ -277,37 +344,101 @@ MTK_SENSOR_STATUS MtkSensorOpen(MTK_SENSOR *S)
 {
     const MTK_SENSOR_DESC *D; MTK_SENSOR_STATUS R;
     if (!S || !S->Desc || !Ready(&S->Io)) return MtkSensorInvalid;
-    if (S->Powered) return MtkSensorState;
+    BeginOperation(S);
+    if (S->PowerDirty) {
+        R = PowerOff(S);
+        if (R != MtkSensorOk) return R;
+    }
+    if (S->ProbeCleanupOnly) return MtkSensorState;
+    if (S->Powered || S->Opened || S->ConfigDirty || S->StreamDirty || S->ExposureDirty)
+        return MtkSensorState;
     D = S->Desc;
-    S->FailedStatus = MtkSensorOk;
     if (!D->CsiDataType) {
         S->Step = MtkSensorStepMode;
         return Fail(S, MtkSensorUnsupported, 0);
     }
     R = PowerOn(S);
     if (R == MtkSensorOk && D->Slot == MTK_SENSOR_SLOT_AUX_REAR) R = VerifyAuxId(S);
-    if (R == MtkSensorOk) { S->Step = MtkSensorStepInit; R = RunTable(S, D->BeforeId); }
+    if (R == MtkSensorOk) {
+        S->ConfigDirty = 1;
+        UpdateCleanupPending(S);
+        S->Step = MtkSensorStepInit;
+        R = RunTable(S, D->BeforeId);
+    }
     if (R == MtkSensorOk) R = RunTable(S, D->Init);
     if (R == MtkSensorOk) { S->Step = MtkSensorStepMode; R = RunTable(S, D->Mode); }
     if (R == MtkSensorOk) { S->Step = MtkSensorStepModeRmw; R = RunRmw(S, D->ModeRmw); }
     if (R == MtkSensorOk) { S->Step = MtkSensorStepMode; R = RunTable(S, D->ModePost); }
     /* OV8856 mode settings end streaming; every sensor leaves Open in standby. */
     if (R == MtkSensorOk) { S->Step = MtkSensorStepStreamOff; R = RunTable(S, D->StreamOff); }
-    if (R != MtkSensorOk) { PowerOff(S); return R; }
+    if (R != MtkSensorOk) {
+        (void)PowerOff(S);
+        return R;
+    }
+    S->ConfigDirty = S->StreamDirty = S->ExposureDirty = 0;
     S->Opened = 1; S->Streaming = 0;
     S->FrameLength = D->FrameLength; S->Lines = 0; S->Gain = 0;
+    S->PendingFrameLength = S->PendingLines = S->PendingGain = 0;
+    UpdateCleanupPending(S);
     return MtkSensorOk;
+}
+
+static MTK_SENSOR_STATUS CommitPendingExposure(MTK_SENSOR *S);
+
+static MTK_SENSOR_STATUS StreamOff(MTK_SENSOR *S)
+{
+    MTK_SENSOR_STATUS R;
+    S->Step = MtkSensorStepStreamOff;
+    R = RunTable(S, S->Desc->StreamOff);
+    if (R == MtkSensorOk) {
+        S->Streaming = 0;
+        S->StreamDirty = 0;
+        UpdateCleanupPending(S);
+    } else {
+        S->StreamDirty = 1;
+        CleanupFailed(S, S->FailedRegister);
+    }
+    return R;
+}
+
+static MTK_SENSOR_STATUS StreamOn(MTK_SENSOR *S)
+{
+    MTK_SENSOR_STATUS R;
+    S->Step = MtkSensorStepStreamOn;
+    R = RunTable(S, S->Desc->StreamOn);
+    if (R == MtkSensorOk) {
+        S->Streaming = 1;
+        S->StreamDirty = 0;
+        UpdateCleanupPending(S);
+    } else {
+        S->StreamDirty = 1;
+        UpdateCleanupPending(S);
+    }
+    return R;
 }
 
 MTK_SENSOR_STATUS MtkSensorStream(MTK_SENSOR *S, int On)
 {
     MTK_SENSOR_STATUS R;
     if (!S || !S->Desc) return MtkSensorInvalid;
-    if (!S->Opened) return MtkSensorState;
-    S->Step = On ? MtkSensorStepStreamOn : MtkSensorStepStreamOff;
-    R = RunTable(S, On ? S->Desc->StreamOn : S->Desc->StreamOff);
-    if (R == MtkSensorOk) S->Streaming = On ? 1 : 0;
-    return R;
+    BeginOperation(S);
+    if (!S->Opened || !S->Powered || S->PowerDirty || S->ConfigDirty)
+        return MtkSensorState;
+    if (!On) {
+        if (!S->Streaming && !S->StreamDirty) return MtkSensorOk;
+        return StreamOff(S);
+    }
+
+    if (S->Streaming && !S->StreamDirty && !S->ExposureDirty) return MtkSensorOk;
+    if (S->Streaming || S->StreamDirty) {
+        R = StreamOff(S);
+        if (R != MtkSensorOk) return R;
+    }
+    if (S->ExposureDirty) {
+        R = CommitPendingExposure(S);
+        if (R != MtkSensorOk) return R;
+    }
+    return StreamOn(S);
 }
 
 static uint32_t Clamp(uint32_t V, uint32_t Low, uint32_t High) { return V < Low ? Low : V > High ? High : V; }
@@ -330,17 +461,12 @@ static MTK_SENSOR_STATUS SetGc030aExposure(MTK_SENSOR *S, uint32_t Lines, uint32
     return R;
 }
 
-MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t GainQ10)
+static MTK_SENSOR_STATUS WriteExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t Fl, uint32_t Gain)
 {
-    const MTK_SENSOR_DESC *D; uint32_t Fl, Gain, Reg, V; MTK_SENSOR_STATUS R = MtkSensorOk;
-    if (!S || !S->Desc) return MtkSensorInvalid;
-    if (!S->Opened) return MtkSensorState;
-    D = S->Desc;
+    const MTK_SENSOR_DESC *D = S->Desc;
+    uint32_t Reg, V;
+    MTK_SENSOR_STATUS R = MtkSensorOk;
     S->Step = MtkSensorStepExposure;
-    /* write_shutter(): stretch the frame when the exposure needs it. */
-    Lines = Clamp(Lines, D->MinShutter, D->MaxFrameLength - D->Margin);
-    Fl = Lines > D->FrameLength - D->Margin ? Lines + D->Margin : D->FrameLength;
-    Gain = Clamp(GainQ10 / 16u + (GainQ10 % 16u >= 8u), D->MinGain, D->MaxGain);
     switch (D->ExposureKind) {
     case MtkSensorExposureOv13b10:
     case MtkSensorExposureOv13855:
@@ -397,15 +523,70 @@ MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t G
     default:
         return Fail(S, MtkSensorUnsupported, 0);
     }
-    if (R == MtkSensorOk) { S->FrameLength = Fl; S->Lines = Lines; S->Gain = Gain; }
     return R;
+}
+
+static MTK_SENSOR_STATUS CommitExposureValues(MTK_SENSOR *S, uint32_t Fl,
+    uint32_t Lines, uint32_t Gain)
+{
+    MTK_SENSOR_STATUS R = WriteExposure(S, Lines, Fl, Gain);
+    if (R == MtkSensorOk) {
+        S->FrameLength = Fl;
+        S->Lines = Lines;
+        S->Gain = Gain;
+        S->ExposureDirty = 0;
+        S->PendingFrameLength = S->PendingLines = S->PendingGain = 0;
+    } else {
+        S->ExposureDirty = 1;
+    }
+    UpdateCleanupPending(S);
+    return R;
+}
+
+static MTK_SENSOR_STATUS CommitPendingExposure(MTK_SENSOR *S)
+{
+    if (!S->ExposureDirty) return MtkSensorOk;
+    return CommitExposureValues(S, S->PendingFrameLength, S->PendingLines, S->PendingGain);
+}
+
+MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t GainQ10)
+{
+    const MTK_SENSOR_DESC *D;
+    uint32_t Fl, Gain;
+    if (!S || !S->Desc) return MtkSensorInvalid;
+    BeginOperation(S);
+    if (!S->Opened || !S->Powered || S->PowerDirty || S->ConfigDirty || S->StreamDirty)
+        return MtkSensorState;
+    D = S->Desc;
+    /* Normalize the request once; a failed multi-register commit is replayed
+     * from this exact value before the next stream start. */
+    Lines = Clamp(Lines, D->MinShutter, D->MaxFrameLength - D->Margin);
+    Fl = Lines > D->FrameLength - D->Margin ? Lines + D->Margin : D->FrameLength;
+    Gain = Clamp(GainQ10 / 16u + (GainQ10 % 16u >= 8u), D->MinGain, D->MaxGain);
+    if (D->ExposureKind == MtkSensorExposureOv13b10 ||
+        D->ExposureKind == MtkSensorExposureOv13855) {
+        Lines &= ~1u;
+        Fl &= ~1u;
+    } else if (D->ExposureKind == MtkSensorExposureOv8856) {
+        Fl = ((Fl + 1u) >> 1) << 1;
+    } else if (D->ExposureKind == MtkSensorExposureOv08d10) {
+        Fl &= ~1u;
+    }
+    S->PendingFrameLength = Fl;
+    S->PendingLines = Lines;
+    S->PendingGain = Gain;
+    S->ExposureDirty = 1;
+    UpdateCleanupPending(S);
+    return CommitExposureValues(S, Fl, Lines, Gain);
 }
 
 MTK_SENSOR_STATUS MtkSensorClose(MTK_SENSOR *S)
 {
     MTK_SENSOR_STATUS R = MtkSensorOk, P;
     if (!S || !S->Desc) return MtkSensorInvalid;
-    if (S->Streaming) R = MtkSensorStream(S, 0);
+    BeginOperation(S);
+    if (S->Powered && !S->PowerDirty && S->Opened && (S->Streaming || S->StreamDirty))
+        R = StreamOff(S);
     P = PowerOff(S);
     return R != MtkSensorOk ? R : P;
 }

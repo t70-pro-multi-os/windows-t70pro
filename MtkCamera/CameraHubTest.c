@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "CameraHubCore.h"
 
 static unsigned Checks;
@@ -97,6 +98,8 @@ static int Transfer(void *C, unsigned Slot, uint8_t Address, const uint8_t *W, u
     if (E.FailTransferAt && E.Transfers == E.FailTransferAt) return 1;
     D = E.Fitted[Slot];
     if (!D || Address != E.Address[Slot] || !Powered(Slot)) return 1;
+    for (unsigned Other = 0; Other < Hub.SlotCount; ++Other)
+        if (Other != Slot) CHECK(!Hub.Sensor[Other].Powered && !Hub.Sensor[Other].PowerDirty);
     if (Slot != MTK_SENSOR_SLOT_REAR) CHECK(!E.Lines[MtkHubLineRearRst]);
     if (Slot != MTK_SENSOR_SLOT_FRONT) CHECK(!E.Lines[MtkHubLineFrontRst]);
     if (Slot != MTK_SENSOR_SLOT_AUX_REAR && Hub.SlotCount == MTK_SENSOR_SLOTS)
@@ -174,6 +177,17 @@ static int Service(void)
 static int Late(uint32_t Sofs, uint32_t Dones)
 {
     return MtkCamHubEvent(&Hub, MtkCamSocInterrupt(&Hub.Soc), Sofs, Dones, E.Now);
+}
+/* Capture a status and its progress sample without processing or refilling;
+ * ordered tests can hold these records and deliver them independently. */
+static MTK_HUB_DMA_EVENT Snapshot(void)
+{
+    MTK_HUB_DMA_EVENT Event = {0};
+    Event.Flags = MtkCamSocInterrupt(&Hub.Soc);
+    Event.Time = E.Now;
+    if (MtkCamSocQueue(&Hub.Soc, &Event.Queued, &Event.Frame) == MtkCamOk)
+        Event.SampleValid = 1;
+    return Event;
 }
 static void Raise(uint32_t Bits) { *Cr(MtkCamCamsv, 0x1C) |= Bits; }
 static void Sof(void)
@@ -313,6 +327,11 @@ static void TestInitialize(void)
     Bad = Io; Bad.Lock = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
     Bad = Io; Bad.Soc.LeaseWrite = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
     Board();
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, Flags) == 0);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, Queued) == 4);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, Frame) == 8);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, SampleValid) == 9);
+    CHECK(offsetof(MTK_HUB_DMA_EVENT, Time) == 16 && sizeof(MTK_HUB_DMA_EVENT) == 24);
     for (I = 0; I < BUFFERS; I++) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
     CHECK(MtkCamHubSetBuffers(&Hub, 3, BUFFER_BYTES, Va, Pa) == MtkHubInvalid);
     CHECK(MtkCamHubSetBuffers(&Hub, 7, BUFFER_BYTES, Va, Pa) == MtkHubInvalid);
@@ -452,6 +471,22 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
 }
 
+/* A failed power-off is retried before the other sensor receives any I2C. */
+static void TestFailedPowerOffHandoff(void)
+{
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk);
+    E.FailLineAt = E.LineCalls + 1u;
+    CHECK(MtkCamHubStop(&Hub) == MtkHubSensorFailed && Hub.Active == -1);
+    CHECK(Hub.Sensor[1].Powered && Hub.Sensor[1].PowerDirty);
+    const unsigned Transfers = E.Transfers;
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
+    CHECK(E.Transfers > Transfers);
+    CHECK(!Hub.Sensor[1].Powered && !Hub.Sensor[1].PowerDirty && Hub.Active == 0);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
+}
+
 static void TestStream(int CountAtEnd, int QueueAtStart)
 {
     uint32_t Index, Dropped, Lines, Gain, I, Before; uint64_t Seq; int64_t Time;
@@ -562,7 +597,6 @@ static void TestHeld(void)
  * and every published frame is the one it claims to be. */
 static void TestEvents(void)
 {
-    uint32_t Resyncs;
     Board();
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk && Take(0) == 1);
     /* Error while written: not published. */
@@ -581,46 +615,104 @@ static void TestEvents(void)
     Sof(); Done(); CHECK(Service() == 1 && Take(0) == E.Frame);
     /* HW pass1 done alone finishes nothing. */
     Sof(); Service(); Raise(1u << 11); CHECK(Service() == 0 && Nothing()); Done(); CHECK(Service() == 1 && Take(0) == E.Frame);
-    /* A late DPC: a whole frame and the start of the next. CAMSV had one
-     * buffer queued: the first frame is good, the second was dropped. */
-    Resyncs = Hub.Resyncs;
-    Sof(); Done(); Sof(); CHECK(Late(2, 1) == 1 && Hub.Resyncs == Resyncs + 1 && Take(0) == E.Frame - 1);
-    Done(); CHECK(Service() == 0);
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
-    /* Later still: two frames went by, one into the queued buffer. */
-    Sof(); Service(); Done(); Sof(); Done(); CHECK(Late(1, 2) == 1 && Take(0) == E.Frame);
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
-    /* A missed DONE: the next one finishes both frames, the newer is ready. */
-    Sof(); Service(); Done(); (void)MtkCamSocInterrupt(&Hub.Soc);
-    Sof(); CHECK(Service() == 0); Done(); CHECK(Service() == 1 && Take(0) == E.Frame);
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
     /* A DONE that finished no buffer is ignored. */
     Raise(1u << 12); CHECK(Service() == 0 && Nothing());
-    /* Interrupt status that reads all ones marks the frame bad. */
-    Sof(); Service(); *Cr(MtkCamCamsv, 0x1C) = 0xFFFFFFFFu; CHECK(Service() == 0); Done(); CHECK(Service() == 0 && Nothing());
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
-    /* A frame starts between queueing its buffer and reading the counter:
-     * it and the next one are lost, and no other frame passes for them. */
-    Sof(); Done(); M.SofOnQueue = 1; CHECK(Service() == 1 && Take(0) == E.Frame && !M.SofOnQueue); E.Frame++;
-    CHECK(Service() == 0); Done(); CHECK(Service() == 0 && Nothing());
-    CHECK(EmitFrame() == 0 && Nothing());
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
-    /* A frame starts right before its buffer is queued: only it is lost. */
-    Sof(); Done(); M.SofOnQueue = 2; CHECK(Service() == 1 && Take(0) == E.Frame && !M.SofOnQueue); E.Frame++;
-    CHECK(Service() == 0); Done(); CHECK(Service() == 0 && Nothing());
-    CHECK(EmitFrame() == 1 && Take(0) == E.Frame);
-    /* SOF and DONE bits without counts (interrupts another call counted)
-     * finish nothing. */
-    {
-        uint32_t Sofs = Hub.Sofs, Dones = Hub.Dones;
-        Sof(); Done();
-        CHECK(MtkCamHubEvent(&Hub, MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE, 0, 0, E.Now) == 0 && Nothing());
-        CHECK(Hub.Sofs == Sofs && Hub.Dones == Dones);
-        CHECK(Service() == 1 && Take(0) == E.Frame && Hub.Sofs == Sofs + 1u && Hub.Dones == Dones + 1u);
-    }
+    /* An all-ones status is inconsistent progress and requires a fenced
+     * restart; the in-flight address cannot be returned. */
+    Sof(); Service(); *Cr(MtkCamCamsv, 0x1C) = 0xFFFFFFFFu;
+    CHECK(Service() == 0 && Hub.RingPoisoned);
+    Done(); CHECK(Service() == 0 && Nothing());
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk && EmitFrame() == 1 && Take(0) == E.Frame);
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
     /* Events after stop are ignored. */
     CHECK(MtkCamHubEvent(&Hub, MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE, 1, 1, 0) == 0);
+}
+
+/* The ordered API consumes immutable IRQ samples and never refills inside
+ * historical progress. Refill is tested separately at the drain boundary. */
+static void TestOrderedOwnership(void)
+{
+    MTK_HUB_DMA_EVENT SofEvent, DoneEvent, Combined, Invalid, Newer;
+    uint32_t Index; uint64_t Sequence; unsigned Writes;
+
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk);
+    CHECK(Take(0) == 1);
+
+    /* Process a start and completion without refilling between them. */
+    E.Now++;
+    Sof(); SofEvent = Snapshot();
+    Writes = M.LogCount;
+    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0);
+    CHECK(Hub.ActiveBuffer != MTK_HUB_NO_BUFFER && Hub.ArmedBuffer == MTK_HUB_NO_BUFFER);
+    CHECK(M.LogCount == Writes);
+    E.Now++;
+    Done(); DoneEvent = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &DoneEvent) == 1);
+    CHECK(Hub.ActiveBuffer == MTK_HUB_NO_BUFFER && Hub.ArmedBuffer == MTK_HUB_NO_BUFFER);
+    CHECK(M.LogCount == Writes && MtkCamHubRefill(&Hub) == 0);
+    CHECK(Hub.ArmedBuffer != MTK_HUB_NO_BUFFER && Take(0) == 2);
+
+    /* A single snapshot can report the frame's SOF and DONE together. */
+    Sof(); Done(); Combined = Snapshot();
+    CHECK((Combined.Flags & (MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE)) ==
+        (MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE));
+    CHECK(MtkCamHubProcessEvent(&Hub, &Combined) == 1);
+    CHECK(Hub.ActiveBuffer == MTK_HUB_NO_BUFFER && Hub.ArmedBuffer == MTK_HUB_NO_BUFFER);
+    CHECK(Take(0) == 3);
+
+    /* A live completion can overtake the DPC's empty check. Refill defers;
+     * the later DONE snapshot retires the active address and permits refill. */
+    CHECK(MtkCamHubRefill(&Hub) == 0);
+    Sof(); E.Now++; SofEvent = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0);
+    CHECK(Hub.ActiveBuffer != MTK_HUB_NO_BUFFER && Hub.ArmedBuffer == MTK_HUB_NO_BUFFER);
+    Done();
+    Writes = M.LogCount;
+    CHECK(MtkCamHubRefill(&Hub) == 0 && !Hub.RingPoisoned);
+    CHECK(Hub.ArmedBuffer == MTK_HUB_NO_BUFFER && M.LogCount == Writes);
+    E.Now++; DoneEvent = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &DoneEvent) == 1);
+    CHECK(MtkCamHubRefill(&Hub) == 0 && Hub.ArmedBuffer != MTK_HUB_NO_BUFFER);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CheckFrame(Index, Sequence);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+
+    /* Invalid progress quarantines the in-flight DMA and blocks Acquire;
+     * already client-owned pixels survive the stop fence. */
+    CHECK(EmitFrame() == 1);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CheckFrame(Index, Sequence);
+    Sof(); E.Now++; SofEvent = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0);
+    Invalid = SofEvent; Invalid.Flags = MTK_CAM_IRQ_ERROR; Invalid.SampleValid = 0; E.Now++;
+    Invalid.Time = E.Now;
+    CHECK(MtkCamHubProcessEvent(&Hub, &Invalid) == 0 && Hub.RingPoisoned);
+    CHECK(MtkCamHubRefill(&Hub) != 0);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Writes, NULL, NULL, NULL, NULL, NULL, NULL) == MtkHubNoEntries);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && MtkCamHubHeld(&Hub) == 1);
+    CheckFrame(Index, Sequence);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+
+    /* Reversed records cannot finish an address whose SOF was not processed. */
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk && Take(0) == 1);
+    E.Now++;
+    Sof(); SofEvent = Snapshot();
+    E.Now++;
+    Done(); Newer = Snapshot();
+    CHECK(MtkCamHubProcessEvent(&Hub, &Newer) == 0 && Hub.RingPoisoned);
+    CHECK(MtkCamHubProcessEvent(&Hub, &SofEvent) == 0);
+    CHECK(MtkCamHubRefill(&Hub) != 0 && Nothing());
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
+
+    /* The legacy count adapter cannot reconstruct a coalesced history. */
+    Board();
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk && Take(0) == 1);
+    Sof(); Done(); Sof();
+    CHECK(Late(2, 1) == 0 && Hub.RingPoisoned && Nothing());
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
 }
 
 /* Exposure written during frame k reaches frames from k + 2 on. */
@@ -781,9 +873,11 @@ int main(void)
     TestProbe();
     TestTabletSwitch(MtkCamsv2);
     TestTabletSwitch(MtkCamsv4);
+    TestFailedPowerOffHandoff();
     for (int I = 0; I < 4; I++) TestStream(I & 1, I >> 1);
     TestHeld();
     TestEvents();
+    TestOrderedOwnership();
     TestExposure();
     TestFailures();
     TestFlash();

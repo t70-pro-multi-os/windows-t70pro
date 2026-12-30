@@ -12,8 +12,8 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.14 binds the expanded CAMS resources under `ACPI\HANA67AF` and
-supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
+MtkCameraHub 0.1.4.0 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+supports the earlier `ACPI\HANA67AB` layout. The hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
 The shipping GC6153-labeled initialization programs a 1600×1200 window and
@@ -43,9 +43,15 @@ FIFO for the four-lane rear stream. Firmware with IRQ 391 and the original
 register window continues to use camera mux 5 and CAMSV2. IMGO writes
 packed RAW10 to memory. The register values and their order come from the vendor libraries `libcam.halsensor.so`
 (receiver) and `libimageio_plat_drv.so` (CAMSV); `CameraSoc.c` names the
-function at each step. The receiver and CAMSV run before the sensor streams.
-CAMSV owns a queued buffer until its frame buffer control no longer counts
-it, and drops a frame that starts with none queued.
+function at each step. The sensor stays in standby while the receiver resets
+its packet filters, loads PHY settings and attaches the route. The hub then
+sets up CAMSV and arms the first image and header while interrupts and the
+viewfinder are disabled. It records the buffer owner, enables capture, and
+starts the sensor. CAMSV drops a frame that starts with no buffer queued.
+A failed sensor stop retains the pending rail and clock state until cleanup
+completes. The hub checks this before it starts a different slot on the
+shared rails. OV08D10 soft reset includes the 3 ms settling delay used
+between the same register writes in the kernel sensor driver.
 
 SENINF runs at 208 MHz (univpll_d6_d2). The stock preloader selects
 286 MHz (npupll_ck), so the settle and trail counts are converted to
@@ -98,6 +104,8 @@ how many bytes it mapped. Event 10 reports the ring. Older firmware
 and invalid or unavailable reservations use the early and per-stream
 Windows allocation paths. When hardware is released the driver unmaps
 the region. Its physical pages belong to the firmware reservation.
+Windows-allocated pages are returned only after CAMSV reset and writer
+readback or both CAM power-off acknowledgements establish DMA retirement.
 
 ### Rear preview and orientation
 
@@ -155,19 +163,27 @@ the read of CAMSV2 INT_STATUS at 0x1c. The returned value was 0x10000
 (SV_IMGO_ERR). This establishes the output fault at the interrupt, but
 does not identify what caused the first failed DMA.
 
-The hub arms both the image and its 64-byte frame header before enabling
-interrupts. On a level-triggered fault, it gates only the affected bits
-and checks the enable register. SOF and DONE remain available. A clean
-SOF restores the gated sources. Stop and a failed start fence the ISR
-and drain the device's own frame DPC before the next stream can start.
-An unconfirmed buffer is never returned to a caller.
+The ISR captures CAMSV status once, together with a timestamp and a
+TG/FBC sample. A FIFO passes those ordered records to the DPC. The DPC
+matches frame start and completion evidence to the queued DMA address,
+then either publishes the clean buffer or discards it. It refills after
+draining the snapshots. A missing or inconsistent snapshot invalidates
+the outstanding DMA evidence and starts recovery. A held client frame
+remains owned by its client.
+
+On a level-triggered fault the ISR gates the affected bits. SOF and DONE
+remain enabled, and a clean SOF restores the gated sources. Stop masks
+the interrupt, fences the ISR and drains the frame DPC before resetting
+CAMSV. The same retirement path handles a partially programmed start.
 
 A clean frame cancels recovery. After 400 ms without a frame following
 an IMGO output fault the hub may restart once at startup or once during
 an active stream. Only the passive worker waits. A second stall ends the
 stream with a timeout, and a new start has a fresh recovery budget. Event
 13 identifies the error bits, with detail 0 at stop, 1 for startup retry
-and 2 for live recovery. First-start markers are tracked for each slot.
+and 2 for live recovery. Event 18 identifies FIFO overflow, an unstable
+hardware sample, an interrupt failure or DMA progress the hub could
+not reconcile. First-start markers are tracked for each slot.
 These paths have host coverage. Check live preview and switching after
 installing the signed update and restarting Windows.
 
