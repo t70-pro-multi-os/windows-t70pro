@@ -63,13 +63,45 @@ The method returns only the camera trim words from LK devinfo. Missing
 or invalid calibration keeps the vendor defaults. Hub diagnostic event
 14 reports the ACPI result and which CSI ports have a trim.
 
-The firmware reserves CAM A/B, their inner registers, RAW clock controls,
-larb16/17 and GSIV384/385 in a separate ACPI device. CAMS.CIRS supplies
-that resource template to the hub for discovery. Event 20 reports template
-validation and the two interrupt numbers. This discovery performs no ISP
-register access and reserves no additional resources on CAMS.
+### CAM A/B
 
-### DMA buffer lifetime
+The stock G3D1 Android V1.08 Pass1 route goes through `NormalPipe`,
+`CamIOPipe` and `CamPathPass1`. The paired Windows profile starts a
+single RAW CAM engine, routes the selected sensor's CSI stream to its TG,
+and delivers packed Bayer10 from IMGO to the camera capture driver.
+The sensor register tables remain in `Sensors/ov13855.c`,
+`Sensors/ov08d10.c` and the other sensor-named files.
+
+Firmware built with `T70_CAMERA_MAIN_ISP=1` assigns the RAW windows and
+GSIV384/385 to `CAMS` under HID `HANA67D1`. Build its matching hub with
+`python3 build.py --main-isp`. The paired hub INF starts at version
+`0.0.0.0` and is generated from the checked-in INF. The paired firmware
+depends on `SPM0` for the V2 raw power lease and on `VCU0` for the camera
+IOMMU lease. VCU owns the bank-2 page tables. The hub configures the
+selected CAM LARB's IMGO and CQI ports and pins the frame and CQ pages
+until DMA retirement and IOMMU invalidation have completed.
+
+The default hub profile uses HANA67AB/HANA67AF. In that profile CISP
+reserves the primary ISP resources and CAMS.CIRS describes them. In the
+paired profile the same CIRS template is checked against the assigned
+resources before any RAW register access. Event 20 records the
+resource validation and the two interrupt numbers.
+
+The front sensor delivers 1632×1224 with 2040 packed bytes in a line and
+a 2048-byte pitch. The rear sensor delivers 2112×1568 with 2640 packed
+bytes in a line and a 2688-byte pitch. TG uses pixels and lines. IMGO
+uses a byte width and an independent pitch. CQ0 establishes the
+initial register bank with the viewfinder closed. The hub publishes
+a buffer only after an attributed start, Pass1 completion, IMGO
+completion and an empty FBC. Uncertain DMA ownership requires a reset
+before the backing memory can be released.
+
+The host tests exercise starts and switches through both sensors,
+first-frame completion and reset retry with a held frame. The capture
+tests apply the front and rear mounts and all four client roll angles
+to the full RAW geometry while the video and still pins are running.
+
+### CAMSV DMA buffer lifetime
 
 Hub 0.1.3.12 asked Windows for its ring at the first stream request.
 After an R9 boot, both OV13855 and OV08D10 failed before the receiver

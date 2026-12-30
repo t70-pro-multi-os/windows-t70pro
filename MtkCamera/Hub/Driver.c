@@ -29,6 +29,11 @@
 #include "CameraHubCore.h"
 #include "../../MtkSpm/CamPowerInterface.h"
 #include "HubDiag.h"
+#if defined(MTK_CAMERA_NATIVE_ISP)
+#include "CameraDma.h"
+#include "../CameraMainIsp.h"
+#include "../CameraMainPower.h"
+#endif
 
 #define HUB_SENSOR_I2C 5u
 #define HUB_LENS_I2C 7u
@@ -46,10 +51,12 @@
 #define HUB_DMA_RESOURCE_BYTES 14u
 #define HUB_MEMORY32_FIXED_BYTES 12u
 #define HUB_EXTENDED_INTERRUPT_BYTES 9u
-#define HUB_MAIN_ISP_WINDOWS 8u
+#define HUB_MAIN_ISP_CIRS_WINDOWS 8u
+#define HUB_MAIN_ISP_WINDOWS 9u
 #define HUB_MAIN_ISP_INTERRUPTS 2u
+#define HUB_MAIN_ISP_FIFO 32u
 #define HUB_MAIN_ISP_RESOURCE_BYTES \
-  (HUB_MAIN_ISP_WINDOWS * HUB_MEMORY32_FIXED_BYTES + \
+  (HUB_MAIN_ISP_CIRS_WINDOWS * HUB_MEMORY32_FIXED_BYTES + \
    HUB_MAIN_ISP_INTERRUPTS * HUB_EXTENDED_INTERRUPT_BYTES + 2u)
 #define HUB_FLASH_MAX_MS 1000u
 #define HUB_TARGET_TIMEOUT_MS 50
@@ -88,11 +95,39 @@ typedef struct _HUB_DEVICE {
   KEVENT FrameEvent;
   PVOID Map[MtkCamRegions];
   MTK_CAMSV Camsv;
+  /* Assigned only on the paired native profile. Prepared at PASSIVE_LEVEL,
+   * consumed by the native engine only after its power domain is on. */
+  PVOID MainIspMap[HUB_MAIN_ISP_WINDOWS];
+  ULONG MainIspGsiv[HUB_MAIN_ISP_INTERRUPTS];
+  ULONG MainIspVector[HUB_MAIN_ISP_INTERRUPTS];
+  ULONG MainIspWindowMask, MainIspInterruptMask;
+  BOOLEAN MainIspSeen, MainIspAssigned, MainIspMapped;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  WDFINTERRUPT MainInterrupt[HUB_MAIN_ISP_INTERRUPTS];
+  WDFDPC MainDpc[HUB_MAIN_ISP_INTERRUPTS];
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR MainIrqRaw[HUB_MAIN_ISP_INTERRUPTS];
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR MainIrqTranslated[HUB_MAIN_ISP_INTERRUPTS];
+  volatile LONG MainIrqLive[HUB_MAIN_ISP_INTERRUPTS];
+  volatile LONG MainIrqHead, MainIrqTail, MainIrqDrain, MainIrqFault;
+  struct {
+    MTK_CAM_MAIN_PROGRESS Progress;
+    LONGLONG Time;
+  } MainIrqEvents[HUB_MAIN_ISP_FIFO];
+  MTK_CAMERA_DMA MainDma;
+  BOOLEAN MainDmaOpened, MainDmaAcquired, MainNativeReady, MainQuarantined;
+  BOOLEAN MainInterruptsConnected;
+  MTK_CAMERA_DMA_BUFFER MainFrameDma[MTK_HUB_BUFFERS_MAX];
+  MTK_CAMERA_DMA_BUFFER MainCqShadowDma, MainCqEntriesDma;
+#endif
   ULONGLONG I2cId[HUB_I2C], GpioId[HUB_GPIO], FunctionId[HUB_FUNCTION];
   WDFIOTARGET I2c[HUB_I2C], Gpio[HUB_GPIO], Function[HUB_FUNCTION];
   ULONG MemoryCount, I2cCount, GpioCount, FunctionCount;
   WDFIOTARGET SpmTarget;
   MTK_CAM_POWER_INTERFACE Spm;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  MTK_CAM_POWER_INTERFACE_V2 SpmV2;
+  BOOLEAN SpmV2Queried;
+#endif
   BOOLEAN SpmQueried, LeaseHeld;
   ULONGLONG Token;
   MTK_HUB Hub;
@@ -144,6 +179,19 @@ typedef struct _HUB_DEVICE {
 } HUB_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(HUB_DEVICE, HubDevice)
 
+typedef struct {
+  ULONG Base, Length;
+} HUB_MAIN_ISP_WINDOW;
+
+/* The first eight entries are the CIRS template, in descriptor order. The
+ * final common1 window is assigned only by the paired native profile. */
+static const HUB_MAIN_ISP_WINDOW HubMainIspWindow[HUB_MAIN_ISP_WINDOWS] = {
+  {0x1A030000u, 0x8000u}, {0x1A038000u, 0x8000u}, {0x1A04F000u, 0x1000u}, {0x1A00F000u, 0x1000u},
+  {0x1A050000u, 0x8000u}, {0x1A058000u, 0x8000u}, {0x1A06F000u, 0x1000u}, {0x1A010000u, 0x1000u},
+  {0x1A00C000u, 0x1000u}
+};
+static const ULONG HubMainIspGsiv[HUB_MAIN_ISP_INTERRUPTS] = {384u, 385u};
+
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD HubDeviceAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE HubPrepareHardware;
@@ -175,9 +223,14 @@ static uint32_t HubNowMs(void) {
 }
 
 static ULONG HubCacheLine(void) {
+#if defined(_WIN32) && defined(_M_ARM64)
   ULONGLONG Ctr;
   __asm__ volatile("mrs %0, ctr_el0" : "=r"(Ctr));
   return 4UL << ((Ctr >> 16) & 0xF);
+#else
+  /* The host harness has no ARM64 CTR_EL0; 64 bytes covers the emulated DMA. */
+  return 64u;
+#endif
 }
 
 /* Clean and invalidate to the point of coherency: the camera DMA does not
@@ -335,6 +388,200 @@ static int HubSocWrite(void *C, unsigned Region, unsigned Offset, uint32_t Value
   return 0;
 }
 
+#if defined(MTK_CAMERA_NATIVE_ISP)
+static int HubLeaseRead(void *C, unsigned Region, unsigned Offset, uint32_t *Value);
+static int HubLeaseWrite(void *C, unsigned Region, unsigned Offset, uint32_t Value);
+static VOID HubDelay(uint32_t Microseconds);
+static LONG HubReadInterlocked(volatile LONG *Value);
+static void HubPoisonTimeline(HUB_DEVICE *D, HUB_DMA_TIMELINE_FAULT Fault);
+
+static int HubMainIspRead32(void *Context, uint32_t Offset, uint32_t *Value) {
+  HUB_DEVICE *D = Context;
+  if (!D || !Value || !D->MainIspMap[0] || (Offset & 3u) || Offset >= MTK_CAM_MAIN_REGISTER_BYTES)
+    return 1;
+  *Value = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)D->MainIspMap[0] + Offset));
+  return 0;
+}
+
+static int HubMainIspWrite32(void *Context, uint32_t Offset, uint32_t Value) {
+  HUB_DEVICE *D = Context;
+  if (!D || !D->MainIspMap[0] || (Offset & 3u) || Offset >= MTK_CAM_MAIN_REGISTER_BYTES)
+    return 1;
+  WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)D->MainIspMap[0] + Offset), Value);
+  return 0;
+}
+
+static int HubMainIspSyncForDevice(void *Context, const void *Address, size_t Bytes) {
+  HUB_DEVICE *D = Context;
+  if (!D || !Address || Bytes > UINT32_MAX) return 1;
+  HubCacheMaintain(D, (PVOID)Address, (ULONG)Bytes);
+  return 0;
+}
+
+static void HubMainPowerDelayUs(void *Context, unsigned Microseconds) {
+  UNREFERENCED_PARAMETER(Context);
+  HubDelay(Microseconds);
+}
+
+static int HubMainPowerRead(void *Context, MTK_CAM_MAIN_POWER_REGION Region, uint32_t Offset,
+    uint32_t *Value) {
+  HUB_DEVICE *D = Context;
+  ULONG MapIndex, MapBytes;
+  if (!D || !Value || (Offset & 3u)) return 1;
+  if (Region == MtkCamMainSpm)
+    return HubLeaseRead(D, MtkCamPowerSpm, Offset, Value);
+  if (Region == MtkCamMainRawClock) {
+    MapIndex = 2u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else if (Region == MtkCamMainSmiCommon) {
+    MapIndex = 8u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else if (Region == MtkCamMainLarb) {
+    MapIndex = 3u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else {
+    return 1;
+  }
+  if (!D->MainIspMap[MapIndex] || Offset >= MapBytes) return 1;
+  *Value = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)D->MainIspMap[MapIndex] + Offset));
+  return 0;
+}
+
+static int HubMainPowerWrite(void *Context, MTK_CAM_MAIN_POWER_REGION Region, uint32_t Offset,
+    uint32_t Value) {
+  HUB_DEVICE *D = Context;
+  ULONG MapIndex, MapBytes;
+  if (!D || (Offset & 3u)) return 1;
+  if (Region == MtkCamMainSpm)
+    return HubLeaseWrite(D, MtkCamPowerSpm, Offset, Value);
+  if (Region == MtkCamMainRawClock) {
+    MapIndex = 2u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else if (Region == MtkCamMainSmiCommon) {
+    MapIndex = 8u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else if (Region == MtkCamMainLarb) {
+    MapIndex = 3u; MapBytes = HubMainIspWindow[MapIndex].Length;
+  } else {
+    return 1;
+  }
+  if (!D->MainIspMap[MapIndex] || Offset >= MapBytes) return 1;
+  WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)D->MainIspMap[MapIndex] + Offset), Value);
+  return 0;
+}
+
+static int HubMainPowerWriteDomain(void *Context, MTK_CAM_MAIN_ENGINE Engine, uint32_t Value) {
+  HUB_DEVICE *D = Context;
+  const ULONG Mask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 8);
+  NTSTATUS Status;
+  if (!D || Engine != MtkCamMainA || !D->SpmV2Queried || !D->SpmV2.UpdateRawPowerCon ||
+      !D->SpmV2.Enter || !D->SpmV2.Leave || !D->LeaseHeld)
+    return 1;
+  /* Clear/Set are disjoint; the V2 provider preserves live ACK and reserved bits. */
+  Status = D->SpmV2.Enter(D->SpmV2.Header.Context, D->Token);
+  if (!NT_SUCCESS(Status)) return 1;
+  Status = D->SpmV2.UpdateRawPowerCon(D->SpmV2.Header.Context, D->Token, MtkCamRawA,
+      (~Value) & Mask, Value & Mask);
+  D->SpmV2.Leave(D->SpmV2.Header.Context, D->Token, FALSE);
+  return !NT_SUCCESS(Status);
+}
+
+static void HubMainIspArmInterrupt(void *Context, int On) {
+  HUB_DEVICE *D = Context;
+  if (!D) return;
+  if (On && (!D->MainNativeReady || !D->InD0 || !D->MainInterrupt[0])) return;
+  InterlockedExchange(&D->MainIrqLive[0], On ? 1 : 0);
+}
+
+static BOOLEAN HubMainIspInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
+  HUB_DEVICE *D = HubDevice(WdfInterruptGetDevice(Interrupt));
+  MTK_CAM_MAIN_PROGRESS Progress;
+  LONGLONG Time;
+  uint32_t Head, Tail;
+  UNREFERENCED_PARAMETER(MessageId);
+  if (!D->MainNativeReady || D->MainInterrupt[0] != Interrupt ||
+      !HubReadInterlocked(&D->MainIrqLive[0]))
+    return FALSE; /* B is assigned and validated, but this build selects A only. */
+
+  /* Match CAMSV: HubAcquireFrame exposes this value as MTK_CAMERA_FRAME.Qpc,
+   * and Capture converts it using its QPC frequency before publishing. */
+  Time = KeQueryPerformanceCounter(NULL).QuadPart;
+  if (MtkCamMainReadProgress(&D->Hub.Main, &Progress) != MtkCamOk) {
+    (void)InterlockedCompareExchange(&D->MainIrqFault, 1, 0);
+    HubPoisonTimeline(D, HubDmaTimelineInterruptFailed);
+    WdfDpcEnqueue(D->MainDpc[0]);
+    return TRUE;
+  }
+  /* Keep clearing read-to-clear status while a faulted stream is being
+   * stopped; the DPC has already queued the fault for the passive worker. */
+  if (InterlockedCompareExchange(&D->MainIrqFault, 0, 0)) return TRUE;
+  if (!(Progress.Interrupt.Signal | Progress.Interrupt.DmaDone | Progress.Interrupt.CqDone |
+        Progress.Interrupt.InputDone | Progress.Interrupt.Drops | Progress.Interrupt.Warnings))
+    return FALSE;
+
+  Head = (uint32_t)InterlockedCompareExchange(&D->MainIrqHead, 0, 0);
+  Tail = (uint32_t)InterlockedCompareExchange(&D->MainIrqTail, 0, 0);
+  if (Head - Tail >= HUB_MAIN_ISP_FIFO) {
+    (void)InterlockedCompareExchange(&D->MainIrqFault, 1, 0);
+    HubPoisonTimeline(D, HubDmaTimelineOverflow);
+  } else {
+    D->MainIrqEvents[Head & (HUB_MAIN_ISP_FIFO - 1u)].Progress = Progress;
+    D->MainIrqEvents[Head & (HUB_MAIN_ISP_FIFO - 1u)].Time = Time;
+    InterlockedExchange(&D->MainIrqHead, (LONG)(Head + 1u));
+  }
+  WdfDpcEnqueue(D->MainDpc[0]);
+  return TRUE;
+}
+
+static BOOLEAN HubMainIspInterruptBIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
+  UNREFERENCED_PARAMETER(Interrupt);
+  UNREFERENCED_PARAMETER(MessageId);
+  /* The B assignment is deliberately left quiescent by the A-only engine. */
+  return FALSE;
+}
+
+static VOID HubMainIspDpc(WDFDPC Dpc) {
+  HUB_DEVICE *D = HubDevice(WdfDpcGetParentObject(Dpc));
+  BOOLEAN Published = FALSE, Consumed = FALSE;
+  if (Dpc != D->MainDpc[0]) return;
+  if (InterlockedCompareExchange(&D->MainIrqDrain, 1, 0)) return;
+  for (ULONG I = 0; I < HUB_MAIN_ISP_FIFO; ++I) {
+    uint32_t Tail = (uint32_t)InterlockedCompareExchange(&D->MainIrqTail, 0, 0);
+    uint32_t Head = (uint32_t)InterlockedCompareExchange(&D->MainIrqHead, 0, 0);
+    if (Tail == Head) break;
+    MTK_CAM_MAIN_PROGRESS Progress = D->MainIrqEvents[Tail & (HUB_MAIN_ISP_FIFO - 1u)].Progress;
+    LONGLONG Time = D->MainIrqEvents[Tail & (HUB_MAIN_ISP_FIFO - 1u)].Time;
+    InterlockedExchange(&D->MainIrqTail, (LONG)(Tail + 1u));
+    Consumed = TRUE;
+    if (MtkCamHubProcessMainEvent(&D->Hub, &Progress, Time)) Published = TRUE;
+  }
+  BOOLEAN Fault = InterlockedCompareExchange(&D->MainIrqFault, 0, 0) != 0;
+  if (Fault) {
+    /* Leave the software gate live so the ISR keeps draining read-to-clear
+     * status until passive StopMain masks the raw source and fences this DPC. */
+    (void)MtkCamHubProcessMainEvent(&D->Hub, NULL, KeQueryPerformanceCounter(NULL).QuadPart);
+    (void)InterlockedCompareExchange(&D->OutputFault, HubOutputProgressLost, HubOutputClean);
+  } else if (Consumed && (uint32_t)InterlockedCompareExchange(&D->MainIrqTail, 0, 0) ==
+                         (uint32_t)InterlockedCompareExchange(&D->MainIrqHead, 0, 0) &&
+             MtkCamHubRefillMain(&D->Hub)) {
+    (void)InterlockedCompareExchange(&D->MainIrqFault, 1, 0);
+    HubPoisonTimeline(D, HubDmaTimelineArmFailed);
+    (void)InterlockedCompareExchange(&D->OutputFault, HubOutputProgressLost, HubOutputClean);
+    Fault = TRUE;
+  }
+  if (Fault && HubReadInterlocked(&D->MainIrqLive[0]))
+    (void)MtkCamMainMaskInterrupts(&D->Hub.Main);
+  if (Published || Fault) {
+    KeSetEvent(&D->FrameEvent, IO_NO_INCREMENT, FALSE);
+    LONG Slot = InterlockedCompareExchange(&D->ActiveSlot, 0, 0);
+    if (Slot >= 0 && Slot < (LONG)MTK_CAMERA_SLOTS) {
+      struct _MTK_CAMERA_CLIENT *Client = &D->Clients[Slot];
+      if (Client->Open && Client->Ready) Client->Ready(Client->ReadyContext);
+    }
+  }
+  InterlockedExchange(&D->MainIrqDrain, 0);
+  if ((uint32_t)InterlockedCompareExchange(&D->MainIrqTail, 0, 0) !=
+          (uint32_t)InterlockedCompareExchange(&D->MainIrqHead, 0, 0) ||
+      (InterlockedCompareExchange(&D->MainIrqFault, 0, 0) && !Fault))
+    WdfDpcEnqueue(D->MainDpc[0]);
+}
+#endif
+
 static BOOLEAN HubFenceSync(WDFINTERRUPT Interrupt, WDFCONTEXT Context) {
   UNREFERENCED_PARAMETER(Interrupt);
   UNREFERENCED_PARAMETER(Context);
@@ -348,6 +595,18 @@ static BOOLEAN HubFenceSync(WDFINTERRUPT Interrupt, WDFCONTEXT Context) {
 static void HubSocFence(void *C) {
   HUB_DEVICE *D = C;
   if (D->IrqLive && D->Interrupt) WdfInterruptSynchronize(D->Interrupt, HubFenceSync, NULL);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  for (ULONG I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I) {
+    InterlockedExchange(&D->MainIrqLive[I], 0);
+    if (D->MainInterruptsConnected && D->MainInterrupt[I])
+      WdfInterruptSynchronize(D->MainInterrupt[I], HubFenceSync, NULL);
+    if (D->MainDpc[I]) WdfDpcCancel(D->MainDpc[I], TRUE);
+  }
+  InterlockedExchange(&D->MainIrqHead, 0);
+  InterlockedExchange(&D->MainIrqTail, 0);
+  InterlockedExchange(&D->MainIrqDrain, 0);
+  InterlockedExchange(&D->MainIrqFault, 0);
+#endif
   /* The source is masked and no ISR can enqueue more work for this
    * capture. Wait here even when the first frame timed out and Active
    * was never set. The frame DPC never takes Control. */
@@ -548,7 +807,7 @@ static BOOLEAN HubIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   HUB_DEVICE *D = HubDevice(WdfInterruptGetDevice(Interrupt));
   UNREFERENCED_PARAMETER(MessageId);
   InterlockedIncrement(&D->IsrCalls);
-  if (!D->CoreReady) return FALSE;
+  if (!D->CoreReady || !D->IrqLive) return FALSE;
   MTK_HUB_DMA_EVENT Event = {0};
   Event.Time = KeQueryPerformanceCounter(NULL).QuadPart;
   MTK_CAM_DMA_SAMPLE Progress;
@@ -986,6 +1245,16 @@ static NTSTATUS HubStartLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering) {
   NTSTATUS Status;
   if (!Client->Open || !D->CoreReady) {
     Status = STATUS_INVALID_DEVICE_STATE;
+  }
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  else if (D->MainIspAssigned && (!D->MainNativeReady || D->MainQuarantined)) {
+#else
+  else if (D->MainIspAssigned) {
+#endif
+    /* Do not silently run the CAMSV path on the paired native profile. */
+    Status = STATUS_NOT_SUPPORTED;
+    HubDiagEvent(D, MtkCameraHubEventMainIspResources, (UCHAR)Client->Slot, 2,
+                 Status, D->MainIspWindowMask | (D->MainIspInterruptMask << 16));
   } else if (!D->InD0) {
     Status = STATUS_DEVICE_NOT_READY;
   } else if (D->Hub.Active == (int)Client->Slot) {
@@ -1289,6 +1558,31 @@ static NTSTATUS HubAcquireLease(HUB_DEVICE *D) {
   if (Paths) ExFreePool(Paths);
   if (!NT_SUCCESS(Status)) return Status;
   RtlZeroMemory(&D->Spm, sizeof(D->Spm));
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  RtlZeroMemory(&D->SpmV2, sizeof(D->SpmV2));
+  D->SpmV2Queried = FALSE;
+  if (D->MainIspAssigned) {
+    Status = WdfIoTargetQueryForInterface(D->SpmTarget, &GUID_MTK_CAM_POWER_INTERFACE_V2,
+        &D->SpmV2.Header, sizeof(D->SpmV2), MTK_CAM_POWER_INTERFACE_VERSION_2, NULL);
+    if (!NT_SUCCESS(Status)) {
+      HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 3, Status, 0);
+      return Status;
+    }
+    if (D->SpmV2.Header.Size < sizeof(D->SpmV2) ||
+        D->SpmV2.Header.Version != MTK_CAM_POWER_INTERFACE_VERSION_2 ||
+        !D->SpmV2.UpdateRawPowerCon) {
+      if (D->SpmV2.Header.InterfaceDereference)
+        D->SpmV2.Header.InterfaceDereference(D->SpmV2.Header.Context);
+      RtlZeroMemory(&D->SpmV2, sizeof(D->SpmV2));
+      HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 3, STATUS_DEVICE_CONFIGURATION_ERROR, 0);
+      return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    RtlCopyMemory(&D->Spm, &D->SpmV2, sizeof(D->Spm)); /* Preserve the V1 prefix. */
+    D->SpmV2Queried = TRUE;
+    D->SpmQueried = TRUE;
+  } else
+#endif
+  {
   Status = WdfIoTargetQueryForInterface(D->SpmTarget, &GUID_MTK_CAM_POWER_INTERFACE_V1, &D->Spm.Header,
                                         sizeof(D->Spm), MTK_CAM_POWER_INTERFACE_VERSION, NULL);
   if (!NT_SUCCESS(Status)) {
@@ -1296,6 +1590,7 @@ static NTSTATUS HubAcquireLease(HUB_DEVICE *D) {
     return Status;
   }
   D->SpmQueried = TRUE;
+  }
   if (!D->Spm.Acquire || !D->Spm.Enter || !D->Spm.Read32 || !D->Spm.Write32 || !D->Spm.Leave || !D->Spm.Release)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   Status = D->Spm.Acquire(D->Spm.Header.Context, &D->Token);
@@ -1316,16 +1611,51 @@ static VOID HubReleaseLease(HUB_DEVICE *D) {
     if (D->Spm.Header.InterfaceDereference) D->Spm.Header.InterfaceDereference(D->Spm.Header.Context);
     D->SpmQueried = FALSE;
   }
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  D->SpmV2Queried = FALSE;
+  RtlZeroMemory(&D->SpmV2, sizeof(D->SpmV2));
+#endif
   HubCloseTarget(&D->SpmTarget);
 }
 
 /* ---- Resources --------------------------------------------------------------- */
+
+static int HubMainIspWindowIndex(ULONGLONG Base) {
+  ULONG I;
+  for (I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I)
+    if (Base == HubMainIspWindow[I].Base) return (int)I;
+  return -1;
+}
+
+static int HubMainIspGsivIndex(ULONG Gsiv) {
+  ULONG I;
+  for (I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I)
+    if (Gsiv == HubMainIspGsiv[I]) return (int)I;
+  return -1;
+}
 
 static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
   ULONG Count = WdfCmResourceListGetCount(Translated), I, Region;
   PCM_PARTIAL_RESOURCE_DESCRIPTOR R, T, IrqRaw = NULL, IrqTranslated = NULL;
   WDF_INTERRUPT_CONFIG Config;
   NTSTATUS Status;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (D->MainQuarantined) return STATUS_DEVICE_BUSY;
+#endif
+  for (I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I)
+    if (D->MainIspMap[I]) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  D->MainIspSeen = FALSE;
+  D->MainIspAssigned = FALSE;
+  D->MainIspMapped = FALSE;
+  D->MainIspWindowMask = D->MainIspInterruptMask = 0;
+  RtlZeroMemory(D->MainIspGsiv, sizeof(D->MainIspGsiv));
+  RtlZeroMemory(D->MainIspVector, sizeof(D->MainIspVector));
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  RtlZeroMemory(D->MainIrqRaw, sizeof(D->MainIrqRaw));
+  RtlZeroMemory(D->MainIrqTranslated, sizeof(D->MainIrqTranslated));
+  InterlockedExchange(&D->MainIrqLive[0], 0);
+  InterlockedExchange(&D->MainIrqLive[1], 0);
+#endif
   if (WdfCmResourceListGetCount(Raw) != Count) return STATUS_DEVICE_CONFIGURATION_ERROR;
   for (I = 0; I < Count; ++I) {
     R = WdfCmResourceListGetDescriptor(Raw, I);
@@ -1333,6 +1663,21 @@ static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Trans
     if (!R || !T || R->Type != T->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (T->Type == CmResourceTypeMemory) {
       const ULONGLONG Base = (ULONGLONG)T->u.Memory.Start.QuadPart;
+      const ULONGLONG RawBase = (ULONGLONG)R->u.Memory.Start.QuadPart;
+      int RawMain = HubMainIspWindowIndex(RawBase);
+      int TranslatedMain = HubMainIspWindowIndex(Base);
+      if (RawMain >= 0 || TranslatedMain >= 0) {
+        ULONG Bit;
+        D->MainIspSeen = TRUE;
+        if (RawMain < 0 || TranslatedMain != RawMain ||
+            R->u.Memory.Length != T->u.Memory.Length ||
+            T->u.Memory.Length != HubMainIspWindow[RawMain].Length)
+          return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Bit = 1u << (ULONG)RawMain;
+        if (D->MainIspWindowMask & Bit) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        D->MainIspWindowMask |= Bit;
+        continue;
+      }
       MTK_CAMSV Camsv = MtkCamsv2;
       ULONG Length;
       if (Base == MtkCamsvConfig[MtkCamsv4].Base) {
@@ -1350,6 +1695,32 @@ static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Trans
       if (Region == MtkCamCamsv) D->Camsv = Camsv;
       ++D->MemoryCount;
     } else if (T->Type == CmResourceTypeInterrupt) {
+      int RawMain = HubMainIspGsivIndex(R->u.Interrupt.Vector);
+      int TranslatedMain = HubMainIspGsivIndex(T->u.Interrupt.Vector);
+      if (RawMain >= 0 || TranslatedMain >= 0) {
+        ULONG Bit;
+        D->MainIspSeen = TRUE;
+        if (RawMain < 0 || (TranslatedMain >= 0 && TranslatedMain != RawMain) ||
+            R->Flags != CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE ||
+            T->Flags != CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE ||
+            R->ShareDisposition != 1u || T->ShareDisposition != 1u ||
+            !T->u.Interrupt.Vector)
+          return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Bit = 1u << (ULONG)RawMain;
+        if (D->MainIspInterruptMask & Bit) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (ULONG J = 0; J < HUB_MAIN_ISP_INTERRUPTS; ++J)
+          if ((D->MainIspInterruptMask & (1u << J)) &&
+              D->MainIspVector[J] == T->u.Interrupt.Vector)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        D->MainIspInterruptMask |= Bit;
+        D->MainIspGsiv[RawMain] = R->u.Interrupt.Vector;
+        D->MainIspVector[RawMain] = T->u.Interrupt.Vector;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+        D->MainIrqRaw[RawMain] = R;
+        D->MainIrqTranslated[RawMain] = T;
+#endif
+        continue;
+      }
       if (IrqTranslated || (T->Flags & CM_RESOURCE_INTERRUPT_MESSAGE)) return STATUS_DEVICE_CONFIGURATION_ERROR;
       IrqRaw = R;
       IrqTranslated = T;
@@ -1374,6 +1745,12 @@ static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Trans
     }
   }
   HubDiagStage(D, MtkCameraHubStageResources);
+  if (D->MainIspSeen) {
+    if (D->MainIspWindowMask != (1u << HUB_MAIN_ISP_WINDOWS) - 1u ||
+        D->MainIspInterruptMask != (1u << HUB_MAIN_ISP_INTERRUPTS) - 1u)
+      return STATUS_DEVICE_CONFIGURATION_ERROR;
+    D->MainIspAssigned = TRUE;
+  }
   if (D->MemoryCount != MtkCamRegions || !IrqTranslated ||
       D->InterruptVector != MtkCamsvConfig[D->Camsv].Gsiv)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1390,6 +1767,29 @@ static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Trans
   Config.InterruptTranslated = IrqTranslated;
   Status = WdfInterruptCreate(D->Device, &Config, WDF_NO_OBJECT_ATTRIBUTES, &D->Interrupt);
   if (NT_SUCCESS(Status)) HubDiagStage(D, MtkCameraHubStageInterrupt);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (NT_SUCCESS(Status) && D->MainIspAssigned) {
+    WDF_OBJECT_ATTRIBUTES Attributes;
+    WDF_DPC_CONFIG DpcConfig;
+    WDF_INTERRUPT_CONFIG MainConfig;
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = D->Device;
+    WDF_DPC_CONFIG_INIT(&DpcConfig, HubMainIspDpc);
+    DpcConfig.AutomaticSerialization = FALSE;
+    for (ULONG Main = 0; Main < HUB_MAIN_ISP_INTERRUPTS && NT_SUCCESS(Status); ++Main) {
+      Status = WdfDpcCreate(&DpcConfig, &Attributes, &D->MainDpc[Main]);
+      if (!NT_SUCCESS(Status)) break;
+      WDF_INTERRUPT_CONFIG_INIT(&MainConfig,
+          Main == MtkCamMainA ? HubMainIspInterruptIsr : HubMainIspInterruptBIsr, NULL);
+      MainConfig.InterruptRaw = D->MainIrqRaw[Main];
+      MainConfig.InterruptTranslated = D->MainIrqTranslated[Main];
+      Status = WdfInterruptCreate(D->Device, &MainConfig, WDF_NO_OBJECT_ATTRIBUTES,
+                                  &D->MainInterrupt[Main]);
+    }
+    if (NT_SUCCESS(Status)) HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 4,
+        STATUS_SUCCESS, D->MainIspInterruptMask | (D->MainIspWindowMask << 16));
+  }
+#endif
   return Status;
 }
 
@@ -1427,6 +1827,11 @@ static NTSTATUS HubOpenTargets(HUB_DEVICE *D) {
 
 static VOID HubFreeBuffers(HUB_DEVICE *D) {
   ULONG I;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  /* Native pages have fixed PFNs and an IOMMU lifetime. Only
+   * HubReleaseMainDma may free them after a successful reset/fence. */
+  if (D->MainIspAssigned) return;
+#endif
   for (I = 0; I < MTK_HUB_BUFFERS_MAX; ++I) {
     /* On a terminal power or MMIO failure, do not hand pages still
      * reachable by CAMSV back to Windows. The amount is bounded by one
@@ -1462,6 +1867,15 @@ static NTSTATUS HubEnsureBuffers(HUB_DEVICE *D, ULONG Slot) {
   uint32_t Pa[MTK_HUB_BUFFERS_MAX];
   uint32_t W, H, Stride, Bytes;
   ULONG I;
+
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (D->MainIspAssigned) {
+    if (!D->MainNativeReady || MtkCamHubMode(&D->Hub, Slot, &W, &H, &Stride, &Bytes) != MtkHubOk ||
+        MtkCamHubDmaBytes(Bytes) > D->BufferBytes)
+      return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+  }
+#endif
 
   if (D->Hub.Soc.DmaMayWrite && MtkCamSocPowerOff(&D->Hub.Soc) != MtkCamOk)
     return STATUS_DEVICE_HARDWARE_ERROR;
@@ -1539,39 +1953,268 @@ static VOID HubReserveBuffers(HUB_DEVICE *D) {
     D->BuffersReserved = TRUE;
 }
 
-static VOID HubTeardown(HUB_DEVICE *D) {
+#if defined(MTK_CAMERA_NATIVE_ISP)
+static NTSTATUS HubReleaseMainDma(HUB_DEVICE *D) {
+  NTSTATUS Status;
+  if (!D->MainDmaOpened) return STATUS_SUCCESS;
+  if (D->Hub.MainDmaMayWrite || D->Hub.MainPower.Owned || D->Hub.Soc.DmaMayWrite)
+    return STATUS_DEVICE_BUSY;
+  if (D->Hub.BufferCount && MtkCamHubClearBuffers(&D->Hub) != MtkHubOk)
+    return STATUS_DEVICE_BUSY;
+  if (D->MainDma.LeaseAcquired) {
+    Status = MtkCameraDmaRecover(&D->MainDma);
+    if (!NT_SUCCESS(Status)) return Status;
+  }
+  for (ULONG I = 0; I < MTK_HUB_BUFFERS_MAX; ++I) {
+    if (D->MainFrameDma[I].VirtualAddress) {
+      Status = MtkCameraDmaFree(&D->MainDma, &D->MainFrameDma[I]);
+      if (!NT_SUCCESS(Status)) return Status;
+    }
+    D->BufferVa[I] = NULL;
+    D->BufferPa[I].QuadPart = 0;
+  }
+  if (D->MainCqEntriesDma.VirtualAddress) {
+    Status = MtkCameraDmaFree(&D->MainDma, &D->MainCqEntriesDma);
+    if (!NT_SUCCESS(Status)) return Status;
+  }
+  if (D->MainCqShadowDma.VirtualAddress) {
+    Status = MtkCameraDmaFree(&D->MainDma, &D->MainCqShadowDma);
+    if (!NT_SUCCESS(Status)) return Status;
+  }
+  Status = MtkCameraDmaClose(&D->MainDma);
+  if (!NT_SUCCESS(Status)) return Status;
+  D->MainDmaOpened = D->MainDmaAcquired = FALSE;
+  D->MainNativeReady = FALSE;
+  D->MainQuarantined = FALSE;
+  D->BufferCount = D->BufferBytes = 0;
+  D->BuffersReserved = D->BuffersFromFirmware = FALSE;
+  return STATUS_SUCCESS;
+}
+
+static VOID HubReleaseMainInterrupts(HUB_DEVICE *D) {
+  D->MainInterruptsConnected = FALSE;
+  for (ULONG I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I) {
+    InterlockedExchange(&D->MainIrqLive[I], 0);
+    if (D->MainDpc[I]) {
+      (void)WdfDpcCancel(D->MainDpc[I], TRUE);
+      WdfObjectDelete(D->MainDpc[I]);
+      D->MainDpc[I] = NULL;
+    }
+    if (D->MainInterrupt[I]) {
+      WdfObjectDelete(D->MainInterrupt[I]);
+      D->MainInterrupt[I] = NULL;
+    }
+    D->MainIrqRaw[I] = NULL;
+    D->MainIrqTranslated[I] = NULL;
+  }
+  InterlockedExchange(&D->MainIrqHead, 0);
+  InterlockedExchange(&D->MainIrqTail, 0);
+  InterlockedExchange(&D->MainIrqDrain, 0);
+  InterlockedExchange(&D->MainIrqFault, 0);
+}
+
+static NTSTATUS HubPrepareMainBackend(HUB_DEVICE *D) {
+  MTK_CAM_MAIN_IO RawIo = {
+    .Context = D,
+    .Read = HubMainIspRead32,
+    .Write = HubMainIspWrite32,
+    .SyncForDevice = HubMainIspSyncForDevice,
+    .DelayUs = HubMainPowerDelayUs,
+    .ArmInterrupt = HubMainIspArmInterrupt
+  };
+  MTK_CAM_MAIN_POWER_IO PowerIo = {
+    .Context = D,
+    .Read = HubMainPowerRead,
+    .Write = HubMainPowerWrite,
+    .WriteDomain = HubMainPowerWriteDomain,
+    .DelayUs = HubMainPowerDelayUs
+  };
+  if (!D->MainIspAssigned || !D->MainIspMapped || !D->MainInterrupt[0] || !D->MainInterrupt[1] ||
+      !D->MainDpc[0] || !D->MainDpc[1] || !D->SpmV2Queried)
+    return STATUS_DEVICE_NOT_READY;
+  if (MtkCamHubInitializeMain(&D->Hub, MtkCamMainA, &RawIo, &PowerIo) != MtkHubOk)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  NTSTATUS Status = MtkCameraDmaOpen(D->Device, &D->MainDma);
+  if (!NT_SUCCESS(Status)) return Status;
+  D->MainDmaOpened = TRUE;
+  Status = MtkCameraDmaAcquire(&D->MainDma);
+  if (!NT_SUCCESS(Status)) {
+    D->MainDmaAcquired = D->MainDma.LeaseAcquired;
+    NTSTATUS Cleanup = HubReleaseMainDma(D);
+    if (!NT_SUCCESS(Cleanup)) D->MainQuarantined = TRUE;
+    return NT_SUCCESS(Cleanup) ? Status : Cleanup;
+  }
+  D->MainDmaAcquired = TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS HubReserveMainBuffers(HUB_DEVICE *D) {
+  ULONG LargestSlot = 0;
+  uint32_t LargestBytes = 0;
+  uint32_t Width, Height, Stride;
+  uint32_t Count;
+  ULONG Need;
+  ULONG BufferBytes;
+  NTSTATUS Status, Cleanup;
+  MTK_CAM_MAIN_CQ Queue = {0};
+  uint8_t *Va[MTK_HUB_BUFFERS_MAX] = {0};
+  uint64_t Iova[MTK_HUB_BUFFERS_MAX] = {0};
+
+  if (!D->MainDmaOpened || !D->MainDmaAcquired || !D->Hub.MainEnabled)
+    return STATUS_DEVICE_NOT_READY;
+  for (ULONG Slot = 0; Slot < D->Hub.SlotCount; ++Slot) {
+    uint32_t Bytes;
+    if (MtkCamHubMode(&D->Hub, Slot, &Width, &Height, &Stride, &Bytes) == MtkHubOk &&
+        Bytes > LargestBytes) {
+      LargestBytes = Bytes;
+      LargestSlot = Slot;
+    }
+  }
+  if (!LargestBytes) return STATUS_NO_SUCH_DEVICE;
+  Count = LargestBytes <= 2u * 1024u * 1024u ? 6u : MTK_HUB_BUFFERS_MIN;
+  if (MtkCamHubDmaBytes(LargestBytes) > MAXULONG) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  Need = (ULONG)MtkCamHubDmaBytes(LargestBytes);
+  Status = MtkCameraDmaAllocateCq(&D->MainDma, &D->MainCqShadowDma, &D->MainCqEntriesDma);
+  if (!NT_SUCCESS(Status)) goto Fail;
+  Queue.Entries = (MTK_CAM_MAIN_CQ_ENTRY *)D->MainCqEntriesDma.VirtualAddress;
+  Queue.Capacity = D->MainCqEntriesDma.Bytes / sizeof(*Queue.Entries);
+  Queue.Shadow = (uint32_t *)D->MainCqShadowDma.VirtualAddress;
+  Queue.ShadowBytes = D->MainCqShadowDma.Bytes;
+  Queue.QueueDma = D->MainCqEntriesDma.Iova;
+  Queue.ShadowDma = D->MainCqShadowDma.Iova;
+  /* The CQ validator subtracts the complete 34-bit CAM bank, not the
+   * separately leased VCU subwindow returned as the actual IOVAs. */
+  Queue.Aperture = MTK_CAM_MAIN_APERTURE;
+  if (!Queue.Entries || !Queue.Shadow || Queue.Capacity < MTK_CAM_MAIN_CQ_ENTRIES ||
+      Queue.ShadowBytes < MTK_CAM_MAIN_REGISTER_BYTES) {
+    Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    goto Fail;
+  }
+  for (ULONG I = 0; I < Count; ++I) {
+    Status = MtkCameraDmaAllocateFrame(&D->MainDma, Need, &D->MainFrameDma[I]);
+    if (!NT_SUCCESS(Status)) goto Fail;
+    if (D->MainFrameDma[I].Bytes < Need ||
+        (I && D->MainFrameDma[I].Bytes != D->MainFrameDma[0].Bytes)) {
+      Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+      goto Fail;
+    }
+    Va[I] = D->MainFrameDma[I].VirtualAddress;
+    Iova[I] = D->MainFrameDma[I].Iova;
+  }
+  BufferBytes = D->MainFrameDma[0].Bytes;
+  for (ULONG I = 0; I < Count; ++I) {
+    RtlZeroMemory(Va[I], BufferBytes);
+    HubCacheMaintain(D, Va[I], BufferBytes);
+  }
+  if (MtkCamHubSetMainBuffers(&D->Hub, Count, BufferBytes, Va, Iova, &Queue) != MtkHubOk) {
+    Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    goto Fail;
+  }
+  for (ULONG I = 0; I < Count; ++I) D->BufferVa[I] = Va[I];
+  for (ULONG I = Count; I < MTK_HUB_BUFFERS_MAX; ++I) D->BufferVa[I] = NULL;
+  D->BufferCount = Count;
+  D->BufferBytes = BufferBytes;
+  D->BuffersReserved = TRUE;
+  D->BuffersFromFirmware = FALSE;
+  D->MainNativeReady = TRUE;
+  HubDiagEvent(D, MtkCameraHubEventBuffers, (UCHAR)LargestSlot, (UCHAR)Count, STATUS_SUCCESS, BufferBytes);
+  HubDiagStage(D, MtkCameraHubStageBuffers);
+  return STATUS_SUCCESS;
+
+Fail:
+  Cleanup = HubReleaseMainDma(D);
+  if (!NT_SUCCESS(Cleanup)) {
+    D->MainQuarantined = TRUE;
+    return Cleanup;
+  }
+  return Status;
+}
+#endif
+
+static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   ULONG I;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  NTSTATUS Status = STATUS_SUCCESS;
+#endif
   WdfWaitLockAcquire(D->Control, NULL);
   if (D->CoreReady) {
-    HubStopLocked(D);
-    HubFlashLocked(D, FALSE, 0);
-    MtkCamHubQuiesce(&D->Hub);
-    if (D->Hub.Soc.DmaMayWrite) {
-      (void)MtkCamSocPowerOff(&D->Hub.Soc);
-      if (D->Hub.Soc.DmaMayWrite)
-        HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, STATUS_DEVICE_HARDWARE_ERROR);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+    if (D->MainIspAssigned) {
+      HubFlashLocked(D, FALSE, 0);
+      if (D->Hub.Active >= 0)
+        Status = HubStopLocked(D);
+      else
+        Status = HubStatus(MtkCamHubStop(&D->Hub));
+      if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
+      if (NT_SUCCESS(Status) && (D->Hub.MainDmaMayWrite || D->Hub.MainPower.Owned ||
+                                 D->Hub.Soc.DmaMayWrite || D->Hub.Soc.PowerStarted || D->Hub.Soc.Powered))
+        Status = STATUS_DEVICE_HARDWARE_ERROR;
+      if (!NT_SUCCESS(Status)) {
+        D->MainQuarantined = TRUE;
+        HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, Status);
+        WdfWaitLockRelease(D->Control);
+        return Status; /* retain the SPM lease, IOMMU mappings and raw windows */
+      }
+      D->CoreReady = FALSE;
+    } else
+#endif
+    {
+      HubStopLocked(D);
+      HubFlashLocked(D, FALSE, 0);
+      MtkCamHubQuiesce(&D->Hub);
+      if (D->Hub.Soc.DmaMayWrite) {
+        (void)MtkCamSocPowerOff(&D->Hub.Soc);
+        if (D->Hub.Soc.DmaMayWrite)
+          HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, STATUS_DEVICE_HARDWARE_ERROR);
+      }
+      D->CoreReady = FALSE;
     }
-    D->CoreReady = FALSE;
   }
   WdfWaitLockRelease(D->Control);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (D->MainIspAssigned) {
+    Status = HubReleaseMainDma(D);
+    if (!NT_SUCCESS(Status)) {
+      D->MainQuarantined = TRUE;
+      HubDiagFail(D, MtkCameraHubStageBuffers, Status);
+      return Status; /* CameraDma retains fixed-PFN records until Recover. */
+    }
+    HubReleaseMainInterrupts(D);
+  }
+#endif
   if (D->FlashTimer) WdfTimerStop(D->FlashTimer, TRUE);
   if (D->FlashWork) WdfWorkItemFlush(D->FlashWork);
   for (I = 0; I < HUB_FUNCTION; ++I) HubCloseTarget(&D->Function[I]);
   for (I = 0; I < HUB_I2C; ++I) HubCloseTarget(&D->I2c[I]);
   for (I = 0; I < HUB_GPIO; ++I) HubCloseTarget(&D->Gpio[I]);
+#if !defined(MTK_CAMERA_NATIVE_ISP)
   HubFreeBuffers(D);
+#else
+  if (!D->MainIspAssigned) HubFreeBuffers(D);
+#endif
   if (D->DmaPool) {
     MmUnmapIoSpace(D->DmaPool, HUB_DMA_POOL_BYTES);
     D->DmaPool = NULL;
     D->DmaPoolBase = 0;
   }
   HubReleaseLease(D);
+  for (I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I) {
+    if (D->MainIspMap[I]) MmUnmapIoSpace(D->MainIspMap[I], HubMainIspWindow[I].Length);
+    D->MainIspMap[I] = NULL;
+  }
+  D->MainIspMapped = FALSE;
+  D->MainIspAssigned = FALSE;
+  D->MainIspSeen = FALSE;
+  D->MainIspWindowMask = D->MainIspInterruptMask = 0;
+  RtlZeroMemory(D->MainIspGsiv, sizeof(D->MainIspGsiv));
+  RtlZeroMemory(D->MainIspVector, sizeof(D->MainIspVector));
   for (I = 0; I < MtkCamRegions; ++I) {
     if (D->Map[I]) MmUnmapIoSpace(D->Map[I], HubMapLength(D, I));
     D->Map[I] = NULL;
   }
   D->MemoryCount = D->I2cCount = D->GpioCount = D->FunctionCount = 0;
   D->Interrupt = NULL;
+  return STATUS_SUCCESS;
 }
 
 /* Read the fixed-size buffer of a camera-specific ACPI method. Evaluate
@@ -1635,28 +2278,37 @@ static BOOLEAN HubResourceEndTagValid(const UCHAR *Resource, ULONG Bytes) {
  * reservations, distinct from the translated resources assigned to CAMS.
  * Discovery records the validated interrupts without touching the registers. */
 static NTSTATUS HubReadMainIspResources(HUB_DEVICE *D, ULONG *Interrupts) {
-  static const ULONG Window[HUB_MAIN_ISP_WINDOWS][2] = {
-    {0x1A030000u, 0x8000u}, {0x1A038000u, 0x8000u}, {0x1A04F000u, 0x1000u}, {0x1A00F000u, 0x1000u},
-    {0x1A050000u, 0x8000u}, {0x1A058000u, 0x8000u}, {0x1A06F000u, 0x1000u}, {0x1A010000u, 0x1000u}
-  };
-  static const ULONG Gsiv[HUB_MAIN_ISP_INTERRUPTS] = {384u, 385u};
   UCHAR Resource[HUB_MAIN_ISP_RESOURCE_BYTES];
   *Interrupts = 0;
   NTSTATUS Status = HubReadAcpiBuffer(D, "CIRS", Resource, sizeof(Resource));
   if (!NT_SUCCESS(Status)) return Status;
   const UCHAR *Descriptor = Resource;
-  for (ULONG I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I, Descriptor += HUB_MEMORY32_FIXED_BYTES) {
+  for (ULONG I = 0; I < HUB_MAIN_ISP_CIRS_WINDOWS; ++I, Descriptor += HUB_MEMORY32_FIXED_BYTES) {
     if (Descriptor[0] != 0x86 || Descriptor[1] != 9 || Descriptor[2] != 0 || Descriptor[3] != 1 ||
-        HubReadLe32(Descriptor + 4) != Window[I][0] || HubReadLe32(Descriptor + 8) != Window[I][1])
+        HubReadLe32(Descriptor + 4) != HubMainIspWindow[I].Base ||
+        HubReadLe32(Descriptor + 8) != HubMainIspWindow[I].Length)
       return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
   for (ULONG I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I, Descriptor += HUB_EXTENDED_INTERRUPT_BYTES) {
     if (Descriptor[0] != 0x89 || Descriptor[1] != 6 || Descriptor[2] != 0 ||
-        Descriptor[3] != 1 || Descriptor[4] != 1 || HubReadLe32(Descriptor + 5) != Gsiv[I])
+        Descriptor[3] != 1 || Descriptor[4] != 1 || HubReadLe32(Descriptor + 5) != HubMainIspGsiv[I])
       return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
   if (!HubResourceEndTagValid(Resource, sizeof(Resource))) return STATUS_DEVICE_CONFIGURATION_ERROR;
-  *Interrupts = Gsiv[0] | (Gsiv[1] << 16);
+  *Interrupts = HubMainIspGsiv[0] | (HubMainIspGsiv[1] << 16);
+  return STATUS_SUCCESS;
+}
+
+/* Map only after both the WDF assignment and CIRS template have passed
+ * validation. Mapping reserves an address; it performs no register access. */
+static NTSTATUS HubMapMainIspResources(HUB_DEVICE *D) {
+  for (ULONG I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I) {
+    PHYSICAL_ADDRESS Physical = {.QuadPart = HubMainIspWindow[I].Base};
+    D->MainIspMap[I] = MmMapIoSpaceEx(Physical, HubMainIspWindow[I].Length,
+                                      PAGE_READWRITE | PAGE_NOCACHE);
+    if (!D->MainIspMap[I]) return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  D->MainIspMapped = TRUE;
   return STATUS_SUCCESS;
 }
 
@@ -1708,6 +2360,9 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   ++D->Diag.Prepares;
   D->CacheLine = HubCacheLine();
   Status = HubResources(D, Raw, Translated);
+  if (!NT_SUCCESS(Status) && D->MainIspSeen)
+    HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 1, Status,
+                 D->MainIspWindowMask | (D->MainIspInterruptMask << 16));
   if (NT_SUCCESS(Status)) Status = HubOpenTargets(D);
   if (NT_SUCCESS(Status)) {
     HubMarkStage(D, MtkCameraHubStageLease);
@@ -1736,28 +2391,52 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     ULONG MainIspInterrupts;
     NTSTATUS MainIsp = HubReadMainIspResources(D, &MainIspInterrupts);
     HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 0, MainIsp, MainIspInterrupts);
-    NTSTATUS Pool = HubMapDmaPool(D);
-    HubDiagEvent(D, MtkCameraHubEventDmaPool, 0xFF, 0, Pool,
-                 NT_SUCCESS(Pool) ? HUB_DMA_POOL_BYTES : 0);
-    WdfWaitLockAcquire(D->Control, NULL);
-    D->CoreReady = TRUE;
-    Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
-    if (NT_SUCCESS(Status)) {
-      HubMarkStage(D, MtkCameraHubStageQuiesced);
-      /* No sensor answering is not a hub failure: Query reports it. */
-      MtkCamHubProbe(&D->Hub);
-      for (Slot = 0; Slot < D->Hub.SlotCount; ++Slot)
-        HubDiagEvent(D, MtkCameraHubEventProbe, (UCHAR)Slot, 0, (NTSTATUS)D->Hub.ProbeStatus[Slot],
-                     D->Hub.Sensor[Slot].Desc ? D->Hub.Sensor[Slot].Desc->Id : 0);
-      HubMarkStage(D, MtkCameraHubStageProbed);
-      HubReserveBuffers(D);
+    if (D->MainIspAssigned) {
+      NTSTATUS Assigned = NT_SUCCESS(MainIsp) ? HubMapMainIspResources(D) :
+          STATUS_DEVICE_CONFIGURATION_ERROR;
+      HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 1, Assigned,
+                   D->MainIspWindowMask | (D->MainIspInterruptMask << 16));
+      if (!NT_SUCCESS(Assigned)) Status = Assigned;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+      else Status = HubPrepareMainBackend(D);
+#endif
     }
-    WdfWaitLockRelease(D->Control);
+    if (NT_SUCCESS(Status)) {
+#if defined(MTK_CAMERA_NATIVE_ISP)
+      if (!D->MainIspAssigned) {
+#endif
+        NTSTATUS Pool = HubMapDmaPool(D);
+        HubDiagEvent(D, MtkCameraHubEventDmaPool, 0xFF, 0, Pool,
+                     NT_SUCCESS(Pool) ? HUB_DMA_POOL_BYTES : 0);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+      }
+#endif
+      WdfWaitLockAcquire(D->Control, NULL);
+      D->CoreReady = TRUE;
+      Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
+      if (NT_SUCCESS(Status)) {
+        HubMarkStage(D, MtkCameraHubStageQuiesced);
+        /* No sensor answering is not a hub failure: Query reports it. */
+        MtkCamHubProbe(&D->Hub);
+        for (Slot = 0; Slot < D->Hub.SlotCount; ++Slot)
+          HubDiagEvent(D, MtkCameraHubEventProbe, (UCHAR)Slot, 0, (NTSTATUS)D->Hub.ProbeStatus[Slot],
+                       D->Hub.Sensor[Slot].Desc ? D->Hub.Sensor[Slot].Desc->Id : 0);
+        HubMarkStage(D, MtkCameraHubStageProbed);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+        if (D->MainIspAssigned) Status = HubReserveMainBuffers(D);
+        else HubReserveBuffers(D);
+#else
+        HubReserveBuffers(D);
+#endif
+      }
+      WdfWaitLockRelease(D->Control);
+    }
   }
   if (!NT_SUCCESS(Status)) {
     HubDiagFail(D, D->Diag.StageNow, Status);
     HubDiagWrite(D, MtkCameraHubDiagPrepareFailed);
-    HubTeardown(D);
+    NTSTATUS Cleanup = HubTeardown(D);
+    if (!NT_SUCCESS(Cleanup)) Status = Cleanup;
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   D->Prepared = TRUE;
@@ -1809,9 +2488,14 @@ static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
     T70_TRACE_ENTRY();
   HUB_DEVICE *D = HubDevice(Device);
   BOOLEAN AuxLayout = D->I2cCount == HUB_I2C;
+  NTSTATUS Status;
   UNREFERENCED_PARAMETER(Translated);
   ++D->Diag.Releases;
-  HubTeardown(D);
+  Status = HubTeardown(D);
+  if (!NT_SUCCESS(Status)) {
+    HubDiagWrite(D, MtkCameraHubDiagRelease);
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
+  }
   D->Prepared = FALSE;
   if (AuxLayout)
     HubDiagEvent(D, MtkCameraHubEventPresence, MTK_CAMERA_SLOT_AUX_REAR, 0, HubSetAuxPresence(D, 0), 0);
@@ -1827,7 +2511,26 @@ static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   UNREFERENCED_PARAMETER(Previous);
   ++D->Diag.D0Entries;
   WdfWaitLockAcquire(D->Control, NULL);
-  D->IrqLive = TRUE;
+  BOOLEAN MainReady = FALSE;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (D->MainIspAssigned && D->CoreReady && D->MainNativeReady && !D->MainQuarantined &&
+      D->MainDmaOpened && D->MainDma.LeaseAcquired && D->MainInterrupt[0] && D->MainInterrupt[1]) {
+    MainReady = TRUE;
+    D->MainInterruptsConnected = TRUE;
+    InterlockedExchange(&D->MainIrqLive[0], 0);
+    InterlockedExchange(&D->MainIrqLive[1], 0);
+  }
+#endif
+  if (D->MainIspAssigned && !MainReady) {
+    D->InD0 = FALSE;
+    D->IrqLive = FALSE;
+    HubDiagEvent(D, MtkCameraHubEventMainIspResources, 0xFF, 3, STATUS_NOT_SUPPORTED,
+                 D->MainIspWindowMask | (D->MainIspInterruptMask << 16));
+    HubDiagWrite(D, MtkCameraHubDiagD0Entry);
+    WdfWaitLockRelease(D->Control);
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_NOT_SUPPORTED);
+  }
+  D->IrqLive = !MainReady;
   if (D->CoreReady && D->Hub.Active < 0) {
     MTK_HUB_STATUS Quiesce = MtkCamHubQuiesce(&D->Hub);
     if (Quiesce == MtkHubOk && MtkCamHubMode(&D->Hub, MTK_CAMERA_SLOT_AUX_REAR, &W, &H, &Stride, &Bytes) == MtkHubOk)
@@ -1853,28 +2556,46 @@ static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
 static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
   HUB_DEVICE *D = HubDevice(Device);
+  NTSTATUS Status = STATUS_SUCCESS;
   UNREFERENCED_PARAMETER(Target);
   ++D->Diag.D0Exits;
   WdfWaitLockAcquire(D->Control, NULL);
   D->InD0 = FALSE;
   if (D->CoreReady) {
-    (void)HubStopLocked(D);
-    HubFlashLocked(D, FALSE, 0);
-    (void)MtkCamHubQuiesce(&D->Hub);
-    if (!D->BuffersReserved)
-      (void)HubDiscardIdleRing(D);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+    if (D->MainIspAssigned) {
+      if (D->Hub.Active >= 0) Status = HubStopLocked(D);
+      else Status = HubStatus(MtkCamHubStop(&D->Hub));
+      if (!NT_SUCCESS(Status)) D->MainQuarantined = TRUE;
+    } else
+#endif
+    {
+      (void)HubStopLocked(D);
+      HubFlashLocked(D, FALSE, 0);
+      (void)MtkCamHubQuiesce(&D->Hub);
+      if (!D->BuffersReserved) (void)HubDiscardIdleRing(D);
+    }
   }
   /* The framework disconnects the interrupt after this callback returns. */
   D->IrqLive = FALSE;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  D->MainInterruptsConnected = FALSE;
+  InterlockedExchange(&D->MainIrqLive[0], 0);
+  InterlockedExchange(&D->MainIrqLive[1], 0);
+#endif
   HubDiagWrite(D, MtkCameraHubDiagD0Exit);
   WdfWaitLockRelease(D->Control);
-  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS HubQueryRemove(WDFDEVICE Device) {
   HUB_DEVICE *D = HubDevice(Device);
   NTSTATUS Status = InterlockedCompareExchange(&D->InterfaceRefs, 0, 0) ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Control, NULL);
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  if (D->MainQuarantined || D->Hub.MainDmaMayWrite || D->Hub.MainPower.Owned)
+    Status = STATUS_DEVICE_BUSY;
+#endif
   HubDiagWrite(D, MtkCameraHubDiagQueryRemove);
   WdfWaitLockRelease(D->Control);
   return Status;

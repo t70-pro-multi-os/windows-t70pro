@@ -177,6 +177,8 @@ typedef struct {
     int DmaMayWrite;         /* retirement requires disabled writers or verified domain off */
     int MclkOn[5];
     int PowerStarted;         /* CAM PWR_CON or CAM_SEL touched: PowerOff unwinds */
+    uint8_t MainIsp;            /* shared parent and receiver for RAW CAM A/B */
+    uint8_t ReceiverMux;        /* CAM TG mux selected by this power session */
     uint32_t CsiTrim[3];      /* per port; 0: the part has no trim, the PHY keeps its default */
     MTK_CAM_STREAM Stream;
     MTK_CAM_STAGE Stage, FailedStage;
@@ -198,6 +200,9 @@ int MtkCamSocSetCsiTrim(MTK_CAM_SOC *Soc, const uint8_t *Data, uint32_t Bytes);
 /* CAM power domain, camera clocks, SMI larb in physical bypass. On failure
  * call MtkCamSocPowerOff to unwind the partial sequence. */
 MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *Soc);
+/* Power the shared CAM and CSI path for hardware TG1 or TG2 (RAW CAM A/B).
+ * The caller owns raw subdomain power and IOMMU mappings. */
+MTK_CAM_STATUS MtkCamSocPowerOnMain(MTK_CAM_SOC *Soc, unsigned Tg);
 /* Reads the domain status first and touches the camera blocks only while the
  * domain is on. When that read fails (the lease is refused while its provider
  * sleeps) nothing is written and the state stays for a later call. */

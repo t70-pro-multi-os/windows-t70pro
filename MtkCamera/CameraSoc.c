@@ -16,6 +16,7 @@
 #define PWR_STATUS_2ND 0x170u
 #define DISP_BIT (1u << 21)
 #define CAM_BIT (1u << 23)
+#define CAM_RAW_BITS ((1u << 24) | (1u << 25))
 #define CAM_PWR_CON 0x35Cu
 #define PWR_RST_B (1u << 0)
 #define PWR_ISO (1u << 1)
@@ -41,7 +42,8 @@
 #define CG_CAMSV1 (1u << 10) /* CAMSV2/3 instances */
 #define CG_CAMSV2 (1u << 11) /* CAMSV4/5 instances */
 #define CG_GALS (1u << 19)
-#define CG_CAPTURE (CG_CAM | CG_CAMTG | CG_SENINF | CG_CAMSV1 | CG_CAMSV2 | CG_GALS)
+#define CG_SHARED_CAPTURE (CG_CAM | CG_CAMTG | CG_SENINF | CG_GALS)
+#define CG_CAPTURE (CG_SHARED_CAPTURE | CG_CAMSV1 | CG_CAMSV2)
 /* SENINF block, offsets inside the 24 KiB region */
 #define TOP_MUX_CTRL 0x010u
 #define TOP_PHY_CTRL 0x060u
@@ -266,6 +268,8 @@ MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *C, const MTK_CAM_SOC_IO *Io)
         (unsigned)Io->Camsv >= MtkCamsvCount)
         return MtkCamInvalid;
     C->Io = *Io; C->Powered = C->Streaming = C->PowerStarted = 0;
+    C->MainIsp = 0;
+    C->ReceiverMux = (uint8_t)MtkCamsvConfig[Io->Camsv].Mux;
     C->DmaPhase = MtkCamDmaIdle;
     C->DmaMayWrite = 0;
     C->StartFbcValid = 0;
@@ -300,11 +304,15 @@ static MTK_CAM_STATUS PwrCon(MTK_CAM_SOC *C, uint32_t *Value, uint32_t Clear, ui
  * CAMSV ports in physical bypass (MMU_EN clear, bank fields kept). */
 static const uint8_t LarbOstdl[12] = {2, 0xc, 0xc, 1, 1, 1, 6, 6, 6, 0x12, 6, 1};
 
-MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *C)
+static MTK_CAM_STATUS PowerOn(MTK_CAM_SOC *C, unsigned MainTg)
 {
     uint32_t V = 0, S1, S2, Pwr; unsigned I; MTK_CAM_STATUS S;
     if (!Ready(C) || C->Powered || C->PowerStarted) return MtkCamInvalid;
     C->FailedStatus = MtkCamOk;
+    C->MainIsp = MainTg != 0;
+    /* SeninfDrvImp::convertTgEnum2CamMux maps TG1/TG2 to 0/1. */
+    C->ReceiverMux = (uint8_t)(MainTg ? MainTg - 1u : MtkCamsvConfig[C->Io.Camsv].Mux);
+    uint32_t Clocks = C->MainIsp ? CG_SHARED_CAPTURE : CG_CAPTURE;
 
     Stage(C, MtkCamStageSpmKey);
     S = LRd(C, MtkCamLeaseSpm, 0, &V); if (S != MtkCamOk) return Fail(C, S, V);
@@ -351,13 +359,15 @@ MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *C)
     if (S != MtkCamOk) return Fail(C, S, 0);
 
     Stage(C, MtkCamStageCamsysClocks);
-    S = Wr(C, MtkCamCamsys, 8, CG_CAPTURE); if (S != MtkCamOk) return Fail(C, S, 0);
+    S = Wr(C, MtkCamCamsys, 8, Clocks); if (S != MtkCamOk) return Fail(C, S, 0);
     S = Rd(C, MtkCamCamsys, 0, &V); if (S != MtkCamOk) return Fail(C, S, V);
-    if (V & (CG_CAPTURE | CG_LARB13 | CG_LARB14)) return Fail(C, MtkCamIoError, V);
+    if (V & (Clocks | CG_LARB13 | CG_LARB14)) return Fail(C, MtkCamIoError, V);
 
     Stage(C, MtkCamStageSeninfClock);
     for (I = 0; I < 4; I++) { S = TopMux(C, &SeninfSel[I], SENINF_SEL_208M); if (S != MtkCamOk) return S; }
 
+    /* RAW CAM A/B use the selected LARB16/17's translated ports. */
+    if (C->MainIsp) return MtkCamOk;
     Stage(C, MtkCamStageSmi);
     for (I = 0; I < 12; I++) {
         S = Wr(C, MtkCamLarb, LARB_OSTDL + 4u * I, LarbOstdl[I]); if (S != MtkCamOk) return Fail(C, S, I);
@@ -371,6 +381,17 @@ MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *C)
     }
     if (S != MtkCamOk) return Fail(C, S, V);
     return MtkCamOk;
+}
+
+MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *C)
+{
+    return PowerOn(C, 0);
+}
+
+MTK_CAM_STATUS MtkCamSocPowerOnMain(MTK_CAM_SOC *C, unsigned Tg)
+{
+    if (Tg < 1 || Tg > 2) return MtkCamInvalid;
+    return PowerOn(C, Tg);
 }
 
 /* set_bus_protection (mtk-scpsys.c:427): set until the enable reads back, at
@@ -405,12 +426,15 @@ MTK_CAM_STATUS MtkCamSocPowerOff(MTK_CAM_SOC *C)
     S = LRd(C, MtkCamLeaseSpm, PWR_STATUS, &S1);
     if (S == MtkCamOk) S = LRd(C, MtkCamLeaseSpm, PWR_STATUS_2ND, &S2);
     if (S != MtkCamOk) return Fail(C, S, S1);
+    /* The raw domains are children of CAM. Their owner must finish
+     * retiring DMA and power both acknowledgements down first. */
+    if (C->MainIsp && ((S1 | S2) & CAM_RAW_BITS)) return Fail(C, MtkCamInvalid, S1 | S2);
     if (!((S1 | S2) & CAM_BIT)) {
         C->Powered = 0;
         C->DmaMayWrite = 0;
     }
     On = C->Powered && (S1 & S2 & CAM_BIT);
-    if (On) S = Wr(C, MtkCamCamsys, 4, CG_CAPTURE);
+    if (On) S = Wr(C, MtkCamCamsys, 4, C->MainIsp ? CG_SHARED_CAPTURE : CG_CAPTURE);
     for (I = 0; S == MtkCamOk && I < 4; I++) S = TopGate(C, &SeninfSel[I]);
     if (S != MtkCamOk) return Fail(C, S, I);
 
@@ -693,7 +717,7 @@ MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
         .Seninf = T->Route.Port * 2u,
         .CsiBase = T->Route.Port * 0x2000u,
         .PhyBase = T->Route.Port * 0x4000u,
-        .Mux = MtkCamsvConfig[C->Io.Camsv].Mux,
+        .Mux = C->ReceiverMux,
         .LaneMask = (1u << T->Route.Lanes) - 1u,
         .DataType = T->DataType,
         .PhyTiming = DATA_LANE_TIMING | (T->LaneMbps < 800u ? DATA_LANE_TRAIL_EN : 0u),
@@ -808,7 +832,7 @@ MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM
 {
     if (!Ready(C)) return MtkCamInvalid;
     const MTK_CAM_STREAM *T = &C->Stream;
-    if (!C->Powered || C->DmaPhase != MtkCamDmaIdle || MtkCamSocValidate(T) != MtkCamOk ||
+    if (C->MainIsp || !C->Powered || C->DmaPhase != MtkCamDmaIdle || MtkCamSocValidate(T) != MtkCamOk ||
         !Sample || !BufferFits(T, Address)) return MtkCamInvalid;
 
     C->DmaPhase = MtkCamDmaProgramming;
@@ -1057,10 +1081,11 @@ MTK_CAM_STATUS MtkCamSocSampleInterrupt(MTK_CAM_SOC *C, uint32_t *Flags, MTK_CAM
 
 unsigned MtkCamSocFrameSizes(MTK_CAM_SOC *C, uint32_t Sizes[2])
 {
-    if (!Ready(C) || !C->Streaming || C->Stream.Route.Port > 2u || !Sizes) return 0;
+    if (!Ready(C) || !(C->Streaming || (C->MainIsp && C->Powered)) ||
+        C->Stream.Route.Port > 2u || !Sizes) return 0;
     Sizes[0] = Sizes[1] = 0;
     unsigned Valid = Rd(C, MtkCamSeninf, C->Stream.Route.Port * 0x2000u + MUX_SIZE, &Sizes[0]) == MtkCamOk;
-    if (Rd(C, MtkCamCamsv, SV_TG_FRMSIZE_ST, &Sizes[1]) == MtkCamOk) Valid |= 2u;
+    if (!C->MainIsp && Rd(C, MtkCamCamsv, SV_TG_FRMSIZE_ST, &Sizes[1]) == MtkCamOk) Valid |= 2u;
     return Valid;
 }
 
@@ -1125,7 +1150,7 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
         }
         C->DmaPhase = MtkCamDmaIdle;
     }
-    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << MtkCamsvConfig[C->Io.Camsv].Mux, 0));
+    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << C->ReceiverMux, 0));
     KEEP(Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 1u, 0));
     if (C->Stream.GrabX) KEEP(Rmw(C, MtkCamSeninf, Base + MUX_CTRL_1, MUX_CROP_EN, 0));
     KEEP(Wr(C, MtkCamSeninf, Base + CSI2_EN, 0));
@@ -1190,12 +1215,13 @@ void MtkCamSocSnapshot(MTK_CAM_SOC *C, MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRI
             if (Region == MtkCamLarb && Offset == LARB_NONSEC_CON + 4u * LARB_CAMSV_PORT)
                 Offset = LARB_NONSEC_CON + 4u * Config->LarbPort;
             if (Region == MtkCamSeninf) {
-                if (Offset == CAM_MUX_CHK_RES || Offset == CAM_MUX_CHK_CTL_0) Offset += Config->Mux * 0x10u;
-                else if (Offset == CAM_MUX_OPT) Offset += Config->Mux * 4u;
+                if (Offset == CAM_MUX_CHK_RES || Offset == CAM_MUX_CHK_CTL_0) Offset += C->ReceiverMux * 0x10u;
+                else if (Offset == CAM_MUX_OPT) Offset += C->ReceiverMux * 4u;
             }
         }
         R[I].Address = Base + Offset;
-        if ((!List[I].Lease && !C->Powered) || Read(C->Io.Context, List[I].Region, Offset, &R[I].Value))
+        if ((!List[I].Lease && !C->Powered) || (C->MainIsp && !List[I].Lease && Region == MtkCamCamsv) ||
+            Read(C->Io.Context, List[I].Region, Offset, &R[I].Value))
             R[I].Value = 0xFFFFFFFFu;
     }
 }

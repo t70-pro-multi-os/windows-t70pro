@@ -119,6 +119,7 @@ static void ResetRing(MTK_HUB *H)
     H->ArmReadBefore = H->ArmReadAfter = 0;
     H->LastQueued = 0;
     H->PendingTime = H->LastEventTime = 0;
+    H->MainFrame = (MTK_CAM_MAIN_FRAME){0};
 }
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount)
@@ -138,11 +139,23 @@ MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned Sl
     return MtkHubOk;
 }
 
+MTK_HUB_STATUS MtkCamHubInitializeMain(MTK_HUB *H, MTK_CAM_MAIN_ENGINE Engine,
+    const MTK_CAM_MAIN_IO *RawIo, const MTK_CAM_MAIN_POWER_IO *PowerIo)
+{
+    if (!Ready(H) || H->MainEnabled || H->Active >= 0 || H->BufferCount ||
+        !RawIo || !RawIo->ArmInterrupt || !H->Io.Soc.Fence ||
+        MtkCamMainInitialize(&H->Main, Engine, RawIo) != MtkCamOk ||
+        MtkCamMainPowerInitialize(&H->MainPower, Engine, PowerIo) != MtkCamOk)
+        return MtkHubInvalid;
+    H->MainEnabled = 1;
+    return MtkHubOk;
+}
+
 MTK_HUB_STATUS MtkCamHubClearBuffers(MTK_HUB *H)
 {
     if (!Ready(H) || H->Active >= 0) return MtkHubInvalid;
     H->Io.Lock(H->Io.Context);
-    if (H->Streaming || H->Soc.DmaMayWrite) {
+    if (H->Streaming || H->Soc.DmaMayWrite || H->MainDmaMayWrite) {
         H->Io.Unlock(H->Io.Context);
         return MtkHubBusy;
     }
@@ -156,8 +169,10 @@ MTK_HUB_STATUS MtkCamHubClearBuffers(MTK_HUB *H)
     for (uint32_t I = 0; I < H->BufferCount; ++I) {
         H->Buffer[I].Va = 0;
         H->Buffer[I].Physical = 0;
+        H->Buffer[I].Iova = 0;
     }
     H->BufferCount = H->BufferBytes = 0;
+    H->MainQueue = (MTK_CAM_MAIN_CQ){0};
     H->Io.Unlock(H->Io.Context);
     return MtkHubOk;
 }
@@ -166,7 +181,8 @@ MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBy
     uint8_t *const *Va, const uint32_t *Physical)
 {
     uint32_t I;
-    if (!Ready(H) || H->Active >= 0 || H->Soc.DmaMayWrite || MtkCamHubHeld(H)) return MtkHubInvalid;
+    if (!Ready(H) || H->MainEnabled || H->Active >= 0 || H->Soc.DmaMayWrite || MtkCamHubHeld(H))
+        return MtkHubInvalid;
     if (Count < MTK_HUB_BUFFERS_MIN || Count > MTK_HUB_BUFFERS_MAX || !BufferBytes || !Va || !Physical)
         return MtkHubInvalid;
     for (I = 0; I < Count; I++)
@@ -179,6 +195,39 @@ MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBy
         B->State = MtkHubBufferFree;
     }
     H->BufferCount = Count; H->BufferBytes = BufferBytes;
+    ResetRing(H);
+    H->Io.Unlock(H->Io.Context);
+    return MtkHubOk;
+}
+
+MTK_HUB_STATUS MtkCamHubSetMainBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
+    uint8_t *const *Va, const uint64_t *Iova, const MTK_CAM_MAIN_CQ *Queue)
+{
+    if (!Ready(H) || !H->MainEnabled || H->Active >= 0 || H->MainDmaMayWrite || MtkCamHubHeld(H) ||
+        Count < MTK_HUB_BUFFERS_MIN || Count > MTK_HUB_BUFFERS_MAX ||
+        !BufferBytes || !Va || !Iova || !Queue || Queue->Aperture != MTK_CAM_MAIN_APERTURE ||
+        !Queue->Entries || !Queue->Shadow || Queue->Capacity < MTK_CAM_MAIN_CQ_ENTRIES ||
+        Queue->ShadowBytes < MTK_CAM_MAIN_REGISTER_BYTES)
+        return MtkHubInvalid;
+    for (uint32_t I = 0; I < Count; ++I) {
+        if (!Va[I] || (((uintptr_t)Va[I] | Iova[I]) & (MTK_CAM_MAIN_FRAME_ALIGN - 1u)) ||
+            Iova[I] < MTK_CAM_MAIN_APERTURE || Iova[I] - MTK_CAM_MAIN_APERTURE > UINT32_MAX ||
+            BufferBytes - 1u > UINT32_MAX - (Iova[I] - MTK_CAM_MAIN_APERTURE))
+            return MtkHubInvalid;
+        for (uint32_t J = 0; J < I; ++J) {
+            if ((Iova[I] < Iova[J] + BufferBytes && Iova[J] < Iova[I] + BufferBytes) ||
+                ((uintptr_t)Va[I] < (uintptr_t)Va[J] + BufferBytes &&
+                 (uintptr_t)Va[J] < (uintptr_t)Va[I] + BufferBytes))
+                return MtkHubInvalid;
+        }
+    }
+    H->Io.Lock(H->Io.Context);
+    for (uint32_t I = 0; I < MTK_HUB_BUFFERS_MAX; ++I)
+        H->Buffer[I] = (MTK_HUB_BUFFER){.Va = I < Count ? Va[I] : NULL,
+                                      .Iova = I < Count ? Iova[I] : 0};
+    H->BufferCount = Count;
+    H->BufferBytes = BufferBytes;
+    H->MainQueue = *Queue;
     ResetRing(H);
     H->Io.Unlock(H->Io.Context);
     return MtkHubOk;
@@ -248,6 +297,13 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
         return MtkHubNoSensor;
     if (!D->Width || !D->Height || (D->Width * 10u) % 8u) return MtkHubInvalid;
     *Width = D->Width; *Height = D->Height;
+    if (H->MainEnabled) {
+        MTK_CAM_MAIN_LAYOUT Full;
+        if (MtkCamMainRaw10Layout(*Width, *Height, &Full) != MtkCamOk) return MtkHubInvalid;
+        *Stride = Full.Pitch;
+        *Bytes = Full.FrameBytes;
+        return MtkHubOk;
+    }
     /* On the OV13855 the portrait crops used before rotation span at
      * most 1176 of the 2112 columns (1568 * 3/4). Full-width transfers
      * faulted on both CAMSV2 and CAMSV4. Grab a centred 1280-wide window
@@ -275,9 +331,23 @@ static int ReleaseAuxPdn(MTK_HUB *H)
     return 0;
 }
 
+static MTK_CAM_STATUS StopMain(MTK_HUB *H)
+{
+    if (!H->MainPower.Owned) return MtkCamOk;
+    if (H->MainPower.Online) {
+        if (MtkCamMainMaskInterrupts(&H->Main) != MtkCamOk) return MtkCamIoError;
+        H->Main.Io.ArmInterrupt(H->Main.Io.Context, 0);
+        H->Io.Soc.Fence(H->Io.Soc.Context);
+        if (MtkCamMainReset(&H->Main) != MtkCamOk) return MtkCamIoError;
+        H->MainDmaMayWrite = 0;
+    }
+    return MtkCamMainPowerOff(&H->MainPower, !H->MainDmaMayWrite);
+}
+
 static void PowerDown(MTK_HUB *H, unsigned Slot)
 {
     H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
+    if (H->MainEnabled) (void)StopMain(H);
     MtkCamSocStop(&H->Soc);
     MTK_SENSOR *Sensor = &H->Sensor[Slot];
     const MTK_SENSOR_STATUS SensorStatus = Sensor->FailedStatus;
@@ -291,7 +361,57 @@ static void PowerDown(MTK_HUB *H, unsigned Slot)
     }
     ReleaseAuxPdn(H);
     MtkCamSocPowerOff(&H->Soc);
-    H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
+    H->Io.Lock(H->Io.Context);
+    if (!H->MainDmaMayWrite) ResetRing(H);
+    H->Io.Unlock(H->Io.Context);
+}
+
+static MTK_CAM_STATUS QueueMain(MTK_HUB *H, uint8_t Index)
+{
+    MTK_HUB_BUFFER *B = &H->Buffer[Index];
+    const uint32_t ImageBytes = H->Stream.Stride * H->Stream.Height;
+    const uint64_t Header = B->Iova + ImageBytes;
+    B->State = MtkHubBufferArmed;
+    B->Bad = 0;
+    B->Sequence = H->Sequence + 1u;
+    H->ArmedBuffer = Index;
+    return MtkCamMainQueueImgo(&H->Main, &H->MainFrame, B->Iova, ImageBytes,
+                              Header, H->BufferBytes - ImageBytes);
+}
+
+static MTK_HUB_STATUS StartMain(MTK_HUB *H, unsigned Slot, uint8_t Index)
+{
+    const MTK_CAM_STREAM *Stream = &H->Stream;
+    MTK_CAM_MAIN_LAYOUT Layout;
+    MTK_CAM_STATUS Status = MtkCamMainRaw10Layout(Stream->Width, Stream->Height, &Layout);
+    if (Status != MtkCamOk || Layout.Pitch != Stream->Stride || Stream->GrabX)
+        return MtkHubInvalid;
+    Status = MtkCamMainPowerOn(&H->MainPower);
+    if (Status == MtkCamOk) Status = MtkCamMainRouteDma(&H->MainPower);
+    if (Status == MtkCamOk) Status = MtkCamMainReset(&H->Main);
+    if (Status != MtkCamOk) return MtkHubSocFailed;
+
+    /* From the CQ trigger onward a failed start requires a verified reset
+     * before the owner can recycle any mapping in the ring or command queue. */
+    H->MainDmaMayWrite = 1;
+    const uint64_t Image = H->Buffer[Index].Iova;
+    Status = MtkCamMainPrepareImgo(&H->Main, &Layout, Stream->TwoPixels,
+        H->Sensor[Slot].Desc->Bayer, &H->MainQueue, Image, Layout.FrameBytes,
+        Image + Layout.FrameBytes, H->BufferBytes - Layout.FrameBytes);
+    if (Status != MtkCamOk) return MtkHubSocFailed;
+
+    H->Io.Lock(H->Io.Context);
+    Status = QueueMain(H, Index);
+    if (Status == MtkCamOk) {
+        H->RingSlot = (uint8_t)Slot;
+        H->Streaming = 1;
+    } else {
+        H->Buffer[Index].State = MtkHubBufferQuarantined;
+        H->RingPoisoned = 1;
+    }
+    H->Io.Unlock(H->Io.Context);
+    if (Status != MtkCamOk) return MtkHubSocFailed;
+    return MtkCamMainEnableImgo(&H->Main, &H->MainFrame) == MtkCamOk ? MtkHubOk : MtkHubSocFailed;
 }
 
 /* Prepare the first address while CAMSV IRQ/viewfinder are off, publish the
@@ -310,6 +430,8 @@ static MTK_HUB_STATUS StartCapture(MTK_HUB *H, unsigned Slot)
     while (H->Buffer[I].State != MtkHubBufferFree) I++;   /* Start made sure of one */
     B = &H->Buffer[I];
     H->Io.Unlock(H->Io.Context);
+
+    if (H->MainEnabled) return StartMain(H, Slot, I);
 
     if (MtkCamSocPrepareCapture(&H->Soc, B->Physical, &Sample) != MtkCamOk ||
         MtkCamFbcReadCount(Sample.Fbc) != 1u || MtkCamFbcWriteCount(Sample.Fbc) != 0u ||
@@ -350,6 +472,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     uint32_t Bytes, I, Free = 0, Lines, Gain; uint8_t Stage; MTK_HUB_STATUS R; MTK_SENSOR *S; MTK_CAM_STREAM T;
     if (!Ready(H) || Slot >= H->SlotCount) return MtkHubInvalid;
     if (H->Active >= 0) return MtkHubBusy;
+    if (H->MainEnabled && (H->MainPower.Owned || H->Soc.PowerStarted) && MtkCamHubStop(H) != MtkHubOk) return MtkHubSocFailed;
     R = MtkCamHubMode(H, Slot, &T.Width, &T.Height, &T.Stride, &Bytes);
     if (R != MtkHubOk) return R;
     if (H->BufferCount < MTK_HUB_BUFFERS_MIN || H->BufferBytes < MtkCamHubDmaBytes(Bytes)) return MtkHubInvalid;
@@ -370,7 +493,9 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     H->RouteFound[Slot] = H->CaptureFound = H->RegistersValid = 0;
 
     Mark(H, MtkHubStageSocPower);
-    if (MtkCamSocPowerOn(&H->Soc) != MtkCamOk) { MtkCamSocPowerOff(&H->Soc); return Fail(H, MtkHubSocFailed); }
+    MTK_CAM_STATUS Power = H->MainEnabled ?
+        MtkCamSocPowerOnMain(&H->Soc, 1u + (unsigned)H->Main.Engine) : MtkCamSocPowerOn(&H->Soc);
+    if (Power != MtkCamOk) { MtkCamSocPowerOff(&H->Soc); return Fail(H, MtkHubSocFailed); }
     Mark(H, MtkHubStageSensorOpen);
     R = MtkHubSensorFailed;
     if (RetireSensors(H)) goto Out;
@@ -406,7 +531,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
         /* Counts include short packets. They do not establish a row
          * offset. Preserve all image lines on both attempts and change
          * bus width only on the existing IMGO timeout recovery. */
-        if (Ov13855 && R == MtkHubNoFrame && (H->Soc.CaptureErrors & MTK_CAM_SV_IMGO_ERROR))
+        if (!H->MainEnabled && Ov13855 && R == MtkHubNoFrame && (H->Soc.CaptureErrors & MTK_CAM_SV_IMGO_ERROR))
             H->RearFourPixels = T.TwoPixels;
         goto Out;
     }
@@ -426,18 +551,26 @@ MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H)
 {
     MTK_HUB_STATUS R = MtkHubOk; unsigned Slot;
     if (!Ready(H)) return MtkHubInvalid;
-    if (H->Active < 0) return MtkHubOk;
+    if (H->Active < 0) {
+        if (!H->MainEnabled || (!H->MainPower.Owned && !H->Soc.PowerStarted)) return MtkHubOk;
+        if (StopMain(H) != MtkCamOk || MtkCamSocPowerOff(&H->Soc) != MtkCamOk)
+            return Fail(H, MtkHubSocFailed);
+        H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
+        return MtkHubOk;
+    }
     Slot = (unsigned)H->Active;
     Mark(H, MtkHubStageStop);
     H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
-    /* CAMSV first: the TG finishes the frame in flight while the sensor
-     * still streams. */
+    /* Retire the DMA writer before disabling its CSI input. */
+    if (H->MainEnabled && StopMain(H) != MtkCamOk) R = MtkHubSocFailed;
     if (MtkCamSocStop(&H->Soc) != MtkCamOk) R = MtkHubSocFailed;
     if (MtkSensorClose(&H->Sensor[Slot]) != MtkSensorOk && R == MtkHubOk) R = MtkHubSensorFailed;
     if (ReleaseAuxPdn(H) && R == MtkHubOk) R = MtkHubLineFailed;
     if (H->Lines[MtkHubLineFlash] && Line(H, MtkHubLineFlash, 0) && R == MtkHubOk) R = MtkHubLineFailed;
     if (MtkCamSocPowerOff(&H->Soc) != MtkCamOk && R == MtkHubOk) R = MtkHubSocFailed;
-    H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
+    H->Io.Lock(H->Io.Context);
+    if (!H->MainDmaMayWrite) ResetRing(H);
+    H->Io.Unlock(H->Io.Context);
     H->Active = -1;
     return Fail(H, R);
 }
@@ -522,6 +655,55 @@ static void ActivateArmed(MTK_HUB *H, uint8_t Index)
     H->ActiveBuffer = Index;
     H->ArmedBuffer = NONE;
     H->ArmReadPending = H->ArmReadSeen = 0;
+}
+
+int MtkCamHubProcessMainEvent(MTK_HUB *H, const MTK_CAM_MAIN_PROGRESS *Progress, int64_t Time)
+{
+    int Published = 0;
+    if (!Ready(H) || !H->MainEnabled) return 0;
+    H->Io.Lock(H->Io.Context);
+    if (H->Streaming && !H->RingPoisoned) {
+        const int HadSof = H->MainFrame.Sof;
+        const int Sof = Progress && (Progress->Interrupt.Signal & MTK_CAM_MAIN_IRQ_SOF);
+        if (Sof) { ++H->Sequence; ++H->Sofs; }
+        if (!Progress || (H->HaveEventTime && Time < H->LastEventTime) ||
+            MtkCamMainAdvanceFrame(&H->MainFrame, Progress) == MtkCamMainFrameFault) {
+            ++H->Errors;
+            PoisonRing(H);
+        } else {
+            H->HaveEventTime = 1;
+            H->LastEventTime = Time;
+            if (Sof && !HadSof && H->MainFrame.Sof && H->ArmedBuffer != NONE)
+                ActivateArmed(H, H->ArmedBuffer);
+            else if (Sof && H->ActiveBuffer == NONE)
+                ++H->NoBuffer;
+            if (H->MainFrame.State == MtkCamMainFrameComplete && H->ActiveBuffer != NONE) {
+                uint8_t Done = H->ActiveBuffer;
+                H->ActiveBuffer = NONE;
+                ++H->Dones;
+                Published = Finish(H, Done, Time);
+            }
+        }
+    }
+    H->Io.Unlock(H->Io.Context);
+    return Published;
+}
+
+int MtkCamHubRefillMain(MTK_HUB *H)
+{
+    if (!Ready(H) || !H->MainEnabled) return 1;
+    H->Io.Lock(H->Io.Context);
+    if (H->Streaming && !H->RingPoisoned && H->MainFrame.State == MtkCamMainFrameComplete) {
+        uint8_t I = 0;
+        while (I < H->BufferCount && H->Buffer[I].State != MtkHubBufferFree) ++I;
+        if (I < H->BufferCount && QueueMain(H, I) != MtkCamOk) {
+            ++H->ArmFailures;
+            PoisonRing(H);
+        }
+    }
+    int Fault = H->RingPoisoned;
+    H->Io.Unlock(H->Io.Context);
+    return Fault;
 }
 
 static int PendingUpdate(MTK_HUB *H, uint8_t Index, int Done, int Complete, int64_t Time)
@@ -736,7 +918,7 @@ Out:
 int MtkCamHubProcessEvent(MTK_HUB *H, const MTK_HUB_DMA_EVENT *Event)
 {
     uint32_t Sofs, Dones;
-    if (!Event) return 0;
+    if (!Event || !H || H->MainEnabled) return 0;
     Sofs = (Event->Flags & MTK_CAM_IRQ_SOF) != 0;
     Dones = (Event->Flags & MTK_CAM_IRQ_DONE) != 0;
     return ProcessEventCore(H, Event, Sofs, Dones);

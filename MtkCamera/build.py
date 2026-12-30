@@ -26,25 +26,55 @@ import wdk  # noqa: E402
 CAMERA = wdk.CAMERA
 SENSORS = CAMERA / "Sensors"
 HUB = CAMERA / "Hub"
-HUB_SOURCES = [HUB / "Driver.c", CAMERA / "CameraHubCore.c", CAMERA / "CameraSoc.c", *wdk.SENSOR_SOURCES]
+HUB_SOURCES = [
+    HUB / "Driver.c",
+    CAMERA / "CameraHubCore.c",
+    CAMERA / "CameraSoc.c",
+    CAMERA / "CameraMainIsp.c",
+    CAMERA / "CameraMainPower.c",
+    *wdk.SENSOR_SOURCES,
+]
 HUB_INF = HUB / "MtkCameraHub.inf"
 HUB_IDS = (r"ACPI\HANA67AB", r"ACPI\HANA67AF")
+NATIVE_HUB_ID = r"ACPI\HANA67D1"
+HUB_VERSION = "12/30/2026,0.2.0.0"
+NATIVE_HUB_VERSION = "12/30/2026,0.0.0.0"
+HUB_TARGET = "NTarm64.10.0...26100"
+MODELS = f"Models.{HUB_TARGET}"
+VCU_HEADERS = wdk.ROOT.parent / "wddm-mali-g52" / "drivers" / "common"
 DECODER = wdk.ROOT / "Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py"
 
 
-def check_inf():
+def check_inf(path=HUB_INF, main_isp=False):
     inf = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     inf.optionxform = str
-    inf.read(HUB_INF)
+    inf.read(path)
+    models = {"%Aux.Description%": f"Install,{NATIVE_HUB_ID}"} if main_isp else {
+        "%Description%": f"Install,{HUB_IDS[0]}",
+        "%Aux.Description%": f"Install,{HUB_IDS[1]}",
+    }
     if (inf["Version"]["Class"] != "System"
-            or inf["Version"]["DriverVer"] != "12/30/2026,0.2.0.0"
-            or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
-            or dict(inf["Models.NTarm64.10.0...26100"]) != {
-                "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
+            or inf["Version"]["DriverVer"] != (NATIVE_HUB_VERSION if main_isp else HUB_VERSION)
+            or dict(inf["Manufacturer"]) != {"%Provider%": f"Models,{HUB_TARGET}"}
+            or dict(inf[MODELS]) != models
             or set(inf["SourceDisksFiles"]) != {"MtkCameraHub.sys"}
             or inf["Install.NT.Wdf"]["KmdfService"] != "MtkCameraHub,Wdf"
             or inf["Wdf"]["KmdfLibraryVersion"] != "1.33"):
         raise SystemExit("MtkCameraHub.inf does not match the package")
+
+
+def write_hub_inf(destination, main_isp):
+    if not main_isp:
+        shutil.copyfile(HUB_INF, destination)
+        return
+    canonical = HUB_INF.read_text()
+    legacy = f"%Description%=Install,{HUB_IDS[0]}\n%Aux.Description%=Install,{HUB_IDS[1]}\n"
+    if canonical.count(legacy) != 1:
+        raise SystemExit("cannot locate the canonical camera hub hardware IDs")
+    native = canonical.replace(legacy, f"%Aux.Description%=Install,{NATIVE_HUB_ID}\n")
+    native = native.replace(f"DriverVer={HUB_VERSION}", f"DriverVer={NATIVE_HUB_VERSION}")
+    destination.write_text(native, newline="\r\n")
+    check_inf(destination, main_isp=True)
 
 
 def host_tests(work):
@@ -52,11 +82,16 @@ def host_tests(work):
     results["isp"] = wdk.host_test(work, "isp-test", [CAMERA / "CameraIspTest.c", CAMERA / "CameraIsp.c",
                                                     *wdk.SENSOR_SOURCES])
     results["soc"] = wdk.host_test(work, "soc-test", [CAMERA / "CameraSocTest.c", CAMERA / "CameraSoc.c"])
+    results["main_isp"] = wdk.host_test(work, "main-isp-test",
+        [CAMERA / "CameraMainIspTest.c", CAMERA / "CameraMainIsp.c"])
+    results["main_power"] = wdk.host_test(work, "main-power-test",
+        [CAMERA / "CameraMainPowerTest.c", CAMERA / "CameraMainPower.c"])
     results["sensor"] = wdk.host_test(work, "sensor-test", [CAMERA / "CameraSensorTest.c", *wdk.SENSOR_SOURCES])
     results["hub"] = wdk.host_test(work, "hub-test", [CAMERA / "CameraHubTest.c", *HUB_SOURCES[1:]])
     # The KMDF glue against framework, Resource Hub and SPM lease stand-ins.
     results["hub_driver"] = wdk.host_test(work, "hub-driver-test", [HUB / "Tests/HubDriverTest.c", *HUB_SOURCES[1:]],
-                                          include=[HUB / "Tests/include"], flags=["-Wno-multichar"])
+                                          include=[HUB / "Tests/include"],
+                                          flags=["-Wno-multichar", "-Wno-gnu-variable-sized-type-not-at-end"])
     # The generated sensor parameters must match their generator.
     regenerated = Path(work) / "sensor-info"
     regenerated.mkdir()
@@ -126,10 +161,20 @@ def check_decoder(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver packages")
+    parser.add_argument("--main-isp", action="store_true",
+                        help="build the HANA67D1 hub for the paired CAM A/B firmware")
     args = parser.parse_args()
     if args.output_dir and args.output_dir.exists():
         parser.error("output directory must not exist")
     check_inf()
+    sources = list(HUB_SOURCES)
+    extra = ["/I" + str(HUB)]
+    if args.main_isp:
+        if not (VCU_HEADERS / "MtkMmIommuInterface.h").is_file():
+            parser.error("the paired build requires the wddm-mali-g52 IOMMU interface in the sibling checkout")
+        sources += [HUB / "CameraDma.c"]
+        extra += ["/DMTK_CAMERA_NATIVE_ISP=1", "/I" + str(VCU_HEADERS)]
+    hub_ids = (NATIVE_HUB_ID,) if args.main_isp else HUB_IDS
     with tempfile.TemporaryDirectory(prefix="woa-camera-") as temporary:
         work = Path(temporary)
         tests = host_tests(work)
@@ -138,18 +183,23 @@ def main():
         wdk.run(sys.executable, wdk.WINDOWS / "test-kmdf-bind.py")
         package = work / "MtkCameraHub"
         package.mkdir()
-        objects = wdk.compile_kernel(work, HUB_SOURCES, extra=["/I" + str(HUB)])
+        objects = wdk.compile_kernel(work, sources, extra=extra)
         image = package / "MtkCameraHub.sys"
         link_map = wdk.link_driver(work, objects, image, kmdf=True)
-        report = wdk.verify_image(image, link_map, kmdf=True, required_imports=(
+        required_imports = (
             "WdfVersionBind", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "MmAllocateContiguousMemorySpecifyCache",
-            "MmMapIoSpaceEx", "MmGetPhysicalMemoryRanges", "IoGetDeviceInterfaces", "KeStallExecutionProcessor"))
+            "MmMapIoSpaceEx", "MmGetPhysicalMemoryRanges", "IoGetDeviceInterfaces", "KeStallExecutionProcessor",
+        )
+        if args.main_isp:
+            required_imports += ("MmAllocatePagesForMdlEx", "MmMapLockedPagesSpecifyCache", "MmFreePagesFromMdl")
+        report = wdk.verify_image(image, link_map, kmdf=True, required_imports=required_imports)
         if "ZwFlushKey" in report["imports"]:
             raise SystemExit("MtkCameraHub.sys must leave disk persistence to the registry")
-        shutil.copyfile(HUB_INF, package / HUB_INF.name)
+        write_hub_inf(package / HUB_INF.name, args.main_isp)
         report.update({
-            "hardware_id": HUB_IDS[0],
-            "hardware_ids": HUB_IDS,
+            "hardware_id": hub_ids[0],
+            "hardware_ids": hub_ids,
+            "main_isp_profile": args.main_isp,
             "status": "ARM64 KMDF linked, unsigned",
             "files_sha256": {path.name: wdk.sha256(path) for path in sorted(package.iterdir())},
             "host_tests": tests,

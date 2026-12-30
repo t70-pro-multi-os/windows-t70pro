@@ -72,6 +72,10 @@ static uint8_t Regs[HUB_I2C][0x10000];
 static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput, ChangeDmaTail;
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
+static unsigned MainIspMapped, MainIspMapAttempts;
+static PVOID MainIspBacking[HUB_MAIN_ISP_WINDOWS];
+static SIZE_T MainIspMappedBytes[HUB_MAIN_ISP_WINDOWS];
+static int MainIspMapFailAt = -1;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
 static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
 static MTK_CAM_REGISTER Registers[2u * MTK_CAM_SNAPSHOT_ENTRIES];
@@ -177,6 +181,19 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Bytes, ULONG Protect)
         memset(FirmwarePool, 0xEE, Bytes);
         return FirmwarePool;
     }
+    for (R = 0; R < HUB_MAIN_ISP_WINDOWS; ++R) {
+        if ((uint64_t)Pa.QuadPart != HubMainIspWindow[R].Base) continue;
+        CHECK(Bytes == HubMainIspWindow[R].Length && Protect == (PAGE_READWRITE | PAGE_NOCACHE));
+        CHECK(!(MainIspMapped & (1u << R)) && !MainIspBacking[R]);
+        ++MainIspMapAttempts;
+        if (MainIspMapFailAt == (int)R) return NULL;
+        MainIspBacking[R] = malloc(Bytes);
+        CHECK(MainIspBacking[R] != NULL);
+        if (!MainIspBacking[R]) return NULL;
+        MainIspMappedBytes[R] = Bytes;
+        MainIspMapped |= 1u << R;
+        return MainIspBacking[R];
+    }
     CHECK(Protect == (PAGE_READWRITE | PAGE_NOCACHE));
     if ((uint64_t)Pa.QuadPart == 0x1A094000u) {
         R = MtkCamCamsv;
@@ -206,6 +223,15 @@ VOID MmUnmapIoSpace(PVOID A, SIZE_T Bytes)
             CHECK((Mapped >> R & 1) && Bytes == MappedBytes[R]);
             Mapped &= ~(1u << R);
             MappedBytes[R] = 0;
+            return;
+        }
+    for (unsigned R = 0; R < HUB_MAIN_ISP_WINDOWS; ++R)
+        if (A == MainIspBacking[R]) {
+            CHECK((MainIspMapped & (1u << R)) && Bytes == MainIspMappedBytes[R]);
+            MainIspMapped &= ~(1u << R);
+            MainIspMappedBytes[R] = 0;
+            free(MainIspBacking[R]);
+            MainIspBacking[R] = NULL;
             return;
         }
     CHECK(0);
@@ -511,7 +537,7 @@ BOOLEAN WdfInterruptSynchronize(WDFINTERRUPT I, EVT_WDF_INTERRUPT_SYNCHRONIZE *C
     return R;
 }
 
-typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR D[32]; } RESLIST;
+typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR D[48]; } RESLIST;
 ULONG WdfCmResourceListGetCount(WDFCMRESLIST L) { return ((RESLIST *)L)->Count; }
 PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLIST L, ULONG I)
 {
@@ -1021,15 +1047,38 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
 /* ---- Scenarios ----------------------------------------------------------------------- */
 
 static RESLIST Res;
-static void Add(UCHAR Type, ULONGLONG A, ULONG B, UCHAR Class, UCHAR Kind)
+static void AddTo(RESLIST *List, UCHAR Type, ULONGLONG A, ULONG B, UCHAR Class, UCHAR Kind)
 {
-    CHECK(Res.Count < ARRAYSIZE(Res.D));
-    CM_PARTIAL_RESOURCE_DESCRIPTOR *D = &Res.D[Res.Count++];
+    CHECK(List->Count < ARRAYSIZE(List->D));
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *D = &List->D[List->Count++];
     memset(D, 0, sizeof(*D));
     D->Type = Type;
     if (Type == CmResourceTypeMemory) { D->u.Memory.Start.QuadPart = (LONGLONG)A; D->u.Memory.Length = B; }
     else if (Type == CmResourceTypeInterrupt) { D->u.Interrupt.Vector = (ULONG)A; D->Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE; }
     else { D->u.Connection.Class = Class; D->u.Connection.Type = Kind; D->u.Connection.IdLowPart = (ULONG)A; D->u.Connection.IdHighPart = 0; }
+}
+static void Add(UCHAR Type, ULONGLONG A, ULONG B, UCHAR Class, UCHAR Kind)
+{
+    AddTo(&Res, Type, A, B, Class, Kind);
+}
+
+static void AddMainIspResources(int OmitWindow, int DuplicateWindow, int OmitInterrupt, int DuplicateInterrupt)
+{
+    for (unsigned I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I) {
+        if ((int)I == OmitWindow) continue;
+        Add(CmResourceTypeMemory, HubMainIspWindow[I].Base, HubMainIspWindow[I].Length, 0, 0);
+        if ((int)I == DuplicateWindow)
+            Add(CmResourceTypeMemory, HubMainIspWindow[I].Base, HubMainIspWindow[I].Length, 0, 0);
+    }
+    for (unsigned I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I) {
+        if ((int)I == OmitInterrupt) continue;
+        Add(CmResourceTypeInterrupt, HubMainIspGsiv[I], 0, 0, 0);
+        Res.D[Res.Count - 1u].ShareDisposition = 1u; /* exclusive */
+        if ((int)I == DuplicateInterrupt) {
+            Add(CmResourceTypeInterrupt, HubMainIspGsiv[I], 0, 0, 0);
+            Res.D[Res.Count - 1u].ShareDisposition = 1u;
+        }
+    }
 }
 /* Kinds interleaved on purpose: the hub orders resources within each kind. */
 static void Resources(unsigned Gpios, int BadBase, int TwoInterrupts)
@@ -1070,6 +1119,9 @@ static void Fresh(void)
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     TrimReply = TrimQueries = 0;
     IspReply = IspAbsent; MainIspQueries = 0;
+    CHECK(MainIspMapped == 0);
+    MainIspMapAttempts = 0;
+    MainIspMapFailAt = -1;
     PresenceClient = NULL;
     InterruptAtTimeout = DroppedOutput = ChangeDmaTail = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
@@ -1091,7 +1143,7 @@ static void Fresh(void)
 }
 static int Leaks(void)
 {
-    return Mapped || OpenTargets() || BufferLive || FirmwarePool || FirmwareRanges ||
+    return Mapped || MainIspMapped || OpenTargets() || BufferLive || FirmwarePool || FirmwareRanges ||
            PathsLive || SpmRefs || SpmLeased || SpmEntered || KeyOpen;
 }
 static void ReadyCb(PVOID C)
@@ -1172,6 +1224,183 @@ static void TestMainIspDiscovery(void)
         CHECK(Found == 1 && !M.Hang);
         CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
     }
+}
+
+static int FindMemoryResource(const RESLIST *List, ULONG Base)
+{
+    for (ULONG I = 0; I < List->Count; ++I)
+        if (List->D[I].Type == CmResourceTypeMemory &&
+            (ULONG)List->D[I].u.Memory.Start.QuadPart == Base)
+            return (int)I;
+    return -1;
+}
+
+static int FindInterruptResource(const RESLIST *List, ULONG Vector)
+{
+    for (ULONG I = 0; I < List->Count; ++I)
+        if (List->D[I].Type == CmResourceTypeInterrupt && List->D[I].u.Interrupt.Vector == Vector)
+            return (int)I;
+    return -1;
+}
+
+static void TestMainIspAssignments(void)
+{
+    /* Paired CAMS profile: eight CIRS windows, the ninth common1 window,
+     * then both exclusive level/high interrupts. Nothing is started here. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Ctx->MainIspAssigned && Ctx->MainIspMapped && MainIspMapAttempts == HUB_MAIN_ISP_WINDOWS);
+    CHECK(MainIspMapped == (1u << HUB_MAIN_ISP_WINDOWS) - 1u);
+    CHECK(Ctx->MainIspWindowMask == (1u << HUB_MAIN_ISP_WINDOWS) - 1u &&
+          Ctx->MainIspInterruptMask == (1u << HUB_MAIN_ISP_INTERRUPTS) - 1u);
+    for (unsigned I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I)
+        CHECK(Ctx->MainIspMap[I] == MainIspBacking[I] && MainIspMappedBytes[I] == HubMainIspWindow[I].Length);
+    for (unsigned I = 0; I < HUB_MAIN_ISP_INTERRUPTS; ++I)
+        CHECK(Ctx->MainIspGsiv[I] == HubMainIspGsiv[I] && Ctx->MainIspVector[I] == HubMainIspGsiv[I]);
+    CHECK(Ctx->Hub.Active == -1 && !Ctx->StreamedSlots && !Ctx->Hub.Soc.DmaMayWrite);
+    unsigned NativeEvents = 0;
+    for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+        const MTK_CAMERA_HUB_DIAG_EVENT *Event = &Record()->Events[I];
+        if (Event->Kind == MtkCameraHubEventMainIspResources && Event->Detail == 1) {
+            ++NativeEvents;
+            CHECK(Event->Status == STATUS_SUCCESS);
+            CHECK(Event->Value == (((1u << HUB_MAIN_ISP_WINDOWS) - 1u) |
+                                   (((1u << HUB_MAIN_ISP_INTERRUPTS) - 1u) << 16)));
+        }
+    }
+    CHECK(NativeEvents == 1);
+    unsigned StartsBeforeD0 = Ctx->Starts;
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_NOT_SUPPORTED);
+    CHECK(!Ctx->InD0 && !Ctx->IrqLive && !ReadyCalls && Ctx->Starts == StartsBeforeD0 &&
+          Ctx->Hub.Active == -1 && !Ctx->Hub.Soc.DmaMayWrite);
+    unsigned D0RejectEvents = 0;
+    for (unsigned I = 0; I < MTK_CAMERA_HUB_DIAG_EVENTS; ++I) {
+        const MTK_CAMERA_HUB_DIAG_EVENT *Event = &Record()->Events[I];
+        if (Event->Kind == MtkCameraHubEventMainIspResources && Event->Detail == 3) {
+            ++D0RejectEvents;
+            CHECK(Event->Status == (uint32_t)STATUS_NOT_SUPPORTED);
+        }
+    }
+    CHECK(D0RejectEvents == 1);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(!Ctx->InD0 && !Ctx->IrqLive && Ctx->Hub.Active == -1 && !Ctx->Hub.Soc.DmaMayWrite);
+    unsigned Attempts = BufferAttempts;
+    PMTK_CAMERA_CLIENT Native = NULL;
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Native) == STATUS_SUCCESS);
+    CHECK(Itf.Start(Native) == STATUS_NOT_SUPPORTED);
+    CHECK(BufferAttempts == Attempts && Ctx->Hub.Active == -1 && !Ctx->StreamedSlots && !Ctx->Hub.Soc.DmaMayWrite);
+    Itf.Close(Native);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    CHECK(MainIspMapAttempts == HUB_MAIN_ISP_WINDOWS && MainIspMapped == 0);
+
+    /* Missing the ninth common1 window is a partial native set, not legacy. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources((int)HUB_MAIN_ISP_WINDOWS - 1, -1, -1, -1);
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+    CHECK(Ctx->MainIspWindowMask == 0 && Ctx->MainIspInterruptMask == 0);
+
+    /* Missing either assigned IRQ is also a partial set. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    --Res.Count; /* remove the final 385 descriptor */
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    /* Duplicate memory and interrupt assignments are rejected before mapping. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, 0, -1, -1);
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, 0);
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    /* Raw and translated windows must agree exactly; IRQ policy is level,
+     * active high (from CIRS), and exclusive. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    RESLIST Raw = Res, Translated = Res;
+    int Common1 = FindMemoryResource(&Translated, HubMainIspWindow[HUB_MAIN_ISP_WINDOWS - 1u].Base);
+    CHECK(Common1 >= 0);
+    if (Common1 >= 0) ++Translated.D[Common1].u.Memory.Start.QuadPart;
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    Raw = Res; Translated = Res;
+    Common1 = FindMemoryResource(&Translated, HubMainIspWindow[HUB_MAIN_ISP_WINDOWS - 1u].Base);
+    CHECK(Common1 >= 0);
+    if (Common1 >= 0) --Translated.D[Common1].u.Memory.Length;
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    Raw = Res; Translated = Res;
+    int IspIrq = FindInterruptResource(&Raw, HubMainIspGsiv[0]);
+    CHECK(IspIrq >= 0);
+    if (IspIrq >= 0) {
+        Raw.D[IspIrq].ShareDisposition = 3u;
+        Translated.D[IspIrq].ShareDisposition = 3u;
+    }
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    Raw = Res; Translated = Res;
+    IspIrq = FindInterruptResource(&Raw, HubMainIspGsiv[0]);
+    CHECK(IspIrq >= 0);
+    if (IspIrq >= 0) Translated.D[IspIrq].u.Interrupt.Vector = HubMainIspGsiv[1];
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    Raw = Res; Translated = Res;
+    IspIrq = FindInterruptResource(&Raw, HubMainIspGsiv[0]);
+    CHECK(IspIrq >= 0);
+    if (IspIrq >= 0) {
+        Raw.D[IspIrq].Flags = CM_RESOURCE_INTERRUPT_MESSAGE;
+        Translated.D[IspIrq].Flags = CM_RESOURCE_INTERRUPT_MESSAGE;
+    }
+    IspReply = IspValid;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MainIspMapAttempts == 0 && MainIspMapped == 0 && !Leaks());
+
+    /* A failure on common1 unwinds all eight earlier driver-owned mappings. */
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    AddMainIspResources(-1, -1, -1, -1);
+    IspReply = IspValid;
+    MainIspMapFailAt = (int)HUB_MAIN_ISP_WINDOWS - 1;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(MainIspMapAttempts == HUB_MAIN_ISP_WINDOWS && MainIspMapped == 0 && !Leaks());
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
 static void TestHappyPath(void)
@@ -2259,6 +2488,7 @@ int main(void)
     TestLargeCamsvResources();
     TestCsiCalibration();
     TestMainIspDiscovery();
+    TestMainIspAssignments();
     TestHappyPath();
     TestAuxiliary();
     TestGpioStartupFailures();

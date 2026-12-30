@@ -252,8 +252,14 @@ static const MTK_CAPTURE_OPS Ops = {
     HubGetBuffer, HubComplete, HubRawLumaDiagnostic
 };
 
-static void PutSample(uint8_t *Row, uint32_t X, uint32_t V)
+static void PutSample(uint8_t *Row, uint32_t X, uint32_t V, MTK_ISP_RAW_LAYOUT Layout)
 {
+    if (Layout == MtkIspRawPacked10) {
+        uint32_t Bit = X * 10u;
+        Row[Bit >> 3] |= (uint8_t)(V << (Bit & 7u));
+        Row[(Bit >> 3) + 1u] |= (uint8_t)(V >> (8u - (Bit & 7u)));
+        return;
+    }
     Row[(X / 4u) * 5u + (X & 3u)] = (uint8_t)(V >> 2);
     Row[(X / 4u) * 5u + 4u] |= (uint8_t)((V & 3u) << ((X & 3u) * 2u));
 }
@@ -314,6 +320,7 @@ static void Produce(HUB *H)
     H->FrameLines = H->Lines;
     H->FrameGain = H->Gain;
     const MTK_CAPTURE_SENSOR *S = &H->Sensor;
+    CHECK(S->Layout == MtkIspRawMipi10 || S->Layout == MtkIspRawPacked10);
     memset(H->Frame, 0, H->FrameBytes);
     uint64_t Scale = (uint64_t)H->Lines * H->Gain;
     for (uint32_t Y = 0; Y < S->Height; ++Y) {
@@ -324,7 +331,7 @@ static void Produce(HUB *H)
             /* 1x gain and 256 lines bring radiance 1 to one code. */
             uint64_t V = (uint64_t)(Radiance * (double)Scale / (1024.0 * 256.0)) + S->BlackLevel;
             if (V > 1023u) V = 1023u;
-            PutSample(Row, X, (uint32_t)V);
+            PutSample(Row, X, (uint32_t)V, S->Layout);
         }
     }
     H->FrameReady = 1;
@@ -1523,9 +1530,7 @@ static void TestFrontRows(uint32_t W, uint32_t Stride)
                 if (Scene == 2 && X < W / 2 && Y < H / 2) V += Ripple[(Y / 2) % 10];
                 if (Scene == 3) V += 460 + Ripple[(Y / 2) % 10];
                 if (Scene == 4) V += Ripple[(Y / 2) % 10];
-                uint32_t Bit = X * 10u;
-                Row[Bit >> 3] |= (uint8_t)((uint32_t)V << (Bit & 7u));
-                Row[(Bit >> 3) + 1] = (uint8_t)((uint32_t)V >> (8 - (Bit & 7u)));
+                PutSample(Row, X, (uint32_t)V, Raw.Layout);
             }
             memset(Row + RowBytes, 0xcc, Stride - RowBytes);
         }
@@ -1557,18 +1562,23 @@ static void TestFrontRows(uint32_t W, uint32_t Stride)
     free(Plan); free(Scratch); free(Pixels); free(Input);
 }
 
-static void TestLiveRoll(void)
+static void TestLiveRoll(uint32_t Width, uint32_t Height, uint32_t Stride, MTK_ISP_ROTATION Mount)
 {
     static const struct {
         int32_t Degrees;
-        MTK_ISP_ROTATION Pixels;
+        MTK_ISP_ROTATION Front, Rear;
     } Turn[] = {
-        {0, MtkIspRotationCounterClockwise90}, {90, MtkIspRotationNone},
-        {180, MtkIspRotationClockwise90}, {-90, MtkIspRotation180},
-        {0, MtkIspRotationCounterClockwise90}
+        {0, MtkIspRotationCounterClockwise90, MtkIspRotationClockwise90},
+        {90, MtkIspRotationNone, MtkIspRotation180},
+        {180, MtkIspRotationClockwise90, MtkIspRotationCounterClockwise90},
+        {-90, MtkIspRotation180, MtkIspRotationNone},
+        {0, MtkIspRotationCounterClockwise90, MtkIspRotationClockwise90}
     };
-    MTK_CAPTURE_SENSOR S = MakeSensor(960, 720, 0, 0);
-    S.Rotation = MtkIspRotationCounterClockwise90;
+    MTK_CAPTURE_SENSOR S = MakeSensor(Width, Height, 0, 0);
+    S.Rotation = Mount;
+    S.Layout = MtkIspRawPacked10;
+    S.Stride = Stride;
+    S.Bytes = Stride * Height;
     RIG R = {0};
     R.Hub = NewHub(&S);
     R.Hub->Scene = SceneRamp;
@@ -1584,9 +1594,13 @@ static void TestLiveRoll(void)
         for (unsigned P = 0; P < MTK_CAPTURE_PINS; ++P) {
             const MTK_ISP_GEOMETRY *G = &R.E->Pins[P].Plan.Geometry;
             const int Swap = MtkIspRotationSwapsAxes(G->Rotation);
-            CHECK(G->Rotation == Turn[I].Pixels && G->OutputWidth == 640u && G->OutputHeight == 480u);
-            CHECK((Swap ? G->CropHeight : G->CropWidth) * 3u ==
-                  (Swap ? G->CropWidth : G->CropHeight) * 4u);
+            MTK_ISP_ROTATION Expected = Mount == MtkIspRotationCounterClockwise90 ? Turn[I].Front : Turn[I].Rear;
+            CHECK(G->Rotation == Expected && G->OutputWidth == 640u && G->OutputHeight == 480u);
+            const int Wide = (int)(Swap ? G->CropHeight : G->CropWidth);
+            const int High = (int)(Swap ? G->CropWidth : G->CropHeight);
+            CHECK(abs(Wide * 3 - High * 4) < 8);
+            CHECK(!((G->CropX | G->CropY | G->CropWidth | G->CropHeight) & 1u));
+            CHECK(G->CropX + G->CropWidth <= Width && G->CropY + G->CropHeight <= Height);
             CHECK(R.E->Pins[P].State == MtkCaptureRun);
         }
         Queue(R.Hub, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes, 1);
@@ -1603,7 +1617,8 @@ static void TestLiveRoll(void)
 
 int main(void)
 {
-    TestLiveRoll();
+    TestLiveRoll(1632, 1224, 2048, MtkIspRotationCounterClockwise90);
+    TestLiveRoll(2112, 1568, 2688, MtkIspRotationClockwise90);
     TestFrontRows(1632u, 2048u);
     TestFrontRows(1536u, 1920u);
     {

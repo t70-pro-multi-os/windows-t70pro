@@ -787,8 +787,42 @@ static void TestLargeCamsvBandwidth(void)
     CHECK(MtkCamSocPowerOff(&Soc) == MtkCamOk);
 }
 
+static void TestMainReceiver(void)
+{
+    const MTK_CAM_STREAM Stream = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1};
+    MTK_CAM_SOC Soc;
+    MTK_CAM_DMA_SAMPLE Sample;
+    MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
+
+    for (unsigned Tg = 1; Tg <= 2; ++Tg) {
+        Reset();
+        CHECK(MtkCamSocInitialize(&Soc, &Io) == MtkCamOk);
+        CHECK(MtkCamSocPowerOnMain(&Soc, 3) == MtkCamInvalid);
+        M.SensorPort = 1;
+        M.SensorWc = 2640;
+        CHECK(MtkCamSocPowerOnMain(&Soc, Tg) == MtkCamOk && Soc.MainIsp);
+        CHECK((*Cr(MtkCamLarb, 0x380 + 4*6) & 1u) != 0); /* old bypass untouched */
+        CHECK(MtkCamSocStartReceiver(&Soc, &Stream) == MtkCamOk);
+        CHECK(Soc.ReceiverMux == Tg - 1u);
+        CHECK((*Cr(MtkCamSeninf, 0x410) & 0x23u) == (1u << (Tg - 1u)));
+        CHECK(MtkCamSocPrepareCapture(&Soc, 0x80000000u, &Sample) == MtkCamInvalid);
+        MtkCamSocSnapshot(&Soc, Registers);
+        CHECK(Snap(Registers, 0x1A092014u) == 0xFFFFFFFFu && !M.Hang);
+        CHECK(MtkCamSocStop(&Soc) == MtkCamOk && !(*Cr(MtkCamSeninf, 0x410) & 3u));
+
+        /* The common parent cannot be gated with a raw child still on. */
+        uint32_t Child = 1u << (23u + Tg);
+        *L(MtkCamLeaseSpm, 0x16C) |= Child;
+        unsigned Before = M.LogCount;
+        CHECK(MtkCamSocPowerOff(&Soc) == MtkCamInvalid && M.LogCount == Before && Soc.Powered);
+        *L(MtkCamLeaseSpm, 0x16C) &= ~Child;
+        CHECK(MtkCamSocPowerOff(&Soc) == MtkCamOk && !M.Hang);
+    }
+}
+
 int main(void)
 {
+    TestMainReceiver();
     TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
     TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestUncommittedLayout();

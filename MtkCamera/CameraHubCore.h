@@ -5,10 +5,11 @@
 #include <stdint.h>
 #include "CameraSoc.h"
 #include "CameraSensor.h"
+#include "CameraMainPower.h"
 
 /* Portable core of the camera hub: one SoC capture path shared by the
  * rear, front and auxiliary slots, their sensors, supplies and sensor
- * clocks, the flash LED and a ring of raw frame buffers fed by CAMSV IMGO.
+ * clocks, the flash LED and a ring of raw frame buffers fed by IMGO.
  *
  * Control calls (Probe, Start, Stop, SetExposure, Flash, Quiesce) are
  * serialised by the caller at PASSIVE_LEVEL. Event, Acquire and Release may
@@ -98,7 +99,8 @@ typedef enum {
 
 typedef struct {
     uint8_t *Va;             /* cached kernel mapping */
-    uint32_t Physical;       /* below 4 GiB, 16-byte aligned */
+    uint32_t Physical;       /* CAMSV physical address below 4 GiB */
+    uint64_t Iova;           /* CAM A/B IOMMU bank 2 */
     uint8_t State;           /* MTK_HUB_BUFFER_STATE */
     uint8_t Bad;             /* error or overrun while written */
     uint8_t OwnerSlot;       /* slot that acquired this buffer */
@@ -131,6 +133,12 @@ typedef enum {
 typedef struct _MTK_HUB {
     MTK_HUB_IO Io;
     MTK_CAM_SOC Soc;
+    MTK_CAM_MAIN_ISP Main;
+    MTK_CAM_MAIN_POWER MainPower;
+    MTK_CAM_MAIN_CQ MainQueue;
+    MTK_CAM_MAIN_FRAME MainFrame;
+    uint8_t MainEnabled;
+    uint8_t MainDmaMayWrite;
     MTK_SENSOR Sensor[MTK_SENSOR_SLOTS];
     MTK_HUB_SLOT_IO SlotIo[MTK_SENSOR_SLOTS];
     uint8_t Present[MTK_SENSOR_SLOTS];
@@ -179,6 +187,12 @@ typedef struct _MTK_HUB {
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
+MTK_HUB_STATUS MtkCamHubInitializeMain(MTK_HUB *H, MTK_CAM_MAIN_ENGINE Engine,
+    const MTK_CAM_MAIN_IO *RawIo, const MTK_CAM_MAIN_POWER_IO *PowerIo);
+MTK_HUB_STATUS MtkCamHubSetMainBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
+    uint8_t *const *Va, const uint64_t *Iova, const MTK_CAM_MAIN_CQ *Queue);
+int MtkCamHubProcessMainEvent(MTK_HUB *H, const MTK_CAM_MAIN_PROGRESS *Progress, int64_t Time);
+int MtkCamHubRefillMain(MTK_HUB *H);
 /* Mode and Acquire report image bytes to AVStream. Only the DMA allocation
  * includes the CAMSV frame header, even when the image ends at a page. */
 static inline uint64_t MtkCamHubDmaBytes(uint32_t ImageBytes)
