@@ -14,6 +14,8 @@ class T70InstallApi {
     static [hashtable]$Windows = @{}
     static [int]$Writes
     static [int]$Applied
+    static [int]$PowerCaps
+    static [int] PowerCapabilities() { return [T70InstallApi]::PowerCaps }
     static [guid]ActivePlan() { return [guid]'381b4222-f694-41f0-9685-ff5bb260df2e' }
     static [int]Value([hashtable]$From, [guid]$Setting, [bool]$Ac) {
         $value = $From["$Setting $Ac"]
@@ -88,6 +90,71 @@ $floor = '0cc5b647-c1df-4637-891a-dec35c318584'; $rise = '06cadf0e-64ed-448a-892
 [T70InstallApi]::Windows.Remove("$place True")
 Check (-not (Reset-T70CpuPolicy)) 'other values, missing settings and unknown defaults stay'
 Check ([T70InstallApi]::Writes -eq 0 -and [T70InstallApi]::Applied -eq 1) 'nothing written without a reason'
+
+# Exercise the policy without touching the running machine's power configuration.
+& {
+    $systemDrive = $env:SystemDrive
+    try {
+        $env:SystemDrive = 'C:'
+        $boot = $true
+        $bus = 'SD'
+        $hostId = 'ACPI\HANA6792\0'
+        $cardId = 'SD\DISK\CARD'
+        $calls = [Collections.Generic.List[string]]::new()
+        $exitCode = 0
+        $apply = $true
+        function Get-Partition($DriveLetter, $ErrorAction) {
+            Check ($DriveLetter -eq 'C') 'use the running Windows partition'
+            @{ IsBoot = $boot; DiskNumber = 1 }
+        }
+        function Get-Disk($Number, $ErrorAction) {
+            Check ($Number -eq 1) 'query the backing disk of Windows'
+            @{ BusType = $bus; Number = $Number }
+        }
+        function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
+            Check ($ClassName -eq 'Win32_DiskDrive' -and $Filter -eq 'Index=1') 'map the backing disk to PnP'
+            @{ PNPDeviceID = $cardId }
+        }
+        function Get-PnpDeviceProperty($InstanceId, $KeyName, $ErrorAction) {
+            Check ($KeyName -eq 'DEVPKEY_Device_Parent') 'walk parents from the boot disk'
+            if ($InstanceId -eq $cardId) { @{ Data = $hostId } }
+        }
+        function Test-Powercfg {
+            $calls.Add(($args -join ' '))
+            $global:LASTEXITCODE = $exitCode
+            if ($apply -and $exitCode -eq 0) { [T70InstallApi]::PowerCaps = 1 }
+        }
+        $text = ${function:Set-T70SdSleep}.ToString()
+        $native = "& (Join-Path " + '$System32' + " 'powercfg.exe')"
+        Check ($text.Contains($native)) 'the policy invokes the Windows power tool'
+        ${function:Set-T70SdSleep} = [scriptblock]::Create($text.Replace($native, 'Test-Powercfg'))
+
+        [T70InstallApi]::PowerCaps = 3
+        $boot = $false
+        Check (-not (Set-T70SdSleep 'test')) 'skip a disk without the running Windows partition'
+        $boot = $true
+        $bus = 'UFS'
+        Check (-not (Set-T70SdSleep 'test')) 'skip a UFS installation'
+        $bus = 'SD'
+        $hostId = 'PCI\VEN_0000\0'
+        Check (-not (Set-T70SdSleep 'test')) 'skip another SD controller'
+        $hostId = 'ACPI\HANA6792\0'
+        [T70InstallApi]::PowerCaps = 2
+        Check (-not (Set-T70SdSleep 'test')) 'skip firmware without Modern Standby'
+        Check ($calls.Count -eq 0) 'no power change outside the supported T70 SD boot'
+
+        [T70InstallApi]::PowerCaps = 3
+        Check (Set-T70SdSleep 'test') 'disable S4 on the on-board boot SD'
+        Check (Set-T70SdSleep 'test') 'retry with S4 already unavailable'
+        Check ($calls.Count -eq 1 -and $calls[0] -eq '/hibernate off') 'use the supported command once'
+        [T70InstallApi]::PowerCaps = 3
+        $exitCode = 5
+        Refused { Set-T70SdSleep 'test' }
+        $exitCode = 0
+        $apply = $false
+        Refused { Set-T70SdSleep 'test' }
+    } finally { $env:SystemDrive = $systemDrive }
+}
 
 $mock = [FakeGpuKey]::new()
 function Open-T70GpuKey { return $script:mock }

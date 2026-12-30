@@ -12,7 +12,23 @@ the end. The exit code is 0 on success and 1223 after Cancel.
 3. adds the certificates of `Certs`,
 4. takes out of the driver store what an earlier run left there unused
    ("After an interrupted run" below),
-5. hands all packages to Windows as one set.
+5. hands all packages to Windows as one set,
+6. applies the SD power policy below when the set includes the CPU and SD drivers.
+
+## Sleep with Windows on the built-in microSD
+
+The package uses Modern Standby and disables hibernation and Fast Startup
+when the running Windows volume is behind the built-in T70 SD host and
+Windows reports Modern Standby support. Windows on this card has failed
+to resume after automatic and critical-battery hibernation. The SD port
+failures were reproduced on the virtual tablet. See
+[the power transition records](../../POWER-STATES.md).
+
+On a running installation, run `Install.cmd /sd-sleep` to apply only this
+power policy. It takes effect without restarting Windows. A fully discharged
+battery can still end a standby session. The Windows command
+`powercfg /hibernate on` restores hibernation. Use it after verifying S4
+resume with the storage stack on the device.
 
 ## Checking full-screen flashes
 

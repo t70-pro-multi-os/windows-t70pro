@@ -8,7 +8,10 @@ set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 set "T70_WAIT=1"
 if /i "%~1"=="/quiet" set "T70_WAIT=0"
-if not "%~1"=="" if /i not "%~1"=="/quiet" exit /b 2
+set "T70_SD_SLEEP=0"
+if /i "%~1"=="/sd-sleep" set "T70_SD_SLEEP=1"
+if not "%~2"=="" exit /b 2
+if not "%~1"=="" if /i not "%~1"=="/quiet" if /i not "%~1"=="/sd-sleep" exit /b 2
 set "T70_ELEV="
 "%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$r=[IO.File]::ReadAllText($env:T70_SELF,[Text.Encoding]::UTF8);$i=$r.IndexOf('#'+'__PS__');.([scriptblock]::Create($r.Substring($i)))"
 exit /b %errorlevel%
@@ -18,6 +21,7 @@ $self = $env:T70_SELF
 $root = $env:T70_ROOT.TrimEnd('\', '/')
 if ($root -match '^[A-Za-z]:$') { $root += '\' }
 $wait = ($env:T70_WAIT -ne '0')
+$sdSleepOnly = ($env:T70_SD_SLEEP -eq '1')
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = ([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -34,6 +38,7 @@ if (-not $isAdmin) {
         "`$env:T70_SELF=& `$d '$bSelf'"
         "`$env:T70_ROOT=& `$d '$bRoot'"
         "`$env:T70_WAIT='$(if ($wait) { '1' } else { '0' })'"
+        "`$env:T70_SD_SLEEP='$(if ($sdSleepOnly) { '1' } else { '0' })'"
         "`$env:T70_ELEV='1'"
         '$r=[IO.File]::ReadAllText($env:T70_SELF,[Text.Encoding]::UTF8)'
         '$i=$r.IndexOf(''#''+''__PS__'')'
@@ -140,6 +145,39 @@ function Reset-T70CpuPolicy {
     return $changed
 }
 
+# The running Windows partition must be behind the T70's on-board SD host.
+# A card used for data, an SD card on another host and the EFI volume alone
+# do not qualify.
+function Test-T70SdBoot {
+    if ($env:SystemDrive -notmatch '^[A-Z]:$') { return $false }
+    $partition = Get-Partition -DriveLetter $env:SystemDrive[0] -ErrorAction Stop
+    if (-not $partition.IsBoot) { return $false }
+    $disk = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
+    if ($disk.BusType -ne 'SD') { return $false }
+    $instance = (Get-CimInstance Win32_DiskDrive -Filter "Index=$($disk.Number)" -ErrorAction Stop).PNPDeviceID
+    for ($i = 0; $i -lt 8 -and $instance; $i++) {
+        if ($instance -like 'ACPI\HANA6792\*') { return $true }
+        $instance = (Get-PnpDeviceProperty -InstanceId $instance -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data
+    }
+    return $false
+}
+
+function Set-T70SdSleep([string]$System32) {
+    if (-not (Test-T70SdBoot)) { return $false }
+    $caps = [T70InstallApi]::PowerCapabilities()
+    if (-not ($caps -band 1)) { return $false }
+    if ($caps -band 2) {
+        # The Windows SD port can write the image but has failed to resume it.
+        & (Join-Path $System32 'powercfg.exe') /hibernate off | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "최대 절전 설정을 바꾸지 못했습니다. powercfg 종료 코드 $LASTEXITCODE" }
+        if ([T70InstallApi]::PowerCapabilities() -ne 1) {
+            throw '최대 절전 해제와 Modern Standby 지원을 확인하지 못했습니다.'
+        }
+    }
+    Write-Host '내장 SD의 Windows에서 Modern Standby를 사용합니다. 최대 절전과 빠른 시작은 꺼져 있습니다.'
+    return $true
+}
+
 function Read-T70Inf([string]$Inf) {
     $text = [IO.File]::ReadAllText($Inf)
     if ($text -notmatch '(?im)^\s*DriverVer\s*=\s*(\d+/\d+/\d+)\s*,\s*(\d+\.\d+\.\d+\.\d+)\s*(?:;.*)?$') {
@@ -229,10 +267,6 @@ $flat = $null
 $rc = 1
 try {
     $sys = Join-Path $env:SystemRoot 'System32'
-    $certsDir = Join-Path $root 'Certs'
-    $driversDir = Join-Path $root 'Drivers'
-    if (-not (Test-Path -LiteralPath $driversDir -PathType Container)) { throw "Drivers 폴더가 없습니다: $driversDir" }
-
     if (-not ('T70InstallApi' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -277,6 +311,16 @@ public static class T70InstallApi {
     [DllImport("powrprof.dll", ExactSpelling=true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     static extern uint PowerReadDCDefaultIndex(IntPtr root, ref Guid personality, ref Guid group, ref Guid id, out uint val);
+    [DllImport("powrprof.dll", ExactSpelling=true, SetLastError=true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool GetPwrCapabilities([Out] byte[] capabilities);
+    public static int PowerCapabilities() {
+        // SYSTEM_POWER_CAPABILITIES has byte fields AoAc and HiberFilePresent.
+        byte[] caps = new byte[128];
+        if (!GetPwrCapabilities(caps)) throw new InvalidOperationException("GetPwrCapabilities " + Marshal.GetLastWin32Error());
+        return (caps[20] != 0 ? 1 : 0) | (caps[8] != 0 ? 2 : 0);
+    }
     static Guid cpuGroup = new Guid("54533251-82be-4824-96c1-47b60b740d00");
     public static Guid ActivePlan() {
         IntPtr p;
@@ -312,6 +356,15 @@ public static class T70InstallApi {
 }
 '@
     }
+
+    if ($sdSleepOnly) {
+        if (-not (Set-T70SdSleep $sys)) { throw '내장 SD에서 시작한 T70 Pro Windows와 Modern Standby 지원을 확인할 수 없습니다.' }
+        exit 0
+    }
+
+    $certsDir = Join-Path $root 'Certs'
+    $driversDir = Join-Path $root 'Drivers'
+    if (-not (Test-Path -LiteralPath $driversDir -PathType Container)) { throw "Drivers 폴더가 없습니다: $driversDir" }
 
     $drivers = @(Get-ChildItem -LiteralPath $driversDir -Recurse -File -Filter '*.inf' |
         Where-Object { -not $_.Name.StartsWith('._') })
@@ -358,6 +411,12 @@ public static class T70InstallApi {
 
     Write-Host "드라이버 ${infs}개 설치 예약 중..."
     $reboot = Invoke-T70Stage $flat $hasGraphics
+
+    if ($applyPlatformDefaults -and $packages -contains 'MtkSd.inf') {
+        try { $null = Set-T70SdSleep $sys } catch {
+            Write-Warning "내장 SD 절전 설정 확인 실패: $($_.Exception.Message)"
+        }
+    }
 
     foreach ($hive in @('DRIVERS','SYSTEM','SOFTWARE')) {
         $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($hive)

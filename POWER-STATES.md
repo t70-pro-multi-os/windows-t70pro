@@ -21,6 +21,31 @@ SdDxe에서 `PcdSdDxeReadOnly=1`, 26일 비교한 Windows SD용 빌드에서 0�
 BIOS 날짜만으로 실기기와 보관본의 일치 여부를 알 수 없다. 부팅 시 SD 쓰기 가능 여부와
 Windows 안에서 MtkSd가 최대 절전 파일을 쓰는 동작은 각각 검증해야 한다.
 
+## 12월 30일 최대 절전 보호
+
+실기 Windows 빌드 26300은 06시 55분 배터리 5%의 임계 전환(Event 524) 뒤 S4에
+진입했다(Event 42, 상태 5). 07시 15분 새 부팅에서 전원 IRP 타임아웃
+DRIVER_POWER_STATE_FAILURE (0x9F, 인자 1 = 3)가 기록됐다. 08시 01분에도 배터리
+5%의 임계 전환이 기록됐고 08시 46분 새 부팅으로 이어졌다
+(SleepInProgress=5, Checkpoint=16, 중지 코드 기록 없음).
+그 뒤 같은 BootId 231에서 S0 대기가 세 차례 해제됐다. 실기의 Windows와 EFI
+볼륨은 모두 내장 microSD에 있고, 조회 시 MtkSd 0.2.15.19가 연결돼 있었다.
+
+같은 실기에서 SD 호스트 HANA6792는 제거 정책 1(고정), SafeRemovalRequired=False다.
+실제 SD 카드 장치와 그 디스크 장치는 제거 정책 2(정상 제거), SafeRemovalRequired=True다.
+카드의 ACPI 경로는 SDC1.SDMM이고, 로드된 DSDT의 _ADR은 8, _RMV는 0이다.
+C:의 페이지 파일도 활성 상태였다. 호스트의 고정 여부와 카드 장치의 안전 제거
+표시를 각각 조회해야 한다.
+
+연결된 5 V / 2 A PD 전원에서 충전기 ADC는 VBUS 4.7 V와 충전 650 mA를
+보고했으나 게이지는 배터리 순방전 617 mA를 보고했다. 소모량이 입력으로 충당되는
+양보다 큰 조건에서도 배터리 임계 정책은 계속 필요하다.
+
+[Windows SD 절전 설정](Setup/WoaUpdate/README.md#sleep-with-windows-on-the-built-in-microsd)은
+내장 SD에서 실행 중인 Windows에서 Modern Standby 지원을 확인하고 최대 절전과 빠른
+시작을 끈다. S4 복구가 검증될 때까지 실패 경로로 들어가는 것을 막는다. 전원이
+완전히 끊긴 경우에 RAM의 세션을 디스크에서 복원하려면 S4 복구 수리가 필요하다.
+
 ## 화면이 꺼진 뒤 전원 버튼이 늦게 전달되는 경로
 
 실기기 조합은 MtkButtons 0.1.5.18, MtkPmicWake 0.1.0.9, MtkSpm 0.1.2.20이었다.
