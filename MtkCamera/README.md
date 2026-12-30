@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.1.3.12 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.1.3.13 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -57,19 +57,28 @@ or invalid calibration keeps the vendor defaults. Hub diagnostic event
 
 ### DMA buffer lifetime
 
-Starting in 0.1.3.11, prepare, slot queries and the auxiliary presence
-notification require no contiguous frame buffers. The first stream request
-chooses the slot geometry, reserves the frame header and page-aligns each
-allocation below 4 GiB before powering the camera. Five buffers are preferred.
-Four suffice for the active, armed, ready and client-owned frames. If fewer
-than four are available, start releases partial allocations and reports the
-failure to that client. The other slots remain discoverable. Event 10 records
-the requested bytes per buffer, the slot and the number allocated.
+Hub 0.1.3.12 asked Windows for its ring at the first stream request.
+After an R9 boot, both OV13855 and OV08D10 failed before the receiver
+started. Event 10 recorded zero allocations, 2,510,848 bytes per buffer
+and STATUS_INSUFFICIENT_RESOURCES on both slots. The allocator needs
+physically contiguous memory below 4 GiB.
+
+Hub 0.1.3.13 attempts the reservation during hardware preparation,
+using the largest mode among the sensors it detected. One ring serves
+all slots and stays allocated while the device is prepared, including
+across idle D0 transitions and camera app exits. Each allocation covers
+the image and its CAMSV frame header, rounded up to a page. Five buffers
+are preferred. Four cover the active, armed, ready and
+client-owned frames. An incomplete reservation is released without
+failing device preparation. The first stream request still attempts
+an allocation for the requested slot if no ring fits. Event 10 records
+the requested bytes per buffer, slot and number allocated.
 
 A stopped client can reuse a compatible ring. A larger mode waits for
-outstanding frames to be released, returning STATUS_DEVICE_BUSY on a
-premature start. Close and D0 exit detach an idle ring under its spin lock,
-then free the pages outside the lock. A client-held frame survives Stop.
+client-held frames to be released, returning STATUS_DEVICE_BUSY on a
+premature start. Close and D0 exit detach an idle ring allocated during
+stream start under its spin lock, then free the pages outside the lock.
+ReleaseHardware frees the reservation. A client-held frame survives Stop.
 The DMA fence and frame cache maintenance remain in the capture path.
 
 ### Rear preview and orientation
@@ -109,7 +118,10 @@ For the OV13855 the mux takes groups 52 through 211. CAMSV receives
 1280 columns and starts at column zero. Both the two-pixel path and
 the existing single four-pixel retry start at row zero. A successful
 mode is reused until reprobe. Every error-bearing frame is discarded.
-Hardware validation must check actual published frames and colour.
+On R9 the preserved two- and four-pixel snapshots show 1280×1568 at
+both muxes and 1280×1569 at the timing generator. The later power-on
+test failed earlier, at DMA allocation. A rear stream still needs
+physical first-frame validation after the buffer change.
 
 Capture 0.1.0.7 rotates at YUV conversion, using the same two RGB lines
 for both preview and stills. The advertised sizes and pitches describe

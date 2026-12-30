@@ -1013,13 +1013,15 @@ static void TestHappyPath(void)
     CHECK(Mapped == 0x3F && SpmLeased && SpmRefs == 1 && !SpmEntered && SpmEnters > 0);
     CHECK(AllLow() && GpioWrites >= HUB_BASE_GPIO);
     CHECK(GpioOpens == HUB_BASE_GPIO && I2cOpens == HUB_LENS_I2C && ClockPins == (1u << HUB_BASE_FUNCTION) - 1u);
-    CHECK(!Ctx->BufferCount && !Ctx->BufferBytes && !BufferLive && !BufferAttempts);
+    CHECK(Ctx->BuffersReserved && Ctx->BufferCount == HUB_BUFFERS && BufferLive == HUB_BUFFERS);
+    CHECK(Ctx->BufferBytes == ((Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u));
+    CHECK(BufferAttempts == HUB_BUFFERS);
     CHECK(Record()->Reason == MtkCameraHubDiagPrepare && (Record()->Flags & MTK_CAMERA_HUB_DIAG_LEASE));
-    CHECK((Record()->StageMask & 0x3FF) == (0x3FFu & ~(1u << MtkCameraHubStageBuffers)));
+    CHECK((Record()->StageMask & 0x3FF) == 0x3FF);
     CHECK(Record()->Slots[0].SensorId == OV13B10_SENSOR_ID && (Record()->Slots[0].Probe & 0xFF) == 1);
     CHECK((Record()->Slots[1].Probe & 0xFF) == 0 && Record()->Slots[1].SensorId == 0);
     CHECK(Record()->MemoryCount == 6 && Record()->I2cCount == HUB_LENS_I2C && Record()->GpioCount == 9 && Record()->FunctionCount == 2);
-    CHECK(Record()->InterruptVector == 391 && !Record()->BufferCount);
+    CHECK(Record()->InterruptVector == 391 && Record()->BufferCount == HUB_BUFFERS);
     CHECK(!M.Hang && !CamDomainOn());
 
     /* Query and open before the IRQ is connected. Only the post-interrupt
@@ -1427,7 +1429,7 @@ static void TestDeferredBuffers(void)
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_SUCCESS && Info.Bytes);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
-    CHECK(!BufferLive && !BufferAttempts && !Ctx->BufferCount);
+    CHECK(!Ctx->BuffersReserved && !BufferLive && BufferAttempts == 1 && !Ctx->BufferCount);
     for (unsigned N = 0; N < MTK_HUB_BUFFERS_MIN; ++N) {
         BufferLimit = N;
         unsigned Before = BufferAttempts;
@@ -1441,7 +1443,7 @@ static void TestDeferredBuffers(void)
     }
     BufferLimit = MTK_HUB_BUFFERS_MIN;
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS && BufferLive == MTK_HUB_BUFFERS_MIN);
-    CHECK(Ctx->Hub.BufferCount == MTK_HUB_BUFFERS_MIN && Ctx->BufferCount == BufferLive);
+    CHECK(!Ctx->BuffersReserved && Ctx->Hub.BufferCount == MTK_HUB_BUFFERS_MIN && Ctx->BufferCount == BufferLive);
     CHECK(MtkCamHubClearBuffers(&Ctx->Hub) == MtkHubInvalid);
     unsigned Attempts = BufferAttempts;
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS && BufferAttempts == Attempts);
@@ -1777,7 +1779,12 @@ static void TestAuxiliary(void)
     AuxResources();
     AuxSensor = 8;
     Regs[8][0xF0] = 0x03; Regs[8][0xF1] = 0x0A;
+    /* Keep exercising resize with a ring allocated by the stream.
+     * In this run, preparation could not reserve contiguous memory. */
+    BufferLimit = 0;
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(!Ctx->BuffersReserved && !BufferLive && BufferAttempts == 1);
+    BufferLimit = HUB_BUFFERS;
     CHECK(AllLow() && !AcpiCalls && Record()->AuxSlot.SensorId == 0x030A);
     CHECK(Itf.Query(Ctx, Slot, &Info) == STATUS_SUCCESS && Info.Width == 640 && Info.Height == 480 &&
           Info.Bytes == 384000 && !Info.HasFlash);
@@ -1791,7 +1798,7 @@ static void TestAuxiliary(void)
     PresenceClient = NULL;
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
     M.SensorPort = 2; M.SensorWc = 800;
-    CHECK(!BufferAttempts && Itf.Start(Aux) == STATUS_SUCCESS);
+    CHECK(BufferAttempts == 1 && Itf.Start(Aux) == STATUS_SUCCESS);
     CHECK(Ctx->BufferBytes == ((Info.Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u));
     CHECK(!LensWrites && Itf.SetFlash(Aux, TRUE, 0) == STATUS_NOT_SUPPORTED);
     CHECK(SimulateFrame() && Itf.AcquireFrame(Aux, &Frame) == STATUS_SUCCESS && Frame.Bytes == 384000);
@@ -1822,6 +1829,7 @@ static void TestLargeCamsvResources(void)
         AuxResources();
         Regs[1][0x300B] = 0xD8; Regs[1][0x300C] = 0x55;
         M.SensorWc = 2640;
+        BufferLimit = MTK_HUB_BUFFERS_MIN;
         for (unsigned I = 0; I < Res.Count; ++I) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR R = &Res.D[I];
             if (R->Type == CmResourceTypeMemory && R->u.Memory.Start.QuadPart == 0x1A092000) {
@@ -1840,7 +1848,11 @@ static void TestLargeCamsvResources(void)
             PMTK_CAMERA_CLIENT Rear = NULL;
             CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_SUCCESS && Info.SensorId == OV13855_SENSOR_ID);
             CHECK(Info.Width == 1280 && Info.Height == 1568 && Info.Stride == 1600 && Info.Bytes == 1600u * 1568u);
-            CHECK(!Ctx->BufferBytes && !BufferLive);
+            CHECK(Ctx->BuffersReserved && BufferLive == MTK_HUB_BUFFERS_MIN);
+            CHECK(BufferAttempts == MTK_HUB_BUFFERS_MIN + 1);
+            unsigned InitialAttempts = BufferAttempts;
+            /* Windows can no longer allocate even one buffer after boot. */
+            BufferLimit = 0;
             CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
             CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
             DroppedOutput = 2;
@@ -1886,6 +1898,15 @@ static void TestLargeCamsvResources(void)
             }
             CHECK(Writes == Before && !Flushes && !M.Hang);
             CHECK(Itf.Stop(Rear) == STATUS_SUCCESS && Record()->Published == 31 && !Record()->Errors);
+            Itf.Close(Rear);
+            CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+            CHECK(Ctx->BuffersReserved && BufferLive == MTK_HUB_BUFFERS_MIN && !CamDomainOn());
+            CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+            CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+            CHECK(SimulateFrame() && Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS && Frame.Bytes == Info.Bytes);
+            Itf.ReleaseFrame(Rear, Frame.Index);
+            CHECK(BufferAttempts == InitialAttempts);
             Itf.Close(Rear);
             CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
             CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS);

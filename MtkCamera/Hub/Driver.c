@@ -83,6 +83,7 @@ typedef struct _HUB_DEVICE {
   PUCHAR BufferVa[MTK_HUB_BUFFERS_MAX];
   PHYSICAL_ADDRESS BufferPa[MTK_HUB_BUFFERS_MAX];
   ULONG BufferCount, BufferBytes;
+  BOOLEAN BuffersReserved;  /* Prepared once for all probed modes, until release. */
   struct _MTK_CAMERA_CLIENT Clients[MTK_CAMERA_SLOTS];
   volatile LONG InterfaceRefs;
   volatile LONG64 PendingEvents;  /* interrupts counted for the DPC (HUB_EVENT_*) */
@@ -1076,7 +1077,8 @@ static VOID NTAPI HubClose(PMTK_CAMERA_CLIENT Client) {
   Client->Ready = NULL;
   Client->ReadyContext = NULL;
   ++D->Closes;
-  if (D->CoreReady && D->Hub.Active < 0) (void)HubDiscardIdleRing(D);
+  if (D->CoreReady && D->Hub.Active < 0 && !D->BuffersReserved)
+    (void)HubDiscardIdleRing(D);
   HubDiagEvent(D, MtkCameraHubEventClose, (UCHAR)Client->Slot, 0, STATUS_SUCCESS, Held);
   HubDiagWrite(D, MtkCameraHubDiagInterface);
   WdfWaitLockRelease(D->Control);
@@ -1267,6 +1269,7 @@ static VOID HubFreeBuffers(HUB_DEVICE *D) {
     D->BufferPa[I].QuadPart = 0;
   }
   D->BufferCount = D->BufferBytes = 0;
+  D->BuffersReserved = FALSE;
 }
 
 /* The streaming and held tests share the acquire/release ring lock.
@@ -1328,6 +1331,24 @@ static NTSTATUS HubEnsureBuffers(HUB_DEVICE *D, ULONG Slot) {
   D->BufferCount = I;
   HubDiagStage(D, MtkCameraHubStageBuffers);
   return STATUS_SUCCESS;
+}
+
+/* Below 4 GiB can be fragmented by the time the first client starts.
+ * Try once during preparation and keep one ring for all detected modes.
+ * Failure here leaves mode discovery and the per-stream allocation usable. */
+static VOID HubReserveBuffers(HUB_DEVICE *D) {
+  ULONG LargestSlot = 0;
+  uint32_t LargestBytes = 0;
+  for (ULONG Slot = 0; Slot < D->Hub.SlotCount; ++Slot) {
+    uint32_t Width, Height, Stride, Bytes;
+    if (MtkCamHubMode(&D->Hub, Slot, &Width, &Height, &Stride, &Bytes) == MtkHubOk &&
+        Bytes > LargestBytes) {
+      LargestBytes = Bytes;
+      LargestSlot = Slot;
+    }
+  }
+  if (LargestBytes && NT_SUCCESS(HubEnsureBuffers(D, LargestSlot)))
+    D->BuffersReserved = TRUE;
 }
 
 static VOID HubTeardown(HUB_DEVICE *D) {
@@ -1436,6 +1457,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
         HubDiagEvent(D, MtkCameraHubEventProbe, (UCHAR)Slot, 0, (NTSTATUS)D->Hub.ProbeStatus[Slot],
                      D->Hub.Sensor[Slot].Desc ? D->Hub.Sensor[Slot].Desc->Id : 0);
       HubMarkStage(D, MtkCameraHubStageProbed);
+      HubReserveBuffers(D);
     }
     WdfWaitLockRelease(D->Control);
   }
@@ -1546,7 +1568,8 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     (void)HubStopLocked(D);
     HubFlashLocked(D, FALSE, 0);
     (void)MtkCamHubQuiesce(&D->Hub);
-    (void)HubDiscardIdleRing(D);
+    if (!D->BuffersReserved)
+      (void)HubDiscardIdleRing(D);
   }
   /* The framework disconnects the interrupt after this callback returns. */
   D->IrqLive = FALSE;
