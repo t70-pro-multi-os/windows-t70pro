@@ -5,7 +5,7 @@
 Usage: check_tables.py [ROOT]   (ROOT as for gen_sensor_tables.py)
 
 Independently of the generator's interpreter:
-  - parses out/MtkSensorTables.c and prints every table with its entry,
+  - parses each out/<sensor>_tables.c and prints every table with its entry,
     write and delay counts; checks the MTK_SENSOR_TABLE counts;
   - checks the first and last register pair of every table against the
     source line recorded in out/sensors.json (re-reading the source text);
@@ -69,10 +69,18 @@ def parse_tables(text):
 def main():
     sj = json.loads((OUT / 'sensors.json').read_text())
     index = sj['tables']
-    text = (OUT / 'MtkSensorTables.c').read_text()
-    tables, counts = parse_tables(text)
     bad = []
+    tables = {}
+    counts = {}
     sensor_file = {s['table_prefix']: s['driver_file'] for s in sj['sensors']}
+    for prefix in sensor_file:
+        path = OUT / f'{prefix.lower()}_tables.c'
+        sensor_tables, sensor_counts = parse_tables(path.read_text())
+        for name, table in sensor_tables.items():
+            if name in tables or index.get(name, {}).get('sensor') != prefix:
+                bad.append(f'{path.name}: unexpected or duplicate table {name}')
+            tables[name] = table
+        counts.update(sensor_counts)
     print('%-30s %5s %6s %6s  %-26s %-26s' % ('table', 'count', 'writes', 'delays', 'first (addr, value)',
                                               'last (addr, value)'))
     for name, (kind, ents) in tables.items():
@@ -130,7 +138,7 @@ def main():
                                                   fmt(writes[-1]) if writes else '-'))
     for name in index:
         if name not in tables:
-            bad.append('%s: in sensors.json but not in MtkSensorTables.c' % name)
+            bad.append('%s: in sensors.json but missing from the sensor source files' % name)
     # control.c verbatim blocks
     ctl = (OUT / 'control.c').read_text().split('\n')
     nblocks = 0

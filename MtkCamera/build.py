@@ -26,8 +26,7 @@ import wdk  # noqa: E402
 CAMERA = wdk.CAMERA
 SENSORS = CAMERA / "Sensors"
 HUB = CAMERA / "Hub"
-HUB_SOURCES = [HUB / "Driver.c", CAMERA / "CameraHubCore.c", CAMERA / "CameraSoc.c",
-               CAMERA / "CameraSensor.c", SENSORS / "MtkSensorTables.c"]
+HUB_SOURCES = [HUB / "Driver.c", CAMERA / "CameraHubCore.c", CAMERA / "CameraSoc.c", *wdk.SENSOR_SOURCES]
 HUB_INF = HUB / "MtkCameraHub.inf"
 HUB_IDS = (r"ACPI\HANA67AB", r"ACPI\HANA67AF")
 DECODER = wdk.ROOT / "Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py"
@@ -51,13 +50,10 @@ def check_inf():
 def host_tests(work):
     results = {}
     results["isp"] = wdk.host_test(work, "isp-test", [CAMERA / "CameraIspTest.c", CAMERA / "CameraIsp.c",
-                                                    CAMERA / "CameraSensor.c", SENSORS / "MtkSensorTables.c"])
+                                                    *wdk.SENSOR_SOURCES])
     results["soc"] = wdk.host_test(work, "soc-test", [CAMERA / "CameraSocTest.c", CAMERA / "CameraSoc.c"])
-    results["sensor"] = wdk.host_test(work, "sensor-test", [CAMERA / "CameraSensorTest.c", CAMERA / "CameraSensor.c",
-                                                            SENSORS / "MtkSensorTables.c"])
-    results["hub"] = wdk.host_test(work, "hub-test", [CAMERA / "CameraHubTest.c", CAMERA / "CameraHubCore.c",
-                                                      CAMERA / "CameraSoc.c", CAMERA / "CameraSensor.c",
-                                                      SENSORS / "MtkSensorTables.c"])
+    results["sensor"] = wdk.host_test(work, "sensor-test", [CAMERA / "CameraSensorTest.c", *wdk.SENSOR_SOURCES])
+    results["hub"] = wdk.host_test(work, "hub-test", [CAMERA / "CameraHubTest.c", *HUB_SOURCES[1:]])
     # The KMDF glue against framework, Resource Hub and SPM lease stand-ins.
     results["hub_driver"] = wdk.host_test(work, "hub-driver-test", [HUB / "Tests/HubDriverTest.c", *HUB_SOURCES[1:]],
                                           include=[HUB / "Tests/include"], flags=["-Wno-multichar"])

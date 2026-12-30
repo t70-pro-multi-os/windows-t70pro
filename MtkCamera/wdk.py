@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 CAMERA = Path(__file__).resolve().parent
+SENSOR_SOURCES = [CAMERA / "CameraSensor.c", *sorted((CAMERA / "Sensors").glob("*.c"))]
 WINDOWS = CAMERA.parent
 ROOT = WINDOWS.parent
 TOOLCHAIN = WINDOWS / "Toolchain"

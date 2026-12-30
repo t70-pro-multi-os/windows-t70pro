@@ -1,87 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "CameraSensor.h"
-#include "Sensors/SensorInfo.h"
+#include "Sensors/SensorModel.h"
 
-#define LANE_MBPS(P) ((uint32_t)((uint64_t)((P##_PREVIEW_PIXEL_RATE) ? (P##_PREVIEW_PIXEL_RATE) : \
-    (P##_PREVIEW_PCLK)) * (P##_RAW_BITS) / (P##_LANES) / 1000000u))
-
-static const MTK_SENSOR_POWER_STEP Ov13b10Power[] = OV13B10_POWER_ON;
-static const MTK_SENSOR_POWER_STEP Ov13855Power[] = OV13855_POWER_ON;
-static const MTK_SENSOR_POWER_STEP Ov8856Power[] = OV8856_POWER_ON;
-static const MTK_SENSOR_POWER_STEP Ov08d10Power[] = OV08D10_POWER_ON;
-static const MTK_SENSOR_POWER_STEP Gc6153Power[] = GC6153_POWER_ON;
-static const MTK_SENSOR_POWER_STEP Gc030aPower[] = GC030A_POWER_ON;
-
-/* The D65 matrix (CCM4) and the D65 gain of the stock NVRAM tuning, which
- * count 512 as 1.0: doubled to Q10 and halved to Q8. OV13B10, OV13855,
- * OV8856 and GC030A use the shared matrix. Sensors/gen_tuning.py
- * reproduces them from the stock tuning libraries. */
-#define CCM_SHARED {1736, -726, 14, -50, 1248, -174, 194, -1028, 1858}
-#define CCM_OV08D10 {2416, -658, -734, -582, 2300, -694, -264, -722, 2010}
-
-/* Stock probe order: gimgsensor_sensor_list order filtered by the slot
- * enable lists (MAIN: ov13855 ov13b10main; SUB: ov08d10 ov8856;
- * MAIN2: gc6153 gc030a). */
-static const MTK_SENSOR_DESC Sensors[] = {
-    {"ov13b10", OV13B10_SENSOR_ID, MTK_SENSOR_SLOT_REAR, MtkSensorIdOmni24, MtkSensorExposureOv13b10, 2,
-     OV13B10_ADDRESSES, OV13B10_ADDRESS_COUNT, OV13B10_LANES, OV13B10_BAYER,
-     OV13B10_POWER_STEPS, Ov13b10Power, 0, &Ov13b10InitTable, &Ov13b10PreviewTable, 0, 0,
-     &Ov13b10StreamOnTable, &Ov13b10StreamOffTable,
-     OV13B10_PREVIEW_WIDTH, OV13B10_PREVIEW_HEIGHT, OV13B10_PREVIEW_PCLK, OV13B10_PREVIEW_LINE_LENGTH,
-     OV13B10_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV13B10),
-     OV13B10_MARGIN, OV13B10_MIN_SHUTTER, OV13B10_MAX_FRAME_LENGTH, 64u, OV13B10_MAX_GAIN, OV13B10_PREVIEW_FPS10,
-     CCM_SHARED, 511u, 344u, MTK_SENSOR_CSI_RAW10},
-    {"ov13855", OV13855_SENSOR_ID, MTK_SENSOR_SLOT_REAR, MtkSensorIdOmni16, MtkSensorExposureOv13855, 2,
-     OV13855_ADDRESSES, OV13855_ADDRESS_COUNT, OV13855_LANES, OV13855_BAYER,
-     OV13855_POWER_STEPS, Ov13855Power, 0, &Ov13855InitTable, &Ov13855PreviewTable, &Ov13855PreviewRmwTable, 0,
-     &Ov13855StreamOnTable, &Ov13855StreamOffTable,
-     OV13855_PREVIEW_WIDTH, OV13855_PREVIEW_HEIGHT, OV13855_PREVIEW_PCLK, OV13855_PREVIEW_LINE_LENGTH,
-     OV13855_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV13855),
-     /* gain2reg() caps the register at 0x7c0 (15.5x). */
-     OV13855_MARGIN, OV13855_MIN_SHUTTER, OV13855_MAX_FRAME_LENGTH, 64u, 992u, OV13855_PREVIEW_FPS10,
-     CCM_SHARED, 641u, 381u, MTK_SENSOR_CSI_RAW10},
-    {"ov8856", OV8856_SENSOR_ID, MTK_SENSOR_SLOT_FRONT, MtkSensorIdOmni16, MtkSensorExposureOv8856, 2,
-     OV8856_ADDRESSES, OV8856_ADDRESS_COUNT, OV8856_LANES, OV8856_BAYER,
-     OV8856_POWER_STEPS, Ov8856Power, 0, &Ov8856InitTable, &Ov8856PreviewTable, &Ov8856PreviewRmwTable,
-     &Ov8856PreviewPostTable, &Ov8856StreamOnDerivedTable, &Ov8856StreamOffDerivedTable,
-     OV8856_PREVIEW_WIDTH, OV8856_PREVIEW_HEIGHT, OV8856_PREVIEW_PCLK, OV8856_PREVIEW_LINE_LENGTH,
-     OV8856_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV8856),
-     /* set_gain() clamps to BASEGAIN..16 * BASEGAIN. */
-     OV8856_MARGIN, OV8856_MIN_SHUTTER, OV8856_MAX_FRAME_LENGTH, 64u, 1024u, OV8856_PREVIEW_FPS10,
-     CCM_SHARED, 483u, 408u, MTK_SENSOR_CSI_RAW10},
-    {"ov08d10", OV08D10_SENSOR_ID, MTK_SENSOR_SLOT_FRONT, MtkSensorIdPaged16, MtkSensorExposureOv08d10, 1,
-     OV08D10_ADDRESSES, OV08D10_ADDRESS_COUNT, OV08D10_LANES, OV08D10_BAYER,
-     OV08D10_POWER_STEPS, Ov08d10Power, &Ov08d10OpenPreIdProbeTable, &Ov08d10InitTable, &Ov08d10PreviewTable, 0, 0,
-     &Ov08d10StreamOnTable, &Ov08d10StreamOffTable,
-     OV08D10_PREVIEW_WIDTH, OV08D10_PREVIEW_HEIGHT, OV08D10_PREVIEW_PCLK, OV08D10_PREVIEW_LINE_LENGTH,
-     OV08D10_PREVIEW_FRAME_LENGTH, OV08D10_PREVIEW_VBLANK_CONVERT, LANE_MBPS(OV08D10),
-     OV08D10_MARGIN, OV08D10_MIN_SHUTTER, OV08D10_MAX_FRAME_LENGTH, 64u, OV08D10_MAX_GAIN, OV08D10_PREVIEW_FPS10,
-     CCM_OV08D10, 491u, 350u, MTK_SENSOR_CSI_RAW10},
-    /* The shipping GC6153 table sets a 1600x1200 window, while the part and
-     * mode declaration are QVGA. The stock ID branch also uses a constant.
-     * Keep physical detection available without applying the mode table. */
-    {.Name = "gc6153", .Id = GC6153_SENSOR_ID, .Slot = MTK_SENSOR_SLOT_AUX_REAR,
-     .IdKind = MtkSensorIdGalaxyCore16, .ExposureKind = MtkSensorExposureUnsupported,
-     .RegisterBytes = 1, .Addresses = GC6153_ADDRESSES, .AddressCount = GC6153_ADDRESS_COUNT,
-     .PowerSteps = GC6153_POWER_STEPS, .Power = Gc6153Power},
-    {"gc030a", GC030A_SENSOR_ID, MTK_SENSOR_SLOT_AUX_REAR, MtkSensorIdGalaxyCore16, MtkSensorExposureGc030a, 1,
-     GC030A_ADDRESSES, GC030A_ADDRESS_COUNT, GC030A_LANES, GC030A_BAYER,
-     /* Init sets VGA; the stock preview table only opens the CSI output. */
-     GC030A_POWER_STEPS, Gc030aPower, 0, &Gc030aInitTable, 0, 0, 0,
-     &Gc030aStreamOnDerivedTable, &Gc030aStreamOffDerivedTable,
-     GC030A_PREVIEW_WIDTH, GC030A_PREVIEW_HEIGHT, GC030A_PREVIEW_PCLK, GC030A_PREVIEW_LINE_LENGTH,
-     GC030A_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(GC030A),
-     /* set_shutter() floors at 6; set_dummy() never programs frame length.
-      * Keep exposure within the frame budget for the advertised VGA mode. */
-     GC030A_MARGIN, 6u, GC030A_PREVIEW_FRAME_LENGTH, 64u, GC030A_MAX_GAIN, GC030A_PREVIEW_FPS10,
-     CCM_SHARED, 641u, 381u, MTK_SENSOR_CSI_RAW10},
+/* Stock gimgsensor_sensor_list probe order, filtered by each slot's enable list. */
+static const MTK_SENSOR_DESC *const Sensors[] = {
+    &MtkSensorOv13b10, &MtkSensorOv13855,
+    &MtkSensorOv8856, &MtkSensorOv08d10,
+    &MtkSensorGc6153, &MtkSensorGc030a,
 };
-static const uint8_t ProbeOrder[MTK_SENSOR_SLOTS][MTK_SENSOR_CANDIDATES] = {{0, 1}, {2, 3}, {4, 5}};
+_Static_assert(sizeof(Sensors) / sizeof(Sensors[0]) == MTK_SENSOR_SLOTS * MTK_SENSOR_CANDIDATES,
+    "Probe order must cover all sensor slots");
 
 const MTK_SENSOR_DESC *MtkSensorCandidate(unsigned Slot, unsigned Index)
 {
     if (Slot >= MTK_SENSOR_SLOTS || Index >= MTK_SENSOR_CANDIDATES) return 0;
-    return &Sensors[ProbeOrder[Slot][Index]];
+    return Sensors[Slot * MTK_SENSOR_CANDIDATES + Index];
 }
 
 static MTK_SENSOR_STATUS Fail(MTK_SENSOR *S, MTK_SENSOR_STATUS Status, uint16_t Register)
@@ -127,7 +59,7 @@ static void DelayMs(MTK_SENSOR *S, uint32_t Ms)
     if (Ms) S->Io.DelayUs(S->Io.Context, Ms * 1000u);
 }
 
-static MTK_SENSOR_STATUS Write(MTK_SENSOR *S, uint16_t Register, uint8_t Value)
+MTK_SENSOR_STATUS MtkSensorWriteRegister(MTK_SENSOR *S, uint16_t Register, uint8_t Value)
 {
     uint8_t B[3]; uint32_t N = 0;
     if (S->Desc->RegisterBytes == 2) B[N++] = (uint8_t)(Register >> 8);
@@ -152,7 +84,7 @@ static MTK_SENSOR_STATUS RunTable(MTK_SENSOR *S, const MTK_SENSOR_TABLE *T)
     if (!T) return MtkSensorOk;
     for (I = 0; I < T->Count; I++) {
         if (T->Regs[I].Address == MTK_SENSOR_REG_DELAY) { DelayMs(S, T->Regs[I].Value); continue; }
-        R = Write(S, T->Regs[I].Address, (uint8_t)T->Regs[I].Value);
+        R = MtkSensorWriteRegister(S, T->Regs[I].Address, (uint8_t)T->Regs[I].Value);
         if (R != MtkSensorOk) return R;
     }
     return MtkSensorOk;
@@ -164,7 +96,7 @@ static MTK_SENSOR_STATUS RunRmw(MTK_SENSOR *S, const MTK_SENSOR_RMW_TABLE *T)
     if (!T) return MtkSensorOk;
     for (I = 0; I < T->Count; I++) {
         if (Read(S, T->Ops[I].Address, &V) != MtkSensorOk) return Fail(S, MtkSensorIoError, T->Ops[I].Address);
-        if (Write(S, T->Ops[I].Address, (uint8_t)((V & T->Ops[I].AndMask) | T->Ops[I].OrValue)) != MtkSensorOk)
+        if (MtkSensorWriteRegister(S, T->Ops[I].Address, (uint8_t)((V & T->Ops[I].AndMask) | T->Ops[I].OrValue)) != MtkSensorOk)
             return MtkSensorIoError;
     }
     return MtkSensorOk;
@@ -249,7 +181,7 @@ MTK_SENSOR_STATUS MtkSensorAttach(MTK_SENSOR *S, const MTK_SENSOR_IO *Io,
 {
     unsigned I, Known = 0;
     if (!S || !Ready(Io) || !Desc) return MtkSensorInvalid;
-    for (I = 0; I < sizeof(Sensors) / sizeof(Sensors[0]); I++) Known |= Desc == &Sensors[I];
+    for (I = 0; I < sizeof(Sensors) / sizeof(Sensors[0]); I++) Known |= Desc == Sensors[I];
     if (!Known || (Address != Desc->Addresses[0] && (Desc->AddressCount < 2 || Address != Desc->Addresses[1])))
         return MtkSensorInvalid;
     *S = (MTK_SENSOR){0};
@@ -436,87 +368,37 @@ MTK_SENSOR_STATUS MtkSensorStream(MTK_SENSOR *S, int On)
 
 static uint32_t Clamp(uint32_t V, uint32_t Low, uint32_t High) { return V < Low ? Low : V > High ? High : V; }
 
-static MTK_SENSOR_STATUS SetGc030aExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t Gain)
+/* OV13B10 and OV13855 use the same write order, with different encodings. */
+MTK_SENSOR_STATUS MtkSensorWriteOmniExposure(MTK_SENSOR *S, uint32_t FrameLength,
+    uint32_t Shutter, uint32_t RegisterGain)
 {
-    static const uint16_t AnalogGain[] = {64, 91, 126, 178, 242};
-    unsigned Stage = sizeof(AnalogGain) / sizeof(AnalogGain[0]) - 1u;
-    uint32_t PreGain;
-    MTK_SENSOR_STATUS R;
-
-    while (Gain < AnalogGain[Stage]) --Stage;
-    PreGain = 64u * Gain / AnalogGain[Stage];
-    R = Write(S, 0xFE, 0x00);
-    if (!R) R = Write(S, 0x04, (uint8_t)Lines);
-    if (!R) R = Write(S, 0x03, (uint8_t)((Lines >> 8) & 0x0Fu));
-    if (!R) R = Write(S, 0xB6, (uint8_t)Stage);
-    if (!R) R = Write(S, 0xB1, (uint8_t)(PreGain >> 6));
-    if (!R) R = Write(S, 0xB2, (uint8_t)((PreGain << 2) & 0xFCu));
+    MTK_SENSOR_STATUS R = MtkSensorWriteRegister(S, 0x380E, (uint8_t)((FrameLength >> 8) & 0x7F));
+    if (!R) R = MtkSensorWriteRegister(S, 0x380F, (uint8_t)FrameLength);
+    if (!R) R = MtkSensorWriteRegister(S, 0x3500, (uint8_t)(Shutter >> 16));
+    if (!R) R = MtkSensorWriteRegister(S, 0x3501, (uint8_t)(Shutter >> 8));
+    if (!R) R = MtkSensorWriteRegister(S, 0x3502, (uint8_t)Shutter);
+    if (!R) R = MtkSensorWriteRegister(S, 0x3508, (uint8_t)(RegisterGain >> 8));
+    if (!R) R = MtkSensorWriteRegister(S, 0x3509, (uint8_t)RegisterGain);
     return R;
 }
 
-static MTK_SENSOR_STATUS WriteExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t Fl, uint32_t Gain)
+static MTK_SENSOR_STATUS WriteExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t FrameLength, uint32_t Gain)
 {
-    const MTK_SENSOR_DESC *D = S->Desc;
-    uint32_t Reg, V;
-    MTK_SENSOR_STATUS R = MtkSensorOk;
     S->Step = MtkSensorStepExposure;
-    switch (D->ExposureKind) {
+    switch (S->Desc->ExposureKind) {
     case MtkSensorExposureOv13b10:
+        return MtkOv13b10WriteExposure(S, Lines, FrameLength, Gain);
     case MtkSensorExposureOv13855:
-        Lines &= ~1u; Fl &= ~1u;
-        if (!R) R = Write(S, 0x380E, (uint8_t)((Fl >> 8) & 0x7F));
-        if (!R) R = Write(S, 0x380F, (uint8_t)Fl);
-        if (D->ExposureKind == MtkSensorExposureOv13b10) {
-            if (!R) R = Write(S, 0x3500, (uint8_t)(Lines >> 16));
-            if (!R) R = Write(S, 0x3501, (uint8_t)(Lines >> 8));
-            if (!R) R = Write(S, 0x3502, (uint8_t)Lines);
-            Reg = Clamp(Gain * 256u / 64u, 0x100u, 0xF80u);
-        } else {
-            if (!R) R = Write(S, 0x3500, (uint8_t)((Lines >> 12) & 0x0F));
-            if (!R) R = Write(S, 0x3501, (uint8_t)(Lines >> 4));
-            if (!R) R = Write(S, 0x3502, (uint8_t)((Lines << 4) & 0xF0));
-            Reg = Gain * 2u; if (Reg > 0x7C0u) Reg = 0x7C0u;
-        }
-        if (!R) R = Write(S, 0x3508, (uint8_t)(Reg >> 8));
-        if (!R) R = Write(S, 0x3509, (uint8_t)Reg);
-        break;
+        return MtkOv13855WriteExposure(S, Lines, FrameLength, Gain);
     case MtkSensorExposureOv8856:
-        Fl = ((Fl + 1u) >> 1) << 1;
-        if (!R) R = Write(S, 0x380E, (uint8_t)(Fl >> 8));
-        if (!R) R = Write(S, 0x380F, (uint8_t)Fl);
-        if (!R) R = Write(S, 0x3502, (uint8_t)(Lines << 4));
-        if (!R) R = Write(S, 0x3501, (uint8_t)(Lines >> 4));
-        if (!R) R = Write(S, 0x3500, (uint8_t)((Lines >> 12) & 0x0F));
-        Reg = Gain * 2u;
-        if (!R) R = Write(S, 0x3508, (uint8_t)(Reg >> 8));
-        if (!R) R = Write(S, 0x3509, (uint8_t)Reg);
-        break;
+        return MtkOv8856WriteExposure(S, Lines, FrameLength, Gain);
     case MtkSensorExposureOv08d10:
-        /* The stock long-exposure branch (beyond max_frame_length) is never
-         * reached: the exposure is clamped below it. */
-        Fl &= ~1u;
-        V = (Fl - D->VblankConvert) * 2u;
-        if (!R) R = Write(S, 0xFD, 0x01);
-        if (!R) R = Write(S, 0x05, (uint8_t)((V & 0x7F00u) >> 8));
-        if (!R) R = Write(S, 0x06, (uint8_t)V);
-        if (!R) R = Write(S, 0x01, 0x01);
-        V = Lines * 2u;
-        if (!R) R = Write(S, 0xFD, 0x01);
-        if (!R) R = Write(S, 0x02, (uint8_t)(V >> 16));
-        if (!R) R = Write(S, 0x03, (uint8_t)(V >> 8));
-        if (!R) R = Write(S, 0x04, (uint8_t)V);
-        if (!R) R = Write(S, 0x01, 0x01);
-        if (!R) R = Write(S, 0xFD, 0x01);
-        if (!R) R = Write(S, 0x24, (uint8_t)(Gain / 4u));
-        if (!R) R = Write(S, 0x01, 0x01);
-        break;
+        return MtkOv08d10WriteExposure(S, Lines, FrameLength, Gain);
     case MtkSensorExposureGc030a:
-        R = SetGc030aExposure(S, Lines, Gain);
-        break;
+        return MtkGc030aWriteExposure(S, Lines, Gain);
     default:
         return Fail(S, MtkSensorUnsupported, 0);
     }
-    return R;
 }
 
 static MTK_SENSOR_STATUS CommitExposureValues(MTK_SENSOR *S, uint32_t Fl,

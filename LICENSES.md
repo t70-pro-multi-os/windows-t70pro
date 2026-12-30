@@ -9,7 +9,7 @@ Two licenses apply, by file.
   * MtkBattery/BatteryCoreTest.c
   * MtkBattery/Driver.c
   * MtkBattery/StockProfile.h
-  * MtkCamera/Sensors/MtkSensorTables.c
+  * MtkCamera/Sensors/*_tables.c
   * MtkCamera/Sensors/MtkSensorTables.h
   * MtkCamera/Sensors/SensorInfo.h
   * MtkSpm/MdDirect.c

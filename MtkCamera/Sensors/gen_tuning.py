@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Colour constants of the sensor descriptors from the stock 3A tuning.
 
-Usage: gen_tuning.py TUNING_DIR [--check CameraSensor.c]
+Usage: gen_tuning.py TUNING_DIR [--check SENSOR_SOURCE_DIR]
 
 TUNING_DIR holds the stock vendor lib64/tuning/<name>_mipi_raw_tuning.so
 (or .so.xz). For every sensor the descriptors use, prints the D65 colour
@@ -11,7 +11,8 @@ the D65 white balance gain (words 21 and 23 of <name>mipiraw_AWB_0000) in
 Q8. The stock tables count 512 as 1.0.
 
 With --check, the CCM_* macros and the gain pair of every descriptor in
-CameraSensor.c must equal these values; exit status 1 otherwise.
+the sensor sources must equal these values. The original CameraSensor.c
+argument also locates its adjacent Sensors directory.
 """
 
 import lzma
@@ -20,7 +21,7 @@ import struct
 import sys
 from pathlib import Path
 
-# Descriptor name, tuning library prefix, CCM macro in CameraSensor.c.
+# Descriptor name, tuning library prefix, CCM macro in the sensor sources.
 SENSORS = (
     ("ov13b10", "ov13b10main", "CCM_SHARED"),
     ("ov13855", "ov13855", "CCM_SHARED"),
@@ -109,11 +110,15 @@ def tuning(elf, prefix):
 
 
 def check(source, values):
-    text = source.read_text()
+    directory = source if source.is_dir() else source.with_name("Sensors")
+    shared = directory / "SensorModel.h"
+    split_sources = shared.is_file()
+    common = shared.read_text() if split_sources else source.read_text()
     errors = 0
     for name, (ccm, red, blue) in values.items():
+        text = (directory / f"{name}.c").read_text() if split_sources else common
         macro = SENSORS_BY_NAME[name][2]
-        found = re.search(r"#define %s \{([^}]*)\}" % macro, text)
+        found = re.search(r"#define %s \{([^}]*)\}" % macro, common if macro == "CCM_SHARED" else text)
         listed = [int(v) for v in found.group(1).split(",")] if found else None
         if listed != ccm:
             print("%s: %s is %s, stock %s" % (name, macro, listed, ccm))
@@ -140,7 +145,7 @@ def main(argv):
         print("%-8s %-11s {%s} R %d B %d" % (name, macro, ", ".join(map(str, ccm)), red, blue))
     if len(argv) == 4:
         errors = check(Path(argv[3]), values)
-        print("CameraSensor.c %s the stock tuning" % ("matches" if not errors else "differs from"))
+        print("Camera sensor sources %s the stock tuning" % ("match" if not errors else "differ from"))
         return 1 if errors else 0
     return 0
 

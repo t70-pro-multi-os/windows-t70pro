@@ -25,8 +25,7 @@ import wdk  # noqa: E402
 INF = CAPTURE / "MtkCamera.inf"
 DRIVER_SOURCES = [CAPTURE / "Driver.c", CAPTURE / "Filter.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
 TEST_SOURCES = [CAPTURE / "CaptureCoreTest.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
-ISP_TEST_SOURCES = [wdk.CAMERA / "CameraIspTest.c", wdk.CAMERA / "CameraIsp.c",
-                    wdk.CAMERA / "CameraSensor.c", wdk.CAMERA / "Sensors/MtkSensorTables.c"]
+ISP_TEST_SOURCES = [wdk.CAMERA / "CameraIspTest.c", wdk.CAMERA / "CameraIsp.c", *wdk.SENSOR_SOURCES]
 HARDWARE_IDS = {
     "Rear": r"ACPI\HANA67A9",
     "Front": r"ACPI\HANA67AA",

@@ -26,11 +26,12 @@ its own PDN and RST. The hub holds inactive sensors in power-down.
 
 The power, identification, init, mode and stream sequences come from the
 stock imgsensor sources. `Sensors/gen_sensor_tables.py` writes `sensors.json`,
-`power_sequences.json` and `MtkSensorTables.c`, and `gen_sensor_info.py`
-writes `SensorInfo.h`. The D65 colour matrix and white balance gain of each
-streaming sensor come from the stock 3A tuning libraries in `vendor/lib64/mt6789`.
-`Sensors/gen_tuning.py` prints them and with `--check` compares them with
-`CameraSensor.c`. The flash is the CP2155 that stock
+`power_sequences.json` and one `<sensor>_tables.c` per sensor.
+`gen_sensor_info.py` writes `SensorInfo.h`. Each `Sensors/<sensor>.c`
+holds the model descriptor, power profile and exposure register writes.
+`Sensors/gen_tuning.py --check` compares the D65 colour matrix and white
+balance gains with the stock 3A tuning in `vendor/lib64/mt6789`. The flash
+is the CP2155 that stock
 `flashlights-cp2155.ko` drives with one enable line, GPIO154; the LM3643
 node in the device tree has no stock driver.
 
@@ -273,7 +274,9 @@ All hardware logic is OS-independent C with host tests:
 | File | Role |
 |---|---|
 | `CameraSoc.c` | CAM power domain and clocks over the lease, CSI PHY, SENINF, camera mux, CAMSV and its buffer queue, interrupt decode, register snapshot |
-| `CameraSensor.c` | sensor power sequences, ID probe, init, mode and stream tables, exposure and gain |
+| `CameraSensor.c` | sensor probe, power and stream sequencing, exposure limits and retry |
+| `Sensors/<sensor>.c` | model descriptor, power profile and exposure register writes |
+| `Sensors/<sensor>_tables.c` | stock-derived init, mode and stream register tables |
 | `CameraHubCore.c` | slot ownership, start and stop, the raw buffer ring that follows the frame and buffer counters of CAMSV, exposure delay bookkeeping, flash line |
 | `CameraIsp.c` | black level, white balance, colour matrix, gamma, binning or demosaic, NV12 and YUY2 |
 | `Capture/CaptureCore.c` | output formats and sizes, frame pacing, AE and AWB loop, stills and flash sequencing |

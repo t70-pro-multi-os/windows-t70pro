@@ -7,8 +7,8 @@ sensor drivers, for a Windows camera driver.
 Usage: gen_sensor_tables.py [ROOT]
   ROOT defaults to the parent of this script's directory and must contain
   src/drivers/misc/mediatek/imgsensor (git archive of the t70pro branch).
-  Writes ROOT/out/{MtkSensorTables.h,MtkSensorTables.c,sensors.json,
-  control.c,power_sequences.json}.
+  Writes ROOT/out/MtkSensorTables.h, one <sensor>_tables.c per sensor,
+  and sensors.json, control.c and power_sequences.json.
 
 No register value is typed in here: tables come from the driver sources,
 run through a small C interpreter (cparse.py) that executes the functions
@@ -589,9 +589,9 @@ def hexa(v, bits):
 
 
 def emit_tables(sensors, meta):
-    """Return header text, source text and the table index for sensors.json."""
+    """Return header text, sensor source files and the table index for sensors.json."""
     h = []
-    c = []
+    sources = {}
     index = {}
     h.append('/* SPDX-License-Identifier: GPL-2.0-only */  /* derived from GPL sources */')
     banner = [
@@ -627,10 +627,8 @@ def emit_tables(sensors, meta):
           '/* Read-modify-write: Address = (read(Address) & AndMask) | OrValue. */',
           'typedef struct { uint16_t Address; uint8_t AndMask; uint8_t OrValue; } MTK_SENSOR_RMW;',
           'typedef struct { const MTK_SENSOR_RMW *Ops; uint16_t Count; } MTK_SENSOR_RMW_TABLE;', '']
-    c.append('/* SPDX-License-Identifier: GPL-2.0-only */  /* derived from GPL sources */')
-    c += banner
-    c += ['', '#include "MtkSensorTables.h"', '']
     for s in sensors:
+        c = [h[0], *banner, '', '#include "MtkSensorTables.h"', '']
         u = s.unit
         P = s.prefix
         up = P.upper()
@@ -733,9 +731,10 @@ def emit_tables(sensors, meta):
                     c.append('/* %s: procedural step %s at %s:%d (%s) - not tabulated, see control.c */'
                              % (name, o['text'], os_name(u.rel), o['line'], ' -> '.join(o['stack'])))
                     c.append('')
+        sources[f'{P.lower()}_tables.c'] = '\n'.join(c)
         h.append('')
     h += ['#endif /* MTK_SENSOR_TABLES_H */', '']
-    return '\n'.join(h), '\n'.join(c), index
+    return '\n'.join(h), sources, index
 
 
 def os_name(r):
@@ -1173,9 +1172,11 @@ def main():
         s.default_speed = int(ipp.macros['IMGSENSOR_I2C_SPEED'].body)
         s.run()
         sensors.append(s)
-    hdr, src, index = emit_tables(sensors, meta)
+    hdr, sources, index = emit_tables(sensors, meta)
     (OUT / 'MtkSensorTables.h').write_text(hdr)
-    (OUT / 'MtkSensorTables.c').write_text(src)
+    for filename, source in sources.items():
+        (OUT / filename).write_text(source)
+    (OUT / 'MtkSensorTables.c').unlink(missing_ok=True)
     sj = {
         'generated_by': 'gen/gen_sensor_tables.py',
         'source': {'repo': REPO, 'branch': REPO_BRANCH, 'commit': meta['commit'],
@@ -1256,7 +1257,7 @@ def main():
         'sequences': pseq,
     }
     (OUT / 'power_sequences.json').write_text(json.dumps(pj, indent=1) + '\n')
-    for p in ('MtkSensorTables.h', 'MtkSensorTables.c', 'sensors.json', 'control.c', 'power_sequences.json'):
+    for p in ('MtkSensorTables.h', *sources, 'sensors.json', 'control.c', 'power_sequences.json'):
         b = (OUT / p).read_bytes()
         print('%-22s %6d lines  sha256 %s' % (p, b.count(b'\n'), hashlib.sha256(b).hexdigest()))
 
