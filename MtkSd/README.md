@@ -126,6 +126,29 @@ An explicitly stopped multi-block write leaves the final busy wait to CMD12.
 The slot has no physical write-protect switch. An R1 write-protect violation
 returns STATUS_MEDIA_WRITE_PROTECTED.
 
+### Optional T70 Pro transfer limit
+
+The `MtkSdFilter` extension attaches below the Windows disk class driver
+on the native T70 Pro SD bus. It limits the adapter's reported transfer
+size to 64 KiB, so the disk class driver can split larger reads and writes
+before sending them to SDPORT. The extension is a separate package for
+comparing concurrent read latency and sequential write throughput on the
+same card.
+
+Build with `python3 Windows/build.py --sd-filter`. Add `--test` to
+exercise the ARM64 adapter response and board identity checks.
+
+On an existing Windows installation, use
+`pnputil /add-driver MtkSdFilter.inf /install` and restart Windows when
+PnPUtil reports that a restart is required. Staging the INF through
+offline DISM only adds it to the driver store. Check the loaded disk
+stack and adapter descriptor after Windows restarts.
+
+On the T70 Windows model, the SD card trace records a 252 KiB write as
+three 64 KiB CMD25 transfers followed by one 60 KiB transfer. Measure
+concurrent read latency and sequential throughput on the physical card
+with the same workload before choosing this limit for normal use.
+
 ### Time limits
 
 SDPORT arms its own timer before it hands over a request: 1 s without data,

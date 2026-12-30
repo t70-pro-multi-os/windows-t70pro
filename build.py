@@ -8,7 +8,7 @@ root=Path(__file__).resolve().parent.parent
 if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
     print(
         "usage: Windows/build.py [TARGET] [--test] [--output-dir PATH]\n"
-        "Targets: --sd, --sd-power-test, --pmic-prm-test, --pmic-wake, --cpu, --thermal, --buttons, --battery,\n"
+        "Targets: --sd, --sd-filter, --sd-power-test, --pmic-prm-test, --pmic-wake, --cpu, --thermal, --buttons, --battery,\n"
         "         --usb, --usb-connector, --gpio, --himax, --ufs, --ufs-power, --display, --spm, --wwan-driver, --wwan-ring-test (CCCI/CCIF and DPMAIF cores)\n"
         "         --mali (MtkMali, MtkMaliBoard and MtkMaliSoc packages via Windows/MtkMali/package.py)\n"
         "         --systimer (always-on timer HAL extension via Windows/MtkSystTimer/build.py)\n"
@@ -22,7 +22,7 @@ except ValueError as error:
     raise SystemExit(str(error))
 if '--locked' not in sys.argv:
     os.execv(root/'Resources/Scripts/with-build-lock',[
-        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Compile Windows ARM64 '+('firmware TPM NV store' if '--tpm-nv' in sys.argv else 'Mali GPU packages' if '--mali' in sys.argv else 'always-on timer HAL extension' if '--systimer' in sys.argv else 'NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'PMIC GPIO interrupt and wake' if '--pmic-wake' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'SoC power and clock controller' if '--spm' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'persistent USB Type-C connector' if '--usb-connector' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
+        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Compile Windows ARM64 '+('firmware TPM NV store' if '--tpm-nv' in sys.argv else 'Mali GPU packages' if '--mali' in sys.argv else 'always-on timer HAL extension' if '--systimer' in sys.argv else 'NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'PMIC GPIO interrupt and wake' if '--pmic-wake' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'SoC power and clock controller' if '--spm' in sys.argv else 'SD disk transfer limit' if '--sd-filter' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'persistent USB Type-C connector' if '--usb-connector' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
         sys.executable,__file__,'--locked',*sys.argv[1:]])
 os.chdir(root)
 if '--systimer' in sys.argv:
@@ -77,9 +77,10 @@ ufs_power='--ufs-power' in sys.argv
 spm='--spm' in sys.argv
 display='--display' in sys.argv
 sd='--sd' in sys.argv
+sd_filter='--sd-filter' in sys.argv
 wwan_ring_test='--wwan-ring-test' in sys.argv
-i2c=not any((battery,buttons,pmic_wake,display,sd,ufs_power,spm,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver,tpm_nv))
-if sum((buttons,pmic_wake,battery,usb,gpio,himax,ufs,ufs_power,spm,display,thermal,cpu,sd,wwan_ring_test,wwan_driver,tpm_nv))>1: raise SystemExit('Choose one target')
+i2c=not any((battery,buttons,pmic_wake,display,sd,sd_filter,ufs_power,spm,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver,tpm_nv))
+if sum((buttons,pmic_wake,battery,usb,gpio,himax,ufs,ufs_power,spm,display,thermal,cpu,sd,sd_filter,wwan_ring_test,wwan_driver,tpm_nv))>1: raise SystemExit('Choose one target')
 framework_driver=not (display or ufs or ufs_power or spm or sd or wwan_driver)
 wdm_image=True
 driver_entry='DriverEntry' if wwan_driver else 'FxDriverEntry' if framework_driver else 'GsDriverEntry'
@@ -136,6 +137,11 @@ elif display:
                                        'Backlight.cxx','Framebuffer.c','BacklightPwm.c')]
     driver_name='MtkDisplay'
     inf_source=w/'MtkDisplay/MtkDisplay.inf'
+elif sd_filter:
+    flags += ['/W4','/WX','/DNTDDI_VERSION=0x0A000010']
+    sources=[w/'MtkSd/Filter/Driver.c']
+    driver_name='MtkSdFilter'
+    inf_source=w/'MtkSd/Filter/MtkSdFilter.inf'
 elif sd:
     flags += ['/W4','/WX','/DNTDDI_VERSION=0x0A000010']
     sources=[w/'MtkSd'/name for name in ('Driver.c','SdCommand.c','SdDma.c','SdHost.c','SdPower.c')]
@@ -431,6 +437,19 @@ if '--sd-power-test' in sys.argv:
     subprocess.run([str(Python), str(w/'test-request.py'), str(exe),
                     '--test-name', 'MtkSdPower', '--report', str(b/'MtkSdPower-tests.json'),
                     '--production-source', str(power), '--test-source', str(test)], check=True)
+    raise SystemExit(0)
+if '--test' in sys.argv and sd_filter:
+    source=w/'MtkSd/Filter/DriverTest.c'
+    obj=b/'MtkSdFilter-driver-test.obj'
+    exe=b/'MtkSdFilterDriverTests.exe'
+    run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(source),'/Fo'+str(obj)],'MtkSdFilter-driver-test')
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(exe),str(obj),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],'MtkSdFilter-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(exe),
+        '--test-name','MtkSdFilter','--report',str(b/'MtkSdFilter-tests.json'),
+        '--production-source',str(sources[0]),'--production-source',str(source.with_name('StoragePolicy.h')),
+        '--test-source',str(source)],check=True)
     raise SystemExit(0)
 if '--test' in sys.argv and sd:
     # sdport's command tables come only from MtkSd.inf (11-30: missing, sdstor Code 10).
@@ -980,6 +999,7 @@ lib=wdk/'Lib/10.0.26100.0/km/ARM64'; wdf=wdk/'Lib/wdf/kmdf/ARM64/1.33'
 run(['lld-link','/nologo','/driver:wdm' if wdm_image else '/driver',*(['/release'] if wdm_image else []),'/machine:arm64','/subsystem:native,10.00','/entry:'+driver_entry,'/map:'+str(b/(driver_name+'.map')),'/nodefaultlib',
      '/dynamicbase','/nxcompat','/tsaware:no','/osversion:10.0','/Brepro','/out:'+str(b/(driver_name+'.sys')),
      *[str(obj) for obj in objects],
+     *([str(lib/'aux_klib.lib'),str(lib/'libcntpr.lib')] if sd_filter else []),
      *([str(lib/'displib.lib')] if display else [str(lib/'storport.lib')] if ufs else [str(lib/'sdport.lib')] if sd else [] if ufs_power else
        ([str(lib/'battc.lib'),str(lib/'wmilib.lib'),str(wdf/'wdfdriverentry.lib'),str(wdf/'wdfldr.lib')] if battery else [str(lib/'ndis.lib')] if wwan_driver else [str(wdf/'wdfdriverentry.lib'),str(wdf/'wdfldr.lib')])),str(lib/'ntoskrnl.lib'),str(lib/'hal.lib'),
      *([str(lib/'msgpioclxstub.lib')] if gpio else [str(lib/'spb/1.1/spbcxstubs.lib')] if i2c else []),
@@ -1073,11 +1093,11 @@ if sd:
     if any(name in info.lower() for name in ('storport.sys','wdfldr.sys','spbcx.sys')):
         raise SystemExit('MtkSd has unexpected framework imports')
 
-if tpm_nv:
+if tpm_nv or sd_filter:
     # Wdf01000 refuses a bind it cannot satisfy before DriverEntry runs (Code 37).
     subprocess.run([sys.executable,str(w/'kmdf_bind.py'),str(pe),'--map',str(b/(driver_name+'.map'))],check=True)
     if any(name in info.lower() for name in ('spbcx.sys','storport.sys','ndis.sys')) or 'ExGetPrmInterface' in info:
-        raise SystemExit('EmuTpmNv imports more than KMDF and the kernel')
+        raise SystemExit(driver_name+' imports more than KMDF and the kernel')
 (b/(driver_name+'.inf')).write_bytes(inf_source.read_bytes())
 source_files=list(sources)
 if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','BatteryCoreTest.c','BatteryDiag.h','PmicTripInterface.h','Charger.h','ChargerCore.h',
@@ -1095,6 +1115,7 @@ elif pmic_wake:
                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h']
 elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',
                                w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx',w/'MtkSpm/ResourceList.h']
+elif sd_filter: source_files.append(w/'MtkSd/Filter/StoragePolicy.h')
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
 elif spm: source_files += direct_headers + [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','ScpAwakeIo.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',

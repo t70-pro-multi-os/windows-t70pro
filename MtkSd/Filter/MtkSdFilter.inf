@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={00869f1c-a069-44a3-8b2e-c3724edc2f0d}
+Provider=%Provider%
+DriverVer=12/30/2026,0.1.0.1
+CatalogFile=MtkSdFilter.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%Description%=Install,SD\GenDisk
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+MtkSdFilter.sys=1
+
+[Install.NT]
+CopyFiles=DriverCopy
+
+[DriverCopy]
+MtkSdFilter.sys
+
+[Install.NT.Services]
+AddService=MtkSdFilter,0,Service
+
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+BootFlags=0x88
+ErrorControl=1
+ServiceBinary=%13%\MtkSdFilter.sys
+LoadOrderGroup=System Bus Extender
+
+[Install.NT.Filters]
+AddFilter=MtkSdFilter,,DiskFilter
+
+[DiskFilter]
+FilterPosition=Lower
+
+[Install.NT.Wdf]
+KmdfService=MtkSdFilter,Wdf
+
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="T70 Pro microSD transfer size filter"
+Disk="T70 Pro microSD filter installation disk"

@@ -734,6 +734,10 @@ elif args.test_name=='MtkFm':
               'event queue with one waiter, overflow and sequence numbers; RDS, AF and signal events from the timer',
               'flushed attempt markers before each risky stage and the diagnostic record',
               'WDF, supplier, receiver, registry, files and clock mocked; no Windows load or radio hardware']
+elif args.test_name=='MtkSdFilter':
+    coverage=['T70 DSDT identity, size and malformed header handling',
+              'storage adapter property query and short/header-only results',
+              '64 KiB cap, byte-for-byte preservation of all other fields and other buses']
 elif args.test_name=='HimaxTouch':
     coverage=['actual HmInterruptIsr combined SPB command/read and 50 ms timeout shape',
               'actual HmPrepare through ResourceHub v2 exact controller/address/speed/general flags and all cleanup failures',
@@ -786,7 +790,9 @@ if args.test_name=='MtkFm':
     report['scope']='Windows ARM64 UMDF2 FM callbacks and protocol in Unicorn with a modeled CONN supplier, receiver and clock'
 if args.test_name=='FmRadioApp':
     report['scope']='Windows ARM64 FM application logic in Unicorn against a fake tuner and audio endpoint'
-if args.test_name in ('MtkBattery','MtkButtons','MtkPmicWake','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkPmicLease','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
+if args.test_name=='MtkSdFilter':
+    report['scope']='ARM64 production descriptor and firmware identity checks; no Windows I/O stack or tablet access'
+if args.test_name in ('MtkSdFilter','MtkBattery','MtkButtons','MtkPmicWake','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkPmicLease','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
     export_rva,export_size=struct.unpack_from('<II',data,optional+112)
     assert export_rva and export_size and export_rva+40<=size
     exports=bytes(u.mem_read(base+export_rva,40))
