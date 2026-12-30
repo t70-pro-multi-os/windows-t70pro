@@ -63,6 +63,14 @@ typedef struct {
     int8_t Offset[MTK_ISP_ROW_PERIOD][2];
 } MTK_ISP_ROW_BIAS;
 
+/* Complex first-harmonic coefficient for one 20-line/column component.
+ * CosQ8/SinQ8 are the in-phase and quadrature amplitudes in Q8 sample codes;
+ * together they encode amplitude and phase without floating-point output. */
+typedef struct {
+    int32_t CosQ8, SinQ8;
+    uint32_t Samples;         /* complete 20-position blocks represented */
+} MTK_ISP_PERIODIC_COMPONENT;
+
 typedef struct {
     const uint8_t *Data;
     uint32_t Bytes;          /* mapped length of Data */
@@ -93,6 +101,11 @@ typedef struct {
     uint16_t BlackLevel;     /* 10-bit pedestal */
     uint16_t WhiteLevel;     /* 10-bit clip, > BlackLevel */
 } MTK_ISP_GEOMETRY;
+
+int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOMETRY *Geometry,
+    uint32_t BlackLevel, MTK_ISP_PERIODIC_COMPONENT *Component);
+int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width, uint32_t Height,
+    MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component);
 
 /* Colour transform. Gains are Q8 (256 = 1.0); Ccm is Q10 row-major
  * (rows produce R, G, B; each row normally sums to 1024); DigitalGain Q8. */

@@ -97,6 +97,7 @@ typedef struct {
     uint32_t Index;                  /* hub frame index for Release */
     uint64_t Sequence;               /* hub frame counter since Start */
     int64_t Time;                    /* end of frame, 100 ns, QPC epoch */
+    uint32_t Lines, Gain;            /* exposure the hub reports for this frame */
     uint32_t Dropped;                /* hub frames never acquired since the previous acquire */
 } MTK_CAPTURE_FRAME;
 
@@ -117,6 +118,31 @@ typedef struct {
     uint32_t Flags;
 } MTK_CAPTURE_SAMPLE;
 
+#define MTK_CAPTURE_RAW_LUMA_DIAG_MAGIC 0x31444C4Du /* MLD1 */
+#define MTK_CAPTURE_RAW_LUMA_DIAG_VERSION 1u
+#define MTK_CAPTURE_RAW_LUMA_DIAG_MIN_RECORDS 3u
+#define MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS 6u
+#define MTK_CAPTURE_RAW_LUMA_DIAG_FRAME_STEP 4u
+
+/* Numeric-only snapshot of one converted front frame. The two signed
+ * coefficient pairs encode amplitude and phase in Q8 input/output codes. */
+typedef struct {
+    uint64_t Sequence;
+    int64_t Time;
+    uint32_t SensorId;
+    uint32_t RawWidth, RawHeight, RawStride, RawLayout, BayerOrder;
+    uint32_t BlackLevel, WhiteLevel, ExposureLines, AnalogGain, FrameInterval;
+    uint32_t CropX, CropY, CropWidth, CropHeight;
+    uint32_t OutputWidth, OutputHeight, OutputStride, OutputFormat, OutputPlane1Offset;
+    int32_t RawCosQ8, RawSinQ8, LumaCosQ8, LumaSinQ8;
+    uint32_t RawSamples, LumaSamples, RowBiasApplied;
+} MTK_CAPTURE_RAW_LUMA_DIAG_RECORD;
+
+typedef struct {
+    uint32_t Magic, Version, Size, Count;
+    MTK_CAPTURE_RAW_LUMA_DIAG_RECORD Record[MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS];
+} MTK_CAPTURE_RAW_LUMA_DIAG_REPORT;
+
 /* Hub client and buffer queue callbacks, all at PASSIVE_LEVEL. */
 typedef struct {
     MTK_CAPTURE_STATUS (*Open)(void *Context);
@@ -130,6 +156,8 @@ typedef struct {
     /* Oldest queued buffer of a running pin; MtkCaptureEmpty if none. */
     MTK_CAPTURE_STATUS (*GetBuffer)(void *Context, uint32_t Pin, MTK_CAPTURE_BUFFER *Buffer);
     void (*Complete)(void *Context, uint32_t Pin, MTK_CAPTURE_BUFFER *Buffer, const MTK_CAPTURE_SAMPLE *Sample);
+    /* Optional opt-in callback; called only for records 3 through 6. */
+    void (*RawLumaDiagnostic)(void *Context, const MTK_CAPTURE_RAW_LUMA_DIAG_REPORT *Report);
 } MTK_CAPTURE_OPS;
 
 typedef struct {
@@ -194,6 +222,9 @@ typedef struct {
     MTK_CAPTURE_COUNTERS Counters;
     MTK_ISP_PLAN StatsPlan;
     MTK_ISP_SCRATCH Scratch;
+    uint8_t RawLumaDiagnosticEnabled;
+    uint32_t RawLumaDiagnosticFramesSeen;
+    MTK_CAPTURE_RAW_LUMA_DIAG_REPORT RawLumaDiagnostic;
 } MTK_CAPTURE_ENGINE;
 
 MTK_CAPTURE_STATUS MtkCaptureSensorCheck(const MTK_CAPTURE_SENSOR *Sensor);
@@ -217,6 +248,8 @@ int MtkCapturePacerTake(MTK_CAPTURE_PACER *Pacer, int64_t Time, uint64_t SourceI
 
 MTK_CAPTURE_STATUS MtkCaptureInitialize(MTK_CAPTURE_ENGINE *Engine, const MTK_CAPTURE_SENSOR *Sensor,
     const MTK_CAPTURE_OPS *Ops, void *Context);
+/* Enabled only for an OV08D10 engine with a numerical diagnostic callback. */
+void MtkCaptureEnableRawLumaDiagnostic(MTK_CAPTURE_ENGINE *Engine, uint8_t Enable);
 /* Only while the pin is stopped. Interval 0 picks the sensor rate. */
 MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_ISP_PIXEL_FORMAT Format,
     uint32_t Width, uint32_t Height, uint32_t StrideWidth, uint64_t Interval);

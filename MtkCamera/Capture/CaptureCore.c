@@ -245,6 +245,23 @@ MTK_CAPTURE_STATUS MtkCaptureInitialize(MTK_CAPTURE_ENGINE *Engine, const MTK_CA
     return MtkCaptureOk;
 }
 
+static void ResetRawLumaDiagnostic(MTK_CAPTURE_ENGINE *Engine)
+{
+    Engine->RawLumaDiagnosticFramesSeen = 0;
+    memset(&Engine->RawLumaDiagnostic, 0, sizeof(Engine->RawLumaDiagnostic));
+    Engine->RawLumaDiagnostic.Magic = MTK_CAPTURE_RAW_LUMA_DIAG_MAGIC;
+    Engine->RawLumaDiagnostic.Version = MTK_CAPTURE_RAW_LUMA_DIAG_VERSION;
+    Engine->RawLumaDiagnostic.Size = (uint32_t)sizeof(Engine->RawLumaDiagnostic);
+}
+
+void MtkCaptureEnableRawLumaDiagnostic(MTK_CAPTURE_ENGINE *Engine, uint8_t Enable)
+{
+    if (!Engine) return;
+    Engine->RawLumaDiagnosticEnabled = Enable && Engine->Sensor.SensorId == OV08D10_SENSOR_ID &&
+        Engine->Ops && Engine->Ops->RawLumaDiagnostic;
+    ResetRawLumaDiagnostic(Engine);
+}
+
 MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_ISP_PIXEL_FORMAT Format,
     uint32_t Width, uint32_t Height, uint32_t StrideWidth, uint64_t Interval)
 {
@@ -354,6 +371,7 @@ static MTK_CAPTURE_STATUS EnsureStreaming(MTK_CAPTURE_ENGINE *E)
             return Status;
         }
         E->Started = 1;
+        if (E->RawLumaDiagnosticEnabled) ResetRawLumaDiagnostic(E);
         /* Resume from the last exposure rather than the sensor default. */
         E->Ae.Wait = E->Ae.Limits.SettleFrames;
         E->Ae.Converged = 0;
@@ -566,8 +584,56 @@ typedef struct {
     MTK_CAPTURE_SAMPLE Sample;
 } VIDEO_RESULT;
 
+static void RecordRawLumaDiagnostic(MTK_CAPTURE_ENGINE *E, const MTK_ISP_RAW_FRAME *Raw,
+    const MTK_ISP_PLAN *Plan, const MTK_ISP_OUTPUT *Output, const MTK_CAPTURE_LAYOUT *Layout,
+    const MTK_CAPTURE_FRAME *Frame)
+{
+    if (!E->RawLumaDiagnosticEnabled || E->RawLumaDiagnostic.Count >= MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS)
+        return;
+    MTK_ISP_PERIODIC_COMPONENT RawComponent, LumaComponent;
+    if (!MtkIspMeasureRawRowPeriodic(Raw, &Plan->Geometry, E->Sensor.BlackLevel, &RawComponent) ||
+        !MtkIspMeasureOutputLumaPeriodic(Output, Layout->Width, Layout->Height, Layout->Format, &LumaComponent))
+        return;
+
+    MTK_CAPTURE_RAW_LUMA_DIAG_RECORD *R =
+        &E->RawLumaDiagnostic.Record[E->RawLumaDiagnostic.Count++];
+    memset(R, 0, sizeof(*R));
+    R->Sequence = Frame->Sequence;
+    R->Time = Frame->Time;
+    R->SensorId = E->Sensor.SensorId;
+    R->RawWidth = Raw->Width;
+    R->RawHeight = Raw->Height;
+    R->RawStride = Raw->Stride;
+    R->RawLayout = (uint32_t)Raw->Layout;
+    R->BayerOrder = (uint32_t)Raw->Order;
+    R->BlackLevel = E->Sensor.BlackLevel;
+    R->WhiteLevel = E->Sensor.WhiteLevel;
+    R->ExposureLines = Frame->Lines;
+    R->AnalogGain = Frame->Gain;
+    R->FrameInterval = E->Sensor.FrameInterval;
+    R->CropX = Plan->Geometry.CropX;
+    R->CropY = Plan->Geometry.CropY;
+    R->CropWidth = Plan->Geometry.CropWidth;
+    R->CropHeight = Plan->Geometry.CropHeight;
+    R->OutputWidth = Layout->Width;
+    R->OutputHeight = Layout->Height;
+    R->OutputStride = Layout->Stride;
+    R->OutputFormat = (uint32_t)Layout->Format;
+    R->OutputPlane1Offset = Layout->Plane1Offset;
+    R->RawCosQ8 = RawComponent.CosQ8;
+    R->RawSinQ8 = RawComponent.SinQ8;
+    R->LumaCosQ8 = LumaComponent.CosQ8;
+    R->LumaSinQ8 = LumaComponent.SinQ8;
+    R->RawSamples = RawComponent.Samples;
+    R->LumaSamples = LumaComponent.Samples;
+    R->RowBiasApplied = Raw->Bias != NULL;
+    if (E->RawLumaDiagnostic.Count >= MTK_CAPTURE_RAW_LUMA_DIAG_MIN_RECORDS)
+        E->Ops->RawLumaDiagnostic(E->Context, &E->RawLumaDiagnostic);
+}
+
 static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK_ISP_RAW_FRAME *Raw,
-    const MTK_CAPTURE_FRAME *F, uint32_t Flags, VIDEO_RESULT *Video)
+    const MTK_CAPTURE_FRAME *F, uint32_t Flags, VIDEO_RESULT *Video, int DiagnosticSample,
+    int *DiagnosticRecorded)
 {
     MTK_CAPTURE_PIN *P = &E->Pins[Pin];
     MTK_CAPTURE_BUFFER B;
@@ -608,9 +674,14 @@ static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK
             O.Stride1 = L->Format == MtkIspNv12 ? L->Stride : 0u;
             O.Bytes0 = L->Format == MtkIspNv12 ? L->Plane1Offset : L->Bytes;
             O.Bytes1 = L->Format == MtkIspNv12 ? L->Bytes - L->Plane1Offset : 0u;
-            if (P->ColourValid && MtkIspConvert(&P->Plan, Raw, &O, 0, L->Height, &E->Scratch) == MtkIspOk)
+            if (P->ColourValid && MtkIspConvert(&P->Plan, Raw, &O, 0, L->Height, &E->Scratch) == MtkIspOk) {
                 S.Bytes = L->Bytes;
-            else
+                if (DiagnosticSample && DiagnosticRecorded && !*DiagnosticRecorded) {
+                    RecordRawLumaDiagnostic(E, Raw, &P->Plan, &O, L, F);
+                    *DiagnosticRecorded = E->RawLumaDiagnostic.Count != 0 &&
+                        E->RawLumaDiagnostic.Record[E->RawLumaDiagnostic.Count - 1u].Sequence == F->Sequence;
+                }
+            } else
                 E->Counters.ConvertErrors++;
         }
     }
@@ -663,6 +734,12 @@ void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
         E->Ops->Release(E->Context, F.Index);
         return;
     }
+    int DiagnosticSample = 0, DiagnosticRecorded = 0;
+    if (E->RawLumaDiagnosticEnabled &&
+        E->RawLumaDiagnostic.Count < MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS) {
+        E->RawLumaDiagnosticFramesSeen++;
+        DiagnosticSample = (E->RawLumaDiagnosticFramesSeen % MTK_CAPTURE_RAW_LUMA_DIAG_FRAME_STEP) == 0;
+    }
     MTK_CAPTURE_PIN *Video = &E->Pins[MTK_CAPTURE_PIN_VIDEO];
     if (Video->State == MtkCaptureRun) Video->Dropped += F.Dropped;
 
@@ -675,9 +752,11 @@ void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
     int Held = 0;
     STILL_PICK Still = StillStep(E, &F);
     if (Video->State == MtkCaptureRun && MtkCapturePacerTake(&Video->Pacer, F.Time, S->FrameInterval))
-        Held = Deliver(E, MTK_CAPTURE_PIN_VIDEO, &Raw, &F, 0, &Result) == MtkCaptureOk;
+        Held = Deliver(E, MTK_CAPTURE_PIN_VIDEO, &Raw, &F, 0, &Result, DiagnosticSample,
+                       &DiagnosticRecorded) == MtkCaptureOk;
     if (Still != StillNone &&
-        Deliver(E, MTK_CAPTURE_PIN_STILL, &Raw, &F, Still == StillLit ? MTK_CAPTURE_SAMPLE_FLASH : 0u, &Result) == MtkCaptureOk) {
+        Deliver(E, MTK_CAPTURE_PIN_STILL, &Raw, &F, Still == StillLit ? MTK_CAPTURE_SAMPLE_FLASH : 0u,
+                &Result, DiagnosticSample, &DiagnosticRecorded) == MtkCaptureOk) {
         E->Counters.Stills++;
         if (Still == StillLit) {
             E->Counters.FlashStills++;

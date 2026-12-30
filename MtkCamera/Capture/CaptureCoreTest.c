@@ -66,6 +66,8 @@ typedef struct {
     DONE Done[MTK_CAPTURE_PINS][SAMPLE_MAX];
     int DoneCount[MTK_CAPTURE_PINS];
     int Violations;
+    uint32_t DiagnosticWrites, DiagnosticCountLog[4];
+    MTK_CAPTURE_RAW_LUMA_DIAG_REPORT DiagnosticReport;
 } HUB;
 
 static void Log(HUB *H, const char *Text)
@@ -149,6 +151,8 @@ static MTK_CAPTURE_STATUS HubAcquire(void *C, MTK_CAPTURE_FRAME *F)
     F->Index = 7;
     F->Sequence = H->Sequence;
     F->Time = H->Time;
+    F->Lines = H->FrameLines;
+    F->Gain = H->FrameGain;
     F->Dropped = H->Dropped;
     H->Dropped = 0;
     return MtkCaptureOk;
@@ -234,9 +238,18 @@ static void HubComplete(void *C, uint32_t Pin, MTK_CAPTURE_BUFFER *B, const MTK_
     D->Lit = H->FrameLit;
 }
 
+static void HubRawLumaDiagnostic(void *C, const MTK_CAPTURE_RAW_LUMA_DIAG_REPORT *Report)
+{
+    HUB *H = C;
+    if (H->DiagnosticWrites < 4u)
+        H->DiagnosticCountLog[H->DiagnosticWrites] = Report->Count;
+    H->DiagnosticWrites++;
+    H->DiagnosticReport = *Report;
+}
+
 static const MTK_CAPTURE_OPS Ops = {
     HubOpen, HubStart, HubAcquire, HubRelease, HubExposure, HubFlash, HubStop, HubClose,
-    HubGetBuffer, HubComplete
+    HubGetBuffer, HubComplete, HubRawLumaDiagnostic
 };
 
 static void PutSample(uint8_t *Row, uint32_t X, uint32_t V)
@@ -542,6 +555,76 @@ static void TestLayout(void)
     CHECK(MtkCaptureIntervalValid(&S, 1333332));
     CHECK(!MtkCaptureIntervalValid(&S, 166666));
     CHECK(!MtkCaptureIntervalValid(&S, 1333333));
+}
+
+static void RecycleVideoBuffer(HUB *H)
+{
+    if (!H->DoneCount[MTK_CAPTURE_PIN_VIDEO]) return;
+    DONE *D = &H->Done[MTK_CAPTURE_PIN_VIDEO][--H->DoneCount[MTK_CAPTURE_PIN_VIDEO]];
+    CHECK(H->QueueCount[MTK_CAPTURE_PIN_VIDEO] < QUEUE_MAX);
+    H->Queue[MTK_CAPTURE_PIN_VIDEO][H->QueueCount[MTK_CAPTURE_PIN_VIDEO]++] = D->Buffer;
+}
+
+static void TestRawLumaDiagnostic(void)
+{
+    MTK_CAPTURE_SENSOR S = MakeSensor(64, 80, 0, 0);
+    S.SensorId = 0x5608u; /* OV08D10 */
+    S.Rotation = MtkIspRotationCounterClockwise90;
+
+    /* The normal path has a callback available but does no diagnostic work. */
+    HUB *H = NewHub(&S);
+    MTK_CAPTURE_ENGINE *E = NewEngine(H);
+    CHECK(MtkCaptureSetFormat(E, MTK_CAPTURE_PIN_VIDEO, MtkIspNv12, 64, 36, 0, 0) == MtkCaptureOk);
+    Queue(H, MTK_CAPTURE_PIN_VIDEO, E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Bytes, 1);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureOk);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureRun) == MtkCaptureOk);
+    for (unsigned I = 0; I < 4; ++I) {
+        Step(H, E);
+        RecycleVideoBuffer(H);
+    }
+    CHECK(H->DiagnosticWrites == 0 && E->RawLumaDiagnostic.Count == 0);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
+    MtkCaptureRelease(E);
+    CHECK(!H->Violations);
+    free(E);
+    FreeHub(H);
+
+    /* Opt-in samples every fourth valid frame and persists only the bounded
+     * numerical report after sample three. */
+    H = NewHub(&S);
+    E = NewEngine(H);
+    MtkCaptureEnableRawLumaDiagnostic(E, 1);
+    CHECK(E->RawLumaDiagnosticEnabled);
+    CHECK(MtkCaptureSetFormat(E, MTK_CAPTURE_PIN_VIDEO, MtkIspNv12, 64, 36, 0, 0) == MtkCaptureOk);
+    Queue(H, MTK_CAPTURE_PIN_VIDEO, E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Bytes, 1);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureOk);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureRun) == MtkCaptureOk);
+    for (unsigned I = 0; I < 24; ++I) {
+        Step(H, E);
+        RecycleVideoBuffer(H);
+    }
+    CHECK(H->DiagnosticWrites == 4 && E->RawLumaDiagnostic.Count == 6);
+    CHECK(H->DiagnosticCountLog[0] == 3 && H->DiagnosticCountLog[1] == 4 &&
+          H->DiagnosticCountLog[2] == 5 && H->DiagnosticCountLog[3] == 6);
+    CHECK(H->DiagnosticReport.Magic == MTK_CAPTURE_RAW_LUMA_DIAG_MAGIC &&
+          H->DiagnosticReport.Version == MTK_CAPTURE_RAW_LUMA_DIAG_VERSION &&
+          H->DiagnosticReport.Size == sizeof(H->DiagnosticReport) &&
+          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_RECORD) == 128u &&
+          sizeof(MTK_CAPTURE_RAW_LUMA_DIAG_REPORT) == 784u);
+    CHECK(H->DiagnosticReport.Record[0].Sequence == 4 && H->DiagnosticReport.Record[5].Sequence == 24);
+    CHECK(H->DiagnosticReport.Record[0].RawWidth == 64 && H->DiagnosticReport.Record[0].RawStride == S.Stride &&
+          H->DiagnosticReport.Record[0].RawLayout == (uint32_t)S.Layout &&
+          H->DiagnosticReport.Record[5].ExposureLines == H->FrameLines &&
+          H->DiagnosticReport.Record[5].AnalogGain == H->FrameGain);
+    CHECK(H->DiagnosticReport.Record[0].OutputWidth == 64 && H->DiagnosticReport.Record[0].OutputHeight == 36 &&
+          H->DiagnosticReport.Record[0].OutputFormat == MtkIspNv12 &&
+          H->DiagnosticReport.Record[0].OutputPlane1Offset == E->Pins[MTK_CAPTURE_PIN_VIDEO].Layout.Plane1Offset);
+    CHECK(H->DiagnosticReport.Record[0].RawSamples == 60 && H->DiagnosticReport.Record[0].LumaSamples == 60);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
+    MtkCaptureRelease(E);
+    CHECK(!H->Violations);
+    free(E);
+    FreeHub(H);
 }
 
 static void TestTime(void)
@@ -1330,6 +1413,7 @@ int main(void)
     }
     TestSizes();
     TestLayout();
+    TestRawLumaDiagnostic();
     TestTime();
     TestConversion(2104, 1560, MtkIspNv12, 1280, 720, 1344);
     TestConversion(2104, 1560, MtkIspYuy2, 640, 480, 0);

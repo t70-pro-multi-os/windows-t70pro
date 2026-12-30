@@ -33,6 +33,8 @@ static const GUID CaptureRemoveComplete =
     {0xcb3a4008, 0x46f0, 0x11d0, {0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f}};
 
 static WCHAR CaptureReference[] = L"GLOBAL";
+static const WCHAR RawLumaDiagnosticEnableName[] = L"MtkCameraRawLumaDiagEnable";
+static const WCHAR RawLumaDiagnosticDataName[] = L"MtkCameraRawLumaDiagData";
 
 /* ---- Shared helpers --------------------------------------------------------- */
 
@@ -88,6 +90,64 @@ LONGLONG CaptureNow(const CAPTURE_DEVICE *Dev)
     return MtkCaptureQpcTo100ns(KeQueryPerformanceCounter(NULL).QuadPart, Dev->QpcFrequency);
 }
 
+/* Use the device parameters key in the same way as the camera hub. */
+static void CaptureOpenRawLumaDiagnosticKey(CAPTURE_DEVICE *Dev)
+{
+    HANDLE Key = NULL;
+    if (!Dev || Dev->Slot != MTK_CAMERA_SLOT_FRONT || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Dev->KsDevice || !Dev->KsDevice->PhysicalDeviceObject)
+        return;
+    NTSTATUS Status = IoOpenDeviceRegistryKey(Dev->KsDevice->PhysicalDeviceObject,
+        PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE, &Key);
+    if (NT_SUCCESS(Status)) Dev->RawLumaDiagnosticKey = Key;
+}
+
+/* Called only after Hub.Start succeeds. The arm is a one-shot REG_DWORD 1;
+ * consume it before enabling measurements so ordinary later starts stay off. */
+static void CaptureArmRawLumaDiagnostic(CAPTURE_DEVICE *Dev)
+{
+    ULONG ResultLength = 0, Enabled = 0;
+    BOOLEAN Arm = FALSE;
+    ULONG Buffer[(sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG) + 3u) / sizeof(ULONG)] = {0};
+    PKEY_VALUE_PARTIAL_INFORMATION Value = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    UNICODE_STRING Name;
+    if (Dev && Dev->RawLumaDiagnosticKey && Dev->Slot == MTK_CAMERA_SLOT_FRONT &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        RtlInitUnicodeString(&Name, RawLumaDiagnosticEnableName);
+        NTSTATUS Status = ZwQueryValueKey(Dev->RawLumaDiagnosticKey, &Name,
+            KeyValuePartialInformation, Value, sizeof(Buffer), &ResultLength);
+        if (NT_SUCCESS(Status) && Value->Type == REG_DWORD && Value->DataLength == sizeof(ULONG)) {
+            RtlCopyMemory(&Enabled, Value->Data, sizeof(Enabled));
+            if (Enabled == 1u) {
+                ULONG Zero = 0;
+                Status = ZwSetValueKey(Dev->RawLumaDiagnosticKey, &Name, 0, REG_DWORD,
+                                       &Zero, sizeof(Zero));
+                Arm = NT_SUCCESS(Status);
+            }
+        }
+    }
+    if (Dev) {
+        Dev->RawLumaDiagnosticEnabled = Arm;
+        if (Dev->EngineReady)
+            MtkCaptureEnableRawLumaDiagnostic(Dev->Engine, Arm ? 1u : 0u);
+    }
+}
+
+static void CaptureStoreRawLumaDiagnostic(void *Context,
+    const MTK_CAPTURE_RAW_LUMA_DIAG_REPORT *Report)
+{
+    CAPTURE_DEVICE *Dev = Context;
+    UNICODE_STRING Name;
+    if (!Dev || !Report || !Dev->RawLumaDiagnosticEnabled || !Dev->RawLumaDiagnosticKey ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    RtlInitUnicodeString(&Name, RawLumaDiagnosticDataName);
+    (void)ZwSetValueKey(Dev->RawLumaDiagnosticKey, &Name, 0, REG_BINARY,
+                        (PVOID)Report, sizeof(*Report));
+    if (Report->Count >= MTK_CAPTURE_RAW_LUMA_DIAG_MAX_RECORDS)
+        Dev->RawLumaDiagnosticEnabled = FALSE;
+}
+
 /* ---- Hub side of the engine ops (called with Lock held) ------------------- */
 
 static VOID CaptureFrameReady(PVOID Context)
@@ -114,7 +174,9 @@ static MTK_CAPTURE_STATUS OpsStart(void *Context)
 {
     CAPTURE_DEVICE *Dev = Context;
     if (!Dev->HubValid || !Dev->Client) return MtkCaptureNoDevice;
-    return CaptureFromNt(Dev->Hub.Start(Dev->Client));
+    NTSTATUS Status = Dev->Hub.Start(Dev->Client);
+    if (NT_SUCCESS(Status)) CaptureArmRawLumaDiagnostic(Dev);
+    return CaptureFromNt(Status);
 }
 
 static MTK_CAPTURE_STATUS OpsAcquire(void *Context, MTK_CAPTURE_FRAME *Frame)
@@ -131,6 +193,8 @@ static MTK_CAPTURE_STATUS OpsAcquire(void *Context, MTK_CAPTURE_FRAME *Frame)
     Frame->Index = F.Index;
     Frame->Sequence = F.Sequence;
     Frame->Time = MtkCaptureQpcTo100ns(F.Qpc, Dev->QpcFrequency);
+    Frame->Lines = F.Lines;
+    Frame->Gain = F.Gain;
     Frame->Dropped = F.Dropped;
     return MtkCaptureOk;
 }
@@ -180,7 +244,7 @@ static void OpsComplete(void *Context, uint32_t Pin, MTK_CAPTURE_BUFFER *Buffer,
 
 static const MTK_CAPTURE_OPS CaptureOps = {
     OpsOpen, OpsStart, OpsAcquire, OpsRelease, OpsSetExposure, OpsSetFlash, OpsStop, OpsClose,
-    OpsGetBuffer, OpsComplete
+    OpsGetBuffer, OpsComplete, CaptureStoreRawLumaDiagnostic
 };
 
 /* ---- Frame worker ------------------------------------------------------- */
@@ -589,6 +653,8 @@ static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Dev->KsDevice = KsDevice;
+    Dev->RawLumaDiagnosticKey = NULL;
+    Dev->RawLumaDiagnosticEnabled = FALSE;
     Status = CaptureSlot(KsDevice->PhysicalDeviceObject, &Dev->Slot);
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     (void)KeQueryPerformanceCounter(&Frequency);
@@ -602,6 +668,7 @@ static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
     Dev->WorkItem = IoAllocateWorkItem(KsDevice->FunctionalDeviceObject);
     if (!Dev->WorkItem) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     KsDevice->Context = Dev;
+    CaptureOpenRawLumaDiagnosticKey(Dev);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -680,6 +747,10 @@ static void CaptureRemove(PKSDEVICE KsDevice, PIRP Irp)
     if (Dev->WorkItem) {
         IoFreeWorkItem(Dev->WorkItem);
         Dev->WorkItem = NULL;
+    }
+    if (Dev->RawLumaDiagnosticKey) {
+        ZwClose(Dev->RawLumaDiagnosticKey);
+        Dev->RawLumaDiagnosticKey = NULL;
     }
 }
 

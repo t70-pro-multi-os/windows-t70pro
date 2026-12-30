@@ -748,6 +748,83 @@ static void StatisticsAndAwb(void)
     CHECK(MtkIspStatistics(&Plan, &Raw, 0, &S) == MtkIspInvalid);
 }
 
+typedef struct { uint32_t Shift; int32_t Ramp; } PERIODIC_SCENE;
+
+static const int8_t PeriodicPattern[MTK_ISP_ROW_PERIOD] = {
+    10, 10, 8, 6, 3, 0, -3, -6, -8, -10,
+    -10, -10, -8, -6, -3, 0, 3, 6, 8, 10
+};
+
+static void PeriodicRows(uint32_t X, uint32_t Y, uint32_t Rgb[3], const void *Context)
+{
+    const PERIODIC_SCENE *Scene = Context;
+    uint32_t Phase = (Y + MTK_ISP_ROW_PERIOD - Scene->Shift) % MTK_ISP_ROW_PERIOD;
+    (void)X;
+    Rgb[0] = Rgb[1] = Rgb[2] = (uint32_t)(200 + PeriodicPattern[Phase] + Scene->Ramp * (int32_t)Y);
+}
+
+static void PeriodicDiagnostic(void)
+{
+    const uint32_t RawWidth = 64, RawHeight = 80, OutputWidth = 60, OutputHeight = 40;
+    MTK_ISP_RAW_FRAME Raw;
+    PERIODIC_SCENE Scene = {0, 1};
+    uint8_t *RawData = MakeRaw(MtkIspRawPacked10, MtkIspBayerBggr, RawWidth, RawHeight, 4, 64,
+                               PeriodicRows, &Scene, &Raw);
+    MTK_ISP_GEOMETRY Geometry = {0};
+    Geometry.CropWidth = RawWidth;
+    Geometry.CropHeight = RawHeight;
+    Geometry.OutputWidth = RawHeight;
+    Geometry.OutputHeight = RawWidth;
+    Geometry.Rotation = MtkIspRotationCounterClockwise90;
+    Geometry.Format = MtkIspNv12;
+    MTK_ISP_PERIODIC_COMPONENT RawComponent;
+    CHECK(MtkIspMeasureRawRowPeriodic(&Raw, &Geometry, 64, &RawComponent));
+    CHECK(RawComponent.Samples == RawHeight);
+    CHECK(RawComponent.CosQ8 > 512 && abs(RawComponent.SinQ8) < RawComponent.CosQ8 / 5);
+
+    Scene.Shift = 5;
+    Scene.Ramp = 2;
+    free(RawData);
+    RawData = MakeRaw(MtkIspRawPacked10, MtkIspBayerBggr, RawWidth, RawHeight, 4, 64,
+                      PeriodicRows, &Scene, &Raw);
+    CHECK(MtkIspMeasureRawRowPeriodic(&Raw, &Geometry, 64, &RawComponent));
+    CHECK(abs(RawComponent.SinQ8) > 512 && abs(RawComponent.CosQ8) < abs(RawComponent.SinQ8) / 5);
+
+    /* Both layouts carry the same Y columns. Chroma carries a stronger
+     * unrelated pattern to verify the measurement reads luma only. */
+    const uint32_t NvStride = 64, NvPlane1 = NvStride * OutputHeight;
+    uint8_t Nv12[NvPlane1 + NvStride * OutputHeight / 2u];
+    memset(Nv12, 0xA5, sizeof(Nv12));
+    for (uint32_t Y = 0; Y < OutputHeight; ++Y) {
+        for (uint32_t X = 0; X < OutputWidth; ++X)
+            Nv12[Y * NvStride + X] = (uint8_t)(96 + (int32_t)X / 2 + PeriodicPattern[X % MTK_ISP_ROW_PERIOD]);
+        memset(Nv12 + NvPlane1 + (Y / 2u) * NvStride, (Y & 1u) ? 0x10 : 0xF0, NvStride);
+    }
+    MTK_ISP_OUTPUT Output = {Nv12, NvStride, Nv12 + NvPlane1, NvStride,
+                             NvPlane1, (uint32_t)(sizeof(Nv12) - NvPlane1)};
+    MTK_ISP_PERIODIC_COMPONENT NvComponent, YuyComponent;
+    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspNv12, &NvComponent));
+    CHECK(NvComponent.Samples == OutputWidth && NvComponent.CosQ8 > 512 &&
+          abs(NvComponent.SinQ8) < NvComponent.CosQ8 / 5);
+
+    const uint32_t YuyStride = 128;
+    uint8_t Yuy2[YuyStride * OutputHeight];
+    memset(Yuy2, 0xA5, sizeof(Yuy2));
+    for (uint32_t Y = 0; Y < OutputHeight; ++Y) {
+        for (uint32_t X = 0; X < OutputWidth; ++X) {
+            Yuy2[Y * YuyStride + 2u * X] = (uint8_t)(96 + (int32_t)X / 2 + PeriodicPattern[X % MTK_ISP_ROW_PERIOD]);
+            Yuy2[Y * YuyStride + 2u * X + 1u] = (X & 1u) ? 0x10 : 0xF0;
+        }
+    }
+    Output = (MTK_ISP_OUTPUT){Yuy2, YuyStride, NULL, 0, sizeof(Yuy2), 0};
+    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspYuy2, &YuyComponent));
+    CHECK(YuyComponent.Samples == OutputWidth && YuyComponent.CosQ8 == NvComponent.CosQ8 &&
+          YuyComponent.SinQ8 == NvComponent.SinQ8);
+    Output.Bytes0 = YuyStride * (OutputHeight - 1u);
+    CHECK(!MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspYuy2, &YuyComponent));
+    free(RawData);
+}
+
 /* Simple sensor model: mean luma proportional to lines x gain, clipped. */
 static void SimulatedStats(double Scene, uint32_t Lines, uint32_t Gain, MTK_ISP_STATS *S)
 {
@@ -823,6 +900,7 @@ int main(void)
     SensorHighlights();
     ExposureSweep();
     StatisticsAndAwb();
+    PeriodicDiagnostic();
     AutoExposure();
     printf("camera ISP: %u checks passed\n", Checks);
     return 0;

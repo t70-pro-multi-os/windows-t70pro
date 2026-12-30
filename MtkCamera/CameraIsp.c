@@ -251,6 +251,187 @@ static uint32_t Channel(MTK_ISP_BAYER Order, uint32_t X, uint32_t Y)
     return Map[Order][(X & 1u) | ((Y & 1u) << 1)];
 }
 
+static const int16_t PeriodCosQ10[MTK_ISP_ROW_PERIOD] = {
+    1024, 975, 831, 602, 316, 0, -316, -602, -831, -975,
+    -1024, -975, -831, -602, -316, 0, 316, 602, 831, 975
+};
+static const int16_t PeriodSinQ10[MTK_ISP_ROW_PERIOD] = {
+    0, 316, 602, 831, 975, 1024, 975, 831, 602, 316,
+    0, -316, -602, -831, -975, -1024, -975, -831, -602, -316
+};
+
+static int64_t RoundRatio64(int64_t Numerator, int64_t Denominator)
+{
+    return Numerator < 0 ? -((-Numerator + Denominator / 2) / Denominator) :
+                           (Numerator + Denominator / 2) / Denominator;
+}
+
+/* Estimate one common sample-to-sample ramp from complete-period sums. A
+ * repeating component has the same sum in every block, so it contributes to
+ * the intercept and cannot rotate or attenuate the periodic coefficient. */
+static int32_t EstimatePeriodicRampQ12(const int64_t BlockSum[MTK_ISP_MAX_OUTPUT_WIDTH / MTK_ISP_ROW_PERIOD],
+    uint32_t Blocks)
+{
+    int64_t SumJ = 0, SumJ2 = 0, SumV = 0, SumJV = 0;
+    for (uint32_t J = 0; J < Blocks; ++J) {
+        SumJ += J;
+        SumJ2 += (int64_t)J * J;
+        SumV += BlockSum[J];
+        SumJV += (int64_t)J * BlockSum[J];
+    }
+    int64_t Denominator = (int64_t)Blocks * SumJ2 - SumJ * SumJ;
+    int64_t Numerator = (int64_t)Blocks * SumJV - SumJ * SumV;
+    return (int32_t)RoundRatio64(Numerator * 4096, Denominator *
+        (int64_t)MTK_ISP_ROW_PERIOD * MTK_ISP_ROW_PERIOD);
+}
+
+static int FinishPeriodic(const int64_t TotalQ12[MTK_ISP_ROW_PERIOD],
+    const uint32_t Count[MTK_ISP_ROW_PERIOD], MTK_ISP_PERIODIC_COMPONENT *Component)
+{
+    int64_t Cos = 0, Sin = 0;
+    uint32_t Samples = 0;
+    for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
+        if (!Count[I]) return 0;
+        int64_t MeanQ12 = RoundRatio64(TotalQ12[I], Count[I]);
+        Cos += MeanQ12 * PeriodCosQ10[I];
+        Sin += MeanQ12 * PeriodSinQ10[I];
+        Samples += Count[I];
+    }
+    /* (2 / period) * Q10 basis * Q12 values converted to Q8. */
+    Component->CosQ8 = (int32_t)RoundRatio64(Cos, 163840);
+    Component->SinQ8 = (int32_t)RoundRatio64(Sin, 163840);
+    Component->Samples = Samples;
+    return 1;
+}
+
+int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOMETRY *Geometry,
+    uint32_t BlackLevel, MTK_ISP_PERIODIC_COMPONENT *Component)
+{
+    int64_t BlockSum[MTK_ISP_MAX_OUTPUT_WIDTH / MTK_ISP_ROW_PERIOD] = {0};
+    int64_t TotalQ12[MTK_ISP_ROW_PERIOD] = {0};
+    uint32_t Count[MTK_ISP_ROW_PERIOD] = {0};
+    uint32_t Blocks;
+    if (!Component) return 0;
+    *Component = (MTK_ISP_PERIODIC_COMPONENT){0};
+    if (!Raw || !Geometry || !Raw->Data || Raw->Order > MtkIspBayerBggr || BlackLevel > 1023u ||
+        (Raw->Layout != MtkIspRawMipi10 && Raw->Layout != MtkIspRawPacked10 && Raw->Layout != MtkIspRaw16) ||
+        !Raw->Width || Raw->Width > MTK_ISP_MAX_SOURCE_WIDTH || !Raw->Height ||
+        Raw->Height > MTK_ISP_MAX_SOURCE_HEIGHT || Raw->Stride < MtkIspRawRowBytes(Raw->Layout, Raw->Width) ||
+        (uint64_t)Raw->Stride * Raw->Height > Raw->Bytes || Geometry->Rotation != MtkIspRotationCounterClockwise90 ||
+        Geometry->OutputWidth != Geometry->CropHeight || Geometry->CropWidth < 32u ||
+        Geometry->CropHeight < 3u * MTK_ISP_ROW_PERIOD || Geometry->CropHeight > MTK_ISP_MAX_SOURCE_HEIGHT ||
+        Geometry->OutputWidth > MTK_ISP_MAX_OUTPUT_WIDTH || Geometry->OutputHeight > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        Geometry->CropX > Raw->Width ||
+        Geometry->CropWidth > Raw->Width - Geometry->CropX || Geometry->CropY > Raw->Height ||
+        Geometry->CropHeight > Raw->Height - Geometry->CropY)
+        return 0;
+
+    /* Front CCW90 output X is this crop's source-row order at 1:1 scale.
+     * Green photosites give one same-colour raw profile per sensor row. */
+    const uint32_t EndX = Geometry->CropX + Geometry->CropWidth;
+    Blocks = Geometry->CropHeight / MTK_ISP_ROW_PERIOD;
+    for (uint32_t J = 0; J < Blocks; ++J) {
+        int64_t BlockTotal = 0;
+        for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
+            uint32_t Y = Geometry->CropY + J * MTK_ISP_ROW_PERIOD + I, X = Geometry->CropX;
+            while (X < EndX && Channel(Raw->Order, X, Y) != 1u && Channel(Raw->Order, X, Y) != 2u)
+                ++X;
+            uint32_t SampleSum = 0, N = 0;
+            for (; X < EndX; X += 16u) {
+                uint32_t C = Channel(Raw->Order, X, Y);
+                if (C == 1u || C == 2u) {
+                    SampleSum += ReadSample(Raw, X, Y);
+                    ++N;
+                }
+            }
+            if (!N) return 0;
+            BlockTotal += (int32_t)((SampleSum + N / 2u) / N) - (int32_t)BlackLevel;
+        }
+        BlockSum[J] = BlockTotal;
+    }
+    int32_t RampQ12 = EstimatePeriodicRampQ12(BlockSum, Blocks);
+    for (uint32_t J = 0; J < Blocks; ++J) {
+        for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
+            uint32_t Y = Geometry->CropY + J * MTK_ISP_ROW_PERIOD + I, X = Geometry->CropX;
+            while (X < EndX && Channel(Raw->Order, X, Y) != 1u && Channel(Raw->Order, X, Y) != 2u)
+                ++X;
+            uint32_t Sum = 0, N = 0;
+            for (; X < EndX; X += 16u) {
+                uint32_t C = Channel(Raw->Order, X, Y);
+                if (C == 1u || C == 2u) {
+                    Sum += ReadSample(Raw, X, Y);
+                    ++N;
+                }
+            }
+            if (!N) return 0;
+            int32_t Value = (int32_t)((Sum + N / 2u) / N) - (int32_t)BlackLevel;
+            int64_t Position = (int64_t)J * MTK_ISP_ROW_PERIOD + I;
+            TotalQ12[I] += (int64_t)Value * 4096 - (int64_t)RampQ12 * Position;
+            Count[I]++;
+        }
+    }
+    return FinishPeriodic(TotalQ12, Count, Component);
+}
+
+int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width, uint32_t Height,
+    MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component)
+{
+    int64_t BlockSum[MTK_ISP_MAX_OUTPUT_WIDTH / MTK_ISP_ROW_PERIOD] = {0};
+    int64_t TotalQ12[MTK_ISP_ROW_PERIOD] = {0};
+    uint32_t Count[MTK_ISP_ROW_PERIOD] = {0};
+    uint32_t Blocks;
+    if (!Component) return 0;
+    *Component = (MTK_ISP_PERIODIC_COMPONENT){0};
+    if (!Output || !Output->Plane0 || Width < 3u * MTK_ISP_ROW_PERIOD ||
+        Width > MTK_ISP_MAX_OUTPUT_WIDTH || !Height || Height > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        (Format != MtkIspNv12 && Format != MtkIspYuy2))
+        return 0;
+    uint32_t PixelBytes = Format == MtkIspNv12 ? 1u : 2u;
+    uint64_t RowBytes = (uint64_t)Width * PixelBytes;
+    if (Output->Stride0 < RowBytes ||
+        (uint64_t)Output->Stride0 * (Height - 1u) + RowBytes > Output->Bytes0)
+        return 0;
+
+    Blocks = Width / MTK_ISP_ROW_PERIOD;
+    /* NV12 reads only plane 0. YUY2 reads the Y byte at each two-byte pixel
+     * pair and never consumes either chroma byte. */
+    for (uint32_t J = 0; J < Blocks; ++J) {
+        int64_t BlockTotal = 0;
+        for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
+            uint64_t Sum = 0;
+            uint32_t N = 0;
+            uint32_t X = J * MTK_ISP_ROW_PERIOD + I;
+            for (uint32_t Y = 0; Y < Height; Y += 4u) {
+                const uint8_t *Row = Output->Plane0 + (size_t)Output->Stride0 * Y;
+                Sum += Row[(size_t)X * PixelBytes];
+                ++N;
+            }
+            if (!N) return 0;
+            BlockTotal += (int32_t)((Sum + N / 2u) / N);
+        }
+        BlockSum[J] = BlockTotal;
+    }
+    int32_t RampQ12 = EstimatePeriodicRampQ12(BlockSum, Blocks);
+    for (uint32_t J = 0; J < Blocks; ++J) {
+        for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
+            uint64_t Sum = 0;
+            uint32_t N = 0;
+            uint32_t X = J * MTK_ISP_ROW_PERIOD + I;
+            for (uint32_t Y = 0; Y < Height; Y += 4u) {
+                const uint8_t *Row = Output->Plane0 + (size_t)Output->Stride0 * Y;
+                Sum += Row[(size_t)X * PixelBytes];
+                ++N;
+            }
+            if (!N) return 0;
+            int32_t Value = (int32_t)((Sum + N / 2u) / N);
+            int64_t Position = (int64_t)J * MTK_ISP_ROW_PERIOD + I;
+            TotalQ12[I] += (int64_t)Value * 4096 - (int64_t)RampQ12 * Position;
+            Count[I]++;
+        }
+    }
+    return FinishPeriodic(TotalQ12, Count, Component);
+}
+
 static uint32_t RenderWidth(const MTK_ISP_GEOMETRY *G)
 {
     return G->Rotation == MtkIspRotationNone ? G->OutputWidth : G->OutputHeight;

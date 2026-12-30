@@ -50,6 +50,8 @@ typedef struct {
     PKSDEVICE KsDevice;
     ULONG Slot;
     LONGLONG QpcFrequency;
+    HANDLE RawLumaDiagnosticKey;         /* open only for explicit front-device opt-in */
+    BOOLEAN RawLumaDiagnosticEnabled;
 
     KMUTEX Lock;
     MTK_CAPTURE_ENGINE *Engine;

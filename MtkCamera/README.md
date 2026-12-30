@@ -283,6 +283,27 @@ UV bytes in the boxed pass. Graphics 128 matches WARP in all three passes.
 The guest cannot verify sensor timing, optical quality or physical Mali
 rendering.
 
+### Front RAW and output brightness measurement
+
+Capture 0.1.0.10 accepts `MtkCameraRawLumaDiagEnable=1` (REG_DWORD) under
+the front camera's Device Parameters key. The next successful front
+stream consumes the opt-in. For an OV08D10 stream whose rotated crop
+maps sensor rows to output columns one for one, it compares the
+20-position RAW and output luma components on up to six frames. The
+latest report is the REG_BINARY value `MtkCameraRawLumaDiagData` in that
+key. It contains numeric components, geometry and exposure metadata,
+with no image data. Leave preview active long enough to produce at
+least three samples. Use one scene with steady illumination and a
+covered-lens sample to distinguish lighting modulation from a fixed
+sensor or readout pattern.
+
+    decode-camera-diag.py --raw-luma front.txt
+
+Here `front.txt` holds the report as hex or the output of querying
+that one registry value. The two amplitudes are in their respective
+RAW and luma code units. Compare the period and phase across frames
+and conditions.
+
 ## Diagnostics
 
 The hub writes REG_BINARY `MtkCameraHubDiag` under the CAMS device's
