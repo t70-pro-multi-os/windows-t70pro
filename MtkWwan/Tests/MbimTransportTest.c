@@ -712,6 +712,43 @@ static void CheckSubscriberTimeoutRecovery(void) {
   assert(!Core.SubscriberAt && !Core.SimBusyTries && !Core.SimTimeoutTries);
 }
 
+/* A card already confirmed ready may temporarily refuse its subscriber
+   read. The network can be registered while Windows still waits for it. */
+static void CheckSubscriberReadRefusal(void) {
+  Start();
+  Discard();
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "ERROR\r\n");
+
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED);
+  MBIM_CORE_SNAPSHOT Snapshot;
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.RegisterState == MBIM_REGISTER_STATE_HOME && !Snapshot.SessionsUp);
+  assert(Core.SubscriberAt == Now + MBIM_CORE_SIM_BUSY_MS);
+
+  /* No new Windows query, SIM event or RF toggle is necessary. */
+  Tick(MBIM_CORE_SIM_BUSY_MS - 1U);
+  Idle();
+  Tick(1);
+  Subscriber();
+  Info = Indication(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  AttachDefault();
+  Registration();
+  SmsSetup();
+  ImsQuery();
+  Idle();
+
+  Query(MBIM_CID_SUBSCRIBER_READY_STATUS);
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "+CME ERROR: 13\r\n");
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == MBIM_SUBSCRIBER_READY_BAD_SIM && !Core.SubscriberAt);
+  Idle();
+}
+
 /* A final OK without the +CPIN line cannot confirm the card. */
 static void CheckIncompletePin(void) {
   Start();
@@ -2874,6 +2911,7 @@ int main(void) {
   CheckBusySim();
   CheckSubscriberRecovery();
   CheckSubscriberTimeoutRecovery();
+  CheckSubscriberReadRefusal();
   CheckIncompletePin();
   CheckSubscriberRetryLimits();
   CheckStartupQueries();

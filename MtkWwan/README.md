@@ -160,6 +160,8 @@ including the zero bytes after odd-length UTF-16 strings.
 A missing or unrecognized status on a successful SIM status query uses
 the bounded SIM read retry schedule. A subsequent display wake can start
 another check on a failed line. Absent and PIN-locked cards stay untouched.
+Starting in 0.1.5.65, a bare ERROR on the subscriber read after a usable SIM
+status also follows that retry schedule before Windows sees a failure.
 
 Zero-based DWORDs 35 through 38 in MtkMdmMbimDiag record the recovery
 phase (0 idle, 1 waiting for RF, 2 waiting for packet registration), the

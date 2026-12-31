@@ -4016,8 +4016,13 @@ static void RunSubscriber(MBIM_CORE *C) {
       /* A partial line without a final OK cannot establish readiness. */
       C->Imsi[0] = '\0';
       if (OpOk(C)) C->Stats.EmptySubscriber++;
-      C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
-      if (NoReply) C->Cpin = CpinNoReply;
+      /* After CPIN reported a usable card, allow a bare ERROR on the
+         subscriber read to use the bounded retry budget. Preserve errors
+         that specifically describe a missing, failed or busy card. */
+      if (NoReply || Op->Result == AtResultError)
+        C->Cpin = CpinNoReply;
+      else
+        C->Cpin = OpOk(C) ? CpinBusy : CpinFromError(Op->Result, Op->Error);
       OpGoto(C, 4);
       return;
     }
