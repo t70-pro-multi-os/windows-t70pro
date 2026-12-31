@@ -1308,6 +1308,9 @@ static NTSTATUS HubStopLocked(HUB_DEVICE *D) {
 }
 
 #if defined(MTK_CAMERA_NATIVE_ISP)
+static NTSTATUS HubAcquirePowerToken(HUB_DEVICE *D);
+static NTSTATUS HubReleaseMainIdlePower(HUB_DEVICE *D);
+
 static NTSTATUS HubStopMainLocked(HUB_DEVICE *D, ULONG Slot) {
   ULONG Engine = HubEngineForSlot(D, Slot);
   MTK_HUB *Hub = HubForSlot(D, Slot);
@@ -1325,6 +1328,7 @@ static NTSTATUS HubStopMainLocked(HUB_DEVICE *D, ULONG Slot) {
   }
   InterlockedExchange(&D->MainActiveSlot[Engine], -1);
   Status = HubStatus(MtkCamHubStop(Hub));
+  if (NT_SUCCESS(Status)) Status = HubReleaseMainIdlePower(D);
   ++D->Stops;
   HubDiagEvent(D, MtkCameraHubEventStop, (UCHAR)Slot, (UCHAR)Engine, Status, Published);
   HubDiagWrite(D, MtkCameraHubDiagStop);
@@ -1399,6 +1403,13 @@ static NTSTATUS HubStartMainLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering
     return STATUS_NO_SUCH_DEVICE;
   if (Hub->Active == (int)Client->Slot) return STATUS_SUCCESS;
   if (Hub->Active >= 0) return STATUS_DEVICE_BUSY;
+  Status = HubAcquirePowerToken(D);
+  if (!NT_SUCCESS(Status)) {
+    ++D->StartFailures;
+    HubDiagFail(D, MtkCameraHubStageLease, Status);
+    HubDiagWrite(D, MtkCameraHubDiagStartFailed);
+    return Status;
+  }
   if (!Recovering) {
     D->MainRestarted[Engine] = FALSE;
     D->MainSequenceBase[Engine] = 0;
@@ -1426,6 +1437,9 @@ static NTSTATUS HubStartMainLocked(PMTK_CAMERA_CLIENT Client, BOOLEAN Recovering
   } else {
     ++D->StartFailures;
     HubDiagFail(D, MtkCameraHubStageCoreBase + Hub->FailedStage, Status);
+    /* A failed start may have retired all its power and DMA state. */
+    NTSTATUS Cleanup = HubReleaseMainIdlePower(D);
+    if (!NT_SUCCESS(Cleanup)) Status = Cleanup;
   }
   HubDiagEvent(D, MtkCameraHubEventStart, (UCHAR)Client->Slot, (UCHAR)R, Status,
                Hub->Route[Client->Slot].Port | (Engine << 16));
@@ -1815,6 +1829,19 @@ static NTSTATUS HubSpmQueryRemove(WDFIOTARGET Target) {
   return STATUS_DEVICE_BUSY;
 }
 
+static NTSTATUS HubAcquirePowerToken(HUB_DEVICE *D) {
+  if (D->LeaseHeld) return STATUS_SUCCESS;
+  if (!D->SpmQueried) return STATUS_DEVICE_NOT_READY;
+  NTSTATUS Status = D->Spm.Acquire(D->Spm.Header.Context, &D->Token);
+  D->LeaseStatus = Status;
+  if (!NT_SUCCESS(Status)) {
+    HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 2, Status, 0);
+    return Status;
+  }
+  D->LeaseHeld = TRUE;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS HubAcquireLease(HUB_DEVICE *D) {
   PWSTR Paths = NULL;
   UNICODE_STRING Name;
@@ -1882,26 +1909,25 @@ static NTSTATUS HubAcquireLease(HUB_DEVICE *D) {
   }
   if (!D->Spm.Acquire || !D->Spm.Enter || !D->Spm.Read32 || !D->Spm.Write32 || !D->Spm.Leave || !D->Spm.Release)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
-  Status = D->Spm.Acquire(D->Spm.Header.Context, &D->Token);
+  return HubAcquirePowerToken(D);
+}
+
+static NTSTATUS HubReleasePowerToken(HUB_DEVICE *D) {
+  if (!D->LeaseHeld) return STATUS_SUCCESS;
+  NTSTATUS Status = D->Spm.Release(D->Spm.Header.Context, D->Token);
   if (!NT_SUCCESS(Status)) {
-    HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 2, Status, 0);
+    HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 4, Status, 0);
+    HubDiagFail(D, MtkCameraHubStageLease, Status);
     return Status;
   }
-  D->LeaseHeld = TRUE;
+  D->Token = 0;
+  D->LeaseHeld = FALSE;
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS HubReleaseLease(HUB_DEVICE *D) {
-  if (D->LeaseHeld) {
-    NTSTATUS Status = D->Spm.Release(D->Spm.Header.Context, D->Token);
-    if (!NT_SUCCESS(Status)) {
-      HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 4, Status, 0);
-      HubDiagFail(D, MtkCameraHubStageLease, Status);
-      return Status;
-    }
-    D->Token = 0;
-    D->LeaseHeld = FALSE;
-  }
+  NTSTATUS Status = HubReleasePowerToken(D);
+  if (!NT_SUCCESS(Status)) return Status;
   if (D->SpmQueried) {
     if (D->Spm.Header.InterfaceDereference) D->Spm.Header.InterfaceDereference(D->Spm.Header.Context);
     D->SpmQueried = FALSE;
@@ -2246,6 +2272,23 @@ static BOOLEAN HubMainHardwareActive(const HUB_DEVICE *D) {
          D->Hub.Soc.DmaMayWrite || D->Hub.Soc.PowerStarted || D->Hub.Soc.Powered ||
          D->HubB.MainDmaMayWrite || D->HubB.MainPower.Owned ||
          D->HubB.Soc.DmaMayWrite || D->HubB.Soc.PowerStarted || D->HubB.Soc.Powered;
+}
+
+/* Both engines share the SPM token. A prepared but idle hub only
+ * keeps its query-interface reference and takes a token on the next start. */
+static NTSTATUS HubReleaseMainIdlePower(HUB_DEVICE *D) {
+  const MTK_HUB *Engines[] = {&D->Hub, &D->HubB};
+  ULONG Count = D->MainLinked ? 2 : 1;
+  if (HubMainHardwareActive(D)) return STATUS_SUCCESS;
+  for (ULONG Index = 0; Index < Count; ++Index) {
+    const MTK_HUB *Hub = Engines[Index];
+    if (Hub->Active >= 0 || Hub->Streaming) return STATUS_SUCCESS;
+    for (ULONG Slot = 0; Slot < Hub->SlotCount; ++Slot) {
+      if (Hub->ClockOn[Slot] || Hub->Sensor[Slot].Powered || Hub->Sensor[Slot].PowerDirty)
+        return STATUS_SUCCESS;
+    }
+  }
+  return HubReleasePowerToken(D);
 }
 
 static NTSTATUS HubReleaseMainDma(HUB_DEVICE *D) {
@@ -2773,7 +2816,8 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
         HubMarkStage(D, MtkCameraHubStageProbed);
 #if defined(MTK_CAMERA_NATIVE_ISP)
         if (D->MainIspAssigned) {
-          Status = HubReserveMainBuffers(D, &D->Hub, MtkCamMainA);
+          Status = HubReleaseMainIdlePower(D);
+          if (NT_SUCCESS(Status)) Status = HubReserveMainBuffers(D, &D->Hub, MtkCamMainA);
           if (NT_SUCCESS(Status) && D->MainLinked)
             Status = HubReserveMainBuffers(D, &D->HubB, MtkCamMainB);
         }

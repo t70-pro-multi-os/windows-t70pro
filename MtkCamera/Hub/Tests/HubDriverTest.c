@@ -1881,6 +1881,19 @@ static void TestPrepareFailures(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestSpmIdleToken(void)
+{
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(HubReleasePowerToken(Ctx) == STATUS_SUCCESS);
+    CHECK(!Ctx->LeaseHeld && !Ctx->Token && !SpmLeased);
+    CHECK(Ctx->SpmQueried && Ctx->SpmTarget && SpmRefs == 1);
+    CHECK(HubAcquirePowerToken(Ctx) == STATUS_SUCCESS && Ctx->LeaseHeld && SpmLeased);
+    CHECK(HubAcquirePowerToken(Ctx) == STATUS_SUCCESS && SpmRefs == 1);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestSpmReleaseFailure(void)
 {
     Fresh();
@@ -2560,6 +2573,7 @@ int main(void)
     TestRefocus();
     TestLensCompatibility();
     TestPrepareFailures();
+    TestSpmIdleToken();
     TestSpmReleaseFailure();
     TestDeferredBuffers();
     TestFirmwareDmaPool();
