@@ -55,7 +55,8 @@ typedef enum {
 
 typedef struct {
   void *Context;
-  /* Queue bytes for the modem. Must not block or call back. */
+  /* Atomically queue bytes for the modem. False means no bytes were
+     accepted. Must not block or call back. */
   bool (*Write)(void *Context, const uint8_t *Data, size_t Length);
   /* Intermediate line of the running command (NUL-terminated). */
   void (*Line)(void *Context, uint32_t Tag, const char *Line, size_t Length);
@@ -111,6 +112,8 @@ typedef struct {
   uint32_t ActiveFlags;
   uint64_t Now;
   uint64_t Deadline;
+  uint64_t WriteRetryAt; /* before the head command reaches the wire */
+  uint32_t WriteRetries;
   uint64_t DrainUntil;
   uint64_t EarlyOkUntil;
   bool SawInfo;

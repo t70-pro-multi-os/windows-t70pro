@@ -20,6 +20,7 @@
 #define MDM_CCCI_SYSTEM_TX 3U
 #define MDM_CCCI_AT_RX 10U
 #define MDM_NOTIFY_WINDOW_MS 250U
+#define MDM_DRAIN_ROUNDS 16U
 #define MDM_CCCI_FS_RX 14U
 #define MDM_CCCI_RPC_RX 32U
 /* mtk_ccci_common.h, system channel */
@@ -714,25 +715,29 @@ static bool PortBlocked(MDM_CONTROL *C, uint32_t Queue)
     return false;
 }
 
-/* One doorbell can cover several packets. During boot, return after a
- * sweep with any received packets so the boot loop can check its deadline. */
+/* One doorbell can cover several packets. Take one packet per queue in each
+ * round so a hot queue cannot starve the others. Runtime callers yield after
+ * this bounded pass; boot callers also return after traffic to check deadlines. */
 static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
 {
-    for (BOOLEAN More = TRUE; More && !InterlockedCompareExchange(&C->Stopping, 0, 0);) {
-        More = FALSE;
-        for (uint32_t Queue = 0; Queue < MTK_CCIF_QUEUES; ++Queue) {
-            for (unsigned Budget = 0; Budget < 16 && !C->Stopping && !PortBlocked(C, Queue); ++Budget) {
+    for (;;) {
+        BOOLEAN More = FALSE, BudgetExhausted = FALSE;
+        for (unsigned Round = 0; Round < MDM_DRAIN_ROUNDS && !C->Stopping; ++Round) {
+            BOOLEAN RoundMore = FALSE;
+            for (uint32_t Queue = 0; Queue < MTK_CCIF_QUEUES && !C->Stopping; ++Queue) {
+                if (PortBlocked(C, Queue))
+                    continue;
                 MTK_CCIF_PACKET Packet;
                 MTK_CCIF_HIF_STATUS Status = MtkCcifHifReceive(&C->Hif, Queue, C->CcifPacket,
                                                                sizeof(C->CcifPacket), &Packet);
                 if (Status == MtkCcifHifEmpty)
-                    break;
+                    continue;
                 if (Status != MtkCcifHifOk && Status != MtkCcifHifSequenceGap) {
                     /* ccif_rx_collect leaves the ring on a read error. */
                     C->Diag.RingErrorStatus = (Queue << 16) | (uint32_t)Status;
-                    break;
+                    continue;
                 }
-                More = TRUE;
+                More = RoundMore = TRUE;
                 /* Never admit an audio ACK from a discontinuous stream. */
                 Event->Id = Status == MtkCcifHifSequenceGap && Packet.Channel == MD_VOICE_RX ?
                             MtkMdEventNone : Deliver(C, &Packet);
@@ -745,6 +750,19 @@ static int Drain(MDM_CONTROL *C, MTK_MD_EVENT *Event)
                 if (Event->Id != MtkMdEventNone)
                     return 1;
             }
+            if (!RoundMore)
+                break;
+            if (Round + 1U == MDM_DRAIN_ROUNDS)
+                BudgetExhausted = TRUE;
+        }
+        if (!More || InterlockedCompareExchange(&C->Stopping, 0, 0))
+            return 0;
+        if (C->ServingRuntime) {
+            /* The caller will tick MBIM, SIM mux and voice before waiting. Keep
+             * a wake for the next pass when the bounded ring budget ran out. */
+            if (BudgetExhausted)
+                KeSetEvent(&C->Wake, IO_NO_INCREMENT, FALSE);
+            return 0;
         }
         /* Give the boot loop a chance to check its deadline even while
          * the modem has more service requests queued. */

@@ -25,7 +25,7 @@ static uint64_t Now;
 static uint32_t Tid;
 static uint8_t Message[4096];
 static struct {
-  unsigned Writes, Urcs, Completions, LinkUp, LinkDown, Available;
+  unsigned Writes, RejectWrites, Urcs, Completions, LinkUp, LinkDown, Available;
   AT_RESULT Result;
   uint32_t Session;
   MBIM_CORE_IP_INFO Ip;
@@ -35,6 +35,10 @@ static struct {
 static bool Write(void *Context, const uint8_t *Data, size_t Bytes) {
   assert(Context == &Port && Bytes > 1 && Bytes <= sizeof(Port.LastAt) && Data[Bytes - 1] == '\r');
   assert(!Port.LastAt[0]); /* one command at a time */
+  if (Port.RejectWrites) {
+    --Port.RejectWrites;
+    return false;
+  }
   memcpy(Port.LastAt, Data, Bytes - 1);
   Port.LastAt[Bytes - 1] = 0;
   ++Port.Writes;
@@ -86,6 +90,44 @@ static void CheckAt(void) {
   assert(AtEngineSubmit(&Engine, "ata", NULL, NULL, 1000, 17, 6) == AtSubmitOk);
   AtEngineFeed(&Engine, Lost, sizeof(Lost) - 1, 7);
   assert(Port.Completions == 2 && Port.Result == AtResultNoCarrier && Port.Urcs == 1);
+}
+
+static void CheckAtRetryAndDrain(void) {
+  AT_ENGINE Engine;
+  const AT_ENGINE_IO Io = {.Context = &Port, .Write = Write, .Complete = Complete};
+  memset(&Port, 0, sizeof(Port));
+  AtEngineInitialize(&Engine, &Io);
+  Port.RejectWrites = 2;
+  assert(AtEngineSubmit(&Engine, "AT", NULL, NULL, 1000, 17, 10) == AtSubmitOk);
+  assert(AtEngineNextDeadline(&Engine) == 20 && !Port.Writes && !Port.Completions);
+  AtEngineTick(&Engine, 19);
+  assert(Port.RejectWrites == 1);
+  AtEngineTick(&Engine, 20);
+  AtEngineFeed(&Engine, (const uint8_t *)OK, sizeof(OK) - 1, 21);
+  assert(AtEngineNextDeadline(&Engine) == 30 && !Port.Writes && !Port.Completions);
+  AtEngineTick(&Engine, 30);
+  assert(Port.Writes == 1 && Engine.Stats.CommandsSent == 1 && Engine.Deadline == 1030);
+  Port.LastAt[0] = '\0';
+  AtEngineFeed(&Engine, (const uint8_t *)OK, sizeof(OK) - 1, 31);
+  assert(Port.Completions == 1 && Port.Result == AtResultOk && AtEngineIdle(&Engine));
+
+  Port.RejectWrites = 4;
+  assert(AtEngineSubmit(&Engine, "AT", NULL, NULL, 1000, 17, 40) == AtSubmitOk);
+  for (uint64_t At = 50; At <= 70; At += 10) AtEngineTick(&Engine, At);
+  assert(Port.Writes == 1 && Port.Completions == 2 && Port.Result == AtResultIoError);
+  assert(AtEngineIdle(&Engine) && AtEngineNextDeadline(&Engine) == UINT64_MAX);
+
+  assert(AtEngineSubmit(&Engine, "AT", NULL, NULL, 100, 17, 80) == AtSubmitOk);
+  assert(AtEngineSubmit(&Engine, "ATE0", NULL, NULL, 1000, 17, 81) == AtSubmitOk);
+  Port.LastAt[0] = '\0';
+  AtEngineTick(&Engine, 180);
+  assert(Port.Completions == 3 && Port.Result == AtResultTimeout && Engine.Draining);
+  const uint8_t Late[] = OK OK;
+  AtEngineFeed(&Engine, Late, sizeof(Late) - 1, 181);
+  assert(Port.Completions == 3 && strcmp(Port.LastAt, "ATE0") == 0);
+  Port.LastAt[0] = '\0';
+  AtEngineFeed(&Engine, (const uint8_t *)OK, sizeof(OK) - 1, 182);
+  assert(Port.Completions == 4 && Port.Result == AtResultOk && AtEngineIdle(&Engine));
 }
 
 static void Initialize(void);
@@ -210,6 +252,14 @@ static const uint8_t *Answer(uint32_t Status) {
     }
   }
   return NULL;
+}
+
+static const uint8_t *AnswerTransaction(uint32_t RequestedTid, uint32_t Status) {
+  const uint32_t PreviousTid = Tid;
+  Tid = RequestedTid;
+  const uint8_t *Result = Answer(Status);
+  Tid = PreviousTid;
+  return Result;
 }
 
 /* The next indication; NULL when none is waiting. */
@@ -823,6 +873,45 @@ static void FinishBearer(void) {
 static void Bearer(void) {
   Activate(0);
   FinishBearer();
+}
+
+static void CheckConnectCancellation(void) {
+  Start();
+  Discard();
+  Activate(0);
+  uint32_t ConnectTid = Tid;
+  AccessPoints();
+  Expect("AT+EAPNACT=1,\"internet\",\"default\",0", "+CGEV: ME PDN ACT 5\r\n" OK);
+  assert(Core.Op.WaitUntil > Now && !Port.LinkUp);
+  Deactivate(0);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_CONTEXT_NOT_ACTIVATED));
+  Expect("AT+EAPNACT=0,5,1", OK);
+  assert(Answer(MBIM_STATUS_CONTEXT_NOT_ACTIVATED) && !Port.LinkUp);
+  Idle();
+  Bearer();
+  assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
+
+  Start();
+  Discard();
+  Activate(0);
+  ConnectTid = Tid;
+  for (unsigned I = 0; I < MBIM_CORE_TASKS; ++I) {
+    char Notice[64];
+    snprintf(Notice, sizeof(Notice), "+CGEV: NW PDN ACT %u\r\n", I + 1U);
+    Modem(Notice);
+  }
+  assert(Core.TaskCount == MBIM_CORE_TASKS);
+  Deactivate(0);
+  Expect("AT+EAPNLOCK=1", OK);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_CONTEXT_NOT_ACTIVATED));
+  for (unsigned I = 0; I < MBIM_CORE_TASKS; ++I) {
+    char Confirm[32];
+    snprintf(Confirm, sizeof(Confirm), "AT+EAPNACT=2,%u", I + 1U);
+    Expect(Confirm, OK);
+  }
+  Expect("AT+EAPNLOCK=0", OK);
+  assert(Answer(MBIM_STATUS_CONTEXT_NOT_ACTIVATED) && !Port.LinkUp);
+  Idle();
 }
 
 static void CheckHostImsBlock(void) {
@@ -1625,22 +1714,38 @@ static void CheckStandbyRegistration(void) {
   FinishBearer();
   assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
 
-  Start();
-  Discard();
-  MbimLineDisplayPower(&Core, false);
-  Set(MBIM_CID_RADIO_STATE, &Off, 1);
-  Expect("AT+EFUN=0", "ERROR\r\n");
-  MbimLineDisplayPower(&Core, true);
-  Tick(1);
-  Expect("AT+CFUN?", "ERROR\r\n");
-  for (unsigned I = 0; I < 3; ++I) {
-    const uint64_t Next = MbimCoreNextDeadline(&Core);
-    assert(Next > Now && Next <= Now + 10000U);
-    Tick((uint32_t)(Next - Now));
+  /* A new Windows CONNECT can restart an exhausted or paused recovery. */
+  for (unsigned Pause = 0; Pause < 2; ++Pause) {
+    Start();
+    Discard();
+    MbimLineDisplayPower(&Core, false);
+    Set(MBIM_CID_RADIO_STATE, &Off, 1);
+    Expect("AT+EFUN=0", "ERROR\r\n");
+    MbimLineDisplayPower(&Core, true);
+    Tick(1);
     Expect("AT+CFUN?", "ERROR\r\n");
+    if (Pause) {
+      assert(Core.RecoveryAt > Now && Core.RecoveryTries == 1);
+      MbimLineDisplayPower(&Core, false);
+    } else {
+      for (unsigned I = 0; I < 3; ++I) {
+        const uint64_t Next = MbimCoreNextDeadline(&Core);
+        assert(Next > Now && Next <= Now + 10000U);
+        Tick((uint32_t)(Next - Now));
+        Expect("AT+CFUN?", "ERROR\r\n");
+      }
+    }
+    assert(!Core.RecoveryAt && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+    Activate(0);
+    assert(Core.PendingCount == 1);
+    Expect("AT+CFUN?", "+CFUN: 1\r\n" OK);
+    Registration();
+    FinishBearer();
+    assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
   }
-  assert(!Core.RecoveryAt && MbimCoreNextDeadline(&Core) == UINT64_MAX);
+
   Set(MBIM_CID_RADIO_STATE, &Off, 1);
+  Expect("AT+EAPNACT=0,5,1", OK);
   Expect("AT+EFUN=0", OK);
   assert(Answer(MBIM_STATUS_SUCCESS) && !Core.Stats.RecoveryPhase);
   Expect("AT+EGREG?", "+EGREG: 3,0\r\n" OK);
@@ -1676,7 +1781,13 @@ static void CheckRadioResume(void) {
   Tick(1);
   Expect("AT+CFUN?", "+CFUN: 4\r\n" OK);
   Expect("AT+EFUN=1", "ERROR\r\n");
-  Tick(1000);
+  const uint64_t Retry = Core.Op.WaitUntil;
+  Modem("RING\r\n");
+  Modem("+ECSQ: 0,99,-324,1,1,-40,-360,4096,1,3\r\n");
+  assert(Core.Op.WaitUntil == Retry && !Core.Op.Superseded && !Port.LastAt[0]);
+  Tick((uint32_t)(Retry - Now - 1U));
+  assert(!Port.LastAt[0]);
+  Tick(1);
   Expect("AT+EFUN=1", OK);
   const uint8_t *Info = Indication(MBIM_CID_RADIO_STATE);
   assert(Info && Get32(Info + 4) == MBIM_RADIO_ON && Core.SwRadioOn);
@@ -2754,6 +2865,7 @@ static void CheckProvisionedContexts(void) {
 
 int main(void) {
   CheckAt();
+  CheckAtRetryAndDrain();
   CheckDeadlines();
   CheckFragments();
   CheckDeviceCaps();
@@ -2766,6 +2878,7 @@ int main(void) {
   CheckSubscriberRetryLimits();
   CheckStartupQueries();
   CheckHostImsBlock();
+  CheckConnectCancellation();
   CheckConnect();
   CheckAccessPoint();
   CheckRefusals();

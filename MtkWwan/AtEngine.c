@@ -196,29 +196,35 @@ static bool AtWrite(AT_ENGINE *Engine, const char *Data, size_t Length) {
 }
 
 static void AtStart(AT_ENGINE *Engine) {
-  AT_ENGINE_COMMAND *Command;
-  bool Written;
   if (Engine->Active || Engine->Count == 0 || Engine->Draining ||
-      Engine->Resetting) {
+      Engine->Resetting || Engine->WriteRetryAt > Engine->Now) {
     return;
   }
-  Command = &Engine->Queue[Engine->Head];
+  AT_ENGINE_COMMAND *Command = &Engine->Queue[Engine->Head];
+  Command->Text[Command->TextLength] = (char)AT_CR;
+  const bool Written = AtWrite(Engine, Command->Text, (size_t)Command->TextLength + 1U);
+  Command->Text[Command->TextLength] = '\0';
+  if (!Written) {
+    Engine->Stats.WriteFailures++;
+    if (Engine->Io.Write && Engine->WriteRetries < 3U) {
+      /* A full AT ring has not accepted any bytes. Keep this command at
+         the head and wait for room before starting its response timer. */
+      ++Engine->WriteRetries;
+      Engine->WriteRetryAt = Engine->Now + 10U;
+      return;
+    }
+  }
+  Engine->WriteRetryAt = 0;
+  Engine->WriteRetries = 0;
   Engine->Active = true;
   Engine->SawInfo = false;
   Engine->EarlyOkUntil = 0;
   Engine->ActiveFlags = 0;
   Engine->AwaitingPrompt = Command->PayloadLength != 0;
   Engine->PromptSkipSpace = false;
-  Engine->PendingFailure = false;
+  Engine->PendingFailure = !Written;
   Engine->Deadline = Engine->Now + Command->TimeoutMs;
-  Command->Text[Command->TextLength] = (char)AT_CR;
-  Written = AtWrite(Engine, Command->Text, (size_t)Command->TextLength + 1U);
-  Command->Text[Command->TextLength] = '\0';
-  Engine->Stats.CommandsSent++;
-  if (!Written) {
-    Engine->Stats.WriteFailures++;
-    Engine->PendingFailure = true;
-  }
+  if (Written) Engine->Stats.CommandsSent++;
 }
 
 static void AtFinish(AT_ENGINE *Engine, AT_RESULT Result, uint32_t ErrorCode) {
@@ -380,7 +386,7 @@ static void AtProcessLine(AT_ENGINE *Engine) {
          back in step. */
       Engine->Stats.DrainDropped++;
       Engine->Draining = false;
-      AtStart(Engine);
+      /* Finish this input batch before sending another command. */
       return;
     }
     if (AtIsKnownUrc(Line, Length)) {
@@ -561,11 +567,13 @@ void AtEngineFeed(AT_ENGINE *Engine, const uint8_t *Data, size_t Length,
       Engine->LineOverflow = true;
     }
   }
+  AtStart(Engine);
 }
 
 void AtEngineTick(AT_ENGINE *Engine, uint64_t NowMs) {
   uint32_t Round;
   Engine->Now = NowMs;
+  AtStart(Engine);
   for (Round = 0; Round <= AT_ENGINE_QUEUE_DEPTH; Round++) {
     if (!Engine->Active || !Engine->PendingFailure) {
       break;
@@ -598,6 +606,8 @@ void AtEngineReset(AT_ENGINE *Engine) {
   uint32_t Pending = Engine->Count;
   uint32_t Index;
   Engine->Resetting = true;
+  Engine->WriteRetryAt = 0;
+  Engine->WriteRetries = 0;
   Engine->Active = false;
   Engine->EarlyOkUntil = 0;
   Engine->SawInfo = false;
@@ -642,5 +652,5 @@ uint64_t AtEngineNextDeadline(const AT_ENGINE *Engine) {
   if (Engine->Draining) {
     return Engine->DrainUntil;
   }
-  return UINT64_MAX;
+  return Engine->WriteRetryAt ? Engine->WriteRetryAt : UINT64_MAX;
 }

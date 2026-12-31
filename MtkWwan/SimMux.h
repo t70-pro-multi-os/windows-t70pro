@@ -47,7 +47,7 @@ typedef struct {
  * connected and UINT64_MAX when waiting for the peer after N2 retries. */
 typedef struct {
     uint64_t Due;
-    unsigned Attempts;
+    unsigned Attempts, LocalRetries;
     bool Posted, AckPending;
 } SIM_MUX_REOPEN;
 

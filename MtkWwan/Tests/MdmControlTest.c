@@ -649,6 +649,29 @@ static int Service(void)
     return Broken;
 }
 
+/* A busy queue is bounded per service pass, while another queue gets its
+ * turn in the same round-robin sweep and the remaining packets are drained on
+ * subsequent wakes. */
+static int DrainBudget(void)
+{
+    const ULONG Before = AtBytes;
+    const unsigned WakeBefore = Wakes;
+    for (unsigned I = 0; I < 40; ++I)
+        Publish(0, 10, 21, 0, "+EIND", 5);
+    Publish(5, 10, 21, 0, "+EIND", 5);
+
+    CHECK(MdmControlService(&C) && AtBytes == Before + 17U * 5U);
+    CHECK(Wakes > WakeBefore);
+    CHECK(Ring(0)->Receive.Read != Ring(0)->Receive.Write);
+    CHECK(Ring(5)->Receive.Read == Ring(5)->Receive.Write);
+    CHECK(MdmControlService(&C) && AtBytes == Before + 33U * 5U);
+    CHECK(MdmControlService(&C) && AtBytes == Before + 41U * 5U);
+    CHECK(MdmControlService(&C) && AtBytes == Before + 41U * 5U);
+    CHECK(Ring(0)->Receive.Read == Ring(0)->Receive.Write);
+    AtBytes = Before;
+    return Broken;
+}
+
 static int Stop(void)
 {
     /* A modem that stays powered keeps the CCIF clocked and serviced. */
@@ -816,6 +839,7 @@ int TestMain(void)
 
     RUN(Gate());
     RUN(Start());
+    RUN(DrainBudget());
     RUN(Service());
     RUN(Stop());
     RUN(Resume());

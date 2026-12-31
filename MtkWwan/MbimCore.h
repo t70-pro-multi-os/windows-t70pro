@@ -40,6 +40,8 @@
 #define MBIM_CORE_PROVISIONED_CONTEXTS 8U
 #define MBIM_CORE_SERVICES 3U
 #define MBIM_CORE_TASKS 32U
+/* Keep room to release every tracked PDN and an interrupted APN edit. */
+#define MBIM_CORE_RELEASE_TASKS (MBIM_CORE_MAX_SESSIONS * MBIM_CORE_AIDS + 1U)
 #define MBIM_CORE_FRAGMENT_TIMEOUT_MS 1250U
 
 /* gsm0710muxd waits this long for "+EIND: 128", then tries "AT" twice. */
@@ -469,7 +471,7 @@ typedef struct {
   uint32_t PendingCount;
   MBIM_CORE_OP Op;
   uint32_t Jobs;
-  MBIM_CORE_TASK Tasks[MBIM_CORE_TASKS]; /* in arrival order */
+  MBIM_CORE_TASK Tasks[MBIM_CORE_TASKS + MBIM_CORE_RELEASE_TASKS]; /* in arrival order */
   uint32_t TaskCount;
   uint32_t ModemState;
   bool InitPending;

@@ -524,6 +524,10 @@ static bool UartWrite(void *Context, const uint8_t *Bytes, size_t Length)
     return MdmControlSendAt(&D->Control, Bytes, Length);
 }
 
+/* The AT engine retries only writes that accepted no bytes. Its largest
+ * command or prompt payload must fit in one atomic CMUX frame. */
+_Static_assert(AT_ENGINE_MAX_COMMAND <= SIM_MUX_N1 && AT_ENGINE_MAX_PAYLOAD <= SIM_MUX_N1,
+               "AT writes must fit in one CMUX frame");
 static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
 {
     const MDM_IO_CTX *Ctx = Context;

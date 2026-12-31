@@ -608,6 +608,46 @@ static void CheckSlotReconnect(void)
     Quiet();
 }
 
+static void CheckSlotReconnectLocalPressure(void)
+{
+    /* FCOFF must pause peer retries. After FCON, reopen starts again. */
+    Connect();
+    Peer(33, 0x53, NULL, 0); /* SIM2 command DLCI DISC */
+    Out(33, 0x73, NULL, 0);
+    Peer(1, 0xef, "\x63\x01", 2); /* MCC FCOFF */
+    Out(3, 0xef, "\x61\x01", 2);
+    SimMuxTick(&Mux, Now += 500U);
+    const unsigned Pipe2Command = 3U;
+    assert(Mux.FlowOff && Mux.Reopen[Pipe2Command].Attempts == 0);
+    assert(SimMuxDeadline(&Mux) == UINT64_MAX && !Port.Written);
+    SimMuxTick(&Mux, Now += 5000U);
+    assert(Mux.Reopen[Pipe2Command].Attempts == 0 && !Port.Written);
+    Peer(1, 0xef, "\xa3\x01", 2); /* MCC FCON */
+    Out(3, 0xef, "\xa1\x01", 2);
+    SimMuxTick(&Mux, Now);
+    Expect(Sabm[4], 6);
+    assert(Mux.Reopen[Pipe2Command].Attempts == 1 && Mux.Reopen[Pipe2Command].Posted);
+    Feed(Ua[4], 6);
+    assert(SimMuxSlots(&Mux) == 2 && SimMuxDeadline(&Mux) == UINT64_MAX);
+    Quiet();
+
+    /* A rejected local write did not transmit SABM and must not consume N2. */
+    Connect();
+    Peer(33, 0x53, NULL, 0);
+    Out(33, 0x73, NULL, 0);
+    Port.Reject = Port.Posts + 1U;
+    Expire(500);
+    assert(!Port.Written && Mux.Reopen[Pipe2Command].Attempts == 0);
+    assert(SimMuxDeadline(&Mux) == Now + 50U && !SimMuxFailed(&Mux));
+    Port.Reject = 0;
+    Expire(50);
+    Expect(Sabm[4], 6);
+    assert(Mux.Reopen[Pipe2Command].Attempts == 1 && Mux.Reopen[Pipe2Command].Posted);
+    Feed(Ua[4], 6);
+    assert(SimMuxSlots(&Mux) == 2 && SimMuxDeadline(&Mux) == UINT64_MAX);
+    Quiet();
+}
+
 int main(void)
 {
     assert(!SimMuxSlots(&Mux) && SimMuxDeadline(&Mux) == UINT64_MAX);
@@ -619,6 +659,7 @@ int main(void)
     CheckDamage();
     CheckControl();
     CheckSlotReconnect();
+    CheckSlotReconnectLocalPressure();
     puts("SimMux: raw fallback, channel setup, dual streams, framing, flow control and faults passed");
     return 0;
 }

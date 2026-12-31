@@ -29,6 +29,8 @@
 #define AT_MS 5000U
 #define SETTLE_MS 1000U
 #define T1_MS 500U
+#define REOPEN_LOCAL_RETRY_MS 50U
+#define REOPEN_LOCAL_MAX_MS 1000U
 #define N2 8U
 #define FRAME_MS 1000U
 #define UART_BYTES 1024U /* MdmControlSendAt */
@@ -94,9 +96,11 @@ uint64_t SimMuxDeadline(const SIM_MUX *m)
     if (!m || m->Phase == MuxStopped) return UINT64_MAX;
     uint64_t due = m->Due < m->FrameDue ? m->Due : m->FrameDue;
     if (m->Phase == MuxDual) {
-        for (unsigned i = 0; i < CHANNELS - 1U; ++i)
-            if (m->Reopen[i].Due && m->Reopen[i].Due < due)
-                due = m->Reopen[i].Due;
+        for (unsigned i = 0; i < CHANNELS - 1U; ++i) {
+            const SIM_MUX_REOPEN *pipe = &m->Reopen[i];
+            if (pipe->Due && pipe->Due < due && (!m->FlowOff || pipe->AckPending))
+                due = pipe->Due;
+        }
     }
     return due;
 }
@@ -493,6 +497,13 @@ static void SlotControl(SIM_MUX *m, unsigned index, unsigned control, uint64_t n
     if (SlotOnline(m, slot) && m->LinkChanged) m->LinkChanged(m->Context, slot, true);
 }
 
+static void RetryLocalWrite(SIM_MUX_REOPEN *pipe, uint64_t now)
+{
+    const unsigned delay = REOPEN_LOCAL_RETRY_MS << pipe->LocalRetries;
+    if (delay < REOPEN_LOCAL_MAX_MS) ++pipe->LocalRetries;
+    pipe->Due = After(now, delay < REOPEN_LOCAL_MAX_MS ? delay : REOPEN_LOCAL_MAX_MS);
+}
+
 static void ReopenPipes(SIM_MUX *m, uint64_t now)
 {
     for (unsigned index = 1; index < CHANNELS; ++index) {
@@ -502,14 +513,26 @@ static void ReopenPipes(SIM_MUX *m, uint64_t now)
             pipe->Due = UINT64_MAX;
             continue;
         }
-        ++pipe->Attempts;
-        pipe->Due = After(now, T1_MS);
+        /* A local write refusal means no frame reached the peer. Retry it
+         * with bounded spacing without spending a peer T1/N2 attempt. */
         if (pipe->AckPending) {
-            if (!Frame(m, Channels[index], false, UA | PF, NULL, 0)) continue;
+            if (!Frame(m, Channels[index], false, UA | PF, NULL, 0)) {
+                RetryLocalWrite(pipe, now);
+                continue;
+            }
             pipe->AckPending = false;
+            pipe->LocalRetries = 0;
         }
-        if (!m->FlowOff && Frame(m, Channels[index], true, SABM | PF, NULL, 0))
-            pipe->Posted = true;
+        /* FCON arrives on the control pipe and wakes the modem worker. */
+        if (m->FlowOff) continue;
+        if (!Frame(m, Channels[index], true, SABM | PF, NULL, 0)) {
+            RetryLocalWrite(pipe, now);
+            continue;
+        }
+        pipe->LocalRetries = 0;
+        ++pipe->Attempts;
+        pipe->Posted = true;
+        pipe->Due = After(now, T1_MS);
     }
 }
 

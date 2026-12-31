@@ -135,6 +135,22 @@ queue was full, the driver publishes the latest registration and packet
 state when the client can receive it. Windows still supplies the data
 profile and sends CONNECT.
 
+In 0.1.5.63 a fresh Windows CONNECT can restart paused or exhausted RF
+recovery. Unrelated modem and call notifications leave the radio retry
+deadline intact. Disconnect, packet detach and radio-off cancel queued
+activations. An activation already using the AT port finishes the in-flight
+command before releasing its PDN and APN table lock. Cleanup has reserved
+queue space. SIM handover first drains accepted local SMS and modem cleanup
+work. It keeps a separate deadline, and a late reply to an expired handover
+cannot advance the next one.
+
+An AT write rejected before it reached the modem retries up to three times
+at 10 ms intervals. The response timeout starts once the modem ring has
+accepted the command. CMUX flow-off suspends channel reopen until flow-on.
+Ring pressure can delay a channel reopen without using up the peer retry
+budget. The runtime control-ring reader yields after a bounded round-robin
+pass so modem traffic cannot indefinitely delay MBIM or CMUX work.
+
 A missing or unrecognized status on a successful SIM status query uses
 the bounded SIM read retry schedule. A subsequent display wake can start
 another check on a failed line. Absent and PIN-locked cards stay untouched.

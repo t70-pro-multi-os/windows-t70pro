@@ -731,6 +731,32 @@ static void CheckInterruptedSwitch(void) {
   Quiescent();
 }
 
+static void CheckExpiredSwitchReply(void) {
+  BootPair(true, true);
+  Bearer();
+  Discard();
+  SetMapping(1, 12);
+  MbimLinesUpdate(&Routes, Now);
+  assert(Routes.SwitchStep && Core.Op.InFlight);
+  assert(MbimCoreNextDeadline(&Core) == Routes.SwitchDue);
+  MbimLinesUpdate(&Routes, Now = Routes.SwitchDue);
+  assert(!Routes.SwitchStep && !Routes.Uncertain);
+  Mapping(ExtensionAnswer(7, MBIM_STATUS_FAILURE, 16), 0);
+
+  BeginRead(0, ReaderA, 4);
+  SetMapping(1, 12);
+  MbimLinesUpdate(&Routes, ++Now);
+  /* The old DEACT result must not advance the new switch past the
+     accepted SMS request or change the modem data assignment. */
+  Reply(0, "AT+EAPNACT=0,5,1", OK);
+  Reply(0, "AT+CMGR=3", DELIVERY_A);
+  Reply(0, "AT+EDALLOW=0", OK);
+  Reply(1, "AT+EDALLOW=2,2", OK);
+  Reply(1, "AT+EDALLOW=1", OK);
+  Reply(1, "AT+ECNCFG=1,1,,0", OK);
+  assert(Routes.DataSlot == 1 && !Routes.SwitchStep && !Routes.Uncertain);
+}
+
 static void CheckRememberedDataSlot(void) {
   const MBIM_CORE_IO Io = {.Context = &Other, .AtWrite = WriteOther};
   Initialize();
@@ -937,8 +963,15 @@ static void CheckTwoExecutorDsds(void) {
       Req[60U + 2U * K] = (uint8_t)Apn[K];
       Req[60U + 2U * K + 1U] = 0;
     }
+    Query(MBIM_CID_SIGNAL_STATE);
+    BeginRead(0, ReaderA, 4);
+    Event(0, "+CGEV: NW PDN ACT 9\r\n");
     SubmitTo(&Second, Basic, MBIM_CID_CONNECT, MBIM_COMMAND_TYPE_SET, Req, sizeof(Req));
     MbimLinesUpdate(&Routes, ++Now);
+    Reply(0, "AT+ECSQ", OK);
+    Reply(0, "AT+EAPNACT=2,9", OK);
+    Reply(0, "AT+CMGR=3", DELIVERY_A);
+    assert(Core.Inbox.State == SIM_SMS_DONE);
     Reply(0, "AT+EAPNACT=0,5,1", "+CGEV: ME PDN DEACT 5\r\n" OK);
     Reply(0, "AT+EDALLOW=0", OK);
     Reply(1, "AT+EDALLOW=2,2", OK);
@@ -1212,14 +1245,6 @@ static uint32_t ConnectDuringStandbyOff(uint32_t DelayMs) {
   assert(Core.PendingCount == 1U && !Core.Sessions[0].AidCount);
   assert(Core.Stats.ActivationDeferred == 1U && !Core.Stats.DeferredActivationStarted);
   return Tid;
-}
-
-static const uint8_t *AnswerTransaction(uint32_t RequestedTid, uint32_t Status) {
-  const uint32_t PreviousTid = Tid;
-  Tid = RequestedTid;
-  const uint8_t *Result = Answer(Status);
-  Tid = PreviousTid;
-  return Result;
 }
 
 static void FinishResumedBearer(bool RefreshData) {
@@ -1506,6 +1531,7 @@ int main(void) {
   CheckSwitch(true);
   CheckSwitch(false);
   CheckInterruptedSwitch();
+  CheckExpiredSwitchReply();
   CheckRememberedDataSlot();
   CheckOnlySecond();
   CheckLiveReplacement();
