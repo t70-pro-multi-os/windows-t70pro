@@ -582,7 +582,8 @@ NTSTATUS WdfIoTargetOpen(WDFIOTARGET T, WDF_IO_TARGET_OPEN_PARAMS *P)
     CHECK(P->CreateDisposition == FILE_OPEN && P->FileAttributes == FILE_ATTRIBUTE_NORMAL);
     if (Id >= 0x200 && Id < 0x200 + HUB_GPIO) {
         CHECK(P->DesiredAccess == GENERIC_WRITE && P->ShareAccess == 0);
-        CHECK(Record()->StageNow == MtkCameraHubStageTargets);
+        CHECK(Ctx->Diag.StageNow == MtkCameraHubStageTargets);
+        if (Ctx->Diag.Prepares == 1) CHECK(Record()->StageNow == MtkCameraHubStageTargets);
         CHECK(Id == 0x200 + GpioOpens && GpioWrites == GpioOpens);
     } else {
         CHECK(P->DesiredAccess == (GENERIC_READ | GENERIC_WRITE));
@@ -1905,7 +1906,18 @@ static void TestSpmReleaseFailure(void)
     CHECK(SpmLeased && SpmRefs == 1);
     CHECK(Record()->Reason == MtkCameraHubDiagRelease && Record()->FailStage == MtkCameraHubStageLease);
     CHECK(Record()->FailStatus == (uint32_t)STATUS_DEVICE_BUSY);
-    SpmReleaseFails = 0;
+
+    WDFIOTARGET OldSpmTarget = Ctx->SpmTarget;
+    SpmQueryFails = 1;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_BUSY);
+    CHECK(Ctx->SpmTarget == OldSpmTarget && Ctx->SpmQueried && Ctx->LeaseHeld);
+    CHECK(Ctx->Spm.Release == SpmRelease && SpmRefs == 1 && SpmLeased);
+    CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Record()->FailStatus == (uint32_t)STATUS_DEVICE_BUSY);
+
+    SpmReleaseFails = SpmQueryFails = 0;
+    GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Ctx->LeaseHeld && Ctx->SpmQueried && SpmRefs == 1 && SpmLeased);
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
     CHECK(!Ctx->LeaseHeld && !Ctx->SpmQueried && !Ctx->SpmTarget && !Ctx->Token);
 }

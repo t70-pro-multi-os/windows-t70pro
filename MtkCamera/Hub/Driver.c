@@ -2730,6 +2730,21 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   NTSTATUS Status;
   ULONG Slot;
   ++D->Diag.Prepares;
+  BOOLEAN NeedsCleanup = D->Prepared || D->CoreReady || D->SpmTarget ||
+                         D->SpmQueried || D->LeaseHeld;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+  NeedsCleanup = NeedsCleanup || D->MainDmaOpened || D->MainIspMapped;
+#endif
+  if (NeedsCleanup) {
+    /* A reprepare can follow an incomplete ReleaseHardware. Retire
+     * the prior resources before replacing its targets or interfaces. */
+    Status = HubTeardown(D);
+    if (!NT_SUCCESS(Status)) {
+      HubDiagWrite(D, MtkCameraHubDiagPrepareFailed);
+      return (NTSTATUS)T70_TRACE_RESULT(Status);
+    }
+    D->Prepared = FALSE;
+  }
   D->CacheLine = HubCacheLine();
   Status = HubResources(D, Raw, Translated);
   if (!NT_SUCCESS(Status) && D->MainIspSeen)
