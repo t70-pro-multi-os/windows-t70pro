@@ -16,7 +16,7 @@ for enc in ('utf-8', 'cp949', 'latin-1'):
         pass
 src = Path(sys.argv[2]).read_text().splitlines() if len(sys.argv) > 2 else []
 sd_src = Path(sys.argv[3]).read_text().splitlines() if len(sys.argv) > 3 else []
-ufs_stages = ['Stopped', 'Starting', 'Nop', 'Capacity', 'Ready']
+ufs_stages = ['Stopped', 'Starting', 'Nop', 'Capacity', 'Ready', 'GPT header', 'GPT entries', 'LU descriptor']
 sd_flags = ['HostReady', 'Settled', 'Faulted', 'ClockOpen', 'Removed', 'Removing']
 sd_note_names = {
     0x19: 'SetBusWidth SDC_STS',
@@ -107,7 +107,7 @@ def io(b, last):
     n = dr + dw + cr + cw + other
     line = (f'    at {ms} ms (write {writes}): requests {n} (direct R{dr}/W{dw}, copy R{cr}/W{cw}, other {other}, '
             f'errors {err}), by interrupt {irq}, by timer {tmr}; read {rb / 1048576:.1f} MiB, written {wb / 1048576:.1f} MiB, '
-            f'busy {busy / 1e6:.2f} s, longest {maxus} us (opcode {maxop:#04x})')
+            f'total request time {busy / 1e6:.2f} s, longest {maxus} us (opcode {maxop:#04x})')
     out.append(line)
     if last:
         dt = (ms - last[0]) / 1000 if ms > last[0] else 0
@@ -116,8 +116,7 @@ def io(b, last):
         dbusy = (busy - last[3]) / 1e6
         if dt > 0:
             out.append(f'    since previous: {dt:.1f} s, {dn} requests, {dbytes / 1048576:.1f} MiB '
-                       f'({dbytes / 1048576 / dt:.1f} MiB/s wall), busy {dbusy:.2f} s'
-                       + (f' ({dbytes / 1048576 / dbusy:.1f} MiB/s busy)' if dbusy > 0 else ''))
+                       f'({dbytes / 1048576 / dt:.1f} MiB/s wall), total request time {dbusy:.2f} s')
     return out, (ms, n, rb + wb, busy)
 
 

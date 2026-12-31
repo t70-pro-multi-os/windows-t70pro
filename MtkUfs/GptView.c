@@ -103,6 +103,9 @@ static int AndroidEntry(const uint8_t *E) {
   return Same(E,BasicData,16) && !(Le64(E+48)&RESERVED) &&
          (E[56] || E[57]) && !Named(E,"Basic data partition");
 }
+static int ReclaimableAndroidEntry(const uint8_t *E) {
+  return AndroidEntry(E) && (Named(E,"super") || Named(E,"userdata"));
+}
 static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
   uint32_t I; MTK_GPT_KEPT *K;
   for(I=0;I<View->KeptCount;I++) if(Same(View->Kept[I].Id,E+16,16)) return;
@@ -112,14 +115,16 @@ static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
   K->First=Le64(E+32); K->Last=Le64(E+40);
 }
 /* A data or discard request must never be the first way we learn the
- * partition map. Remember firmware ranges here even if partmgr never reads
- * them. The SD installation keeps Android's system and data on this LU. */
+ * partition map. Remember every protected firmware range here even if
+ * partmgr never reads it. Only super/userdata are conversion ranges. */
 int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes) {
   static const uint8_t Empty[16]={0};
   const MTK_GPT_ARRAY *Primary;
-  uint32_t I;
+  uint32_t I,K,ReclaimCount=0,SeenSuper=0,SeenUserdata=0;
+  uint64_t ReclaimFirst[2],ReclaimLast[2];
   if(!View) return 0;
   View->Writable=0;
+  View->KeptCount=0;
   Primary=&View->Array[0];
   if(!Data || !View->PrimaryKnown || !Primary->Known || !Primary->Count ||
      Primary->Count>MTK_GPT_MAX_ENTRIES ||
@@ -130,24 +135,45 @@ int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes)
     const uint8_t *Entry=Data+(size_t)I*MTK_GPT_ENTRY_BYTES;
     uint64_t First,Last;
     if(Same(Entry,Empty,sizeof(Empty))) continue;
-    if(Named(Entry,"super") || Named(Entry,"userdata")) return 0;
     First=Le64(Entry+32);
     Last=Le64(Entry+40);
     if(First<View->FirstUsable || Last>View->LastUsable || Last<First ||
        Same(Entry+16,Empty,sizeof(Empty))) return 0;
-    if(AndroidEntry(Entry)) {
+    if(Named(Entry,"super") || Named(Entry,"userdata")) {
+      if(!AndroidEntry(Entry) || ReclaimCount>=2) return 0;
+      if(Named(Entry,"super")) {
+        if(SeenSuper) return 0;
+        SeenSuper=1;
+      } else {
+        if(SeenUserdata) return 0;
+        SeenUserdata=1;
+      }
+      ReclaimFirst[ReclaimCount]=First;
+      ReclaimLast[ReclaimCount++]=Last;
+    } else if(AndroidEntry(Entry)) {
       uint32_t Before=View->KeptCount;
       Keep(View,Entry);
       if(View->KeptCount==Before) return 0;
     }
   }
+  for(I=0;I<ReclaimCount;I++) {
+    for(K=0;K<View->KeptCount;K++)
+      if(ReclaimFirst[I]<=View->Kept[K].Last && View->Kept[K].First<=ReclaimLast[I])
+        return 0;
+    for(K=0;K<I;K++)
+      if(ReclaimFirst[I]<=ReclaimLast[K] && ReclaimFirst[K]<=ReclaimLast[I])
+        return 0;
+  }
   View->Writable=1;
   return 1;
 }
 static int Mask(MTK_GPT_VIEW *View, uint8_t *E) {
-  uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER|REQUIRED,Add;
+  uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER,Add;
   if(!AndroidEntry(E)) return 0;
-  Keep(View,E);
+  if(!ReclaimableAndroidEntry(E)) {
+    Keep(View,E);
+    Want|=REQUIRED;
+  }
   Add=Want&~Attributes;
   if(!Add) return 0;
   Put64(E+48,Attributes^MtkGptViewMask[((Add>>62)|((Add&REQUIRED)<<2))-1]);
@@ -237,6 +263,7 @@ int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Block
  * Windows writes each GPT copy, header and entries, in one transfer (QEMU
  * write trace 11-30), so its layout changes pass when they keep firmware. */
 int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data) {
+  static const uint8_t Empty[16]={0};
   uint32_t B,K,I,Count,Headers=0;
   if(!View || !Data) return 0;
   if(!Blocks) return 1;
@@ -249,7 +276,9 @@ int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, co
   for(B=0;B<Blocks;B++) {
     uint64_t L=Lba+B; const uint8_t *H=Data+(size_t)B*View->BlockBytes,*A;
     if(L!=1 && L!=View->Alternate) continue;
-    if(!HeaderOk(View,H) || Le64(H+24)!=L || !(A=EntriesIn(View,Lba,Blocks,Data,H,&Count))) goto Refuse;
+    if(!HeaderOk(View,H) || Le64(H+24)!=L ||
+       Le64(H+40)!=View->FirstUsable || Le64(H+48)!=View->LastUsable ||
+       !(A=EntriesIn(View,Lba,Blocks,Data,H,&Count))) goto Refuse;
     for(K=0;K<View->KeptCount;K++) {
       const MTK_GPT_KEPT *P=&View->Kept[K];
       for(I=0;I<Count;I++) {
@@ -257,6 +286,23 @@ int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, co
         if(Same(E+16,P->Id,16) && Same(E,BasicData,16) && Le64(E+32)==P->First && Le64(E+40)==P->Last) break;
       }
       if(I==Count) goto Refuse;
+    }
+    /* A new Windows partition may use the super/userdata extents, but it
+     * must never overlap any retained Android, firmware, or calibration range. */
+    for(I=0;I<Count;I++) {
+      const uint8_t *E=A+(size_t)I*MTK_GPT_ENTRY_BYTES;
+      uint64_t First,Last;
+      if(Same(E,Empty,sizeof(Empty))) continue;
+      First=Le64(E+32); Last=Le64(E+40);
+      if(First<View->FirstUsable || Last>View->LastUsable || Last<First) goto Refuse;
+      for(K=0;K<View->KeptCount;K++) {
+        const MTK_GPT_KEPT *P=&View->Kept[K];
+        if(Same(E+16,P->Id,16)) {
+          if(!Same(E,BasicData,16) || First!=P->First || Last!=P->Last) goto Refuse;
+          break;
+        }
+        if(First<=P->Last && P->First<=Last) goto Refuse;
+      }
     }
     Headers++;
   }

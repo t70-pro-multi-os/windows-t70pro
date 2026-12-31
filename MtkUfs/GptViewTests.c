@@ -118,7 +118,8 @@ static void TestView(uint32_t Block, uint32_t Chunk) {
   for(I=0;I<27;I++) {
     const uint8_t *E=At(&D,2)+(size_t)I*MTK_GPT_ENTRY_BYTES,*T=At(&Truth,2)+(size_t)I*MTK_GPT_ENTRY_BYTES;
     uint64_t Want=G64(T+48);
-    if(I<=20) Want^=MtkGptViewMask[6];  /* All Android entries, including super and userdata. */
+    if(I<19) Want^=MtkGptViewMask[6];
+    else if(I<=20) Want^=MtkGptViewMask[2]; /* super and userdata are hidden but removable. */
     if(I==25) Want^=MtkGptViewMask[0];
     if(I==26) Want^=MtkGptViewMask[5];
     CHECK(G64(E+48)==Want && !memcmp(E,T,48) && !memcmp(E+56,T+56,72));
@@ -274,10 +275,8 @@ static void Drop(uint8_t *A, uint32_t Count, uint32_t Index) {
 static void Reseal(uint8_t *H, const uint8_t *A, uint32_t Count) {
   P32(H+88,MtkGptCrc32(A,(size_t)Count*MTK_GPT_ENTRY_BYTES)); P32(H+16,0); P32(H+16,MtkGptCrc32(H,92));
 }
-/* The write guard: layouts written as Windows does (each copy's header and
- * entries in one transfer) pass while they keep every firmware entry;
- * deleting or moving one, writing into one, a header or entries alone over
- * the table (clean) and block 0 without a protective MBR are refused. */
+/* super/userdata are conversion ranges; every other firmware entry must
+ * keep its GUID and extent and cannot be overlapped by a new Windows entry. */
 static void TestGuard(uint32_t Block) {
   DISK D; MTK_GPT_VIEW V; uint64_t Last,Nvram,Super; uint8_t *P,*B,*Zero,*H; size_t Bytes; uint32_t AB,Refused=0;
   Build(&D,Block,128,4096); Last=D.Blocks-1; AB=D.ArrayBlocks;
@@ -286,12 +285,12 @@ static void TestGuard(uint32_t Block) {
   CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)));
   CHECK(!MtkGptViewUnmapAllowed(&V,0,1+AB));
   MtkGptViewRead(&V,1,1,At(&D,1));
-  CHECK(!MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
-  CHECK(!MtkGptViewWriteAllowed(&V,Super,1,At(&D,1)));
-  CHECK(!MtkGptViewUnmapAllowed(&V,Super+2,1));
-  CHECK(!MtkGptViewWriteAllowed(&V,Last-AB,AB+1,At(&D,Last-AB)));
-  CHECK(!MtkGptViewWriteAllowed(&V,1000,1,At(&D,1)));
-  /* One retained OS partition is enough to protect the entire LU. */
+  CHECK(MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
+  CHECK(MtkGptViewWriteAllowed(&V,Super,1,At(&D,1)));
+  CHECK(MtkGptViewUnmapAllowed(&V,Super+2,1));
+  CHECK(MtkGptViewWriteAllowed(&V,Last-AB,AB+1,At(&D,Last-AB)));
+  CHECK(MtkGptViewWriteAllowed(&V,1000,1,At(&D,1)));
+  /* Either Android data partition may remain while the other is converted. */
   for(unsigned Slot=19;Slot<=20;Slot++) {
     uint8_t *E=At(&D,2)+Slot*MTK_GPT_ENTRY_BYTES;
     memset(E+56,0,72); Name(E,"Basic data partition");
@@ -302,7 +301,7 @@ static void TestGuard(uint32_t Block) {
     At(&D,2)[2]^=1;
     CHECK(!MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
     At(&D,2)[2]^=1;
-    CHECK(MtkGptViewCheckLayout(&V,At(&D,2),AB*Block)==(Slot==20));
+    CHECK(MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
   }
   CHECK(V.Writable && V.KeptCount==21);
   CHECK(!MtkGptViewUnmapAllowed(&V,UINT64_MAX,3));
@@ -311,6 +310,12 @@ static void TestGuard(uint32_t Block) {
   ReadAll(&V,&D,1);
   CHECK(V.KeptCount==21 && !V.Refused);
   Bytes=(size_t)(1+AB)*Block; P=malloc(Bytes); B=malloc(Bytes); Zero=calloc(1,Bytes);
+  /* A new Windows entry that overlaps retained NVRAM is refused. */
+  memcpy(P,At(&D,1),Bytes);
+  P64(P+Block+21*MTK_GPT_ENTRY_BYTES+32,Nvram);
+  P64(P+Block+21*MTK_GPT_ENTRY_BYTES+40,Nvram+1);
+  Reseal(P,P+Block,D.Count);
+  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P)); Refused++;
   /* The converted layout as read, and with a Windows partition deleted: primary (header first) and
    * backup (entries first) pass; so does Windows' wrong entry LBA. */
   memcpy(P,At(&D,1),Bytes); memcpy(B,At(&D,Last-AB),Bytes);

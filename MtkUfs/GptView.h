@@ -10,11 +10,13 @@
  *
  * Reads of the partition entry arrays show those partitions with
  * GPT_BASIC_DATA_ATTRIBUTE_HIDDEN|NO_DRIVE_LETTER, so the mount manager never
- * gives them a volume name or a letter. All Android partitions are also
- * platform required. The miniport reads and checks the primary GPT before
- * advertising the LU. A disk containing super or userdata, or one whose
- * layout cannot be verified, stays read-only. On an already converted
- * Windows disk the remaining firmware partitions are still protected:
+ * gives them a volume name or a letter. All Android partitions other than
+ * super and userdata are platform required. The miniport reads and checks the
+ * primary GPT before advertising the LU. With a valid layout, super and
+ * userdata are the only Android ranges Windows may replace. Every other
+ * known Android/firmware range stays protected; an incomplete or invalid GPT
+ * remains read-only. On a converted Windows disk the firmware partitions are
+ * still protected:
  *  - only the 8-byte attribute field of an entry differs, by one of seven
  *    fixed XOR masks: bits 62/63/0 plus 32 bits in reserved bits 16..47
  *    chosen so the mask, as a polynomial, is a multiple of the CRC-32

@@ -132,7 +132,9 @@ static ULONG Failure,Checks;
 #define CHECK(X) do { Checks++; if(!(X) && !Failure) Failure=__LINE__; } while(0)
 static UFS_DEVICE D;
 static ULONG Reg[UFS_MMIO_BYTES/4],Handoff[4];
-static __declspec(align(4096)) UCHAR Dma[MTK_UFS_DMA_BYTES+4096];
+static __declspec(align(4096)) UCHAR Dma[MTK_UFS_DMA_BYTES*MTK_UFS_MAX_TRANSFER_SLOTS+4096];
+static SCSI_REQUEST_BLOCK QueueRequest[MTK_UFS_MAX_TRANSFER_SLOTS+1];
+static UCHAR QueueData[MTK_UFS_MAX_TRANSFER_SLOTS+1][MTK_UFS_BLOCK_BYTES];
 static PORT_CONFIGURATION_INFORMATION Config;
 static ACCESS_RANGE Ranges[2];
 static SCSI_REQUEST_BLOCK S,Second;
@@ -165,6 +167,7 @@ static BOOLEAN DumpDevice,DumpHang,DumpFatal,H8ExitSilent,H8ExitBadPower;
 static ULONG DumpDelay,DumpCountdown,DumpOpCount,DumpCheckCount,LiveDoorPolls;
 static ULONG DumpWriteBytes,DumpWriteSum,DmeSetArg1,DmeSetValue,UicCount,UtrlClears,DumpLengths[64];
 static ULONG DmeDelay,DmeCountdown,IrqStorm;
+static BOOLEAN TransferReassert;
 static UCHAR DumpOps[64],DumpLuns[64],DumpPower[64],DumpCheckKey,DumpCheckAsc,UicLog[8];
 static void DumpRespond(void);
 static HW_INITIALIZATION_DATA Registered;
@@ -270,13 +273,14 @@ static void Reset(void) {
   IoWrites=SgCalls=0; SgList=NULL; RtlZeroMemory(&LastIo,sizeof(LastIo));
   RtlZeroMemory(&D,sizeof(D)); RtlZeroMemory(Reg,sizeof(Reg)); RtlZeroMemory(&Config,sizeof(Config));
   RtlZeroMemory(Ranges,sizeof(Ranges)); RtlZeroMemory(&S,sizeof(S)); RtlZeroMemory(&Second,sizeof(Second));
-  RtlFillMemory(Dma,sizeof(Dma),0xa5); RtlFillMemory(Data,sizeof(Data),0x7a); RtlFillMemory(Sense,sizeof(Sense),0x7b);
-  Reg[0]=0x0100001f; Reg[2]=0x210; Reg[0x34/4]=1; Reg[0x30/4]=15;
+  RtlFillMemory(Dma,MTK_UFS_DMA_BYTES+4096,0xa5); RtlFillMemory(Data,sizeof(Data),0x7a); RtlFillMemory(Sense,sizeof(Sense),0x7b);
+  Reg[0]=0x01000000; Reg[2]=0x210; Reg[0x34/4]=1; Reg[0x30/4]=15;
   Reg[0x2240/4]=0x10450000;
   Handoff[0]=1; Handoff[1]=(ULONG)UFS_MMIO; Handoff[2]=2; Handoff[3]=1;
   Ranges[0].RangeStart.QuadPart=UFS_MMIO; Ranges[0].RangeLength=UFS_MMIO_BYTES; Ranges[0].RangeInMemory=TRUE;
   Ranges[1].RangeStart.QuadPart=UFS_HANDOFF; Ranges[1].RangeLength=16; Ranges[1].RangeInMemory=TRUE;
   Config.Length=sizeof(Config); Config.AdapterInterfaceType=ACPIBus; Config.NumberOfAccessRanges=2;
+  Config.MultipleRequestPerLu=TRUE; /* Storport initializes this field. */
   Config.AccessRanges=(ACCESS_RANGE (*)[])Ranges; Config.BusInterruptVector=169; Config.InterruptMode=LevelSensitive;
   Maps=Unmaps=MapFail=DmaFail=PhysicalCalls=PhysicalBad=WriteCount=Completes=Timers=Stalls=0;
   TimerArmCount=TimerCancelCount=0; TimerScheduled=FALSE;
@@ -287,7 +291,7 @@ static void Reset(void) {
   DumpDevice=DumpHang=DumpFatal=H8ExitSilent=H8ExitBadPower=FALSE;
   DumpDelay=DumpCountdown=DumpOpCount=DumpCheckCount=LiveDoorPolls=0;
   DumpWriteBytes=DumpWriteSum=DmeSetArg1=DmeSetValue=UicCount=UtrlClears=0;
-  DmeDelay=DmeCountdown=IrqStorm=0;
+  DmeDelay=DmeCountdown=IrqStorm=0; TransferReassert=FALSE;
   UicSilent=HceStuck=IeStuck=InjectFatalDuringCopy=InjectStopDuringCopy=FALSE;
   StopDuringCopyStatus=ScsiAdapterControlUnsuccessful;
   ReenterOnComplete=ReentrantStartResult=TimerOnComplete=FALSE;
@@ -306,10 +310,11 @@ PVOID TestMap(PVOID E,INTERFACE_TYPE Bus,ULONG Number,STOR_PHYSICAL_ADDRESS Addr
 VOID TestUnmap(PVOID E,PVOID Base) { CHECK(E==&D && (Base==Handoff||Base==Reg)); Unmaps++; }
 PVOID TestDma(PVOID E,PPORT_CONFIGURATION_INFORMATION C,ULONG N) {
   DmaCalls++;
-  CHECK(E==&D && C==&Config && N==MTK_UFS_DMA_BYTES+1023);
+  CHECK(E==&D && C==&Config && N==D.DmaSlots*MTK_UFS_DMA_BYTES+1023);
   CHECK(C->Master && C->ScatterGather && C->MapBuffers==3 && C->DmaAddressWidth==36);
-  CHECK(C->SynchronizationModel==StorSynchronizeFullDuplex && C->MaxNumberOfIO==1 && !C->VirtualDevice);
-  return DmaFail?NULL:Dma;
+  CHECK(C->SynchronizationModel==StorSynchronizeFullDuplex && C->MaxNumberOfIO==D.DmaSlots && !C->VirtualDevice);
+  if(DmaFail==1 || (DmaFail==2 && D.DmaSlots>1)) return NULL;
+  return Dma;
 }
 STOR_PHYSICAL_ADDRESS TestPhysical(PVOID E,PSCSI_REQUEST_BLOCK Request,PVOID Buffer,PULONG Length) {
   STOR_PHYSICAL_ADDRESS P;
@@ -330,7 +335,10 @@ VOID TestWrite(PVOID E,PULONG Address,ULONG Value) {
   ULONG Offset=(ULONG)((PUCHAR)Address-(PUCHAR)Reg);
   CHECK(E==&D && Offset<sizeof(Reg) && !(Offset&3) &&
         (LockDepth==1 || DpcDepth==1 || (D.DumpMode && !LockDepth && !DpcDepth))); WriteCount++;
-  if(Offset==0x20) *Address&=~Value;
+  if(Offset==0x20) {
+    *Address&=~Value;
+    if(TransferReassert && (Value&1U)) { *Address|=1U; TransferReassert=FALSE; }
+  } else if(Offset==0x58) *Address|=Value;
   else if(Offset==0x24 && !Value && IeStuck) { }
   else if(Offset==0x34 && !Value) {
     if(!HceStuck) { *Address=0; Reg[0x58/4]=Reg[0x78/4]=0; }
@@ -369,7 +377,9 @@ VOID TestNotify(SCSI_NOTIFICATION_TYPE Type,PVOID E,...) {
   va_list A; CHECK(E==&D && LockDepth<=1 && DpcDepth<=1); va_start(A,E);
   if(Type==RequestComplete) {
     PSCSI_REQUEST_BLOCK Request=va_arg(A,PSCSI_REQUEST_BLOCK);
-    CHECK((Request==&S || Request==&Second || Request==(PSCSI_REQUEST_BLOCK)&StorPowerSrb) &&
+    BOOLEAN Queued=FALSE;
+    for(ULONG I=0;I<RTL_NUMBER_OF(QueueRequest);I++) if(Request==&QueueRequest[I]) Queued=TRUE;
+    CHECK((Queued || Request==&S || Request==&Second || Request==(PSCSI_REQUEST_BLOCK)&StorPowerSrb) &&
           ((LockDepth==1 && !DpcDepth) || (!LockDepth && DpcDepth==1) ||
           (D.DumpMode && !LockDepth && !DpcDepth))); Completes++;
     CompletedStatus=Request->SrbStatus; CompletedBytes=Request->DataTransferLength;
@@ -504,11 +514,13 @@ static SCSI_ADAPTER_CONTROL_STATUS Control(SCSI_ADAPTER_CONTROL_TYPE T,PVOID P) 
 static SCSI_ADAPTER_CONTROL_STATUS ControlOnly(SCSI_ADAPTER_CONTROL_TYPE T,PVOID P) {
   SCSI_ADAPTER_CONTROL_STATUS R; CHECK(!LockDepth && !DpcDepth); LockDepth++; R=UfsControl(&D,T,P); LockDepth--; return R;
 }
-static void Finish(BOOLEAN Nop) {
-  UCHAR *P=Dma+MTK_UFS_RESPONSE_OFFSET;
-  RtlZeroMemory(P,64); P[0]=Nop?0x20:0x21; P[2]=Nop?0:D.Transport.ActiveLun; P[3]=D.Transport.ActiveTag;
-  Dma[8]=0; Reg[0x58/4]=0; Reg[0x20/4]|=1;
+static void FinishSlot(ULONG Slot,BOOLEAN Nop) {
+  UCHAR *P=Dma+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_RESPONSE_OFFSET;
+  RtlZeroMemory(P,64); P[0]=Nop?0x20:0x21; P[2]=Nop?0:D.Transport.Slot[Slot].Lun;
+  P[3]=D.Transport.Slot[Slot].Tag;
+  Dma[Slot*MTK_UFS_UTRD_BYTES+8]=0; Reg[0x58/4]&=~(1U<<Slot); Reg[0x20/4]|=1;
 }
+static void Finish(BOOLEAN Nop) { FinishSlot(0,Nop); }
 static void CheckCondition(UCHAR SenseKey,UCHAR Asc) {
   UCHAR *Response=Dma+MTK_UFS_RESPONSE_OFFSET;
   Finish(FALSE);
@@ -521,7 +533,7 @@ static void CheckCondition(UCHAR SenseKey,UCHAR Asc) {
 }
 static void FinishQuery(UCHAR Opcode,UCHAR Value) {
   UCHAR *P=Dma+MTK_UFS_RESPONSE_OFFSET;
-  RtlZeroMemory(P,64); P[0]=0x36; P[3]=D.Transport.ActiveTag;
+  RtlZeroMemory(P,64); P[0]=0x36; P[3]=D.Transport.Slot[0].Tag;
   P[5]=Opcode==5?1:0x81; P[12]=Opcode; P[13]=4; P[23]=Value;
   Dma[8]=0; Reg[0x58/4]=0; Reg[0x20/4]|=1;
 }
@@ -579,7 +591,7 @@ static void CompleteLayout(void) {
   }
   if(TestLayout==LayoutCheckCondition) Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   CHECK(InterruptOnly()); RunDpcs();
-  CHECK(D.Stage==UfsReady && D.Gpt.Writable==(TestLayout<=LayoutFullWindows));
+  CHECK(D.Stage==UfsReady && D.Gpt.Writable==(TestLayout<=LayoutUbuntu));
 }
 
 static void Ready(void) {
@@ -599,7 +611,7 @@ static void ShutdownToHibernate8(void) {
         D.ShutdownPhase==UfsShutdownCache && !Completes);
   CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x35 && Dma[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_USER_LUN);
   Finish(FALSE); CHECK(Interrupt() && D.Pending==&S && D.Transport.Active &&
-        D.ShutdownPhase==UfsShutdownPowerDown && D.Transport.ActiveLun==MTK_UFS_DEVICE_WLUN);
+        D.ShutdownPhase==UfsShutdownPowerDown && D.Transport.Slot[0].Lun==MTK_UFS_DEVICE_WLUN);
   CHECK(Dma[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_DEVICE_WLUN &&
         Dma[MTK_UFS_COMMAND_OFFSET+16]==0x1b && Dma[MTK_UFS_COMMAND_OFFSET+20]==0x30 &&
         Reg[0x34/4]==1 && !Completes);
@@ -991,7 +1003,15 @@ static void CheckDirectIo(void) {
 }
 static void CheckAndroidProtection(void) {
   ULONG Kind,Before;
-  for(Kind=LayoutAndroid;Kind<=LayoutCheckCondition;Kind++) {
+  /* A valid Android GPT is writable for the explicit internal conversion;
+   * firmware data ranges remain protected even while super/userdata exist. */
+  for(Kind=LayoutAndroid;Kind<=LayoutUbuntu;Kind++) {
+    Reset(); TestLayout=Kind; Ready();
+    CHECK(D.Gpt.Writable);
+    GptRequest(200,TRUE); CHECK(GptRefused(1) && !D.Transport.Active);
+  }
+  /* An incomplete or invalid GPT remains wholly read-only. */
+  for(Kind=LayoutBadCrc;Kind<=LayoutCheckCondition;Kind++) {
     Reset(); TestLayout=Kind; Ready();
     CHECK(!D.Gpt.Writable);
     Before=WriteCount;
@@ -1400,9 +1420,9 @@ static void CheckDump(void) {
     DumpConfig(DUMP_MODE_CRASH); CHECK(DumpFindNow()==SP_RETURN_FOUND && UfsInitialize(&D) && D.DumpReady);
   }
   /* A live command in flight finishes first; one that does not is cleared. */
-  DumpSetup(); Reg[0x58/4]=1; LiveDoorPolls=5; DumpConfig(DUMP_MODE_CRASH); CHECK(DumpFindNow()==SP_RETURN_FOUND);
+  DumpSetup(); Reg[0x58/4]=0x0f; LiveDoorPolls=5; DumpConfig(DUMP_MODE_CRASH); CHECK(DumpFindNow()==SP_RETURN_FOUND);
   CHECK(UfsInitialize(&D) && D.DumpReady && !UtrlClears);
-  DumpSetup(); Reg[0x58/4]=1; DumpConfig(DUMP_MODE_CRASH); CHECK(DumpFindNow()==SP_RETURN_FOUND);
+  DumpSetup(); Reg[0x58/4]=0x0f; DumpConfig(DUMP_MODE_CRASH); CHECK(DumpFindNow()==SP_RETURN_FOUND);
   CHECK(UfsInitialize(&D) && D.DumpReady && UtrlClears==1);
   /* Device ACTIVE is retried after UNIT ATTENTION (a live state before any
    * power request counts as Active). */
@@ -1787,6 +1807,114 @@ static void CheckInterruptLine(void) {
   CHECK(!InterruptOnly() && ReadCount==Reads && WriteCount==Writes);
 }
 
+static void ReadyWithQueue(ULONG HostSlots,UCHAR LuDepth,BOOLEAN ValidReply) {
+  UCHAR *Response=Dma+MTK_UFS_RESPONSE_OFFSET;
+  Reset();
+  Reg[0]|=HostSlots-1;
+  CHECK(Find()==SP_RETURN_FOUND && Config.MaxNumberOfIO==D.DmaSlots &&
+        Config.InitialLunQueueDepth==D.DmaSlots && Config.MultipleRequestPerLu);
+  CHECK(Initialize());
+  Finish(TRUE); CHECK(Interrupt() && D.Stage==UfsCapacity);
+  Capacity(); Finish(FALSE);
+  CHECK(Interrupt() && D.Stage==UfsUnitDescriptor && Reg[0x58/4]==1);
+  CHECK(Dma[MTK_UFS_COMMAND_OFFSET]==0x16 && Dma[MTK_UFS_COMMAND_OFFSET+12]==1 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+13]==2 && Dma[MTK_UFS_COMMAND_OFFSET+14]==2 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+19]==255);
+  FinishSlot(0,FALSE);
+  Response[0]=0x36; Response[5]=1;
+  Response[12]=1; Response[13]=2; Response[14]=2;
+  Response[11]=35; Response[32]=35; Response[33]=2;
+  Response[34]=ValidReply?2:1; Response[35]=1; Response[38]=LuDepth;
+  CHECK(Interrupt() && D.Stage==UfsReady && !D.Transport.Active);
+}
+static void QueueBlock(ULONG Index,UCHAR Lba,BOOLEAN Write) {
+  PSCSI_REQUEST_BLOCK Request=&QueueRequest[Index];
+  ReadRequest();
+  *Request=S;
+  Request->DataBuffer=QueueData[Index];
+  Request->Cdb[5]=Lba;
+  RtlFillMemory(QueueData[Index],MTK_UFS_BLOCK_BYTES,(UCHAR)(0x40+Index));
+  if(Write) { Request->Cdb[0]=0x2a; Request->SrbFlags=SRB_FLAGS_DATA_OUT; }
+  CHECK(NativeStartIo(&D,Request));
+}
+static void CheckQueuedIo(void) {
+  ULONG I,Before;
+  ReadyWithQueue(32,0,TRUE);
+  CHECK(D.DataQueueDepth==4 && Config.MaxIOsPerLun==4);
+  for(I=0;I<4;I++) QueueBlock(I,(UCHAR)(100+I),I==1);
+  CHECK(D.BlockCount==4 && D.WaitingCount==4 && !Reg[0x58/4]);
+  RunDpcs();
+  CHECK(!D.WaitingCount && D.Transport.Active==0x0f && Reg[0x58/4]==0x0f);
+  CHECK(Dma[MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET]==0x41);
+  /* Slots may finish out of order. A new completion reasserting UTRCS
+   * during the acknowledgement must not be mistaken for a stuck IRQ. */
+  RtlFillMemory(Dma+2*MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET,MTK_UFS_BLOCK_BYTES,0x72);
+  FinishSlot(2,FALSE); TransferReassert=TRUE;
+  CHECK(Interrupt() && Completes==1 && D.Stage==UfsReady && D.BlockCount==3 && Reg[0x58/4]==0x0b);
+  CHECK(QueueData[2][0]==0x72 && QueueData[2][4095]==0x72 &&
+        QueueRequest[1].SrbStatus==SRB_STATUS_PENDING && D.Io.CopyReads==1);
+  QueueBlock(4,110,FALSE); RunDpcs();
+  CHECK(D.BlockCount==4 && D.Transport.Active==0x0f && D.Running[2].Request==&QueueRequest[4]);
+  ReadRequest(); S.Function=SRB_FUNCTION_FLUSH; S.SrbFlags=0; S.DataTransferLength=0;
+  CHECK(NativeStartIo(&D,&S) && D.Pending==&S);
+  RunDpcs(); CHECK(D.PendingCommand && D.Transport.Active==0x0f);
+  for(I=0;I<4;I++) FinishSlot(I,FALSE);
+  CHECK(Interrupt() && D.BlockCount==0 && Reg[0x58/4]==1 && D.Transport.Exclusive &&
+        Dma[MTK_UFS_COMMAND_OFFSET+16]==0x35 && S.SrbStatus==SRB_STATUS_PENDING);
+  Finish(FALSE);
+  CHECK(Interrupt() && S.SrbStatus==SRB_STATUS_SUCCESS && Completes==6 &&
+        !D.Transport.Active && !D.TimerArmed && D.Io.CopyWrites==1);
+
+  Reset(); Reg[0]|=31; DmaFail=2; Ready();
+  CHECK(DmaCalls==2 && D.DmaSlots==1 && D.DataQueueDepth==1 && Config.MaxIOsPerLun==1);
+  ReadyWithQueue(2,7,TRUE);
+  CHECK(D.DataQueueDepth==2 && Config.MaxIOsPerLun==2);
+  ReadyWithQueue(32,3,FALSE);
+  CHECK(D.DataQueueDepth==1);
+  ReadyWithQueue(32,2,TRUE);
+  CHECK(D.DataQueueDepth==2);
+  QueueBlock(0,100,TRUE); QueueBlock(1,100,FALSE); QueueBlock(2,101,FALSE);
+  RunDpcs();
+  CHECK(Reg[0x58/4]==1 && D.WaitingCount==2 && !D.Transport.Exclusive);
+  FinishSlot(0,FALSE); CHECK(Interrupt() && Reg[0x58/4]==3 && !D.WaitingCount);
+  FinishSlot(1,FALSE); Reg[0x20/4]=0;
+  UfsTimer(&D);
+  CHECK(QueueRequest[2].SrbStatus==SRB_STATUS_SUCCESS && D.Io.ByTimer==1 &&
+        D.BlockCount==1 && Reg[0x58/4]==1);
+  Before=Completes;
+  QueueBlock(3,100,TRUE); RunDpcs();
+  CHECK(D.BlockCount==2 && D.WaitingCount==1 && Reg[0x58/4]==1);
+  CHECK(!UfsReset(&D,0)); RunDpcs();
+  CHECK(D.StopRequested && D.DmaQuarantined && Completes==Before && !Reg[0x58/4]);
+  UfsTimer(&D);
+  CHECK(!D.StopRequested && !D.DmaQuarantined && !D.BlockCount &&
+        QueueRequest[1].SrbStatus==SRB_STATUS_BUS_RESET && QueueRequest[3].SrbStatus==SRB_STATUS_BUS_RESET &&
+        Completes==Before+2);
+
+  /* The timer can complete one request while timing out another slot. */
+  ReadyWithQueue(32,2,TRUE);
+  QueueBlock(0,100,FALSE); QueueBlock(1,110,FALSE); RunDpcs();
+  FinishSlot(1,FALSE); Reg[0x20/4]=0; PerfClock+=PerfFrequency;
+  UfsTimer(&D);
+  CHECK(D.StopRequested && D.DmaQuarantined && QueueRequest[1].SrbStatus==SRB_STATUS_SUCCESS);
+  UfsTimer(&D);
+  CHECK(!D.StopRequested && !D.BlockCount && QueueRequest[0].SrbStatus==SRB_STATUS_TIMEOUT);
+
+  ReadyWithQueue(32,2,TRUE);
+  QueueBlock(0,100,TRUE); QueueBlock(1,110,FALSE); RunDpcs();
+  CHECK(Reg[0x58/4]==3);
+  InitPowerRequest(MtkUfsMiniPowerPrepareDevice,D.MiniPowerGeneration);
+  CHECK(SubmitPowerRequest()); RunDpcs();
+  CHECK(D.MiniPowerPhase==UfsPowerPhaseWaitDrain && Reg[0x58/4]==3);
+  FinishSlot(1,FALSE); CHECK(Interrupt() && D.MiniPowerPhase==UfsPowerPhaseWaitDrain);
+  FinishSlot(0,FALSE); CHECK(Interrupt() && !D.BlockCount && D.Transport.Exclusive &&
+    D.MiniPowerPhase==UfsPowerPhaseReadBkops && Dma[MTK_UFS_COMMAND_OFFSET+12]==5);
+  FinishQuery(5,0); CHECK(Interrupt() && D.MiniPowerPhase==UfsPowerPhaseFlush);
+  Finish(FALSE); CHECK(Interrupt() && D.MiniPowerPhase==UfsPowerPhasePowerDown);
+  Finish(FALSE); CHECK(Interrupt() && D.MiniPowerState==MtkUfsMiniPowerDevicePrepared &&
+    !D.Transport.Active && !Reg[0x24/4]);
+}
+
 ULONG TestMain(void) {
   ULONG I,Before,WritesBefore;
   Reset(); CHECK(DriverEntry(NULL,NULL)==STATUS_NOT_SUPPORTED);
@@ -1794,6 +1922,7 @@ ULONG TestMain(void) {
   CHECK(Registered.HwFindAdapter==(PVOID)UfsFind && Registered.HwStartIo==NativeStartIo);
   CHECK(Registered.HwInitialize==UfsInitialize && Registered.HwInterrupt==UfsInterrupt && Registered.HwResetBus==UfsReset);
   CHECK(Registered.AdapterInterfaceType==ACPIBus && Registered.SrbExtensionSize==16 && Registered.NumberOfAccessRanges==2);
+  CHECK(Registered.TaggedQueuing && Registered.MultipleRequestPerLu);
   CHECK(Registered.SrbTypeFlags==SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK && Registered.HwBuildIo==UfsBuildIo &&
         !Registered.HwFreeAdapterResources);
   RegisteredBuildIo=Registered.HwBuildIo;
@@ -2213,7 +2342,7 @@ ULONG TestMain(void) {
     Reset(); Ready(); Before=Completes;
     ReadRequest(); S.Function=SRB_FUNCTION_SHUTDOWN; S.DataTransferLength=0; S.SrbFlags=0;
     CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
-    if(I==1) { Finish(FALSE); CHECK(Interrupt() && D.Transport.ActiveLun==MTK_UFS_DEVICE_WLUN); }
+    if(I==1) { Finish(FALSE); CHECK(Interrupt() && D.Transport.Slot[0].Lun==MTK_UFS_DEVICE_WLUN); }
     Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
     Dma[MTK_UFS_RESPONSE_OFFSET+11]=20; Dma[MTK_UFS_RESPONSE_OFFSET+33]=18;
     Dma[MTK_UFS_RESPONSE_OFFSET+34]=0x70; Dma[MTK_UFS_RESPONSE_OFFSET+36]=3;
@@ -2270,6 +2399,7 @@ ULONG TestMain(void) {
   CheckAndroidProtection();
   CheckGptView();
   CheckDirectIo();
+  CheckQueuedIo();
   CheckDump();
   CheckHibernationHost();
   /* MtkInit: initialization events reach the registry from one PASSIVE

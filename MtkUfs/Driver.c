@@ -29,7 +29,7 @@
  *    on), and PRM, ACPI and the Infra resets are out of reach in dump mode;
  *    after StopHost, a fault or a SHUTDOWN request (HCE off) the dump copy
  *    refuses without an MMIO access.
- *  - It masks interrupts, lets a command in flight finish (or clears it),
+ *  - It masks interrupts and drains or clears every live slot,
  *    stops both lists and clears their bases, leaves Hibernate8 if the
  *    link is in it (DME_SET VS_UNIPROPOWERDOWNCONTROL 0, then
  *    DME_HIBERNATE_EXIT, as Linux ufs-mediatek), attaches the transport to
@@ -94,6 +94,7 @@
 #ifndef UFS_DUMP_HIBERNATION
 #define UFS_DUMP_HIBERNATION 1
 #endif
+#define UFS_IS_TRANSFER_COMPLETE 1U
 #define UFS_IS_UPMS  (1U<<4)
 #define UFS_IS_UHXS  (1U<<5)
 #define UFS_IS_UHES  (1U<<6)
@@ -136,7 +137,7 @@ typedef enum {
   UfsPowerPhaseRestartCapacity
 } UFS_POWER_PHASE;
 
-typedef enum { UfsStopped, UfsStarting, UfsNop, UfsCapacity, UfsReady, UfsGptHeader, UfsGptEntries } UFS_STAGE;
+typedef enum { UfsStopped, UfsStarting, UfsNop, UfsCapacity, UfsReady, UfsGptHeader, UfsGptEntries, UfsUnitDescriptor } UFS_STAGE;
 typedef enum { UfsShutdownNone, UfsShutdownCache, UfsShutdownPowerDown, UfsShutdownHibernate8 } UFS_SHUTDOWN_PHASE;
 typedef enum { UfsStopNone, UfsStopDisableHce, UfsStopDetachLists } UFS_STOP_MODE;
 /* Initialization and stop events, kept like MtkFindAdapter under
@@ -165,7 +166,8 @@ C_ASSERT(sizeof(UFS_INIT_RECORD)==24+80+12*UFS_NOTE_SLOTS);
  *  - Direct/Copy: block reads and writes the controller moved straight to
  *    the caller's pages, or through the private data area (GPT blocks, and
  *    requests whose pages the PRDT cannot describe); Other: every other
- *    command. Bytes and BusyUs (StartIo to completion) cover all of them.
+ *    command. BusyUs sums the elapsed time of individual requests from
+ *    StartIo to completion. Concurrent requests contribute overlapping time.
  *  - ByInterrupt/ByTimer: completions the interrupt found, or only the
  *    UFS_TICK_US backup timer. */
 #define UFS_IO_ALERT_SECONDS 2U
@@ -185,6 +187,12 @@ C_ASSERT(FIELD_OFFSET(UFS_IO_RECORD,ReadBytes)==96);
  * PA_MAXRXHSGEAR (UniPro 1.6). The stock LK leaves FAST HS-G3 on one lane. */
 static const USHORT UfsLinkAttributes[UFS_LINK_ATTRIBUTES]={
   0x1571,0x1583,0x1568,0x156a,0x1580,0x1560,0x1581,0x1561,0x1587};
+typedef struct {
+  PSCSI_REQUEST_BLOCK Request;
+  ULONGLONG Lba, QueuedAt, Timeout;
+  ULONG Blocks;
+  BOOLEAN Write;
+} UFS_BLOCK_IO;
 typedef struct _UFS_DEVICE {
   STOR_DPC Dpc;
   PUCHAR Registers;
@@ -192,6 +200,10 @@ typedef struct _UFS_DEVICE {
   ULONGLONG Physical;
   volatile UCHAR *Dma;
   MTK_UFS_TRANSPORT Transport;
+  /* Bulk SRBs wait in FIFO order before taking a hardware slot. Pending is
+   * the exclusive SRB, serviced after all earlier bulk SRBs have drained. */
+  UFS_BLOCK_IO Waiting[MTK_UFS_MAX_TRANSFER_SLOTS], Running[MTK_UFS_MAX_TRANSFER_SLOTS];
+  ULONG DmaSlots, DataQueueDepth, BlockCount, WaitingHead, WaitingCount;
   PSCSI_REQUEST_BLOCK Pending;
   ULONGLONG Started, Timeout, PerformanceFrequency;
   UFS_STAGE Stage;
@@ -266,6 +278,9 @@ typedef struct {
   PSCSI_REQUEST_BLOCK Request;
   PSTOR_SCATTER_GATHER_LIST List;
 } UFS_START;
+static BOOLEAN UfsIoPending(const UFS_DEVICE *D) {
+  return (BOOLEAN)(D->Pending || D->BlockCount);
+}
 static void UfsGptRead(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Transferred);
 static ULONG UfsDumpFind(UFS_DEVICE *D,PPORT_CONFIGURATION_INFORMATION Config);
 static BOOLEAN UfsDumpRecover(UFS_DEVICE *D);
@@ -450,24 +465,22 @@ static BOOLEAN UfsLatchedErrorsFatal(UFS_DEVICE *D) {
   return FALSE;
 }
 /* Interrupt lock held: one finished request in the MtkIo record. */
-static void UfsIoDoneLocked(UFS_DEVICE *D,UCHAR Status,ULONG Bytes) {
+static void UfsRecordIoLocked(UFS_DEVICE *D,UCHAR Opcode,BOOLEAN Block,BOOLEAN Write,BOOLEAN Direct,
+                              ULONGLONG QueuedAt,UCHAR Status,ULONG Bytes) {
   UFS_IO_RECORD *R=&D->Io;
   ULONGLONG Now=UfsNow(D),Us=0;
-  BOOLEAN Block=(BOOLEAN)(D->PendingCdbLength && (D->PendingCdb[0]==0x08 || D->PendingCdb[0]==0x28 ||
-    D->PendingCdb[0]==0xa8 || D->PendingCdb[0]==0x88 || D->PendingCdb[0]==0x0a ||
-    D->PendingCdb[0]==0x2a || D->PendingCdb[0]==0xaa || D->PendingCdb[0]==0x8a));
-  if(Now!=MAXULONGLONG && D->IoStart!=MAXULONGLONG && Now>=D->IoStart && D->PerformanceFrequency)
-    Us=(Now-D->IoStart)*1000000ULL/D->PerformanceFrequency;
+  if(Now!=MAXULONGLONG && QueuedAt!=MAXULONGLONG && Now>=QueuedAt && D->PerformanceFrequency)
+    Us=(Now-QueuedAt)*1000000ULL/D->PerformanceFrequency;
   if(!Block) R->Other++;
-  else if(D->PendingWrite) { if(D->PendingDirect) R->DirectWrites++; else R->CopyWrites++; }
-  else { if(D->PendingDirect) R->DirectReads++; else R->CopyReads++; }
+  else if(Write) { if(Direct) R->DirectWrites++; else R->CopyWrites++; }
+  else { if(Direct) R->DirectReads++; else R->CopyReads++; }
   const BOOLEAN Failed=SRB_STATUS(Status)!=SRB_STATUS_SUCCESS && SRB_STATUS(Status)!=SRB_STATUS_DATA_OVERRUN;
   if(Failed) R->Errors++;
-  if(D->PendingWrite) R->WriteBytes+=Bytes; else R->ReadBytes+=Bytes;
+  if(Write) R->WriteBytes+=Bytes; else R->ReadBytes+=Bytes;
   if(D->ServiceWork&UFS_DPC_WORK_INTERRUPT) R->ByInterrupt++;
   else if(D->ServiceWork&UFS_DPC_WORK_TIMER) R->ByTimer++;
   R->BusyUs+=Us;
-  if(Us>R->MaxUs) { R->MaxUs=(ULONG)(Us>MAXULONG?MAXULONG:Us); R->MaxOpcode=D->PendingCdb[0]; }
+  if(Us>R->MaxUs) { R->MaxUs=(ULONG)(Us>MAXULONG?MAXULONG:Us); R->MaxOpcode=Opcode; }
   if(!Failed && Us<UFS_IO_SLOW_US) return;
   // A missing clock still permits one failure record, never a retry loop.
   if(D->IoAlertSeen) {
@@ -478,6 +491,12 @@ static void UfsIoDoneLocked(UFS_DEVICE *D,UCHAR Status,ULONG Bytes) {
   D->IoAlertSeen=TRUE;
   D->IoAlert=Now;
   D->IoDirty=TRUE;
+}
+static void UfsIoDoneLocked(UFS_DEVICE *D,UCHAR Status,ULONG Bytes) {
+  UCHAR Opcode=D->PendingCdb[0];
+  BOOLEAN Block=(BOOLEAN)(D->PendingCdbLength && (Opcode==0x08 || Opcode==0x28 || Opcode==0xa8 ||
+    Opcode==0x88 || Opcode==0x0a || Opcode==0x2a || Opcode==0xaa || Opcode==0x8a));
+  UfsRecordIoLocked(D,Opcode,Block,D->PendingWrite,D->PendingDirect,D->IoStart,Status,Bytes);
 }
 static BOOLEAN UfsCompletePending(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,UCHAR Status,ULONG Bytes) {
   STOR_LOCK_HANDLE Lock;
@@ -647,7 +666,7 @@ static void UfsRecordFlush(UFS_DEVICE *D) {
     InterlockedExchange(&D->RecordQueued,0);
 }
 /* The adapter as both the live driver and its dump copy report it. */
-static void UfsConfigure(PPORT_CONFIGURATION_INFORMATION Config) {
+static void UfsConfigure(PPORT_CONFIGURATION_INFORMATION Config,ULONG Slots) {
   Config->NumberOfBuses=1; Config->MaximumNumberOfTargets=1; Config->MaximumNumberOfLogicalUnits=1;
   Config->InitiatorBusId[0]=0xff;
   Config->MaximumTransferLength=MTK_UFS_DATA_BYTES; Config->NumberOfPhysicalBreaks=33;
@@ -659,13 +678,13 @@ static void UfsConfigure(PPORT_CONFIGURATION_INFORMATION Config) {
   /* Storport fails START with STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182)
    * after HwFindAdapter returns FOUND unless NeedPhysicalAddresses,
    * TaggedQueuing, ScatterGather and Master are all TRUE (WinPE 26100
-   * storport.sys). One request at a time still holds: MaxNumberOfIO,
-   * MaxIOsPerLun and InitialLunQueueDepth are 1. */
+   * storport.sys). Storport can deliver this many SRBs; bLUQueueDepth
+   * further limits how many of them the live driver submits at once. */
   Config->NeedPhysicalAddresses=TRUE; Config->TaggedQueuing=TRUE;
-  Config->AutoRequestSense=TRUE; Config->MultipleRequestPerLu=FALSE;
+  Config->AutoRequestSense=TRUE;
   Config->SynchronizationModel=StorSynchronizeFullDuplex; Config->VirtualDevice=FALSE;
   Config->Dma64BitAddresses=SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED; Config->DmaAddressWidth=36;
-  Config->MaxNumberOfIO=1; Config->MaxIOsPerLun=1; Config->InitialLunQueueDepth=1;
+  Config->MaxNumberOfIO=Slots; Config->MaxIOsPerLun=Slots; Config->InitialLunQueueDepth=Slots;
   Config->SrbType=SRB_TYPE_SCSI_REQUEST_BLOCK; Config->AddressType=STORAGE_ADDRESS_TYPE_BTL8;
 }
 ULONG UfsFind(PVOID Extension,PVOID Context,PVOID BusInfo,PCHAR Arguments,
@@ -674,7 +693,7 @@ ULONG UfsFind(PVOID Extension,PVOID Context,PVOID BusInfo,PCHAR Arguments,
   PACCESS_RANGE Ranges;
   volatile ULONG *Handoff=NULL;
   STOR_PHYSICAL_ADDRESS Address,Physical,AlignedPhysical;
-  ULONG I,RegIndex=MAXULONG,HandIndex=MAXULONG,Contiguous,Offset;
+  ULONG I,RegIndex=MAXULONG,HandIndex=MAXULONG,Contiguous,Offset,DmaBytes;
   UNREFERENCED_PARAMETER(Context); UNREFERENCED_PARAMETER(BusInfo);
   if(!D || !Again) return SP_RETURN_BAD_CONFIG;
   *Again=FALSE;
@@ -719,20 +738,30 @@ ULONG UfsFind(PVOID Extension,PVOID Context,PVOID BusInfo,PCHAR Arguments,
   if(!D->Registers) return UfsFindRecord(D,Config,UfsFindMapRegisters,SP_RETURN_ERROR);
   D->FindRegs[0]=UfsRead(D,0x34); D->FindRegs[1]=UfsRead(D,0x30); D->FindRegs[2]=UfsRead(D,0x20);
   D->FindRegs[3]=UfsRead(D,0x18); D->FindRegs[4]=UfsRead(D,0x50);
-  UfsConfigure(Config);
-  D->Allocation=StorPortGetUncachedExtension(D,Config,MTK_UFS_DMA_BYTES+1023);
+  D->DmaSlots=MtkUfsTransportSlotCount(UfsRead(D,0));
+  DmaBytes=D->DmaSlots*MTK_UFS_DMA_BYTES;
+  UfsConfigure(Config,D->DmaSlots);
+  D->Allocation=StorPortGetUncachedExtension(D,Config,DmaBytes+1023);
+  if(!D->Allocation && D->DmaSlots>1) {
+    /* Contiguous DMA can be scarce at boot. Keep the original one-slot
+     * allocation available when the larger common buffer cannot be made. */
+    D->DmaSlots=1;
+    DmaBytes=MTK_UFS_DMA_BYTES;
+    UfsConfigure(Config,1);
+    D->Allocation=StorPortGetUncachedExtension(D,Config,DmaBytes+1023);
+  }
   if(!D->Allocation) goto Fail;
-  Contiguous=MTK_UFS_DMA_BYTES+1023;
+  Contiguous=DmaBytes+1023;
   Physical=StorPortGetPhysicalAddress(D,NULL,D->Allocation,&Contiguous);
   Offset=(ULONG)((0-(ULONGLONG)Physical.QuadPart)&1023U);
-  if(Contiguous<MTK_UFS_DMA_BYTES+Offset || (ULONGLONG)Physical.QuadPart>MAXULONGLONG-Offset) goto Fail;
+  if(Contiguous<DmaBytes+Offset || (ULONGLONG)Physical.QuadPart>MAXULONGLONG-Offset) goto Fail;
   D->Dma=(volatile UCHAR *)D->Allocation+Offset;
-  Contiguous=MTK_UFS_DMA_BYTES;
+  Contiguous=DmaBytes;
   AlignedPhysical=StorPortGetPhysicalAddress(D,NULL,(PVOID)D->Dma,&Contiguous);
-  if(Contiguous<MTK_UFS_DMA_BYTES || AlignedPhysical.QuadPart!=Physical.QuadPart+Offset ||
+  if(Contiguous<DmaBytes || AlignedPhysical.QuadPart!=Physical.QuadPart+Offset ||
      ((ULONGLONG)AlignedPhysical.QuadPart&1023U) || ((ULONG_PTR)D->Dma&7U) ||
      (ULONGLONG)AlignedPhysical.QuadPart>=0x1000000000ULL ||
-     MTK_UFS_DMA_BYTES>0x1000000000ULL-(ULONGLONG)AlignedPhysical.QuadPart) goto Fail;
+     DmaBytes>0x1000000000ULL-(ULONGLONG)AlignedPhysical.QuadPart) goto Fail;
   D->Physical=(ULONGLONG)AlignedPhysical.QuadPart;
   /* For the dump copy (UfsDumpFind): this extension, whose state says
    * whether the host is still powered, and a DMA area of the same size. */
@@ -787,7 +816,8 @@ static BOOLEAN UfsStartTransport(UFS_DEVICE *D,BOOLEAN RestartStopped) {
   /* Attach validates PRM's fresh live-HCE/idle-list contract before writes.
    * If a write partially acquires ownership, publish it even on failure so
    * the existing stop/quarantine path retains the DMA allocation. */
-  Status=MtkUfsTransportAttach(Transport,&Io,D->Dma,MTK_UFS_DMA_BYTES,D->Physical);
+  Status=MtkUfsTransportAttachSlots(Transport,&Io,D->Dma,D->DmaSlots*MTK_UFS_DMA_BYTES,
+                                    D->Physical,D->DmaSlots);
   UfsNote(D,Status,RestartStopped);
   if(RestartStopped && Fresh.Attached) D->Transport=Fresh;
   if(Status!=MtkUfsIoSuccess) {
@@ -795,6 +825,8 @@ static BOOLEAN UfsStartTransport(UFS_DEVICE *D,BOOLEAN RestartStopped) {
     if(D->Transport.Attached) UfsStop(D,SRB_STATUS_ERROR);
     return FALSE;
   }
+  if(!RestartStopped || !D->DataQueueDepth) D->DataQueueDepth=1;
+  if(D->DataQueueDepth>D->Transport.SlotCount) D->DataQueueDepth=D->Transport.SlotCount;
   Status=MtkUfsTransportNop(&D->Transport);
   if(Status!=MtkUfsIoSuccess) { UfsNote(D,Status,0); UfsStop(D,SRB_STATUS_ERROR); return FALSE; }
   D->Stage=UfsNop; D->CapacityAttempts=1; D->Started=UfsNow(D); D->Timeout=UFS_INIT_TIMEOUT_100NS;
@@ -1085,9 +1117,8 @@ static void UfsPublishDisk(UFS_DEVICE *D) {
   StorPortNotification(BusChangeDetected,D,0);
 }
 
-/* Read the primary GPT on LU2 before opening it to classpnp. The controller
- * has one slot. These two asynchronous reads use the normal transport and
- * its timeout, with no SRB or caller buffer outstanding. */
+/* Read the primary GPT before opening LU2 to classpnp. Initialization
+ * uses exclusive slot-zero commands without an SRB or caller buffer. */
 static void UfsReadLayout(UFS_DEVICE *D,UFS_STAGE Stage,ULONG Lba,ULONG Blocks) {
   UCHAR Read[10]={0x28,0,(UCHAR)(Lba>>24),(UCHAR)(Lba>>16),(UCHAR)(Lba>>8),(UCHAR)Lba,
                   0,(UCHAR)(Blocks>>8),(UCHAR)Blocks,0};
@@ -1122,6 +1153,21 @@ static void UfsLayoutComplete(UFS_DEVICE *D,MTK_UFS_IO_STATUS Status,const MTK_U
   UfsNote(D,Status,D->Gpt.Writable);
   UfsPublishDisk(D);
 }
+static void UfsReadPrimaryGpt(UFS_DEVICE *D) {
+  MtkGptViewInit(&D->Gpt,MTK_UFS_BLOCK_BYTES);
+  UfsReadLayout(D,UfsGptHeader,1,1);
+}
+static void UfsApplyUnitQueueDepth(UFS_DEVICE *D,MTK_UFS_IO_STATUS Status,const MTK_UFS_IO_RESULT *Result) {
+  /* Android ufshcd_lu_init: zero uses the host's limit; a nonzero per-LU
+   * limit clamps it. A rejected or malformed reply keeps depth one. */
+  if(Status==MtkUfsIoSuccess) {
+    D->DataQueueDepth=D->Transport.SlotCount;
+    if(Result->UnitQueueDepth && Result->UnitQueueDepth<D->DataQueueDepth)
+      D->DataQueueDepth=Result->UnitQueueDepth;
+  }
+  UfsNote(D,Status,D->DataQueueDepth);
+  UfsReadPrimaryGpt(D);
+}
 static void UfsService(UFS_DEVICE *D) {
   MTK_UFS_IO_RESULT Result;
   MTK_UFS_IO_STATUS Status;
@@ -1146,6 +1192,10 @@ static void UfsService(UFS_DEVICE *D) {
   Status=MtkUfsTransportPoll(&D->Transport,&Result);
   if(Status==MtkUfsIoPending) {
     if(UfsTimedOut(D,D->Started,D->Timeout)) UfsStop(D,SRB_STATUS_TIMEOUT);
+    return;
+  }
+  if(D->Stage==UfsUnitDescriptor && (Status==MtkUfsIoSuccess || Status==MtkUfsIoCommandError)) {
+    UfsApplyUnitQueueDepth(D,Status,&Result);
     return;
   }
   if((D->Stage==UfsGptHeader || D->Stage==UfsGptEntries) &&
@@ -1178,8 +1228,14 @@ static void UfsService(UFS_DEVICE *D) {
       UfsNote(D,Result.Transferred,Block); UfsNote(D,(ULONG)(Last>>32),(ULONG)Last);
       UfsStop(D,SRB_STATUS_ERROR); return;
     }
-    MtkGptViewInit(&D->Gpt,MTK_UFS_BLOCK_BYTES);
-    UfsReadLayout(D,UfsGptHeader,1,1);
+    if(D->Transport.SlotCount>1) {
+      Status=MtkUfsTransportReadUnitQueueDepth(&D->Transport);
+      if(Status!=MtkUfsIoSuccess) { UfsNoteFault(D,Status); UfsStop(D,SRB_STATUS_ERROR); return; }
+      D->Stage=UfsUnitDescriptor;
+      D->Started=UfsNow(D);
+      return;
+    }
+    UfsReadPrimaryGpt(D);
     return;
   }
   S=D->Pending;
@@ -1342,6 +1398,150 @@ static const VOID *UfsGptWriteData(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
   }
   return D->GptWrite;
 }
+/* Keep GPT operations and ordered SCSI requests on the exclusive path.
+ * The usable LBA bounds exclude both GPTs even before Windows reads them. */
+static BOOLEAN UfsQueueBlockLocked(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,const UCHAR *Cdb,ULONG Length,
+                                  ULONG Bytes,BOOLEAN Write,ULONGLONG Timeout) {
+  ULONGLONG Lba;
+  ULONG Blocks,Index;
+  UFS_BLOCK_IO *Io;
+  if(D->DmaSlots<=1 || !Bytes || !D->Gpt.PrimaryKnown ||
+     ((S->SrbFlags&SRB_FLAGS_QUEUE_ACTION_ENABLE) && S->QueueAction!=SRB_SIMPLE_TAG_REQUEST) ||
+     !UfsBlockRange(Cdb,Length,&Lba,&Blocks) || Lba<D->Gpt.FirstUsable || Lba>D->Gpt.LastUsable ||
+     !Blocks || Blocks-1>D->Gpt.LastUsable-Lba) return FALSE;
+  if(D->BlockCount>=D->DmaSlots) {
+    UfsComplete(D,S,SRB_STATUS_BUSY,0);
+    return TRUE;
+  }
+  Index=(D->WaitingHead+D->WaitingCount)%MTK_UFS_MAX_TRANSFER_SLOTS;
+  Io=&D->Waiting[Index];
+  Io->Request=S; Io->Lba=Lba; Io->Blocks=Blocks; Io->Write=Write;
+  Io->QueuedAt=UfsNow(D); Io->Timeout=Timeout;
+  D->WaitingCount++;
+  D->BlockCount++;
+  S->SrbStatus=SRB_STATUS_PENDING;
+  UfsQueueDpcLocked(D,UFS_DPC_WORK_START);
+  return TRUE;
+}
+/* Take the FIFO head only when its range can run alongside the active I/O.
+ * Two reads may overlap. If either access writes, preserve arrival order. */
+static UFS_BLOCK_IO *UfsTakeBlockLocked(UFS_DEVICE *D,ULONG *Slot) {
+  UFS_BLOCK_IO *Head;
+  ULONG I,Free=D->DataQueueDepth;
+  if(!D->WaitingCount || D->StopRequested) return NULL;
+  Head=&D->Waiting[D->WaitingHead];
+  for(I=0;I<D->DataQueueDepth;I++) {
+    const UFS_BLOCK_IO *Active=&D->Running[I];
+    if(!Active->Request) {
+      if(Free==D->DataQueueDepth) Free=I;
+    } else if((Head->Write || Active->Write) &&
+              Head->Lba<Active->Lba+Active->Blocks && Active->Lba<Head->Lba+Head->Blocks) {
+      return NULL;
+    }
+  }
+  if(Free==D->DataQueueDepth) return NULL;
+  D->Running[Free]=*Head;
+  Head->Request=NULL;
+  D->WaitingHead=(D->WaitingHead+1)%MTK_UFS_MAX_TRANSFER_SLOTS;
+  D->WaitingCount--;
+  *Slot=Free;
+  return &D->Running[Free];
+}
+static void UfsSubmitBlocks(UFS_DEVICE *D) {
+  STOR_LOCK_HANDLE Lock;
+  ULONG I,Slot;
+  for(I=0;I<D->DataQueueDepth;I++) {
+    MTK_UFS_IO_STATUS Status;
+    UFS_BLOCK_IO *Io;
+    PSCSI_REQUEST_BLOCK S;
+    UfsLockInterrupt(D,&Lock);
+    Io=UfsTakeBlockLocked(D,&Slot);
+    UfsUnlockInterrupt(D,&Lock);
+    if(!Io) return;
+    if(UfsTimedOut(D,Io->QueuedAt,Io->Timeout)) {
+      UfsStop(D,SRB_STATUS_TIMEOUT);
+      return;
+    }
+    /* The DPC owns hardware submissions and the slot's DMA buffer.
+     * Leave InterruptLock before copying caller data into common memory. */
+    S=Io->Request;
+    Status=MtkUfsTransportBlockScsi(&D->Transport,Slot,S->Cdb,S->CdbLength,
+                                    S->DataTransferLength,Io->Write?S->DataBuffer:NULL);
+    if(Status!=MtkUfsIoSuccess) {
+      UfsNoteFault(D,Status);
+      UfsStop(D,SRB_STATUS_ERROR);
+      return;
+    }
+  }
+}
+static BOOLEAN UfsCompleteBlock(UFS_DEVICE *D,ULONG Slot,const MTK_UFS_IO_RESULT *Result) {
+  UFS_BLOCK_IO *Io=&D->Running[Slot];
+  PSCSI_REQUEST_BLOCK S=Io->Request;
+  ULONG Bytes=Result->Transferred;
+  STOR_LOCK_HANDLE Lock;
+  UCHAR Status;
+  if(!S || Bytes>S->DataTransferLength) {
+    UfsStop(D,SRB_STATUS_ERROR);
+    return FALSE;
+  }
+  S->ScsiStatus=Result->ScsiStatus;
+  if(Result->Reason) {
+    UfsNote(D,MtkUfsIoCommandError,((ULONG)Result->Reason<<24)|((ULONG)S->Cdb[0]<<16)|
+                                 ((ULONG)Result->Ocs<<8)|Result->Requeue);
+    Status=Result->Requeue?SRB_STATUS_BUSY:SRB_STATUS_ERROR;
+    Bytes=0;
+  } else if(Result->ScsiStatus) {
+    ULONG SenseBytes=Result->SenseLength;
+    Status=SRB_STATUS_ERROR;
+    Bytes=0;
+    if(SenseBytes>S->SenseInfoBufferLength) SenseBytes=S->SenseInfoBufferLength;
+    if(SenseBytes && S->SenseInfoBuffer) {
+      RtlCopyMemory(S->SenseInfoBuffer,Result->Sense,SenseBytes);
+      S->SenseInfoBufferLength=(UCHAR)SenseBytes;
+      Status|=SRB_STATUS_AUTOSENSE_VALID;
+    }
+  } else {
+    if(Bytes && !Io->Write)
+      UfsCopyOut(S->DataBuffer,D->Dma+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET,Bytes);
+    Status=Bytes==S->DataTransferLength?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN;
+  }
+  UfsLockInterrupt(D,&Lock);
+  if(UfsLatchedErrorsFatal(D) || D->IrqMaskUnverified)
+    UfsRequestStopLocked(D,SRB_STATUS_ERROR,UfsStopDisableHce);
+  if(D->StopRequested) {
+    UfsUnlockInterrupt(D,&Lock);
+    return FALSE;
+  }
+  UfsRecordIoLocked(D,S->Cdb[0],TRUE,Io->Write,FALSE,Io->QueuedAt,Status,Bytes);
+  Io->Request=NULL;
+  D->BlockCount--;
+  UfsUnlockInterrupt(D,&Lock);
+  UfsComplete(D,S,Status,Bytes);
+  return TRUE;
+}
+static void UfsServiceBlocks(UFS_DEVICE *D) {
+  MTK_UFS_IO_RESULT Results[MTK_UFS_MAX_TRANSFER_SLOTS];
+  MTK_UFS_IO_STATUS Status;
+  uint32_t Done;
+  ULONG Slot;
+  if(!D->Transport.Active) return;
+  Status=MtkUfsTransportPollBlocks(&D->Transport,Results,&Done);
+  if(Status==MtkUfsIoSuccess) {
+    for(Slot=0;Slot<D->DataQueueDepth;Slot++)
+      if((Done&(1U<<Slot)) && !UfsCompleteBlock(D,Slot,&Results[Slot])) return;
+  } else if(Status!=MtkUfsIoPending) {
+    UfsNoteFault(D,Status);
+    UfsStop(D,SRB_STATUS_ERROR);
+    return;
+  }
+  for(Slot=0;Slot<D->DataQueueDepth;Slot++) {
+    const UFS_BLOCK_IO *Io=&D->Running[Slot];
+    if(Io->Request && UfsTimedOut(D,Io->QueuedAt,Io->Timeout)) {
+      UfsStop(D,SRB_STATUS_TIMEOUT);
+      return;
+    }
+  }
+}
 static void UfsRecordStopEvidence(UFS_DEVICE *D) {
   if(!UfsHostReachable(D)) {
     D->LastIs=D->LastIe=D->LastHce=D->LastRun=D->LastDoor=UINT32_MAX;
@@ -1362,8 +1562,9 @@ static void UfsNotifyLinkDownOnce(UFS_DEVICE *D) {
 }
 static void UfsStopStep(UFS_DEVICE *D) {
   MTK_UFS_IO_STATUS Status;
-  PSCSI_REQUEST_BLOCK S=NULL;
-  UCHAR Completion=SRB_STATUS_ERROR;
+  PSCSI_REQUEST_BLOCK Aborted[MTK_UFS_MAX_TRANSFER_SLOTS], S=NULL;
+  ULONG I,Count=0;
+  UCHAR Completion;
   STOR_LOCK_HANDLE Lock;
   if(!D->StopRequested || D->StopPermanent) return;
   UfsNotifyLinkDownOnce(D);
@@ -1376,30 +1577,31 @@ static void UfsStopStep(UFS_DEVICE *D) {
     if(D->StopAttempts<UFS_STOP_RETRY_MAX) D->StopRetryPending=TRUE;
     else Status=MtkUfsIoUnsafeDma;
   }
-  if(Status==MtkUfsIoSuccess) {
+  if(Status==MtkUfsIoSuccess || Status==MtkUfsIoUnsafeDma ||
+     Status==MtkUfsIoError || Status==MtkUfsIoNotReady) {
     UfsLockInterrupt(D,&Lock);
-    D->DmaQuarantined=FALSE; D->StopRetryPending=FALSE; D->StopRequested=FALSE;
-    D->StopPermanent=FALSE; D->StopMode=UfsStopNone; D->StopAttempts=0;
-    /* IE, HCE and the lists read back off: nothing the ISR saw is pending. */
-    D->LatchedInterrupts=0; D->IrqMaskUnverified=FALSE;
+    D->StopRetryPending=FALSE;
+    Completion=D->StopStatus;
+    if(Status==MtkUfsIoSuccess) {
+      D->DmaQuarantined=FALSE; D->StopRequested=FALSE;
+      D->StopPermanent=FALSE; D->StopMode=UfsStopNone; D->StopAttempts=0;
+      D->LatchedInterrupts=0; D->IrqMaskUnverified=FALSE;
+    } else {
+      D->StopPermanent=TRUE; D->DmaQuarantined=TRUE;
+      Completion=(UCHAR)((Completion&SRB_STATUS_AUTOSENSE_VALID)|SRB_STATUS_ERROR);
+    }
     UfsCancelTimerLocked(D);
+    for(I=0;I<MTK_UFS_MAX_TRANSFER_SLOTS;I++) {
+      if(D->Running[I].Request) Aborted[Count++]=D->Running[I].Request;
+      if(D->Waiting[I].Request) Aborted[Count++]=D->Waiting[I].Request;
+      D->Running[I].Request=D->Waiting[I].Request=NULL;
+    }
+    D->BlockCount=D->WaitingCount=D->WaitingHead=0;
     if(D->StopCompletePending) {
       S=D->Pending; D->Pending=NULL; D->StopCompletePending=FALSE;
-      Completion=D->StopStatus;
     }
     UfsUnlockInterrupt(D,&Lock);
-    if(S) UfsComplete(D,S,Completion,0);
-    return;
-  }
-  if(Status==MtkUfsIoUnsafeDma || Status==MtkUfsIoError || Status==MtkUfsIoNotReady) {
-    UfsLockInterrupt(D,&Lock);
-    D->StopRetryPending=FALSE; D->StopPermanent=TRUE; D->DmaQuarantined=TRUE;
-    Completion=(UCHAR)((D->StopStatus&SRB_STATUS_AUTOSENSE_VALID)|SRB_STATUS_ERROR);
-    UfsCancelTimerLocked(D);
-    if(D->StopCompletePending) {
-      S=D->Pending; D->Pending=NULL; D->StopCompletePending=FALSE;
-    }
-    UfsUnlockInterrupt(D,&Lock);
+    for(I=0;I<Count;I++) UfsComplete(D,Aborted[I],Completion,0);
     if(S) UfsComplete(D,S,Completion,0);
     return;
   }
@@ -1410,7 +1612,7 @@ static void UfsStopStep(UFS_DEVICE *D) {
 static void UfsSubmitPending(UFS_DEVICE *D) {
   PSCSI_REQUEST_BLOCK S=D->Pending;
   MTK_UFS_IO_STATUS Status;
-  if(!D->PendingCommand) return;
+  if(!D->PendingCommand || D->BlockCount || D->StopRequested) return;
   if(!S) { UfsStop(D,SRB_STATUS_ERROR); return; }
   if(D->PendingDirect)
     Status=MtkUfsTransportScsiDirect(&D->Transport,D->PendingCdb,D->PendingCdbLength,D->PendingBytes,
@@ -1548,7 +1750,7 @@ static void UfsPowerService(UFS_DEVICE *D) {
   if(D->MiniPowerOperation==UfsPowerOpPrepareDevice) {
     if(D->MiniPowerPhase==UfsPowerPhaseWaitDrain) {
       if(UfsPowerExpired(D)) return;
-      if(D->Pending) return;
+      if(UfsIoPending(D)) return;
       if(!D->Transport.Attached || D->Transport.Active || D->Transport.UicPending ||
          D->Transport.Hibernate8CommandDone || D->DmaQuarantined) {
         UfsPowerFail(D,MtkUfsPowerWrongState); return;
@@ -1716,8 +1918,9 @@ static void UfsEnableInterruptsAndCheck(UFS_DEVICE *D) {
       } else if(Is&MTK_UFS_INTERRUPTS) {
         UfsWrite(D,0x24,0); UfsWrite(D,0x20,Is&MTK_UFS_INTERRUPTS); UfsFence(D);
         D->LatchedInterrupts|=Is&MTK_UFS_INTERRUPTS;
-        D->IrqMaskUnverified=(BOOLEAN)(UfsRead(D,0x24)!=0 ||
-           (UfsRead(D,0x20)&(Is&MTK_UFS_INTERRUPTS))!=0);
+        ULONG After=UfsRead(D,0x20);
+        D->IrqMaskUnverified=(BOOLEAN)(UfsRead(D,0x24)!=0 || After==MAXULONG ||
+           (After&Is&MTK_UFS_ERROR_INTERRUPTS)!=0);
         UfsQueueDpcLocked(D,UFS_DPC_WORK_INTERRUPT);
       } else D->IrqMaskUnverified=FALSE;
     }
@@ -1812,10 +2015,13 @@ VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgu
       (D->PendingShutdown && D->ShutdownPhase==UfsShutdownHibernate8))) {
     /* Whether the interrupt or only the backup timer found the completion. */
     D->ServiceWork=(UCHAR)(Work&(UFS_DPC_WORK_INTERRUPT|UFS_DPC_WORK_TIMER));
-    UfsService(D);
+    if(D->BlockCount) UfsServiceBlocks(D);
+    else UfsService(D);
     D->ServiceWork=0;
-    if(D->MiniPowerActive && !D->Pending && !D->StopRequested) UfsPowerService(D);
+    if(D->MiniPowerActive && !UfsIoPending(D) && !D->StopRequested) UfsPowerService(D);
   }
+  if(D->BlockCount && !D->StopRequested) UfsSubmitBlocks(D);
+  if(D->PendingCommand) UfsSubmitPending(D);
   if(D->StopRequested) UfsStopStep(D);
   UfsFinishDpc(D);
 }
@@ -1856,7 +2062,10 @@ BOOLEAN UfsInterrupt(PVOID Extension) {
   UfsWrite(D,0x20,Pending); UfsFence(D);
   Ie=UfsRead(D,0x24); Is=UfsRead(D,0x20);
   D->LastIe=Ie; D->LastIs=Is;
-  D->IrqMaskUnverified=(BOOLEAN)(Ie!=0 || Is==UINT32_MAX || (Is&Pending)!=0);
+  /* With IE masked a second slot can legitimately assert UTRCS again
+   * between the acknowledgement and this read. Poll the doorbell in DPC. */
+  D->IrqMaskUnverified=(BOOLEAN)(Ie!=0 || Is==UINT32_MAX ||
+                                (Is&Pending&~UFS_IS_TRANSFER_COMPLETE)!=0);
   D->LatchedInterrupts|=Pending;
   if(D->Stage!=UfsStopped && !D->StopRequested)
     UfsQueueDpcLocked(D,UFS_DPC_WORK_INTERRUPT);
@@ -1990,6 +2199,9 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   /* GptView.h: a write losing or overwriting a firmware partition is
    * refused as write protected (DATA PROTECT, 27h). */
   if(Write && !UfsGptWriteAllowed(D,S,Cdb,CdbLength,Bytes)) { UfsSense(D,S,7,0x27); return TRUE; }
+  Timeout=(ULONGLONG)S->TimeOutValue*10000000ULL;
+  if(!Timeout || Timeout>UFS_MAX_TIMEOUT_100NS) Timeout=UFS_MAX_TIMEOUT_100NS;
+  if(!Flush && UfsQueueBlockLocked(D,S,Cdb,CdbLength,Bytes,Write,Timeout)) return TRUE;
   S->SrbStatus=SRB_STATUS_PENDING; D->Pending=S;
   D->PendingWrite=Write; D->PendingShutdown=(BOOLEAN)(S->Function==SRB_FUNCTION_SHUTDOWN);
   D->PendingModeSense6=ModeSense6;
@@ -2001,8 +2213,7 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
     UfsDirect(D,Cdb,CdbLength,Bytes,Write,Start->List));
   D->IoStart=UfsNow(D);
   D->PendingCommand=TRUE;
-  Timeout=(ULONGLONG)S->TimeOutValue*10000000ULL;
-  D->Timeout=(!Timeout||Timeout>UFS_MAX_TIMEOUT_100NS)?UFS_MAX_TIMEOUT_100NS:Timeout;
+  D->Timeout=Timeout;
   D->Started=UfsNow(D); UfsQueueDpcLocked(D,UFS_DPC_WORK_START); return TRUE;
 }
 /* Dump copy (dumpstorport: crash dump and hibernation file writes).
@@ -2058,7 +2269,7 @@ static ULONG UfsDumpFind(UFS_DEVICE *D,PPORT_CONFIGURATION_INFORMATION Config) {
                                      UFS_MMIO_BYTES,FALSE);
   if(!D->Registers) return SP_RETURN_ERROR;
   MtkGptViewInit(&D->Gpt,MTK_UFS_BLOCK_BYTES);
-  UfsConfigure(Config);
+  UfsConfigure(Config,1);
   return SP_RETURN_FOUND;
 }
 /* Live state in which the host is enabled and clocked: the live extension
@@ -2398,7 +2609,7 @@ static UCHAR UfsPowerSrbStatus(const UFS_DEVICE *D,const SCSI_POWER_REQUEST_BLOC
     return SRB_STATUS_NO_DEVICE;
   if(!D->Registers || !D->Dma || D->StopRequested || D->StopPermanent ||
      D->DmaQuarantined || D->IrqMaskUnverified) return SRB_STATUS_ERROR;
-  if(D->MiniPowerActive || D->Pending || D->Transport.Active || D->Transport.UicPending ||
+  if(D->MiniPowerActive || UfsIoPending(D) || D->Transport.Active || D->Transport.UicPending ||
      D->Transport.Hibernate8CommandDone || D->Transport.StopInProgress) return SRB_STATUS_BUSY;
 
   D0=(BOOLEAN)(S->DevicePowerState==StorPowerDeviceD0);
@@ -2508,7 +2719,7 @@ SCSI_ADAPTER_CONTROL_STATUS UfsControl(PVOID Extension,SCSI_ADAPTER_CONTROL_TYPE
     if(D->MiniPowerActive) return ScsiAdapterControlUnsuccessful;
     if(D->Stage==UfsStopped && !D->Transport.Attached && !D->DmaQuarantined) return ScsiAdapterControlSuccess;
     D->Restartable=FALSE;
-    if(!D->Pending && !D->Transport.Active && !D->DpcRunning && !D->DpcScheduled && !D->WorkFlags &&
+    if(!UfsIoPending(D) && !D->Transport.Active && !D->DpcRunning && !D->DpcScheduled && !D->WorkFlags &&
        MtkUfsTransportDetach(&D->Transport)==MtkUfsIoSuccess) {
       D->Stage=UfsStopped; UfsCancelTimerLocked(D);
       D->Restartable=TRUE; D->InitializationAttempted=FALSE;
@@ -2556,7 +2767,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
   H.DeviceExtensionSize=DriverObject?sizeof(UFS_DEVICE):UFS_DUMP_EXTENSION_BYTES;
   H.SrbExtensionSize=16; H.NumberOfAccessRanges=2;
   H.MapBuffers=STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE; H.NeedPhysicalAddresses=TRUE;
-  H.AutoRequestSense=TRUE; H.SrbTypeFlags=SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK;
+  H.AutoRequestSense=TRUE; H.TaggedQueuing=TRUE; H.MultipleRequestPerLu=TRUE;
+  H.SrbTypeFlags=SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK;
   H.AddressTypeFlags=ADDRESS_TYPE_FLAG_BTL8;
   H.FeatureSupport=STOR_FEATURE_ADAPTER_NOT_REQUIRE_IO_PORT;
   return (NTSTATUS)T70_TRACE_RESULT((NTSTATUS)StorPortInitialize(DriverObject,RegistryPath,&H,NULL));
