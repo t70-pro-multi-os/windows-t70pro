@@ -645,7 +645,8 @@ static void RecordRawLumaDiagnostic(MTK_CAPTURE_ENGINE *E, const MTK_ISP_RAW_FRA
         return;
     MTK_ISP_PERIODIC_COMPONENT RawComponent, LumaComponent;
     if (!MtkIspMeasureRawRowPeriodic(Raw, &Plan->Geometry, E->Sensor.BlackLevel, &RawComponent) ||
-        !MtkIspMeasureOutputLumaPeriodic(Output, Layout->Width, Layout->Height, Layout->Format, &LumaComponent))
+        !MtkIspMeasureOutputLumaPeriodic(Output, Layout->Width, Layout->Height,
+                                         Plan->Geometry.Rotation, Layout->Format, &LumaComponent))
         return;
 
     MTK_CAPTURE_RAW_LUMA_DIAG_RECORD *R =

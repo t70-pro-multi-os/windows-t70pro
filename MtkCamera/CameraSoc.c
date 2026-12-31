@@ -710,17 +710,21 @@ static MTK_CAM_STATUS AttachReceiver(MTK_CAM_SOC *C, const CAM_RECEIVER_PATH *P,
     MTK_CAM_STATUS S;
 
     Stage(C, MtkCamStageSeninfMux);
-    /* setSeninfMuxCrop (0x5acc0) uses inclusive eight-pixel groups.
-     * The TG sees only the resulting window and starts at column zero. */
-    if (T->GrabX) {
+    S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_1, 0x30Fu | MUX_CROP_EN,
+            8u | (P->Clock->MuxMode << 8));
+    if (S == MtkCamOk) S = APPLY(C, MtkCamSeninf, Base, MuxInit);
+    /* setSeninfMuxCrop uses inclusive eight-pixel groups. Program and
+     * check the window after the reset so the TG sees the DMA line width. */
+    if (S == MtkCamOk && T->GrabX) {
         uint32_t First = T->GrabX / 8u;
         uint32_t Last = First + T->Width / 8u - 1u;
-        S = Rmw(C, MtkCamSeninf, Base + MUX_CROP_PIX_CTRL, 0x0FFF0FFFu, First | (Last << 16));
-        if (S != MtkCamOk) return Fail(C, S, Base + MUX_CROP_PIX_CTRL);
+        const FIELD Crop[] = {
+            {MUX_CROP_PIX_CTRL, 0x0FFF0FFFu, First | (Last << 16)},
+            {MUX_CTRL_1, MUX_CROP_EN, MUX_CROP_EN}
+        };
+        S = APPLY(C, MtkCamSeninf, Base, Crop);
+        if (S == MtkCamOk) S = VERIFY(C, MtkCamSeninf, Base, Crop);
     }
-    S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_1, 0x30Fu | MUX_CROP_EN,
-            8u | (P->Clock->MuxMode << 8) | (T->GrabX ? MUX_CROP_EN : 0u));
-    if (S == MtkCamOk) S = APPLY(C, MtkCamSeninf, Base, MuxInit);
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_MUX_CTRL + 4u * (Sen / 4u), 0xFu << Step, Sen << Step);
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 0, 1u);
     if (S != MtkCamOk) return Fail(C, S, Base);
@@ -823,12 +827,26 @@ static MTK_CAM_STATUS EnableCaptureClocks(MTK_CAM_SOC *C)
     return APPLY(C, MtkCamCamsv, 0, Clocks);
 }
 
+static MTK_CAM_STATUS CaptureLayout(MTK_CAM_SOC *C, int ReadBack)
+{
+    const MTK_CAM_STREAM *T = &C->Stream;
+    const CAM_PIXEL_CLOCK *Clock = &PixelClock[T->TwoPixels];
+    const FIELD Layout[] = {
+        {SV_TG_GRAB_PXL, ~0u, T->Width << 16}, {SV_TG_GRAB_LIN, ~0u, T->Height << 16},
+        {SV_FMT_SEL, ~0u, 1u}, {SV_PAK, 0x7Fu, Clock->Packer},
+        {SV_IMGO_OFST, ~0u, 0}, {SV_IMGO_CROP, ~0u, 0},
+        {SV_IMGO_XSIZE, ~0u, LineBytes(T) - 1u}, {SV_IMGO_YSIZE, ~0u, T->Height - 1u},
+        {SV_IMGO_STRIDE, ~0u, T->Stride | Clock->StrideMode}
+    };
+    if (ReadBack) return VERIFY(C, MtkCamCamsv, 0, Layout);
+    return APPLY(C, MtkCamCamsv, 0, Layout);
+}
+
 /* CAMSV registers, timing and stride all describe the same RAW10 window.
  * Program the whole window with the viewfinder, interrupt and IMGO closed. */
 static MTK_CAM_STATUS ConfigureCapture(MTK_CAM_SOC *C)
 {
-    const MTK_CAM_STREAM *T = &C->Stream;
-    const CAM_PIXEL_CLOCK *Clock = &PixelClock[T->TwoPixels];
+    const CAM_PIXEL_CLOCK *Clock = &PixelClock[C->Stream.TwoPixels];
     const MTK_CAMSV_CONFIG *Dma = &MtkCamsvConfig[C->Io.Camsv];
     const FIELD Quiescent[] = {
         {SV_MODULE_EN, 0x31FF0048u | SV_EN_DB | SV_EN_IMGO | SV_EN_PAK | SV_EN_TG, 0},
@@ -841,15 +859,8 @@ static MTK_CAM_STATUS ConfigureCapture(MTK_CAM_SOC *C)
         {SV_IMGO_CON2, ~0u, Dma->ImgoCon[1]},
         {SV_IMGO_CON3, ~0u, Dma->ImgoCon[2]}
     };
-    const FIELD Layout[] = {
-        {SV_TG_GRAB_PXL, ~0u, T->Width << 16}, {SV_TG_GRAB_LIN, ~0u, T->Height << 16},
-        {SV_FMT_SEL, ~0u, 1u}, {SV_PAK, 0x7Fu, Clock->Packer},
-        {SV_IMGO_OFST, ~0u, 0}, {SV_IMGO_CROP, ~0u, 0},
-        {SV_IMGO_XSIZE, ~0u, LineBytes(T) - 1u}, {SV_IMGO_YSIZE, ~0u, T->Height - 1u},
-        {SV_IMGO_STRIDE, ~0u, T->Stride | Clock->StrideMode}
-    };
     MTK_CAM_STATUS S = APPLY(C, MtkCamCamsv, 0, Quiescent);
-    if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Layout);
+    if (S == MtkCamOk) S = CaptureLayout(C, 0);
     if (S != MtkCamOk) return S;
 
     /* The FBC counter reset has its own pulse (isp_6s FBC_CTRL_1).
@@ -873,7 +884,7 @@ static MTK_CAM_STATUS ConfigureCapture(MTK_CAM_SOC *C)
         {SV_MODULE_EN, 0, SV_EN_TG | SV_EN_PAK | SV_EN_IMGO}
     };
     S = APPLY(C, MtkCamCamsv, 0, Writers);
-    return S == MtkCamOk ? VERIFY(C, MtkCamCamsv, 0, Layout) : S;
+    return S == MtkCamOk ? CaptureLayout(C, 1) : S;
 }
 
 /* Power and reset the DMA engine, set the static register bank, then submit
@@ -979,6 +990,7 @@ MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM_DMA_SAMPLE
         /* Commit the static bank and first address pair while there is
          * no submit command to replay. Check the bank the DMA will use. */
         S = Fail(C, Rmw(C, MtkCamCamsv, SV_MODULE_EN, 0, SV_EN_DB), SV_MODULE_EN);
+        if (S == MtkCamOk) S = CaptureLayout(C, 1);
         if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_IMGO_BASE, &Seen);
         if (S == MtkCamOk && Seen != Address) S = Fail(C, MtkCamIoError, SV_IMGO_BASE);
         if (S == MtkCamOk) S = ReadCaptureRegister(C, SV_IMGO_FH_BASE, &Seen);

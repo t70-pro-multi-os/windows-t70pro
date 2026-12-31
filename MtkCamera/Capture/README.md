@@ -44,9 +44,10 @@ Formats come from the slot's streaming mode as the hub reports it
 (`MTK_CAMERA_SENSOR_INFO`), so the filter factory is created only after the
 first successful hub query. The rear and front outputs are landscape after
 the ISP applies their mounting correction; the auxiliary endpoint remains
-unrotated. The rear OV13855 reaches Capture as a 1280x1568 window at
-sensor X=416, with a 1600-byte RAW10 pitch. The 1176x1568 standard crop then
-starts at sensor X=468, and the 882x1568 widescreen crop at sensor X=614.
+unrotated. The standard hub supplies the rear OV13855 as a 1536x1568
+window at sensor X=288 with a 1920-byte RAW10 pitch. The 1176x1568 standard
+crop starts at sensor X=468 and the 882x1568 widescreen crop at sensor
+X=614. These output crops also work with the earlier 1280-column hub.
 Sizes are listed in corrected output coordinates:
 
 * the largest centred 4:3 window, read 1:1 after exchanging the render axes

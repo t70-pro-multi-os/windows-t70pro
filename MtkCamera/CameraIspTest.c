@@ -811,12 +811,12 @@ static void PeriodicDiagnostic(void)
     MTK_ISP_OUTPUT Output = {Nv12, NvStride, Nv12 + NvPlane1, NvStride,
                              NvPlane1, (uint32_t)(sizeof(Nv12) - NvPlane1)};
     MTK_ISP_PERIODIC_COMPONENT NvComponent, YuyComponent;
-    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspNv12, &NvComponent));
+    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspRotationCounterClockwise90, MtkIspNv12, &NvComponent));
     CHECK(NvComponent.Samples == OutputWidth && NvComponent.CosQ8 > 512 &&
           abs(NvComponent.SinQ8) < NvComponent.CosQ8 / 5);
 
     const uint32_t YuyStride = 128;
-    uint8_t Yuy2[YuyStride * OutputHeight];
+    uint8_t Yuy2[YuyStride * OutputWidth];
     memset(Yuy2, 0xA5, sizeof(Yuy2));
     for (uint32_t Y = 0; Y < OutputHeight; ++Y) {
         for (uint32_t X = 0; X < OutputWidth; ++X) {
@@ -825,11 +825,31 @@ static void PeriodicDiagnostic(void)
         }
     }
     Output = (MTK_ISP_OUTPUT){Yuy2, YuyStride, NULL, 0, sizeof(Yuy2), 0};
-    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspYuy2, &YuyComponent));
+    CHECK(MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspRotationCounterClockwise90, MtkIspYuy2, &YuyComponent));
     CHECK(YuyComponent.Samples == OutputWidth && YuyComponent.CosQ8 == NvComponent.CosQ8 &&
           YuyComponent.SinQ8 == NvComponent.SinQ8);
+    /* Source rows must keep the same measured phase at every output rotation. */
+    for (uint32_t I = MtkIspRotationNone; I <= MtkIspRotation180; ++I) {
+        MTK_ISP_ROTATION Rotation = (MTK_ISP_ROTATION)I;
+        const int Columns = MtkIspRotationSwapsAxes(Rotation);
+        const int Reverse = Rotation == MtkIspRotationClockwise90 || Rotation == MtkIspRotation180;
+        const uint32_t W = Columns ? OutputWidth : OutputHeight;
+        const uint32_t H = Columns ? OutputHeight : OutputWidth;
+        MTK_ISP_OUTPUT Rotated = {Yuy2, YuyStride, NULL, 0, sizeof(Yuy2), 0};
+        for (uint32_t Y = 0; Y < H; ++Y) {
+            for (uint32_t X = 0; X < W; ++X) {
+                uint32_t Position = Columns ? X : Y;
+                if (Reverse) Position = OutputWidth - 1u - Position;
+                Yuy2[Y * YuyStride + 2u * X] =
+                    (uint8_t)(96 + (int32_t)Position / 2 + PeriodicPattern[Position % MTK_ISP_ROW_PERIOD]);
+            }
+        }
+        CHECK(MtkIspMeasureOutputLumaPeriodic(&Rotated, W, H, Rotation, MtkIspYuy2, &YuyComponent));
+        CHECK(YuyComponent.Samples == NvComponent.Samples && YuyComponent.CosQ8 == NvComponent.CosQ8 &&
+              YuyComponent.SinQ8 == NvComponent.SinQ8);
+    }
     Output.Bytes0 = YuyStride * (OutputHeight - 1u);
-    CHECK(!MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspYuy2, &YuyComponent));
+    CHECK(!MtkIspMeasureOutputLumaPeriodic(&Output, OutputWidth, OutputHeight, MtkIspRotationCounterClockwise90, MtkIspYuy2, &YuyComponent));
     free(RawData);
 }
 
@@ -943,7 +963,7 @@ static void FrontPitchRegression(void)
         }
         Spread[Mode] = Max - Min;
         MTK_ISP_PERIODIC_COMPONENT Pattern;
-        CHECK(MtkIspMeasureOutputLumaPeriodic(&F.Out, OutWidth, OutHeight, MtkIspNv12, &Pattern));
+        CHECK(MtkIspMeasureOutputLumaPeriodic(&F.Out, OutWidth, OutHeight, MtkIspRotationCounterClockwise90, MtkIspNv12, &Pattern));
         const double Amplitude10 = hypot(Pattern.Period10CosQ8, Pattern.Period10SinQ8) / 256.0;
         CHECK(Mode == 0 ? Amplitude10 > 8.0 : Amplitude10 <= 0.5);
         free(F.Buffer);

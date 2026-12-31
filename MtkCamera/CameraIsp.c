@@ -146,6 +146,20 @@ int MtkIspMeasureRowBias(const MTK_ISP_RAW_FRAME *Raw, uint32_t BlackLevel, MTK_
                         if (V > Hi) Hi = V;
                     }
                     if (Hi - Lo > 44 || Hi > (int32_t)BlackLevel + 128) continue;
+                    /* Matching phases of a 10-row ripple are five
+                     * samples apart on each Bayer site. Their common
+                     * difference measures the ramp without fitting away
+                     * the repeating signal. Varying differences use the
+                     * 20-row fit below. */
+                    int32_t DeltaMin = 1023, DeltaMax = -1023, DeltaSum = 0;
+                    for (uint32_t I = 0; I < ROW_SAMPLES / 2u; ++I) {
+                        int32_t Delta = Sample[I + ROW_SAMPLES / 2u] - Sample[I];
+                        if (Delta < DeltaMin) DeltaMin = Delta;
+                        if (Delta > DeltaMax) DeltaMax = Delta;
+                        DeltaSum += Delta;
+                    }
+                    if (DeltaMax - DeltaMin <= 2)
+                        Trend = RoundRatio(33 * DeltaSum, ROW_SAMPLES / 2u);
                     ++Groups[Zone][P][C];
                     /* Remove both the mean and a linear brightness
                      * gradient. Sum of (2*i - 9)^2 over ten sites = 330. */
@@ -323,8 +337,10 @@ int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOM
         (Raw->Layout != MtkIspRawMipi10 && Raw->Layout != MtkIspRawPacked10 && Raw->Layout != MtkIspRaw16) ||
         !Raw->Width || Raw->Width > MTK_ISP_MAX_SOURCE_WIDTH || !Raw->Height ||
         Raw->Height > MTK_ISP_MAX_SOURCE_HEIGHT || Raw->Stride < MtkIspRawRowBytes(Raw->Layout, Raw->Width) ||
-        (uint64_t)Raw->Stride * Raw->Height > Raw->Bytes || Geometry->Rotation != MtkIspRotationCounterClockwise90 ||
-        Geometry->OutputWidth != Geometry->CropHeight || Geometry->CropWidth < 32u ||
+        (uint64_t)Raw->Stride * Raw->Height > Raw->Bytes ||
+        (uint32_t)Geometry->Rotation > MtkIspRotation180 ||
+        (MtkIspRotationSwapsAxes(Geometry->Rotation) ? Geometry->OutputWidth : Geometry->OutputHeight) != Geometry->CropHeight ||
+        Geometry->CropWidth < 32u ||
         Geometry->CropHeight < 3u * MTK_ISP_ROW_PERIOD || Geometry->CropHeight > MTK_ISP_MAX_SOURCE_HEIGHT ||
         Geometry->OutputWidth > MTK_ISP_MAX_OUTPUT_WIDTH || Geometry->OutputHeight > MTK_ISP_MAX_OUTPUT_HEIGHT ||
         Geometry->CropX > Raw->Width ||
@@ -332,8 +348,8 @@ int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOM
         Geometry->CropHeight > Raw->Height - Geometry->CropY)
         return 0;
 
-    /* Front CCW90 output X is this crop's source-row order at 1:1 scale.
-     * Green photosites give one same-colour raw profile per sensor row. */
+    /* Green photosites give one same-colour profile per source row.
+     * The output measurement uses that row order through rotation. */
     const uint32_t EndX = Geometry->CropX + Geometry->CropWidth;
     Blocks = Geometry->CropHeight / MTK_ISP_ROW_PERIOD;
     for (uint32_t J = 0; J < Blocks; ++J) {
@@ -379,18 +395,27 @@ int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOM
     return FinishPeriodic(TotalQ12, Count, Component);
 }
 
+static uint32_t MeanOutputLuma(const uint8_t *Pixels, size_t Step, uint32_t Length)
+{
+    uint32_t Sum = 0, Count = 0;
+    for (uint32_t I = 0; I < Length; I += 4u) {
+        Sum += Pixels[(size_t)I * Step];
+        ++Count;
+    }
+    return (Sum + Count / 2u) / Count;
+}
+
 int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width, uint32_t Height,
-    MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component)
+    MTK_ISP_ROTATION Rotation, MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component)
 {
     int64_t BlockSum[MTK_ISP_MAX_OUTPUT_WIDTH / MTK_ISP_ROW_PERIOD] = {0};
     int64_t TotalQ12[MTK_ISP_ROW_PERIOD] = {0};
     uint32_t Count[MTK_ISP_ROW_PERIOD] = {0};
-    uint32_t Blocks;
     if (!Component) return 0;
     *Component = (MTK_ISP_PERIODIC_COMPONENT){0};
-    if (!Output || !Output->Plane0 || Width < 3u * MTK_ISP_ROW_PERIOD ||
-        Width > MTK_ISP_MAX_OUTPUT_WIDTH || !Height || Height > MTK_ISP_MAX_OUTPUT_HEIGHT ||
-        (Format != MtkIspNv12 && Format != MtkIspYuy2))
+    if (!Output || !Output->Plane0 || !Width || !Height ||
+        Width > MTK_ISP_MAX_OUTPUT_WIDTH || Height > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        (uint32_t)Rotation > MtkIspRotation180 || (Format != MtkIspNv12 && Format != MtkIspYuy2))
         return 0;
     uint32_t PixelBytes = Format == MtkIspNv12 ? 1u : 2u;
     uint64_t RowBytes = (uint64_t)Width * PixelBytes;
@@ -398,39 +423,30 @@ int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width
         (uint64_t)Output->Stride0 * (Height - 1u) + RowBytes > Output->Bytes0)
         return 0;
 
-    Blocks = Width / MTK_ISP_ROW_PERIOD;
-    /* NV12 reads only plane 0. YUY2 reads the Y byte at each two-byte pixel
-     * pair and never consumes either chroma byte. */
+    const int Columns = MtkIspRotationSwapsAxes(Rotation);
+    const int Reverse = Rotation == MtkIspRotationClockwise90 || Rotation == MtkIspRotation180;
+    const uint32_t Positions = Columns ? Width : Height;
+    const uint32_t Across = Columns ? Height : Width;
+    const size_t Step = Columns ? PixelBytes : Output->Stride0;
+    const size_t AcrossStep = Columns ? Output->Stride0 : PixelBytes;
+    const uint32_t Blocks = Positions / MTK_ISP_ROW_PERIOD;
+    if (Blocks < 3u) return 0;
+
+    /* Follow increasing sensor rows in either output axis. NV12 and
+     * YUY2 both contribute only luma samples. */
     for (uint32_t J = 0; J < Blocks; ++J) {
-        int64_t BlockTotal = 0;
         for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
-            uint64_t Sum = 0;
-            uint32_t N = 0;
-            uint32_t X = J * MTK_ISP_ROW_PERIOD + I;
-            for (uint32_t Y = 0; Y < Height; Y += 4u) {
-                const uint8_t *Row = Output->Plane0 + (size_t)Output->Stride0 * Y;
-                Sum += Row[(size_t)X * PixelBytes];
-                ++N;
-            }
-            if (!N) return 0;
-            BlockTotal += (int32_t)((Sum + N / 2u) / N);
+            uint32_t Position = J * MTK_ISP_ROW_PERIOD + I;
+            uint32_t Index = Reverse ? Positions - 1u - Position : Position;
+            BlockSum[J] += MeanOutputLuma(Output->Plane0 + (size_t)Index * Step, AcrossStep, Across);
         }
-        BlockSum[J] = BlockTotal;
     }
     int32_t RampQ12 = EstimatePeriodicRampQ12(BlockSum, Blocks);
     for (uint32_t J = 0; J < Blocks; ++J) {
         for (uint32_t I = 0; I < MTK_ISP_ROW_PERIOD; ++I) {
-            uint64_t Sum = 0;
-            uint32_t N = 0;
-            uint32_t X = J * MTK_ISP_ROW_PERIOD + I;
-            for (uint32_t Y = 0; Y < Height; Y += 4u) {
-                const uint8_t *Row = Output->Plane0 + (size_t)Output->Stride0 * Y;
-                Sum += Row[(size_t)X * PixelBytes];
-                ++N;
-            }
-            if (!N) return 0;
-            int32_t Value = (int32_t)((Sum + N / 2u) / N);
-            int64_t Position = (int64_t)J * MTK_ISP_ROW_PERIOD + I;
+            uint32_t Position = J * MTK_ISP_ROW_PERIOD + I;
+            uint32_t Index = Reverse ? Positions - 1u - Position : Position;
+            uint32_t Value = MeanOutputLuma(Output->Plane0 + (size_t)Index * Step, AcrossStep, Across);
             TotalQ12[I] += (int64_t)Value * 4096 - (int64_t)RampQ12 * Position;
             Count[I]++;
         }

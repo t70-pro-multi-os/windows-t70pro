@@ -374,7 +374,7 @@ static void TestProbe(void)
     Fit(1, MtkSensorCandidate(1, 1), 0x36);
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
     CHECK(strcmp(Hub.Sensor[0].Desc->Name, "ov13855") == 0 && strcmp(Hub.Sensor[1].Desc->Name, "ov08d10") == 0);
-    CHECK(MtkCamHubMode(&Hub, 0, &W, &H, &S, &B) == MtkHubOk && W == 1280 && H == 1568 && S == 1600 && B == 1600u * H);
+    CHECK(MtkCamHubMode(&Hub, 0, &W, &H, &S, &B) == MtkHubOk && W == 1536 && H == 1568 && S == 1920 && B == 1920u * H);
     CHECK(AllOff());
 
     /* An empty slot. */
@@ -409,7 +409,7 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
     CHECK(Hub.Present[1] && Hub.Sensor[1].Desc->Id == OV08D10_SENSOR_ID);
     CHECK(!Hub.Present[2] && Hub.Sensor[2].ProbedIds[0] == 0xBA40);
     for (unsigned I = 0; I < 5; I++) Pa[I] = PHYS0 + I * PHYS_STEP;
-    const uint32_t Need = 1600u * 1568u + MTK_CAM_FRAME_HEADER_BYTES;
+    const uint32_t Need = 1920u * 1568u + MTK_CAM_FRAME_HEADER_BYTES;
     CHECK(MtkCamHubSetBuffers(&Hub, 5, Need, Mem, Pa) == MtkHubOk);
     Hub.RouteTries = Hub.CaptureTries = 255;
     for (unsigned I = 0; I < 4; I++) {
@@ -432,19 +432,19 @@ static void TestTabletSwitch(MTK_CAMSV Camsv)
         CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
         CHECK(Hub.Route[0].Lanes == 4 && Hub.Route[0].Port == 1 && E.LiveAtStreamOn);
         CHECK(MtkCamHubAcquire(&Hub, 0, &Index, &Bytes, NULL, NULL, NULL, NULL, NULL) == MtkHubOk);
-        CHECK(Index != Held && Bytes == 1600u * 1568u && Bytes == E.DmaExtent);
+        CHECK(Index != Held && Bytes == 1920u * 1568u && Bytes == E.DmaExtent);
         /* Sensor output remains full width. SENINF selects the centre. */
-        CHECK(M.SensorWc == 2640 && Hub.Stream.Width == 1280 && Hub.Stream.GrabX == 416);
-        CHECK(*Cr(MtkCamCamsv, 0x138) == (1280u << 16));
-        CHECK((*Cr(MtkCamSeninf, 0x2D28) & 0x0FFF0FFFu) == (211u << 16 | 52u));
+        CHECK(M.SensorWc == 2640 && Hub.Stream.Width == 1536 && Hub.Stream.GrabX == 288);
+        CHECK(*Cr(MtkCamCamsv, 0x138) == (1536u << 16));
+        CHECK((*Cr(MtkCamSeninf, 0x2D28) & 0x0FFF0FFFu) == (227u << 16 | 36u));
         CHECK(*Cr(MtkCamSeninf, 0x2D04) & (1u << 28));
         CHECK(*Cr(MtkCamCamsv, 0x13c) == 1568u << 16);
-        CHECK(*Cr(MtkCamCamsv, 0x430) == 1599u && *Cr(MtkCamCamsv, 0x434) == 1567u);
-        CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08030640u && *Cr(MtkCamCamsv, 0x448) == 0);
+        CHECK(*Cr(MtkCamCamsv, 0x430) == 1919u && *Cr(MtkCamCamsv, 0x434) == 1567u);
+        CHECK(*Cr(MtkCamCamsv, 0x438) == 0x08030780u && *Cr(MtkCamCamsv, 0x448) == 0);
         CHECK((*Cr(MtkCamSeninf, 0x2D04) & 0x30F) == 0x108 && *Cr(MtkCamSeninf, 0x2A00) == 15);
         CHECK((*Cr(MtkCamCamsv, 0x130) & 0x12003u) == 0x10003u && (*Cr(MtkCamCamsv, 0x04c) & 0x7f) == 0x29);
         CHECK(M.LatchedHeader == M.Latched + Bytes && Mem[Index][Bytes] == 0x5a);
-        CHECK(Mem[Index][0] == Pattern(1, 0, 520) && Mem[Index][1599] == Pattern(1, 0, 2119));
+        CHECK(Mem[Index][0] == Pattern(1, 0, 360) && Mem[Index][1919] == Pattern(1, 0, 2279));
         CheckFrame(Index, 1);
         CHECK(MtkCamHubRelease(&Hub, 1, Held) == MtkHubOk);
         CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);

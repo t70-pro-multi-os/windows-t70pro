@@ -36,6 +36,9 @@ static struct {
     int DuplicateArm;         /* the controller accepts two buffers on one command */
     int QueueOnEnable;        /* a foreign submission appears before the first address */
     int IgnoreDmaStride;      /* a geometry write succeeds without changing the register */
+    int LoseStrideOnCommit;   /* enabling the buffered bank exposes an old stride */
+    int ClearCropOnReset;     /* the mux reset clears the previous crop window */
+    int IgnoreMuxCrop;        /* a crop write is acknowledged but does not stick */
     int CountAtEnd;           /* the frame counter moves at the end of a frame */
     int QueueAtStart;         /* the count takes in RCNT_INC at the next start of frame */
     unsigned Late;            /* buffers waiting for that */
@@ -185,6 +188,11 @@ static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
     if (Fault()) return 1;
     Log(0, R, O, V);
     if (R == MtkCamCamsv && O == 0x438 && M.IgnoreDmaStride) return 0;
+    if (R == MtkCamCamsv && O == 0x10 && (V & (1u << 30)) && M.LoseStrideOnCommit)
+        *Cr(R, 0x438) = 0;
+    if (R == MtkCamSeninf && (O & 0xFFFu) == 0xD00u && (V & 6u) && M.ClearCropOnReset)
+        *Cr(R, O + 0x28u) = 0;
+    if (R == MtkCamSeninf && (O & 0xFFFu) == 0xD28u && M.IgnoreMuxCrop) return 0;
     if (R == MtkCamCamsys && O == 4) { *Cr(R, 0) |= V; return 0; }
     if (R == MtkCamCamsys && O == 8) { *Cr(R, 0) &= ~V; return 0; }
     if (R == MtkCamSeninf && ((O & 0xFFF) == 0xAC8 || (O & 0xFFF) == 0xD18 || O == 0x4A8)) { *Cr(R, O) &= ~V; return 0; }

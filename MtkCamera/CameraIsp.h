@@ -111,7 +111,7 @@ typedef struct {
 int MtkIspMeasureRawRowPeriodic(const MTK_ISP_RAW_FRAME *Raw, const MTK_ISP_GEOMETRY *Geometry,
     uint32_t BlackLevel, MTK_ISP_PERIODIC_COMPONENT *Component);
 int MtkIspMeasureOutputLumaPeriodic(const MTK_ISP_OUTPUT *Output, uint32_t Width, uint32_t Height,
-    MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component);
+    MTK_ISP_ROTATION Rotation, MTK_ISP_PIXEL_FORMAT Format, MTK_ISP_PERIODIC_COMPONENT *Component);
 
 /* Colour transform. Gains are Q8 (256 = 1.0); Ccm is Q10 row-major
  * (rows produce R, G, B; each row normally sums to 1024); DigitalGain Q8. */

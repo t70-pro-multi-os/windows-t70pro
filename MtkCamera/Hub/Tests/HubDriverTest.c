@@ -2507,7 +2507,7 @@ static void TestLargeCamsvResources(void)
             MTK_CAMERA_FRAME Frame;
             PMTK_CAMERA_CLIENT Rear = NULL;
             CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_SUCCESS && Info.SensorId == OV13855_SENSOR_ID);
-            CHECK(Info.Width == 1280 && Info.Height == 1568 && Info.Stride == 1600 && Info.Bytes == 1600u * 1568u);
+            CHECK(Info.Width == 1536 && Info.Height == 1568 && Info.Stride == 1920 && Info.Bytes == 1920u * 1568u);
             CHECK(Ctx->BuffersReserved && BufferLive == MTK_HUB_BUFFERS_MIN);
             CHECK(BufferAttempts == MTK_HUB_BUFFERS_MIN + 1);
             unsigned InitialAttempts = BufferAttempts;
@@ -2534,14 +2534,14 @@ static void TestLargeCamsvResources(void)
             }
             CHECK(FirstMux == 1 && FirstPack == 0x29 && (Register(0x1A09404Cu) & 0x7fu) == 0x49);
             CHECK(Ctx->BufferBytes == ((Info.Bytes + MTK_CAM_FRAME_HEADER_BYTES + 4095u) & ~4095u));
-            CHECK(Register(0x1A094138u) == 0x05000000u && Register(0x1A094430u) == 1599u);
-            CHECK(Register(0x1A094438u) == 0x08070640u && Register(0x1A09443Cu) == 0x80000500u);
+            CHECK(Register(0x1A094138u) == 0x06000000u && Register(0x1A094430u) == 1919u);
+            CHECK(Register(0x1A094438u) == 0x08070780u && Register(0x1A09443Cu) == 0x80000500u);
             CHECK((Register(0x1A004570u) & 3u) == 2 && (Register(0x1A006D04u) & 0x10000300u) == 0x10000200u);
-            CHECK(Register(0x1A006D28u) == 0x00D30034u && Register(0x1A00443Cu) == 0x002b0003u);
+            CHECK(Register(0x1A006D28u) == 0x00E30024u && Register(0x1A00443Cu) == 0x002b0003u);
             /* Both packet-count traces must leave the full vertical grab intact. */
             CHECK(!Ctx->Hub.RearFourPixels && Register(0x1A09413Cu) == 0x06200000u);
-            *Cr(MtkCamSeninf, 0x2d30) = 0x06200500;
-            *Cr(MtkCamCamsv, 0x168) = 0x05000621;
+            *Cr(MtkCamSeninf, 0x2d30) = 0x06200600;
+            *Cr(MtkCamCamsv, 0x168) = 0x06000621;
             M.PacketCounters = 0x06200621;
             DroppedOutput = 2;
             CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
@@ -2550,7 +2550,7 @@ static void TestLargeCamsvResources(void)
             for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
                 const MTK_CAM_DMA_FAULT *Fault = &WrittenDmaFault.Attempts[Attempt];
                 CHECK((Fault->InterruptStatus & MTK_CAM_SV_IMGO_ERROR) != 0);
-                CHECK(Fault->Value[MtkCamDmaFaultTgSize] == 0x05000621u);
+                CHECK(Fault->Value[MtkCamDmaFaultTgSize] == 0x06000621u);
                 CHECK(Fault->Value[MtkCamDmaFaultFbc] != 0);
             }
             M.PacketCounters = 0x06210621;

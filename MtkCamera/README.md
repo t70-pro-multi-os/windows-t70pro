@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.2.0.0 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.2.0.1 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -77,7 +77,7 @@ The sensor register tables remain in `Sensors/ov13855.c`,
 Firmware built with `T70_CAMERA_MAIN_ISP=1` assigns the RAW windows and
 GSIV384/385 to `CAMS` under HID `HANA67D1`. Build its matching hub with
 `python3 build.py --main-isp`. The paired hub INF uses version
-`0.0.0.1` and is generated from the checked-in INF. The paired firmware
+`0.0.0.4` and is generated from the checked-in INF. The paired firmware
 depends on `SPM0` for the V2 raw power lease and on `VCU0` for the camera
 IOMMU lease. VCU owns the bank-2 page tables. The hub configures the
 selected CAM LARB's IMGO and CQI ports and pins the frame and CQ pages
@@ -139,9 +139,9 @@ checks the descriptor and rejects any intersection with physical
 memory available to Windows before opening its cached mapping. This
 gives the camera DMA a dedicated range throughout the boot. It sizes
 the individual buffers for the detected modes, including space for
-their frame headers. The 1280×1568 rear mode and the 1632×1224 front mode
-share a ring with five buffers of 2,510,848 bytes each. A ring
-for the larger OV13B10 mode fits four buffers.
+their frame headers. The standard hub's 1536×1568 rear and 1536×1224
+front modes share a ring with five buffers of 3,014,656 bytes each.
+A ring for the larger OV13B10 mode fits four buffers.
 
 Event 15 records whether the hub mapped the firmware reservation and
 how many bytes it mapped. Event 10 reports the ring. Older firmware
@@ -207,6 +207,13 @@ On R9 the preserved two- and four-pixel snapshots show 1280×1568 at
 both muxes and 1280×1569 at the timing generator. The later power-on
 test failed earlier, at DMA allocation. A rear stream still needs
 physical first-frame validation after the buffer change.
+
+The current standard hub crops the OV13855 to [288, 1824) in SENINF.
+CAMSV writes 1920-byte rows with a 1920-byte pitch in either pixel-clock
+mode. The driver checks the crop after mux reset and reads back the DMA
+geometry after committing the buffered registers, before submitting the
+first frame. The sensor mode and public centered crops retain their
+dimensions.
 
 The capture ISP corrects the sensor's installed angle when it builds the
 YUV frame. ACPI records the front and back panel positions with zero
@@ -376,9 +383,10 @@ rendering.
 
 Capture 0.1.0.10 accepts `MtkCameraRawLumaDiagEnable=1` (REG_DWORD) under
 the front camera's Device Parameters key. The next successful front
-stream consumes the opt-in. For an OV08D10 stream whose rotated crop
-maps sensor rows to output columns one for one, it compares the
-20- and 10-position RAW and output luma components on up to six frames. The
+stream consumes the opt-in. When an OV08D10 crop maps sensor rows to
+the output at one-to-one scale, it compares the 20- and 10-position RAW
+and output luma components in source-row order at any rotation on up
+to six frames. The
 latest report is the REG_BINARY value `MtkCameraRawLumaDiagData` in that
 key. It contains numeric components, geometry and exposure metadata,
 with no image data. Leave preview active long enough to produce at

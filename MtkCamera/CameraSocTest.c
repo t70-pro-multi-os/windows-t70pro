@@ -675,21 +675,45 @@ static void TestDisabledFbc(void)
     CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk);
 }
 
+static void TestReceiverCropCommit(void)
+{
+    const MTK_CAM_STREAM T = {{0, 2}, 1536u, 1224u, 1920u, 720u, 0x2Bu, 48u, 0};
+    for (unsigned Drop = 0; Drop < 2; ++Drop) {
+        MTK_CAM_SOC S;
+        Reset();
+        CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
+        M.ClearCropOnReset = 1;
+        M.IgnoreMuxCrop = Drop;
+        if (Drop) {
+            CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamIoError);
+            CHECK(S.FailedStage == MtkCamStageSeninfMux && S.FailedValue == 0xD28u);
+            CHECK(!(*Cr(MtkCamSeninf, 0x410) & (1u << 5)));
+        } else {
+            CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+            CHECK((*Cr(MtkCamSeninf, 0xD28) & 0x0FFF0FFFu) == (197u << 16 | 6u));
+        }
+        CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    }
+}
+
 static void TestUncommittedLayout(void)
 {
-    MTK_CAM_SOC S;
-    MTK_CAM_STREAM T = Stream4();
-    MTK_CAM_DMA_SAMPLE Sample;
-    Reset();
-    CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
-    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
-    M.IgnoreDmaStride = 1;
-    unsigned Setup = M.LogCount;
-    CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamIoError);
-    CHECK(S.FailedStage == MtkCamStageCamsvPrime && S.FailedValue == 0x438u);
-    CHECK(FindAny(0, MtkCamCamsv, 0x2C, Setup) == ~0u && !M.Queued);
-    CHECK(!*Cr(MtkCamCamsv, 0x18) && !(*Cr(MtkCamCamsv, 0x134) & 1u));
-    CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    const MTK_CAM_STREAM T = Stream4();
+    for (unsigned Commit = 0; Commit < 2; ++Commit) {
+        MTK_CAM_SOC S;
+        MTK_CAM_DMA_SAMPLE Sample;
+        Reset();
+        CHECK(MtkCamSocInitialize(&S, &Io) == MtkCamOk && MtkCamSocPowerOn(&S) == MtkCamOk);
+        CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+        M.IgnoreDmaStride = !Commit;
+        M.LoseStrideOnCommit = Commit;
+        unsigned Setup = M.LogCount;
+        CHECK(MtkCamSocPrepareCapture(&S, 0x80000000u, &Sample) == MtkCamIoError);
+        CHECK(S.FailedStage == MtkCamStageCamsvPrime && S.FailedValue == 0x438u);
+        CHECK(FindAny(0, MtkCamCamsv, 0x2C, Setup) == ~0u && !M.Queued);
+        CHECK(!*Cr(MtkCamCamsv, 0x18) && !(*Cr(MtkCamCamsv, 0x134) & 1u));
+        CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    }
 }
 
 static uint32_t Snap(const MTK_CAM_REGISTER *R, uint32_t Address)
@@ -894,7 +918,7 @@ int main(void)
     TestMainReceiver();
     TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
-    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestUncommittedLayout();
+    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestReceiverCropCommit(); TestUncommittedLayout();
     TestSnapshot(); TestT70ImgoLayouts();
     printf("camera SoC: %u checks passed\n", Checks);
     return 0;

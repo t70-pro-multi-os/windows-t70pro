@@ -496,21 +496,23 @@ static void TestSizes(void)
     S.Rotation = MtkIspRotationClockwise90;
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 4);
     CHECK(Sizes[0].Width == 1216u && Sizes[0].Height == 912u);
-    /* OV13855 enters Capture after CAMSV's 416-pixel centered horizontal grab. */
-    const uint32_t CamSvSensorX = 416u;
-    S = MakeSensor(1280, 1568, 1, 600);
-    S.Rotation = MtkIspRotationClockwise90;
-    CHECK(S.Stride == 1600u && S.Bytes == 1600u * 1568u);
-    CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 5);
-    ExpectSize(&Sizes[0], 1568, 1176, 1176, 1568, 1280, 1568);
-    ExpectSize(&Sizes[1], 1280, 960, 1176, 1568, 1280, 1568);
-    ExpectSize(&Sizes[2], 1280, 720, 882, 1568, 1280, 1568);
-    CHECK(CamSvSensorX + Sizes[0].CropX == 468u);
-    CHECK(CamSvSensorX + Sizes[1].CropX == 468u);
-    CHECK(CamSvSensorX + Sizes[2].CropX == 614u);
-    CHECK(Sizes[3].CropWidth == 1176u && Sizes[3].CropHeight == 1568u);
-    CHECK(Sizes[4].Width == 640u && Sizes[4].Height == 360u && Sizes[4].Wide &&
-          Sizes[4].CropWidth == 882u && Sizes[4].CropHeight == 1568u);
+    /* Both OV13855 CAMSV windows preserve the public formats and sensor crop. */
+    for (uint32_t Width = 1280; Width <= 1536; Width += 256) {
+        const uint32_t CamSvSensorX = (2112u - Width) / 2u;
+        S = MakeSensor(Width, 1568, 1, 600);
+        S.Rotation = MtkIspRotationClockwise90;
+        CHECK(S.Stride == Width * 10u / 8u && S.Bytes == S.Stride * 1568u);
+        CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 5);
+        ExpectSize(&Sizes[0], 1568, 1176, 1176, 1568, Width, 1568);
+        ExpectSize(&Sizes[1], 1280, 960, 1176, 1568, Width, 1568);
+        ExpectSize(&Sizes[2], 1280, 720, 882, 1568, Width, 1568);
+        CHECK(CamSvSensorX + Sizes[0].CropX == 468u);
+        CHECK(CamSvSensorX + Sizes[1].CropX == 468u);
+        CHECK(CamSvSensorX + Sizes[2].CropX == 614u);
+        CHECK(Sizes[3].CropWidth == 1176u && Sizes[3].CropHeight == 1568u);
+        CHECK(Sizes[4].Width == 640u && Sizes[4].Height == 360u && Sizes[4].Wide &&
+              Sizes[4].CropWidth == 882u && Sizes[4].CropHeight == 1568u);
+    }
     /* GC030A: the hub supplies VGA in CAMSV's packed RAW10 layout. */
     S = MakeSensor(640, 480, 0, 0);
     S.Layout = MtkIspRawPacked10;
@@ -1498,11 +1500,13 @@ static void TestResumeBeforeHub(void)
 
 /* Quantify correction on both RAW windows without hiding the pitch
  * problem; the test supplies the proper row spacing for each window. */
-static void TestFrontRows(uint32_t W, uint32_t Stride)
+static void TestFrontRows(uint32_t W, uint32_t Stride, uint32_t Period)
 {
     const uint32_t H = 1224, RowBytes = W * 10u / 8u;
     const uint32_t OutW = 1216, OutH = 684, YBytes = OutW * OutH;
-    static const int8_t Ripple[10] = {6, 4, 0, -4, -6, -6, -4, 0, 4, 6};
+    static const int8_t Ripple20[10] = {6, 4, 0, -4, -6, -6, -4, 0, 4, 6};
+    static const int8_t Ripple10[5] = {6, 2, -5, -5, 2};
+    const int8_t *Ripple = Period == 10u ? Ripple10 : Ripple20;
     MTK_ISP_ROW_BIAS Bias;
     uint8_t *Input = calloc(Stride, H);
     uint8_t *Pixels = malloc(YBytes + YBytes / 2u);
@@ -1527,9 +1531,9 @@ static void TestFrontRows(uint32_t W, uint32_t Stride)
                 static const int32_t Dark[3] = {17, 32, 23};
                 int32_t V = 64 + Dark[BggrChannel(X, Y)];
                 if (Scene == 1) V += (int32_t)(Y / 24u);
-                if (Scene == 2 && X < W / 2 && Y < H / 2) V += Ripple[(Y / 2) % 10];
-                if (Scene == 3) V += 460 + Ripple[(Y / 2) % 10];
-                if (Scene == 4) V += Ripple[(Y / 2) % 10];
+                if (Scene == 2 && X < W / 2 && Y < H / 2) V += Ripple[(Y / 2) % (Period / 2u)];
+                if (Scene == 3) V += 460 + Ripple[(Y / 2) % (Period / 2u)];
+                if (Scene == 4) V += Ripple[(Y / 2) % (Period / 2u)];
                 PutSample(Row, X, (uint32_t)V, Raw.Layout);
             }
             memset(Row + RowBytes, 0xcc, Stride - RowBytes);
@@ -1549,8 +1553,10 @@ static void TestFrontRows(uint32_t W, uint32_t Stride)
         }
         Spread[Correct] = (int)(High - Low);
     }
+    if (Spread[0] < 8 || Spread[1] > 1)
+        fprintf(stderr, "OV08D10 %u-row luma spread: %d before, %d after\n", Period, Spread[0], Spread[1]);
     CHECK(Spread[0] >= 8 && Spread[1] <= 1);
-    printf("OV08D10 synthetic luma range before %d after %d\n", Spread[0], Spread[1]);
+    printf("OV08D10 %u-row synthetic luma range before %d after %d\n", Period, Spread[0], Spread[1]);
     if (Stride > RowBytes) CHECK(Input[RowBytes] == 0xcc && Input[Stride * H - 1] == 0xcc);
     Raw.Bias = NULL;
     Raw.Bytes--;
@@ -1619,8 +1625,10 @@ int main(void)
 {
     TestLiveRoll(1632, 1224, 2048, MtkIspRotationCounterClockwise90);
     TestLiveRoll(2112, 1568, 2688, MtkIspRotationClockwise90);
-    TestFrontRows(1632u, 2048u);
-    TestFrontRows(1536u, 1920u);
+    TestLiveRoll(1536, 1568, 1920, MtkIspRotationClockwise90);
+    TestFrontRows(1632u, 2048u, 20u);
+    TestFrontRows(1536u, 1920u, 20u);
+    TestFrontRows(1536u, 1920u, 10u);
     {
         RIG R = Rig(0, 0, 400, 0);
         CHECK(MtkCaptureSetFormat(R.E, MTK_CAPTURE_PIN_STILL, MtkIspNv12, 640, 360, 644, 0) == MtkCaptureOk);

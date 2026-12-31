@@ -399,20 +399,14 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
         *Bytes = Full.FrameBytes;
         return MtkHubOk;
     }
-    /* On the OV13855 the portrait crops used before rotation span at
-     * most 1176 of the 2112 columns (1568 * 3/4). Full-width transfers
-     * faulted on both CAMSV2 and CAMSV4. Grab a centred 1280-wide window
-     * before packing, preserving the Bayer phase and all visible pixels.
-     * The 1600-byte rows consist entirely of whole 64-byte cache lines. */
-    if (Slot == MTK_SENSOR_SLOT_REAR && D->Id == OV13855_SENSOR_ID && D->Width == 2112u && D->Height == 1568u)
-        *Width = 1280u;
-    /* The front portrait crops fit inside a centred 1536-pixel window.
-     * Each group of 512 RAW10 pixels is 640 bytes, a whole number of
-     * 128-byte bursts. A completed line and the next DMA address now
-     * advance by the same 1920 bytes. The native 1632-pixel line is
-     * 2040 bytes and required a separate 2048-byte pitch. */
-    if (Slot == MTK_SENSOR_SLOT_FRONT && D->Width == 1632u && D->Height == 1224u)
-        *Width = D->Width & ~511u;
+    /* Keep the centered CAMSV window on whole 128-byte bursts for
+     * these modes. 1536 RAW10 pixels occupy 1920 bytes, so the line
+     * length and pitch agree on both slots. The largest rear portrait
+     * crop uses 1176 columns; centering preserves it and the Bayer phase. */
+    const int FrontPreview = Slot == MTK_SENSOR_SLOT_FRONT && D->Width == 1632u && D->Height == 1224u;
+    const int RearPreview = Slot == MTK_SENSOR_SLOT_REAR && D->Id == OV13855_SENSOR_ID &&
+                           D->Width == 2112u && D->Height == 1568u;
+    if (FrontPreview || RearPreview) *Width = 1536u;
     *Stride = (*Width * 10u / 8u + 15u) & ~15u;
     if ((uint64_t)*Stride * D->Height > UINT32_MAX) return MtkHubInvalid;
     *Bytes = *Stride * D->Height;
