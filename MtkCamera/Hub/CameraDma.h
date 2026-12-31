@@ -7,8 +7,10 @@
 #include "MtkMmIommuInterface.h"
 
 #define MTK_CAMERA_DMA_FRAME_MAX 6u
-#define MTK_CAMERA_DMA_CQ_BUFFER_MAX 2u
-#define MTK_CAMERA_DMA_BUFFER_MAX (MTK_CAMERA_DMA_FRAME_MAX + MTK_CAMERA_DMA_CQ_BUFFER_MAX)
+#define MTK_CAMERA_DMA_STREAM_MAX 2u
+#define MTK_CAMERA_DMA_FRAME_BUFFER_MAX (MTK_CAMERA_DMA_STREAM_MAX * MTK_CAMERA_DMA_FRAME_MAX)
+#define MTK_CAMERA_DMA_CQ_BUFFER_MAX (2u * MTK_CAMERA_DMA_STREAM_MAX)
+#define MTK_CAMERA_DMA_BUFFER_MAX (MTK_CAMERA_DMA_FRAME_BUFFER_MAX + MTK_CAMERA_DMA_CQ_BUFFER_MAX)
 
 typedef enum {
     MtkCameraDmaFrame=0,
@@ -47,9 +49,9 @@ typedef struct {
     ULONG State;
 } MTK_CAMERA_DMA_RECORD;
 
-/* WDK adapter for the camera page-table lease. Every public call runs at
- * PASSIVE_LEVEL. The adapter serializes calls and owns at most six frame MDLs,
- * one CQ register shadow and one CQ entry array. */
+/* WDK adapter for the single shared CAM A/B page-table lease. Every public
+ * call runs at PASSIVE_LEVEL. It owns at most twelve frame MDLs, one CQ
+ * register shadow and one CQ entry array per stream (16 records total). */
 typedef struct {
     ULONG Signature;
     BOOLEAN Initialized;
@@ -81,15 +83,16 @@ NTSTATUS MtkCameraDmaOpen(WDFDEVICE Parent, PMTK_CAMERA_DMA Dma);
 /* Reserve and validate the fixed 34-bit CAM bank-2 window. */
 NTSTATUS MtkCameraDmaAcquire(PMTK_CAMERA_DMA Dma);
 
-/* DmaBytes includes the IMGO frame header. Output is set only on a confirmed
- * map. A Map timeout retains backing internally for Recover and returns a
- * zeroed output handle. */
+/* DmaBytes includes the IMGO frame header. AllocateFrame can be called for
+ * both streams, up to six live frames per stream and twelve total. Output is
+ * set only on a confirmed map. A Map timeout retains backing internally for
+ * Recover and returns a zeroed output handle. */
 NTSTATUS MtkCameraDmaAllocateFrame(PMTK_CAMERA_DMA Dma, ULONG DmaBytes,
                                    MTK_CAMERA_DMA_BUFFER *Buffer);
 
-/* Allocate exactly one 32 KiB CQ shadow and one 439-entry CQ table. Shadow is
- * returned if its allocation succeeded even when the entries allocation
- * fails; the caller must Free it. */
+/* Allocate one stream's 32 KiB CQ shadow and 439-entry CQ table. Can be called
+ * once per stream. Shadow is returned if its allocation succeeded even when
+ * the entries allocation fails; the caller must Free it. */
 NTSTATUS MtkCameraDmaAllocateCq(PMTK_CAMERA_DMA Dma,
                                 MTK_CAMERA_DMA_BUFFER *Shadow,
                                 MTK_CAMERA_DMA_BUFFER *Entries);

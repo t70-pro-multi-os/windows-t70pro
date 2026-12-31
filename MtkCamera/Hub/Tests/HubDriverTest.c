@@ -1403,6 +1403,52 @@ static void TestMainIspAssignments(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+/* Use the normal interface with two prepared logical slots. The RAW
+ * registers and concurrent DMA are exercised by CameraHubTest. */
+static void TestLinkedClientRouting(void)
+{
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    MTK_HUB_IO Io = Ctx->Hub.Io;
+    Io.Soc.Context = &Ctx->SocContext[MtkCamMainB];
+    CHECK(MtkCamHubInitialize(&Ctx->HubB, &Io, MTK_CAMERA_SLOT_AUX_REAR) == MtkHubOk);
+    Ctx->MainLinked = TRUE;
+    Ctx->HubB.MainEnabled = 1;
+    Ctx->HubB.SlotMask = 1u << MTK_CAMERA_SLOT_FRONT;
+    Ctx->HubB.Present[MTK_CAMERA_SLOT_FRONT] = 1;
+    Ctx->HubB.Sensor[MTK_CAMERA_SLOT_FRONT].Desc = MtkSensorCandidate(MTK_CAMERA_SLOT_FRONT, 1);
+    CHECK(!Ctx->Hub.Present[MTK_CAMERA_SLOT_FRONT]);
+
+    MTK_CAMERA_SENSOR_INFO Info;
+    CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOT_REAR, &Info) == STATUS_SUCCESS && Info.SensorId == OV13B10_SENSOR_ID);
+    CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOT_FRONT, &Info) == STATUS_SUCCESS && Info.SensorId == OV08D10_SENSOR_ID);
+    CHECK(Info.Width == 1632 && Info.Height == 1224 && Info.Stride == 2048);
+    PMTK_CAMERA_CLIENT Rear = NULL, Front = NULL, Duplicate = NULL;
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS && Rear);
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_FRONT, ReadyCb, &ReadyCalls, &Front) == STATUS_SUCCESS && Front);
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_FRONT, ReadyCb, &ReadyCalls, &Duplicate) == STATUS_DEVICE_BUSY && !Duplicate);
+    CHECK(Record()->Slots[MTK_CAMERA_SLOT_FRONT].SensorId == OV08D10_SENSOR_ID);
+
+    Ctx->HubB.BufferCount = 1;
+    Ctx->HubB.Buffer[0].State = MtkHubBufferClient;
+    Ctx->HubB.Buffer[0].OwnerSlot = MTK_CAMERA_SLOT_FRONT;
+    Ctx->Hub.Buffer[0].State = MtkHubBufferClient;
+    Ctx->Hub.Buffer[0].OwnerSlot = MTK_CAMERA_SLOT_REAR;
+    Itf.ReleaseFrame(Front, 0);
+    CHECK(Ctx->HubB.Buffer[0].State == MtkHubBufferFree);
+    CHECK(Ctx->Hub.Buffer[0].State == MtkHubBufferClient);
+    Ctx->HubB.Buffer[0].State = MtkHubBufferClient;
+    Itf.ReleaseFrame(Rear, 0);
+    CHECK(Ctx->Hub.Buffer[0].State == MtkHubBufferFree);
+    CHECK(Ctx->HubB.Buffer[0].State == MtkHubBufferClient);
+    Itf.Close(Rear);
+    CHECK(Ctx->HubB.Buffer[0].State == MtkHubBufferClient && Ctx->Clients[MTK_CAMERA_SLOT_FRONT].Open);
+    Itf.Close(Front);
+    CHECK(Ctx->HubB.Buffer[0].State == MtkHubBufferFree);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestHappyPath(void)
 {
     MTK_CAMERA_SENSOR_INFO Info;
@@ -2489,6 +2535,7 @@ int main(void)
     TestCsiCalibration();
     TestMainIspDiscovery();
     TestMainIspAssignments();
+    TestLinkedClientRouting();
     TestHappyPath();
     TestAuxiliary();
     TestGpioStartupFailures();

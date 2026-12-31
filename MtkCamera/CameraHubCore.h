@@ -7,9 +7,9 @@
 #include "CameraSensor.h"
 #include "CameraMainPower.h"
 
-/* Portable core of the camera hub: one SoC capture path shared by the
- * rear, front and auxiliary slots, their sensors, supplies and sensor
- * clocks, the flash LED and a ring of raw frame buffers fed by IMGO.
+/* A capture engine and its sensor slots, clocks and IMGO ring.
+ * A paired native hub gives CAM A the rear and auxiliary slots and CAM B
+ * the front slot. The caller serializes control calls across both engines.
  *
  * Control calls (Probe, Start, Stop, SetExposure, Flash, Quiesce) are
  * serialised by the caller at PASSIVE_LEVEL. Event, Acquire and Release may
@@ -139,6 +139,8 @@ typedef struct _MTK_HUB {
     MTK_CAM_MAIN_FRAME MainFrame;
     uint8_t MainEnabled;
     uint8_t MainDmaMayWrite;
+    struct _MTK_HUB *Peer;
+    uint8_t SlotMask;
     MTK_SENSOR Sensor[MTK_SENSOR_SLOTS];
     MTK_HUB_SLOT_IO SlotIo[MTK_SENSOR_SLOTS];
     uint8_t Present[MTK_SENSOR_SLOTS];
@@ -146,7 +148,7 @@ typedef struct _MTK_HUB {
     unsigned SlotCount;      /* two for the original CAMS resource layout */
     int Active;              /* streaming slot or -1 */
     int Streaming;           /* the ring accepts events */
-    uint8_t Lines[MtkHubLines];
+    uint8_t Lines[MtkHubLines];  /* this engine's requests for shared supplies */
     uint8_t ClockOn[MTK_SENSOR_SLOTS];
     /* The stream of the last start: packets seen on the slot's port, a frame
      * reached memory, and how often either was started */
@@ -189,6 +191,9 @@ typedef struct _MTK_HUB {
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
 MTK_HUB_STATUS MtkCamHubInitializeMain(MTK_HUB *H, MTK_CAM_MAIN_ENGINE Engine,
     const MTK_CAM_MAIN_IO *RawIo, const MTK_CAM_MAIN_POWER_IO *PowerIo);
+/* Link the engines before probing or assigning DMA buffers. They must
+ * address the same physical GPIO, clocks and parent CAM power domain. */
+MTK_HUB_STATUS MtkCamHubLinkMain(MTK_HUB *A, MTK_HUB *B);
 MTK_HUB_STATUS MtkCamHubSetMainBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint64_t *Iova, const MTK_CAM_MAIN_CQ *Queue);
 int MtkCamHubProcessMainEvent(MTK_HUB *H, const MTK_CAM_MAIN_PROGRESS *Progress, int64_t Time);
@@ -205,7 +210,7 @@ MTK_HUB_STATUS MtkCamHubClearBuffers(MTK_HUB *H);
 /* Frame buffers, BufferBytes each, physically contiguous below 4 GiB. */
 MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint32_t *Physical);
-/* Drives every line low (sensors in reset, supplies and flash off). */
+/* Quiesce the engine's sensors and release its shared supplies. */
 MTK_HUB_STATUS MtkCamHubQuiesce(MTK_HUB *H);
 /* Identifies the sensor of each slot in the stock probe order and powers
  * it off again. MtkHubNoSensor if no slot answered. */

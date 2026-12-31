@@ -268,7 +268,8 @@ MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *C, const MTK_CAM_SOC_IO *Io)
         (unsigned)Io->Camsv >= MtkCamsvCount)
         return MtkCamInvalid;
     C->Io = *Io; C->Powered = C->Streaming = C->PowerStarted = 0;
-    C->MainIsp = 0;
+    C->MainIsp = C->MainParentReady = 0;
+    C->MainPeer = 0;
     C->ReceiverMux = (uint8_t)MtkCamsvConfig[Io->Camsv].Mux;
     C->DmaPhase = MtkCamDmaIdle;
     C->DmaMayWrite = 0;
@@ -310,6 +311,7 @@ static MTK_CAM_STATUS PowerOn(MTK_CAM_SOC *C, unsigned MainTg)
     if (!Ready(C) || C->Powered || C->PowerStarted) return MtkCamInvalid;
     C->FailedStatus = MtkCamOk;
     C->MainIsp = MainTg != 0;
+    C->MainParentReady = 0;
     /* SeninfDrvImp::convertTgEnum2CamMux maps TG1/TG2 to 0/1. */
     C->ReceiverMux = (uint8_t)(MainTg ? MainTg - 1u : MtkCamsvConfig[C->Io.Camsv].Mux);
     uint32_t Clocks = C->MainIsp ? CG_SHARED_CAPTURE : CG_CAPTURE;
@@ -367,7 +369,10 @@ static MTK_CAM_STATUS PowerOn(MTK_CAM_SOC *C, unsigned MainTg)
     for (I = 0; I < 4; I++) { S = TopMux(C, &SeninfSel[I], SENINF_SEL_208M); if (S != MtkCamOk) return S; }
 
     /* RAW CAM A/B use the selected LARB16/17's translated ports. */
-    if (C->MainIsp) return MtkCamOk;
+    if (C->MainIsp) {
+        C->MainParentReady = 1;
+        return MtkCamOk;
+    }
     Stage(C, MtkCamStageSmi);
     for (I = 0; I < 12; I++) {
         S = Wr(C, MtkCamLarb, LARB_OSTDL + 4u * I, LarbOstdl[I]); if (S != MtkCamOk) return Fail(C, S, I);
@@ -385,13 +390,44 @@ static MTK_CAM_STATUS PowerOn(MTK_CAM_SOC *C, unsigned MainTg)
 
 MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *C)
 {
+    if (!Ready(C) || C->MainPeer) return MtkCamInvalid;
     return PowerOn(C, 0);
 }
 
 MTK_CAM_STATUS MtkCamSocPowerOnMain(MTK_CAM_SOC *C, unsigned Tg)
 {
-    if (Tg < 1 || Tg > 2) return MtkCamInvalid;
-    return PowerOn(C, Tg);
+    if (!Ready(C) || Tg < 1 || Tg > 2 || C->Powered || C->PowerStarted)
+        return MtkCamInvalid;
+    const MTK_CAM_SOC *Peer = C->MainPeer;
+    if (!Peer || !Peer->PowerStarted) return PowerOn(C, Tg);
+    if (!Peer->MainParentReady || Peer->ReceiverMux == Tg - 1u) return MtkCamInvalid;
+
+    uint32_t S1 = 0, S2 = 0;
+    Stage(C, MtkCamStageCamOn);
+    MTK_CAM_STATUS Status = LRd(C, MtkCamLeaseSpm, PWR_STATUS, &S1);
+    if (Status == MtkCamOk) Status = LRd(C, MtkCamLeaseSpm, PWR_STATUS_2ND, &S2);
+    if (Status != MtkCamOk) return Fail(C, Status, S1 | S2);
+    if (!(S1 & S2 & CAM_BIT)) return Fail(C, MtkCamIoError, S1 | S2);
+
+    C->MainIsp = C->MainParentReady = 1;
+    C->ReceiverMux = (uint8_t)(Tg - 1u);
+    C->Powered = C->PowerStarted = 1;
+    C->FailedStatus = MtkCamOk;
+    return MtkCamOk;
+}
+
+MTK_CAM_STATUS MtkCamSocLinkMain(MTK_CAM_SOC *A, MTK_CAM_SOC *B)
+{
+    if (!Ready(A) || !Ready(B) || A == B || A->Powered || B->Powered ||
+        A->PowerStarted || B->PowerStarted || A->Streaming || B->Streaming ||
+        A->MainPeer || B->MainPeer || A->DmaMayWrite || B->DmaMayWrite ||
+        A->Stream.Route.Port != 0xFF || B->Stream.Route.Port != 0xFF ||
+        A->Io.Read != B->Io.Read || A->Io.Write != B->Io.Write ||
+        A->Io.LeaseRead != B->Io.LeaseRead || A->Io.LeaseWrite != B->Io.LeaseWrite)
+        return MtkCamInvalid;
+    A->MainPeer = B;
+    B->MainPeer = A;
+    return MtkCamOk;
 }
 
 /* set_bus_protection (mtk-scpsys.c:427): set until the enable reads back, at
@@ -423,6 +459,16 @@ MTK_CAM_STATUS MtkCamSocPowerOff(MTK_CAM_SOC *C)
     if (!Ready(C) || C->Streaming || C->Stream.Route.Port != 0xFF) return MtkCamInvalid;
     if (!C->PowerStarted) return MtkCamOk;
     Stage(C, MtkCamStagePowerOff);
+    if (C->MainPeer && C->MainPeer->PowerStarted) {
+        S = LRd(C, MtkCamLeaseSpm, PWR_STATUS, &S1);
+        if (S == MtkCamOk) S = LRd(C, MtkCamLeaseSpm, PWR_STATUS_2ND, &S2);
+        if (S != MtkCamOk) return Fail(C, S, S1 | S2);
+        const uint32_t Raw = (1u << 24) << C->ReceiverMux;
+        if ((S1 | S2) & Raw) return Fail(C, MtkCamInvalid, S1 | S2);
+        C->Powered = C->PowerStarted = C->MainParentReady = 0;
+        return MtkCamOk;
+    }
+    C->MainParentReady = 0;
     S = LRd(C, MtkCamLeaseSpm, PWR_STATUS, &S1);
     if (S == MtkCamOk) S = LRd(C, MtkCamLeaseSpm, PWR_STATUS_2ND, &S2);
     if (S != MtkCamOk) return Fail(C, S, S1);
@@ -711,6 +757,10 @@ MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
 {
     if (!Ready(C) || !C->Powered || C->DmaMayWrite || C->DmaPhase != MtkCamDmaIdle ||
         C->Stream.Route.Port != 0xFF || MtkCamSocValidate(T) != MtkCamOk) return MtkCamInvalid;
+    if (C->MainPeer && C->MainPeer->Stream.Route.Port != 0xFF &&
+        (C->MainPeer->Stream.Route.Port == T->Route.Port ||
+         C->MainPeer->ReceiverMux == C->ReceiverMux))
+        return MtkCamInvalid;
 
     const CAM_RECEIVER_PATH P = {
         .Port = T->Route.Port,
@@ -1160,7 +1210,8 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
     KEEP(Rmw(C, MtkCamSeninf, Base + SENINF_CTRL, 1u, 0));
     KEEP(Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * Port, 1u, 0));
 #undef KEEP
-    C->Stream.Route.Port = 0xFF;
+    /* Keep an uncertain route reserved until Stop can retry it. */
+    if (!C->MainPeer || First == MtkCamOk) C->Stream.Route.Port = 0xFF;
     return First;
 }
 

@@ -67,15 +67,17 @@ or invalid calibration keeps the vendor defaults. Hub diagnostic event
 
 The stock G3D1 Android V1.08 Pass1 route goes through `NormalPipe`,
 `CamIOPipe` and `CamPathPass1`. The paired Windows profile starts a
-single RAW CAM engine, routes the selected sensor's CSI stream to its TG,
-and delivers packed Bayer10 from IMGO to the camera capture driver.
+rear or auxiliary sensor on CAM A and the front sensor on CAM B. Each
+engine has its own CSI route, CQ, interrupts and packed Bayer10 buffers.
+The front and rear AVStream endpoints can run concurrently. The common
+CAM parent and sensor supplies stay on while either engine needs them.
 The sensor register tables remain in `Sensors/ov13855.c`,
 `Sensors/ov08d10.c` and the other sensor-named files.
 
 Firmware built with `T70_CAMERA_MAIN_ISP=1` assigns the RAW windows and
 GSIV384/385 to `CAMS` under HID `HANA67D1`. Build its matching hub with
-`python3 build.py --main-isp`. The paired hub INF starts at version
-`0.0.0.0` and is generated from the checked-in INF. The paired firmware
+`python3 build.py --main-isp`. The paired hub INF uses version
+`0.0.0.1` and is generated from the checked-in INF. The paired firmware
 depends on `SPM0` for the V2 raw power lease and on `VCU0` for the camera
 IOMMU lease. VCU owns the bank-2 page tables. The hub configures the
 selected CAM LARB's IMGO and CQI ports and pins the frame and CQ pages
@@ -96,10 +98,12 @@ a buffer only after an attributed start, Pass1 completion, IMGO
 completion and an empty FBC. Uncertain DMA ownership requires a reset
 before the backing memory can be released.
 
-The host tests exercise starts and switches through both sensors,
-first-frame completion and reset retry with a held frame. The capture
-tests apply the front and rear mounts and all four client roll angles
-to the full RAW geometry while the video and still pins are running.
+The host tests start the two sensors in both orders, receive frames
+from both engines, and keep one stream running through a failed start,
+stop and reset retry on the other. The tests also check that the two DMA
+rings and command queues have disjoint backing. The capture tests apply
+the front and rear mounts and all four client roll angles to the full RAW
+geometry while the video and still pins are running.
 
 ### CAMSV DMA buffer lifetime
 

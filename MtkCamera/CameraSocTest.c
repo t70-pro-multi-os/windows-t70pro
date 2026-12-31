@@ -820,8 +820,77 @@ static void TestMainReceiver(void)
     }
 }
 
+static void TestSharedMain(void)
+{
+    MTK_CAM_SOC A, B;
+    MTK_CAM_STREAM Front = {{0, 4}, 2104, 1560, 2640, 1080, 0x2b, 0, 0};
+    MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1};
+    Reset();
+    MTK_CAM_SOC_IO IoA = Io, IoB = Io; IoB.Context = &B;
+    CHECK(MtkCamSocInitialize(&A, &IoA) == MtkCamOk);
+    CHECK(MtkCamSocInitialize(&B, &IoB) == MtkCamOk);
+    CHECK(MtkCamSocLinkMain(&A, &B) == MtkCamOk);
+    CHECK(MtkCamSocLinkMain(&A, &B) == MtkCamInvalid);
+    CHECK(MtkCamSocPowerOnMain(&A, 1) == MtkCamOk);
+    unsigned Writes = M.LogCount, GateWrite = 0;
+    for (unsigned I = 0; I < Writes; ++I)
+        if (!M.Log[I].Lease && M.Log[I].Region == MtkCamCamsys && M.Log[I].Offset == 8u)
+            GateWrite = I + 1u;
+    CHECK(GateWrite != 0);
+    CHECK(MtkCamSocPowerOnMain(&B, 2) == MtkCamOk && M.LogCount == Writes);
+    CHECK(MtkCamSocStartReceiver(&A, &Front) == MtkCamOk);
+    MTK_CAM_STREAM Clash = Rear; Clash.Route.Port = 0;
+    CHECK(MtkCamSocStartReceiver(&B, &Clash) == MtkCamInvalid);
+    CHECK(MtkCamSocStartReceiver(&B, &Rear) == MtkCamOk);
+    M.FailWriteAt = 1; M.Writes = 0;
+    CHECK(MtkCamSocStop(&A) == MtkCamIoError && A.Stream.Route.Port == 0);
+    CHECK(MtkCamSocPowerOff(&A) == MtkCamInvalid && A.PowerStarted);
+    M.FailWriteAt = 0;
+    CHECK(MtkCamSocStop(&A) == MtkCamOk);
+    CHECK(*Cr(MtkCamSeninf, 0x2000u + 0xA00u) == 0xFu);
+    CHECK(*Cr(MtkCamSeninf, 0x410u) & (1u << 1));
+    *L(MtkCamLeaseSpm, 0x16c) |= (1u << 24) | (1u << 25);
+    *L(MtkCamLeaseSpm, 0x170) |= (1u << 24) | (1u << 25);
+    CHECK(MtkCamSocPowerOff(&A) == MtkCamInvalid && A.PowerStarted && CamDomainOn());
+    *L(MtkCamLeaseSpm, 0x16c) &= ~(1u << 24);
+    *L(MtkCamLeaseSpm, 0x170) &= ~(1u << 24);
+    CHECK(MtkCamSocPowerOff(&A) == MtkCamOk && CamDomainOn());
+    *L(MtkCamLeaseSpm, 0x16c) &= ~(1u << 25);
+    *L(MtkCamLeaseSpm, 0x170) &= ~(1u << 25);
+    CHECK(MtkCamSocStop(&B) == MtkCamOk);
+    CHECK(MtkCamSocPowerOff(&B) == MtkCamOk && !CamDomainOn() && !M.Hang);
+
+    /* Reverse order: the former joiner can outlive the initial owner. */
+    Reset();
+    CHECK(MtkCamSocInitialize(&A, &IoA) == MtkCamOk);
+    CHECK(MtkCamSocInitialize(&B, &IoB) == MtkCamOk);
+    CHECK(MtkCamSocLinkMain(&A, &B) == MtkCamOk);
+    CHECK(MtkCamSocPowerOnMain(&B, 2) == MtkCamOk);
+    CHECK(MtkCamSocPowerOnMain(&A, 1) == MtkCamOk);
+    CHECK(MtkCamSocStartReceiver(&B, &Rear) == MtkCamOk);
+    CHECK(MtkCamSocStop(&B) == MtkCamOk);
+    CHECK(MtkCamSocPowerOff(&B) == MtkCamOk && CamDomainOn());
+    CHECK(MtkCamSocStartReceiver(&A, &Front) == MtkCamOk);
+    CHECK(MtkCamSocStop(&A) == MtkCamOk);
+    CHECK(MtkCamSocPowerOff(&A) == MtkCamOk && !CamDomainOn() && !M.Hang);
+
+    /* A powered parent with a failed clock setup is not shareable yet. */
+    Reset();
+    CHECK(MtkCamSocInitialize(&A, &IoA) == MtkCamOk);
+    CHECK(MtkCamSocInitialize(&B, &IoB) == MtkCamOk);
+    CHECK(MtkCamSocLinkMain(&A, &B) == MtkCamOk);
+    M.FailWriteAt = GateWrite;
+    CHECK(MtkCamSocPowerOnMain(&A, 1) == MtkCamIoError && A.Powered && !A.MainParentReady);
+    CHECK(MtkCamSocPowerOnMain(&B, 2) == MtkCamInvalid && !B.PowerStarted);
+    M.FailWriteAt = 0;
+    CHECK(MtkCamSocPowerOff(&A) == MtkCamOk && !CamDomainOn());
+    CHECK(MtkCamSocPowerOnMain(&B, 2) == MtkCamOk);
+    CHECK(MtkCamSocPowerOff(&B) == MtkCamOk && !CamDomainOn() && !M.Hang);
+}
+
 int main(void)
 {
+    TestSharedMain();
     TestMainReceiver();
     TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();

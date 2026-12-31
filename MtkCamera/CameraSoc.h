@@ -168,7 +168,7 @@ typedef struct {
     uint32_t Value[MtkCamDmaFaultFields];
 } MTK_CAM_DMA_FAULT;
 
-typedef struct {
+typedef struct _MTK_CAM_SOC {
     uint32_t Signature;
     MTK_CAM_SOC_IO Io;
     int Powered;
@@ -178,7 +178,9 @@ typedef struct {
     int MclkOn[5];
     int PowerStarted;         /* CAM PWR_CON or CAM_SEL touched: PowerOff unwinds */
     uint8_t MainIsp;            /* shared parent and receiver for RAW CAM A/B */
+    uint8_t MainParentReady;    /* the complete parent power-on sequence succeeded */
     uint8_t ReceiverMux;        /* CAM TG mux selected by this power session */
+    struct _MTK_CAM_SOC *MainPeer; /* linked RAW CAM A/B owner, if any */
     uint32_t CsiTrim[3];      /* per port; 0: the part has no trim, the PHY keeps its default */
     MTK_CAM_STREAM Stream;
     MTK_CAM_STAGE Stage, FailedStage;
@@ -203,6 +205,9 @@ MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *Soc);
 /* Power the shared CAM and CSI path for hardware TG1 or TG2 (RAW CAM A/B).
  * The caller owns raw subdomain power and IOMMU mappings. */
 MTK_CAM_STATUS MtkCamSocPowerOnMain(MTK_CAM_SOC *Soc, unsigned Tg);
+/* Link two owners of the same shared CAM registers before either powers
+ * the parent. Each owner can have its own callback context and IRQ fence. */
+MTK_CAM_STATUS MtkCamSocLinkMain(MTK_CAM_SOC *A, MTK_CAM_SOC *B);
 /* Reads the domain status first and touches the camera blocks only while the
  * domain is on. When that read fails (the lease is refused while its provider
  * sleeps) nothing is written and the state stays for a later call. */

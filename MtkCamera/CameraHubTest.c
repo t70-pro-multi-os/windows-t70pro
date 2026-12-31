@@ -38,6 +38,7 @@ static struct {
 } E;
 static uint8_t *Mem[BUFFERS];
 static MTK_HUB Hub;
+static MTK_HUB FrontHub;
 
 static void LockFn(void *C) { (void)C; CHECK(!E.Locked); E.Locked = 1; }
 static void MarkFn(void *C, unsigned Stage)
@@ -98,12 +99,15 @@ static int Transfer(void *C, unsigned Slot, uint8_t Address, const uint8_t *W, u
     if (E.FailTransferAt && E.Transfers == E.FailTransferAt) return 1;
     D = E.Fitted[Slot];
     if (!D || Address != E.Address[Slot] || !Powered(Slot)) return 1;
-    for (unsigned Other = 0; Other < Hub.SlotCount; ++Other)
-        if (Other != Slot) CHECK(!Hub.Sensor[Other].Powered && !Hub.Sensor[Other].PowerDirty);
-    if (Slot != MTK_SENSOR_SLOT_REAR) CHECK(!E.Lines[MtkHubLineRearRst]);
-    if (Slot != MTK_SENSOR_SLOT_FRONT) CHECK(!E.Lines[MtkHubLineFrontRst]);
-    if (Slot != MTK_SENSOR_SLOT_AUX_REAR && Hub.SlotCount == MTK_SENSOR_SLOTS)
-        CHECK(E.Lines[MtkHubLineAuxPdn]);
+    for (unsigned Other = 0; Other < Hub.SlotCount; ++Other) {
+        if (Other == Slot) continue;
+        MTK_HUB *Owner = Hub.Peer && Other == MTK_SENSOR_SLOT_FRONT ? Hub.Peer : &Hub;
+        if (Hub.Peer && Owner->Active == (int)Other) continue;
+        CHECK(!Owner->Sensor[Other].Powered && !Owner->Sensor[Other].PowerDirty);
+        if (Other == MTK_SENSOR_SLOT_REAR) CHECK(!E.Lines[MtkHubLineRearRst]);
+        if (Other == MTK_SENSOR_SLOT_FRONT) CHECK(!E.Lines[MtkHubLineFrontRst]);
+        if (Other == MTK_SENSOR_SLOT_AUX_REAR) CHECK(E.Lines[MtkHubLineAuxPdn]);
+    }
     if (D->RegisterBytes == 2) { Raw = Reg = ((unsigned)W[0] << 8) | W[1]; Len = 2; }
     else { Raw = W[0]; Reg = W[0] | ((unsigned)E.Page[Slot] << 8); Len = 1; }
     /* Another chip's register width probing this one: no ID comes back. */
@@ -135,8 +139,7 @@ static int SetLine(void *C, MTK_HUB_LINE Line, int High)
     (void)C; CHECK(Line < MtkHubLines); CHECK(!E.Locked);
     if (E.FailLineAt && ++E.LineCalls == E.FailLineAt) return 1;
     E.Lines[Line] = High;
-    /* Never both sensors out of reset. */
-    CHECK(!(E.Lines[MtkHubLineRearRst] && E.Lines[MtkHubLineFrontRst]));
+    if (!Hub.Peer) CHECK(!(E.Lines[MtkHubLineRearRst] && E.Lines[MtkHubLineFrontRst]));
     if ((Line == MtkHubLineAuxPdn && High) ||
         (!High && (Line == MtkHubLineAuxAvdd || Line == MtkHubLineAuxDvdd || Line == MtkHubLineDovdd)))
         E.Streaming[MTK_SENSOR_SLOT_AUX_REAR] = 0;
@@ -956,76 +959,87 @@ static void TestAuxiliary(void)
     CHECK(MtkCamHubRelease(&Hub, Slot, Index) == MtkHubOk && !MtkCamHubHeld(&Hub));
 }
 
-/* Native fixture drives the same sensor and CSI callbacks as the hub
- * tests above. CQ writes land in the selected CAM bank and IMGO completion
- * follows an independently generated SOF. */
-static struct {
+/* One RAW register bank, CQ and DMA ring for each simulated CAM engine. */
+typedef struct {
+    MTK_HUB *Hub;
+    MTK_CAM_MAIN_ENGINE Engine;
     uint32_t Raw[MTK_CAM_MAIN_REGISTER_BYTES / 4u];
     uint32_t Power[3][0x400];
     MTK_CAM_MAIN_CQ_ENTRY Entries[MTK_CAM_MAIN_CQ_ENTRIES];
     uint32_t Shadow[MTK_CAM_MAIN_REGISTER_BYTES / 4u];
-    int Interrupt, FailDrain;
+    uint8_t *Frames[MTK_HUB_BUFFERS_MIN];
+    uint64_t Iova[MTK_HUB_BUFFERS_MIN];
+    uint32_t FrameBytes;
+    int Interrupt, FailDrain, FailFirstFrame;
     unsigned Fences;
-} Native;
+} NATIVE_FIXTURE;
+
+static NATIVE_FIXTURE Native[2];
+
+static uint32_t RawPowerBit(const NATIVE_FIXTURE *N)
+{
+    return 1u << (24u + (unsigned)N->Engine);
+}
 
 static int NativeRawRead(void *Context, uint32_t Offset, uint32_t *Value)
 {
-    (void)Context;
-    CHECK(CamDomainOn() && (*L(MtkCamLeaseSpm, 0x16c) & (1u << 24)));
-    CHECK(Offset < sizeof(Native.Raw) && !(Offset & 3u));
-    *Value = Native.Raw[Offset / 4u];
-    if (Offset == 0x7c && *Value == 1 && !Native.FailDrain) *Value |= 2u;
+    NATIVE_FIXTURE *N = Context;
+    CHECK(CamDomainOn() && (*L(MtkCamLeaseSpm, 0x16c) & RawPowerBit(N)));
+    CHECK(Offset < sizeof(N->Raw) && !(Offset & 3u));
+    *Value = N->Raw[Offset / 4u];
+    if (Offset == 0x7c && *Value == 1 && !N->FailDrain) *Value |= 2u;
     if ((Offset >= 0x104 && Offset <= 0x154) && (Offset & 15u) == 4u)
-        Native.Raw[Offset / 4u] = 0;
+        N->Raw[Offset / 4u] = 0;
     return 0;
 }
 
 static int NativeRawWrite(void *Context, uint32_t Offset, uint32_t Value)
 {
-    (void)Context;
-    CHECK(CamDomainOn() && (*L(MtkCamLeaseSpm, 0x16c) & (1u << 24)));
-    CHECK(Offset < sizeof(Native.Raw) && !(Offset & 3u));
-    Native.Raw[Offset / 4u] = Value;
+    NATIVE_FIXTURE *N = Context;
+    CHECK(CamDomainOn() && (*L(MtkCamLeaseSpm, 0x16c) & RawPowerBit(N)));
+    CHECK(Offset < sizeof(N->Raw) && !(Offset & 3u));
+    N->Raw[Offset / 4u] = Value;
     if (Offset == 0x74) {
-        CHECK(Value == 1 && !Native.Interrupt && (Native.Raw[0x18 / 4] & 0x300) == 0x300);
-        CHECK(Hub.MainQueue.Used >= 2 && Hub.MainQueue.Used <= MTK_CAM_MAIN_CQ_ENTRIES);
-        for (size_t I = 0; I + 1 < Hub.MainQueue.Used; ++I) {
-            size_t Reg = Native.Entries[I].Instruction & 0xffffu;
-            CHECK(Reg < sizeof(Native.Raw) && (Native.Entries[I].Instruction >> 27) == 1u);
-            Native.Raw[Reg / 4u] = Native.Shadow[Reg / 4u];
+        CHECK(Value == 1 && !N->Interrupt && (N->Raw[0x18 / 4] & 0x300) == 0x300);
+        size_t Used = N->Hub->MainQueue.Used;
+        CHECK(Used >= 2 && Used <= MTK_CAM_MAIN_CQ_ENTRIES);
+        for (size_t I = 0; I + 1 < Used; ++I) {
+            size_t Reg = N->Entries[I].Instruction & 0xffffu;
+            CHECK(Reg < sizeof(N->Raw) && (N->Entries[I].Instruction >> 27) == 1u + (unsigned)N->Engine);
+            N->Raw[Reg / 4u] = N->Shadow[Reg / 4u];
         }
-        Native.Raw[0x154 / 4] = 1;
+        N->Raw[0x154 / 4] = 1;
     } else if (Offset == 0xe00 && (Value & 0x100u)) {
-        Native.Raw[0xe04 / 4] = 0;
+        N->Raw[0xe04 / 4] = 0;
     } else if (Offset == 0x64) {
-        uint32_t Fbc = Native.Raw[0xe04 / 4];
+        uint32_t Fbc = N->Raw[0xe04 / 4];
         CHECK(E.Locked && Value == 1 && (uint8_t)Fbc == (uint8_t)(Fbc >> 8));
-        Native.Raw[0xe04 / 4] = (Fbc & ~255u) | (uint8_t)(Fbc + 1u);
+        N->Raw[0xe04 / 4] = (Fbc & ~255u) | (uint8_t)(Fbc + 1u);
     }
     return 0;
 }
 
 static int NativeSync(void *Context, const void *Address, size_t Bytes)
 {
-    (void)Context;
-    CHECK(!E.Locked && !Native.Interrupt && Address && Bytes);
+    const NATIVE_FIXTURE *N = Context;
+    CHECK(!E.Locked && !N->Interrupt && Address && Bytes);
     return 0;
 }
 
 static int NativePowerRead(void *Context, MTK_CAM_MAIN_POWER_REGION Region, uint32_t Offset, uint32_t *Value)
 {
-    (void)Context;
+    NATIVE_FIXTURE *N = Context;
     CHECK(Offset < 0x1000 && CamDomainOn());
     *Value = Region == MtkCamMainSpm ? *L(MtkCamLeaseSpm, Offset) :
-        Native.Power[(unsigned)Region - 1u][Offset / 4u];
+        N->Power[(unsigned)Region - 1u][Offset / 4u];
     return 0;
 }
 
 static int NativePowerWrite(void *Context, MTK_CAM_MAIN_POWER_REGION Region, uint32_t Offset, uint32_t Value)
 {
-    (void)Context;
+    NATIVE_FIXTURE *N = Context;
     CHECK(Region != MtkCamMainSpm && CamDomainOn() && Offset < 0x1000);
-    uint32_t *R = Native.Power[(unsigned)Region - 1u];
+    uint32_t *R = N->Power[(unsigned)Region - 1u];
     if (Region == MtkCamMainSmiCommon && Offset == 0x3c4) R[0x3c0 / 4] |= Value;
     else if (Region == MtkCamMainSmiCommon && Offset == 0x3c8) R[0x3c0 / 4] &= ~Value;
     else if (Region == MtkCamMainRawClock && Offset == 0x004) R[0] |= Value;
@@ -1036,114 +1050,251 @@ static int NativePowerWrite(void *Context, MTK_CAM_MAIN_POWER_REGION Region, uin
 
 static int NativePowerDomain(void *Context, MTK_CAM_MAIN_ENGINE Engine, uint32_t Value)
 {
-    (void)Context;
-    CHECK(Engine == MtkCamMainA && CamDomainOn() && (Native.Power[1][0x3c0 / 4u] & 4u));
-    *L(MtkCamLeaseSpm, 0x360) = (Value & ~0x1000u) | ((Value & 0x100u) << 4);
-    if (Value & 4) *L(MtkCamLeaseSpm, 0x16c) |= 1u << 24;
-    else *L(MtkCamLeaseSpm, 0x16c) &= ~(1u << 24);
-    if (Value & 8) *L(MtkCamLeaseSpm, 0x170) |= 1u << 24;
-    else *L(MtkCamLeaseSpm, 0x170) &= ~(1u << 24);
+    NATIVE_FIXTURE *N = Context;
+    CHECK(Engine == N->Engine && CamDomainOn() &&
+          (N->Power[1][0x3c0 / 4u] & (1u << (2u + (unsigned)Engine))));
+    *L(MtkCamLeaseSpm, 0x360u + 4u * (unsigned)Engine) = (Value & ~0x1000u) | ((Value & 0x100u) << 4);
+    uint32_t Bit = RawPowerBit(N);
+    if (Value & 4) *L(MtkCamLeaseSpm, 0x16c) |= Bit;
+    else *L(MtkCamLeaseSpm, 0x16c) &= ~Bit;
+    if (Value & 8) *L(MtkCamLeaseSpm, 0x170) |= Bit;
+    else *L(MtkCamLeaseSpm, 0x170) &= ~Bit;
     return 0;
 }
 
 static void NativeIrq(void *Context, int On)
 {
-    (void)Context;
+    NATIVE_FIXTURE *N = Context;
     CHECK(!E.Locked);
-    Native.Interrupt = On;
+    N->Interrupt = On;
 }
 
 static void NativeFence(void *Context)
 {
-    (void)Context;
-    CHECK(!E.Locked && !Native.Interrupt && !Hub.Streaming);
-    CHECK(!Native.Raw[0x100 / 4u] && !Native.Raw[0x110 / 4u]);
-    ++Native.Fences;
+    NATIVE_FIXTURE *N = Context;
+    CHECK(!E.Locked && !N->Interrupt && !N->Hub->Streaming);
+    CHECK(!N->Raw[0x100 / 4u] && !N->Raw[0x110 / 4u]);
+    ++N->Fences;
+}
+
+static void NativeEmitFrame(NATIVE_FIXTURE *N)
+{
+    MTK_HUB *H = N->Hub;
+    unsigned Slot = H->RingSlot;
+    CHECK(!E.Locked && N->Interrupt && Slot < H->SlotCount && E.Streaming[Slot] && Powered(Slot));
+    uint32_t RowBytes = E.Fitted[Slot]->Width * 10u / 8u;
+    unsigned Mux = H->Soc.ReceiverMux;
+    CHECK(N->Raw[0x1f04 / 4u] & 1u);
+    CHECK(N->Raw[0x482cu / 4u] + 1u == RowBytes && N->Raw[0x4834 / 4u] == H->Stream.Stride);
+    CHECK((*Cr(MtkCamSeninf, 0x400u) >> (8u * Mux) & 0xfu) == 2u * H->Stream.Route.Port);
+    CHECK(*Cr(MtkCamSeninf, 0x410u) & (1u << Mux));
+    CHECK(!CamsvRuns() && H->ArmedBuffer != MTK_HUB_NO_BUFFER);
+    uint8_t Index = H->ArmedBuffer;
+    N->Raw[0x104 / 4u] = MTK_CAM_MAIN_IRQ_SOF;
+    MTK_CAM_MAIN_PROGRESS Sample;
+    CHECK(MtkCamMainReadProgress(&H->Main, &Sample) == MtkCamOk);
+    CHECK(MtkCamHubProcessMainEvent(H, &Sample, ++E.Now) == 0 && H->ActiveBuffer == Index);
+    H->Buffer[Index].Va[0] = (uint8_t)(0x5a + (unsigned)N->Engine);
+    H->Buffer[Index].Va[(H->Stream.Height - 1u) * H->Stream.Stride + RowBytes - 1u] = 0xa5;
+    uint32_t Read = N->Raw[0xe04 / 4u] & 255u;
+    N->Raw[0xe04 / 4u] = Read | (Read << 8);
+    N->Raw[0x104 / 4u] = 1u << 14;
+    N->Raw[0x114 / 4u] = 1u;
+    CHECK(MtkCamMainReadProgress(&H->Main, &Sample) == MtkCamOk);
+    CHECK(MtkCamHubProcessMainEvent(H, &Sample, ++E.Now) == 1);
+    CHECK(MtkCamHubRefillMain(H) == 0 && H->ArmedBuffer != Index);
 }
 
 static int NativeWaitFrame(void *Context, uint32_t Timeout)
 {
-    (void)Context;
-    CHECK(Timeout == MTK_HUB_FRAME_WAIT_US && !E.Locked && Native.Interrupt && Link());
-    CHECK(Native.Raw[0x1f04 / 4u] & 1u);
-    CHECK(Native.Raw[0x482cu / 4u] + 1u == M.SensorWc && Native.Raw[0x4834 / 4u] == Hub.Stream.Stride);
-    CHECK(!CamsvRuns() && Hub.ArmedBuffer != MTK_HUB_NO_BUFFER);
-    uint8_t Index = Hub.ArmedBuffer;
-    Native.Raw[0x104 / 4u] = MTK_CAM_MAIN_IRQ_SOF;
-    MTK_CAM_MAIN_PROGRESS Sample;
-    CHECK(MtkCamMainReadProgress(&Hub.Main, &Sample) == MtkCamOk);
-    CHECK(MtkCamHubProcessMainEvent(&Hub, &Sample, ++E.Now) == 0 && Hub.ActiveBuffer == Index);
-    Hub.Buffer[Index].Va[0] = 0x5a;
-    Hub.Buffer[Index].Va[(Hub.Stream.Height - 1u) * Hub.Stream.Stride + M.SensorWc - 1u] = 0xa5;
-    uint32_t Read = Native.Raw[0xe04 / 4u] & 255u;
-    Native.Raw[0xe04 / 4u] = Read | (Read << 8);
-    Native.Raw[0x104 / 4u] = 1u << 14;
-    Native.Raw[0x114 / 4u] = 1u;
-    CHECK(MtkCamMainReadProgress(&Hub.Main, &Sample) == MtkCamOk);
-    CHECK(MtkCamHubProcessMainEvent(&Hub, &Sample, ++E.Now) == 1);
-    CHECK(MtkCamHubRefillMain(&Hub) == 0 && Hub.ArmedBuffer != Index);
+    NATIVE_FIXTURE *N = Context;
+    CHECK(Timeout == MTK_HUB_FRAME_WAIT_US && !E.Locked);
+    if (N->FailFirstFrame) {
+        M.SensorPort = N->Hub->Stream.Route.Port;
+        M.SensorWc = E.Fitted[N->Hub->RingSlot]->Width * 10u / 8u;
+        return 1;
+    }
+    NativeEmitFrame(N);
     return 0;
+}
+
+static void NativeInvalidate(void *Context, void *Address, uint32_t Bytes)
+{
+    const NATIVE_FIXTURE *N = Context;
+    CHECK(!E.Locked && Address && Bytes == N->Hub->BufferBytes);
+    ++E.Invalidates;
+}
+
+static void NativeSetup(NATIVE_FIXTURE *N, MTK_HUB *H, MTK_CAM_MAIN_ENGINE Engine, unsigned Slots)
+{
+    memset(N, 0, sizeof(*N));
+    N->Hub = H;
+    N->Engine = Engine;
+    N->Power[0][0] = 7;
+    *L(MtkCamLeaseSpm, 0x360u + 4u * (unsigned)Engine) = 0x1112u;
+    MTK_HUB_IO Io = HubIo();
+    Io.Context = Io.Soc.Context = N;
+    Io.Soc.Fence = NativeFence;
+    Io.WaitFrame = NativeWaitFrame;
+    Io.CacheInvalidate = NativeInvalidate;
+    MTK_CAM_MAIN_IO Raw = {N, NativeRawRead, NativeRawWrite, NativeSync, HubDelay, NativeIrq};
+    MTK_CAM_MAIN_POWER_IO Power = {N, NativePowerRead, NativePowerWrite, NativePowerDomain, HubDelay};
+    CHECK(MtkCamHubInitialize(H, &Io, Slots) == MtkHubOk);
+    CHECK(MtkCamHubInitializeMain(H, Engine, &Raw, &Power) == MtkHubOk);
+}
+
+static MTK_CAM_MAIN_CQ NativeQueue(NATIVE_FIXTURE *N)
+{
+    uint64_t Dma = MTK_CAM_MAIN_APERTURE + 0x21000000u + (unsigned)N->Engine * 0x10000u;
+    return (MTK_CAM_MAIN_CQ){.Entries = N->Entries, .Capacity = MTK_CAM_MAIN_CQ_ENTRIES,
+        .Shadow = N->Shadow, .ShadowBytes = sizeof(N->Shadow),
+        .QueueDma = Dma, .ShadowDma = Dma + 0x8000u, .Aperture = MTK_CAM_MAIN_APERTURE};
+}
+
+static void NativeAllocate(NATIVE_FIXTURE *N, uint32_t Bytes)
+{
+    N->FrameBytes = Bytes + MTK_CAM_FRAME_HEADER_BYTES;
+    for (unsigned I = 0; I < MTK_HUB_BUFFERS_MIN; ++I) {
+        N->Frames[I] = aligned_alloc(MTK_CAM_MAIN_FRAME_ALIGN, N->FrameBytes);
+        CHECK(N->Frames[I] != NULL);
+        N->Iova[I] = MTK_CAM_MAIN_APERTURE + 0x22000000u + (unsigned)N->Engine * 0x4000000u + I * PHYS_STEP;
+    }
+}
+
+static MTK_HUB_STATUS NativeBuffers(NATIVE_FIXTURE *N)
+{
+    MTK_CAM_MAIN_CQ Queue = NativeQueue(N);
+    return MtkCamHubSetMainBuffers(N->Hub, MTK_HUB_BUFFERS_MIN, N->FrameBytes,
+                                   N->Frames, N->Iova, &Queue);
+}
+
+static void NativeFree(NATIVE_FIXTURE *N)
+{
+    CHECK(MtkCamHubClearBuffers(N->Hub) == MtkHubOk);
+    for (unsigned I = 0; I < MTK_HUB_BUFFERS_MIN; ++I) free(N->Frames[I]);
+}
+
+static uint32_t NativeTake(NATIVE_FIXTURE *N, unsigned Slot, uint64_t ExpectedSequence)
+{
+    uint32_t Index = 0, Bytes = 0;
+    uint64_t Seq = 0;
+    CHECK(MtkCamHubAcquire(N->Hub, Slot, &Index, &Bytes, &Seq, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Bytes == N->Hub->Stream.Stride * N->Hub->Stream.Height && Seq == ExpectedSequence);
+    CHECK(N->Frames[Index][0] == (uint8_t)(0x5a + (unsigned)N->Engine));
+    return Index;
+}
+
+static void FitNativePair(void)
+{
+    Board();
+    Fit(MTK_SENSOR_SLOT_REAR, MtkSensorCandidate(MTK_SENSOR_SLOT_REAR, 1), 0x10);
+    Fit(MTK_SENSOR_SLOT_FRONT, MtkSensorCandidate(MTK_SENSOR_SLOT_FRONT, 1), 0x36);
 }
 
 static void TestNativeHub(void)
 {
-    const uint64_t Aperture = UINT64_C(0x200000000);
-    const uint32_t Capacity = 2688u * 1568u + MTK_CAM_FRAME_HEADER_BYTES;
-    uint64_t Iova[MTK_HUB_BUFFERS_MIN];
-    uint8_t *Pointers[MTK_HUB_BUFFERS_MIN];
-    Board();
-    Fit(0, MtkSensorCandidate(0, 1), 0x10);
-    Fit(1, MtkSensorCandidate(1, 1), 0x36);
-    MTK_HUB_IO Io = HubIo();
-    Io.Soc.Fence = NativeFence;
-    Io.WaitFrame = NativeWaitFrame;
-    memset(&Native, 0, sizeof(Native));
-    Native.Power[0][0] = 7;
-    *L(MtkCamLeaseSpm, 0x360) = 0x1112u;
-    MTK_CAM_MAIN_IO Raw = {NULL, NativeRawRead, NativeRawWrite, NativeSync, HubDelay, NativeIrq};
-    MTK_CAM_MAIN_POWER_IO Power = {NULL, NativePowerRead, NativePowerWrite, NativePowerDomain, HubDelay};
-    MTK_CAM_MAIN_CQ Queue = {.Entries = Native.Entries, .Capacity = MTK_CAM_MAIN_CQ_ENTRIES,
-        .Shadow = Native.Shadow, .ShadowBytes = sizeof(Native.Shadow),
-        .QueueDma = Aperture + 0x21000000u, .ShadowDma = Aperture + 0x21008000u, .Aperture = Aperture};
-    CHECK(MtkCamHubInitialize(&Hub, &Io, 2) == MtkHubOk);
-    CHECK(MtkCamHubInitializeMain(&Hub, MtkCamMainA, &Raw, &Power) == MtkHubOk);
+    FitNativePair();
+    NATIVE_FIXTURE *N = &Native[0];
+    NativeSetup(N, &Hub, MtkCamMainA, 2);
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && Hub.Present[0] && Hub.Present[1]);
     CHECK(MtkCamHubStart(&Hub, 0) == MtkHubInvalid && !Hub.Soc.Powered);
-    for (unsigned I = 0; I < MTK_HUB_BUFFERS_MIN; ++I) {
-        Pointers[I] = aligned_alloc(MTK_CAM_MAIN_FRAME_ALIGN, Capacity);
-        CHECK(Pointers[I] != NULL);
-        Iova[I] = Aperture + 0x22000000u + I * PHYS_STEP;
-    }
-    Iova[1] = Iova[0];
-    CHECK(MtkCamHubSetMainBuffers(&Hub, MTK_HUB_BUFFERS_MIN, Capacity, Pointers, Iova, &Queue) == MtkHubInvalid);
-    Iova[1] += PHYS_STEP;
-    CHECK(MtkCamHubSetMainBuffers(&Hub, MTK_HUB_BUFFERS_MIN, Capacity, Pointers, Iova, &Queue) == MtkHubOk);
+    NativeAllocate(N, 2688u * 1568u);
+    uint64_t Saved = N->Iova[1];
+    N->Iova[1] = N->Iova[0];
+    CHECK(NativeBuffers(N) == MtkHubInvalid);
+    N->Iova[1] = Saved;
+    CHECK(NativeBuffers(N) == MtkHubOk);
     uint32_t Held = 0;
     for (int Slot = 1; Slot >= 0; --Slot) {
         CHECK(MtkCamHubStart(&Hub, (unsigned)Slot) == MtkHubOk && Hub.CaptureFound && Hub.MainDmaMayWrite);
         CHECK(Hub.Stream.GrabX == 0 && Hub.Stream.Width == (Slot == 1 ? 1632u : 2112u));
         CHECK(Hub.Stream.Stride == (Slot == 1 ? 2048u : 2688u));
-        uint32_t Index = 0, Bytes = 0;
-        uint64_t Seq = 0;
-        CHECK(MtkCamHubAcquire(&Hub, (unsigned)Slot, &Index, &Bytes, &Seq, NULL, NULL, NULL, NULL) == MtkHubOk);
-        CHECK(Bytes == Hub.Stream.Stride * Hub.Stream.Height && Seq == 1 && Pointers[Index][0] == 0x5a);
+        uint32_t Index = NativeTake(N, (unsigned)Slot, 1);
         if (Slot == 1) {
             Held = Index;
-            Native.FailDrain = 1;
+            N->FailDrain = 1;
             CHECK(MtkCamHubStop(&Hub) == MtkHubSocFailed && Hub.MainDmaMayWrite && Hub.MainPower.Owned);
             CHECK(MtkCamHubClearBuffers(&Hub) == MtkHubBusy);
-            Native.FailDrain = 0;
+            N->FailDrain = 0;
             CHECK(MtkCamHubStop(&Hub) == MtkHubOk && !Hub.MainDmaMayWrite);
         } else {
-            CHECK(Index != Held && Pointers[Held][0] == 0x5a);
+            CHECK(Index != Held && N->Frames[Held][0] == 0x5a);
             CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
             CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
         }
     }
-    CHECK(!Native.Interrupt && Native.Fences >= 3 && MtkCamHubHeld(&Hub) == 1);
+    CHECK(!N->Interrupt && N->Fences >= 3 && MtkCamHubHeld(&Hub) == 1);
     CHECK(MtkCamHubRelease(&Hub, 1, Held) == MtkHubOk);
-    CHECK(MtkCamHubClearBuffers(&Hub) == MtkHubOk);
-    for (unsigned I = 0; I < MTK_HUB_BUFFERS_MIN; ++I) free(Pointers[I]);
+    NativeFree(N);
+}
+
+static void TestNativePair(unsigned First)
+{
+    FitNativePair();
+    NativeSetup(&Native[0], &Hub, MtkCamMainA, MTK_SENSOR_SLOTS);
+    NativeSetup(&Native[1], &FrontHub, MtkCamMainB, MTK_SENSOR_SLOTS);
+    CHECK(MtkCamHubLinkMain(&FrontHub, &Hub) == MtkHubInvalid);
+    CHECK(MtkCamHubLinkMain(&Hub, &FrontHub) == MtkHubOk);
+    CHECK(MtkCamHubQuiesce(&Hub) == MtkHubOk && MtkCamHubQuiesce(&FrontHub) == MtkHubOk);
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && Hub.Present[0] && !Hub.Present[1] && !Hub.Present[2]);
+    CHECK(MtkCamHubProbe(&FrontHub) == MtkHubOk && FrontHub.Present[1] && !FrontHub.Present[0]);
+    CHECK(MtkCamHubStart(&Hub, MTK_SENSOR_SLOT_FRONT) == MtkHubNoSensor);
+    CHECK(MtkCamHubStart(&FrontHub, MTK_SENSOR_SLOT_REAR) == MtkHubNoSensor);
+    NativeAllocate(&Native[0], 2688u * 1568u);
+    NativeAllocate(&Native[1], 2048u * 1224u);
+    CHECK(NativeBuffers(&Native[0]) == MtkHubOk);
+    MTK_CAM_MAIN_CQ SharedQueue = NativeQueue(&Native[0]);
+    CHECK(MtkCamHubSetMainBuffers(&FrontHub, MTK_HUB_BUFFERS_MIN, Native[1].FrameBytes,
+                                 Native[1].Frames, Native[1].Iova, &SharedQueue) == MtkHubInvalid);
+    uint64_t Saved = Native[1].Iova[0];
+    Native[1].Iova[0] = Native[0].Iova[MTK_HUB_BUFFERS_MIN - 1u];
+    CHECK(NativeBuffers(&Native[1]) == MtkHubInvalid);
+    Native[1].Iova[0] = Saved;
+    CHECK(NativeBuffers(&Native[1]) == MtkHubOk);
+
+    unsigned Second = 1u - First;
+    NATIVE_FIXTURE *N = &Native[First], *Other = &Native[Second];
+    CHECK(MtkCamHubStart(N->Hub, First) == MtkHubOk && E.Streaming[First]);
+    uint32_t Held = NativeTake(N, First, 1);
+
+    /* A failed second start must leave the first sensor and its DMA live. */
+    Other->FailFirstFrame = 1;
+    CHECK(MtkCamHubStart(Other->Hub, Second) == MtkHubNoFrame);
+    CHECK(E.Streaming[First] && !E.Streaming[Second] && !Other->Hub->Soc.PowerStarted && CamDomainOn());
+    Other->FailFirstFrame = 0;
+    CHECK(MtkCamHubStart(Other->Hub, Second) == MtkHubOk);
+    CHECK(E.Streaming[First] && E.Streaming[Second] && E.Lines[MtkHubLineAuxPdn]);
+    uint32_t FirstOther = NativeTake(Other, Second, 1);
+    CHECK(N->Frames[Held] != Other->Frames[FirstOther]);
+    CHECK(MtkCamHubRelease(Other->Hub, Second, FirstOther) == MtkHubOk);
+    NativeEmitFrame(N);
+    NativeEmitFrame(Other);
+    CHECK(MtkCamHubRelease(N->Hub, First, NativeTake(N, First, 2)) == MtkHubOk);
+    CHECK(MtkCamHubRelease(Other->Hub, Second, NativeTake(Other, Second, 2)) == MtkHubOk);
+
+    /* Force the outgoing queue to retain its DMA mappings until retry.
+     * The other PHY, parent clock, sensor rails and buffer ring stay live. */
+    N->FailDrain = 1;
+    CHECK(MtkCamHubStop(N->Hub) == MtkHubSocFailed && N->Hub->MainDmaMayWrite);
+    CHECK(MtkCamHubClearBuffers(N->Hub) == MtkHubBusy);
+    CHECK(E.Streaming[Second] && CamDomainOn() && Other->Interrupt && MclkOpen(Second));
+    NativeEmitFrame(Other);
+    CHECK(MtkCamHubRelease(Other->Hub, Second, NativeTake(Other, Second, 3)) == MtkHubOk);
+    N->FailDrain = 0;
+    CHECK(MtkCamHubStop(N->Hub) == MtkHubOk && !N->Hub->MainDmaMayWrite && !N->Hub->Soc.PowerStarted);
+    CHECK(MtkCamHubQuiesce(N->Hub) == MtkHubOk && E.Lines[MtkHubLineAuxPdn]);
+    CHECK(!MclkOpen(First) && MclkOpen(Second) && Powered(Second) && CamDomainOn());
+    CHECK(MtkCamHubClearBuffers(N->Hub) == MtkHubBusy && MtkCamHubHeld(N->Hub) == 1);
+    CHECK(N->Frames[Held][0] == (uint8_t)(0x5a + First));
+    CHECK(MtkCamHubRelease(N->Hub, First, Held) == MtkHubOk);
+    CHECK(MtkCamHubStart(N->Hub, First) == MtkHubOk && Powered(Second));
+    CHECK(MtkCamHubRelease(N->Hub, First, NativeTake(N, First, 1)) == MtkHubOk);
+    NativeEmitFrame(Other);
+    CHECK(MtkCamHubRelease(Other->Hub, Second, NativeTake(Other, Second, 4)) == MtkHubOk);
+    CHECK(MtkCamHubStop(N->Hub) == MtkHubOk && E.Streaming[Second]);
+    CHECK(MtkCamHubStop(Other->Hub) == MtkHubOk && AllOff() && !M.Hang);
+    NativeFree(N);
+    NativeFree(Other);
 }
 
 int main(void)
@@ -1166,6 +1317,8 @@ int main(void)
     TestFlash();
     TestAuxiliary();
     TestNativeHub();
+    TestNativePair(MTK_SENSOR_SLOT_REAR);
+    TestNativePair(MTK_SENSOR_SLOT_FRONT);
     for (unsigned I = 0; I < BUFFERS; I++) free(Mem[I]);
     printf("camera hub: %u checks passed\n", Checks);
     return 0;

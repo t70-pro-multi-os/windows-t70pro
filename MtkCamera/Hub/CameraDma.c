@@ -195,9 +195,9 @@ Exit:
 static ULONG CameraDmaKindLimit(ULONG Kind)
 {
     switch (Kind) {
-    case MtkCameraDmaFrame: return MTK_CAMERA_DMA_FRAME_MAX;
+    case MtkCameraDmaFrame: return MTK_CAMERA_DMA_FRAME_BUFFER_MAX;
     case MtkCameraDmaCqShadow:
-    case MtkCameraDmaCqEntries: return 1;
+    case MtkCameraDmaCqEntries: return MTK_CAMERA_DMA_STREAM_MAX;
     default: return 0;
     }
 }
