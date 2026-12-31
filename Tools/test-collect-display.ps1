@@ -321,10 +321,21 @@ function Assert-InvalidOpticalBootStatus([byte[]]$Bytes) {
     throw 'Invalid optical boot record was accepted.'
 }
 Assert-InvalidOpticalBootStatus ([byte[]]::new(59))
+$optic[8]=3
+Seal-OpticalBootFixture
+Assert-InvalidOpticalBootStatus $optic
 $optic[8]=2
+[BitConverter]::GetBytes([uint32]0xE781).CopyTo($optic,36)
+[BitConverter]::GetBytes([uint32]0x13).CopyTo($optic,44)
+Seal-OpticalBootFixture
+if ((ConvertFrom-T70OpticalBootStatus $optic) -notlike '*lateSample=True probeEntered=True busConfigured=True stockBusAddressEint=True acceptedId=0x13 sensorInitialized=True') {
+    throw 'Durable optical probe fields were decoded incorrectly.'
+}
+[BitConverter]::GetBytes([uint32]0x400).CopyTo($optic,36)
 Seal-OpticalBootFixture
 Assert-InvalidOpticalBootStatus $optic
 $optic[8]=1
+[BitConverter]::GetBytes([uint32]0).CopyTo($optic,36)
 $optic[36]=8
 Seal-OpticalBootFixture
 Assert-InvalidOpticalBootStatus $optic

@@ -217,7 +217,7 @@ function Get-T70HubStatus {
 function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -ne 60 -or
         [Text.Encoding]::ASCII.GetString($Bytes,0,4) -cne 'T7SO' -or
-        [BitConverter]::ToUInt32($Bytes,4) -ne 60 -or $Bytes[8] -ne 1 -or
+        [BitConverter]::ToUInt32($Bytes,4) -ne 60 -or $Bytes[8] -notin 1,2 -or
         [Text.Encoding]::ASCII.GetString($Bytes,10,14) -cne 'T70PROT70OPT01') {
         throw 'Invalid T7SO header.'
     }
@@ -228,11 +228,13 @@ function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
     $flags=[BitConverter]::ToUInt32($Bytes,36)
     $pinModes=[BitConverter]::ToUInt32($Bytes,40)
     $deviceId=[BitConverter]::ToUInt32($Bytes,44)
-    if (($flags -band 0x7F) -ne $flags -or
+    $known=if ($Bytes[8] -eq 1) { 0x7F } else { 0xFFFF }
+    if (($flags -band $known) -ne $flags -or
         (($flags -band 0x7C) -ne 0 -and ($flags -band 2) -eq 0) -or
-        (($flags -band 0x78) -ne 0 -and ($flags -band 4) -eq 0) -or
+        (($flags -band 0x1878) -ne 0 -and ($flags -band 4) -eq 0) -or
+        (($flags -band 0xC700) -ne 0 -and ($flags -band 0x80) -eq 0) -or
         (($flags -band 1) -ne 0 -and $pinModes -gt 255) -or
-        (($flags -band 8) -ne 0 -and $deviceId -gt 255)) {
+        (($flags -band 0x408) -ne 0 -and $deviceId -gt 255)) {
         throw 'Invalid T7SO fields.'
     }
     $pins=if ($flags -band 1) {
@@ -243,6 +245,16 @@ function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
     if ($flags -band 16) { $line+=' probeStatus=' + [BitConverter]::ToInt32($Bytes,48) }
     if ($flags -band 32) { $line+=' i2cStatus=' + [BitConverter]::ToInt32($Bytes,52) }
     if ($flags -band 64) { $line+=' registerStatus=' + [BitConverter]::ToInt32($Bytes,56) }
+    if ($Bytes[8] -eq 2) {
+        $line+=' lateSample=' + [bool]($flags -band 0x2000)
+        if ($flags -band 0x80) {
+            $line+=' probeEntered={0} busConfigured={1}' -f [bool]($flags -band 0x100),[bool]($flags -band 0x200)
+            if ($flags -band 0x200) { $line+=' stockBusAddressEint=' + [bool]($flags -band 0x8000) }
+            if ($flags -band 0x400) { $line+=' acceptedId=0x{0:X2} sensorInitialized={1}' -f $deviceId,[bool]($flags -band 0x4000) }
+        } else { $line+=' probeState=unavailable' }
+        if ($flags -band 0x800) { $line+=' moduleInitFailed=True' }
+        if ($flags -band 0x1000) { $line+=' boardKeyMissing=True' }
+    }
     return $line
 }
 
