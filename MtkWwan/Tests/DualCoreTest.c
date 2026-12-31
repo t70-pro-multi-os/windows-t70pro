@@ -114,6 +114,12 @@ static void BootLine(unsigned S, bool Present, unsigned Mask) {
   Reply(S, "AT+CIREG=2", OK);
   if (!S) {
     const char *const Power[] = {"AT+EFUN=0", "AT+EFUN=1", "AT+EFUN=2", "AT+EFUN=3"};
+    if (Mask == 2U) {
+      /* The accepted SIM2-only intent can predate modem readiness. */
+      Reply(S, Power[Mask], "+CME ERROR: 0\r\n");
+      assert(!C->SwRadioOn && MbimCoreNextDeadline(C) == Now + 1000U);
+      MbimCoreTick(C, Now += 1000U);
+    }
     Reply(S, Power[Mask], OK);
     Reply(S, "AT+CFUN?", Mask ? "+CFUN: 1\r\n" OK : "+CFUN: 4\r\n" OK);
   }
@@ -1255,6 +1261,42 @@ static void CheckStandbyRadioRace(bool Timeout, bool PoweredDown) {
   Quiescent();
 }
 
+/* A wake with no previous bearer still has to complete the original
+ * Windows auto-connect when the already-enabled radio becomes usable. */
+static void CheckAutoConnectAfterRadioRefusal(void) {
+  BootPair(true, false);
+  MbimLinesSetExecutors(&Routes, SIM_COUNT);
+  const unsigned PeerWrites = Other.Writes;
+  MbimLineDisplayPower(&Core, false);
+  MbimLineDisplayPower(&Core, true);
+  Tick(1);
+  Reply(0, "AT+CFUN?", "+CFUN: 4\r\n" OK);
+  assert(!Core.SwRadioOn && Core.AcceptedRadioOn);
+
+  Activate(0);
+  const uint32_t ConnectTid = Tid;
+  assert(Core.PendingCount == 1 && Core.Stats.ActivationDeferred == 1);
+  for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
+    Reply(0, "AT+EFUN=3", "+CME ERROR: 0\r\n");
+    if (Attempt < 2) Tick(1000U);
+  }
+  assert(!Core.SwRadioOn && !Port.LinkUp && Core.RecoveryAt == Now + 1000U);
+  Quiescent();
+  Tick(1000U);
+
+  /* A shared CFUN already on (for the other slot) does not confirm SIM1. */
+  Reply(0, "AT+CFUN?", "+CFUN: 1\r\n" OK);
+  assert(!Core.SwRadioOn && !Port.LinkUp);
+  Reply(0, "AT+EFUN=3", OK);
+  assert(Core.PendingCount == 1 && !Port.LinkUp);
+  Network(0);
+  FinishResumedBearer(true);
+  Reply(0, "AT+CIREG?", "+CIREG: 2,1,1\r\n" OK);
+  assert(AnswerTransaction(ConnectTid, MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
+  assert(Core.Stats.DeferredActivationStarted == 1 && Other.Writes == PeerWrites);
+  Quiescent();
+}
+
 static void CompleteStandbyRadioOff(void) {
   Modem(OK);
   Reply(0, "AT+EGREG?", "+EGREG: 3,0\r\n" OK);
@@ -1443,6 +1485,7 @@ int main(void) {
   CheckRepeatedSimEvents();
   CheckStandbyRadioRace(true, false);
   CheckStandbyRadioRace(false, true);
+  CheckAutoConnectAfterRadioRefusal();
   CheckStandbyActivationAfterRadioOn(true);
   CheckStandbyActivationAfterRadioOn(false);
   CheckStandbyActivationExpires();

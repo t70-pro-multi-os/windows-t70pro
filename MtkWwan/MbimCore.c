@@ -2218,6 +2218,54 @@ static void AttachCondition(MBIM_CORE *C, uint32_t RegisterState) {
   }
 }
 
+/* Preserve the last queued state until the host can receive a change. */
+static void IndicateRegistrationState(MBIM_CORE *C, uint32_t State,
+                                      uint32_t Class, MW *W) {
+  C->RegisterNoticePending = State != C->IndicatedRegisterState ||
+      Class != C->IndicatedDataClass ||
+      !StrSame(C->ProviderId, C->IndicatedProviderId, sizeof(C->ProviderId));
+  if (!C->RegisterNoticePending || !Subscribed(C, SVC_BASIC, MBIM_CID_REGISTER_STATE))
+    return;
+  InfoBegin(C, W, true);
+  BuildRegistration(C, W, 0);
+  if (SendIndication(C, SVC_BASIC, MBIM_CID_REGISTER_STATE, W)) {
+    C->RegisterNoticePending = false;
+    C->IndicatedRegisterState = State;
+    C->IndicatedDataClass = Class;
+    StrSet(C->IndicatedProviderId, sizeof(C->IndicatedProviderId), C->ProviderId,
+           StrLen(C->ProviderId, sizeof(C->ProviderId)));
+  }
+}
+
+static void IndicatePacketState(MBIM_CORE *C, uint32_t Packet,
+                                uint32_t PacketClass, MW *W) {
+  C->PacketNoticePending = Packet != C->IndicatedPacketState ||
+                           PacketClass != C->IndicatedPacketClass;
+  if (!C->PacketNoticePending || !Subscribed(C, SVC_BASIC, MBIM_CID_PACKET_SERVICE))
+    return;
+  InfoBegin(C, W, true);
+  BuildPacketService(C, W, 0);
+  if (SendIndication(C, SVC_BASIC, MBIM_CID_PACKET_SERVICE, W)) {
+    C->PacketNoticePending = false;
+    C->IndicatedPacketState = Packet;
+    C->IndicatedPacketClass = PacketClass;
+  }
+}
+
+/* Retry only notices that could not be queued. Rebuild from the live
+   state so an older notice cannot follow a newer SIM or network state. */
+static void RetryNetworkIndications(MBIM_CORE *C) {
+  if (!C->Opened) return;
+  MW W;
+  if (C->RegisterNoticePending) {
+    uint32_t State, Class;
+    RegistrationNow(C, &State, &Class);
+    IndicateRegistrationState(C, State, Class, &W);
+  }
+  if (C->PacketNoticePending)
+    IndicatePacketState(C, PacketStateNow(C), PacketClassNow(C), &W);
+}
+
 /* Sends REGISTER_STATE, PACKET_SERVICE, LTE_ATTACH_STATUS and SIGNAL_STATE
    indications that changed. */
 static void IndicateNetworkChanges(MBIM_CORE *C) {
@@ -2238,26 +2286,8 @@ static void IndicateNetworkChanges(MBIM_CORE *C) {
   if (!C->Opened) {
     return;
   }
-  if (State != C->IndicatedRegisterState ||
-      Class != C->IndicatedDataClass ||
-      !StrSame(C->ProviderId, C->IndicatedProviderId,
-               sizeof(C->ProviderId))) {
-    InfoBegin(C, &W, true);
-    BuildRegistration(C, &W, 0);
-    SendIndication(C, SVC_BASIC, MBIM_CID_REGISTER_STATE, &W);
-    C->IndicatedRegisterState = State;
-    C->IndicatedDataClass = Class;
-    StrSet(C->IndicatedProviderId, sizeof(C->IndicatedProviderId),
-           C->ProviderId, StrLen(C->ProviderId, sizeof(C->ProviderId)));
-  }
-  if (Packet != C->IndicatedPacketState ||
-      PacketClass != C->IndicatedPacketClass) {
-    InfoBegin(C, &W, true);
-    BuildPacketService(C, &W, 0);
-    SendIndication(C, SVC_BASIC, MBIM_CID_PACKET_SERVICE, &W);
-    C->IndicatedPacketState = Packet;
-    C->IndicatedPacketClass = PacketClass;
-  }
+  IndicateRegistrationState(C, State, Class, &W);
+  IndicatePacketState(C, Packet, PacketClass, &W);
   if (Lte != C->IndicatedLte || (Lte && C->LteChanged)) {
     InfoBegin(C, &W, true);
     BuildAttachStatus(C, &W);
@@ -2697,10 +2727,8 @@ static uint32_t OpStatus(const MBIM_CORE *C) {
   return StatusFromAt(C->Op.Result, C->Op.Error);
 }
 
-static void OpRespond(MBIM_CORE *C, uint32_t Status, const MW *W) {
-  if (C->Op.HasCommand) {
-    SendDone(C, &C->Op.Command, Status, W);
-  }
+static bool OpRespond(MBIM_CORE *C, uint32_t Status, const MW *W) {
+  return C->Op.HasCommand && SendDone(C, &C->Op.Command, Status, W);
 }
 
 static void OpRespondStatus(MBIM_CORE *C, uint32_t Status) {
@@ -3343,12 +3371,11 @@ static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
   Op->Result = Result;
   Op->Error = ErrorCode;
   if (Op->AtId == MbimAtRadioQuery && Result == AtResultOk && Op->GotLine && !Op->QueryInvalid) {
-    /* CFUN can report the shared modem on while this executor is off.
-       Apply only a completed reply and respect the accepted slot mask. */
-    const bool Independent = C->Routes && C->Routes->Executors == SIM_COUNT &&
-                             C->Routes->Available == SIM_COUNT;
-    if (Op->Aux == 1U)
-      C->SwRadioOn = !Independent || C->AcceptedRadioOn;
+    /* CFUN can confirm that the modem is off. CFUN=1 cannot
+       confirm which radio bits are on in a shared modem. */
+    const bool Shared = C->Routes && C->Routes->Available == SIM_COUNT;
+    if (Op->Aux == 1U && !Shared)
+      C->SwRadioOn = true;
     else if (Op->Aux == 0U || Op->Aux == 4U)
       C->SwRadioOn = false;
   }
@@ -3724,27 +3751,25 @@ static void RunInit(MBIM_CORE *C) {
     StartRadio(C);
     return;
   case 3:
-    if (Dual(C) && Op->AtId == MbimAtBothOn) {
-      if (OpOk(C)) {
-        C->Routes->DualRadio = true;
-      } else if (Op->Result == AtResultError || Op->Result == AtResultCmeError) {
-        if (Op->Index < 2U) {
-          Op->Index++;
-          Op->WaitUntil = C->Now + 1000U;
-          OpGoto(C, 5);
-          return;
-        }
+    if (Op->AtId != MbimAtRadioOff && !OpOk(C) &&
+        (Op->Result == AtResultError || Op->Result == AtResultCmeError ||
+         Op->Result == AtResultBusy)) {
+      if (Op->Index < 2U) {
+        Op->Index++;
+        Op->WaitUntil = C->Now + 1000U;
+        OpGoto(C, 5);
+        return;
+      }
+      if (Op->AtId == MbimAtBothOn) {
         C->Routes->DualRadio = false;
         OpIssue(C, 3, MbimAtRadioOn, NULL, 0);
         return;
-      } else {
-        C->Routes->DualRadio = false;
       }
     }
     if (OpOk(C)) {
       C->SwRadioOn = Op->AtId == MbimAtBothOn || Op->AtId == MbimAtRadioOn;
-      if (Dual(C) && Op->AtId == MbimAtRadioMask)
-        C->Routes->DualRadio = true; /* SIM 2 only */
+      if (Dual(C) && (Op->AtId == MbimAtBothOn || Op->AtId == MbimAtRadioMask))
+        C->Routes->DualRadio = true;
     }
     OpIssue(C, 4, MbimAtRadioQuery, NULL, 0);
     return;
@@ -3764,6 +3789,13 @@ static void RunInit(MBIM_CORE *C) {
     C->Stats.InitFlags |= MbimInitCompleted;
     C->Stats.InitElapsedMs = (uint32_t)(C->Now - C->InitStartedAt);
     C->InitPending = false;
+    if (Dual(C) && !C->Slot && Op->AtId == MbimAtRadioQuery &&
+        OpOk(C) && Op->GotLine && !Op->QueryInvalid &&
+        (Op->Aux == 0U || Op->Aux == 4U))
+      C->Routes->DualRadio = false;
+    if (C->AcceptedRadioOn && !C->SwRadioOn &&
+        (!Dual(C) || !C->Slot || C->Routes->Executors == SIM_COUNT))
+      SetRecovery(C, RecoveryRadio);
     C->Jobs |= JOB_SUBSCRIBER | JOB_REGISTRATION | JOB_SIGNAL;
     IndicateRadio(C);
     OpDone(C);
@@ -4040,14 +4072,17 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
       OpDone(C);
       return;
     }
-    /* Shared CFUN=1 cannot confirm this slot's packet registration. */
-    if (Op->Aux == 1U) {
+    /* An ON readback cannot replace a successful per-slot RF request.
+       Legacy dual SIM exposes one switch for both lines. */
+    if (Op->Aux == 1U && (C->SwRadioOn || (Dual(C) && !TwoExec))) {
       if (C->Stats.RecoveryPhase == RecoveryRadio) SetRecovery(C, RecoveryPacket);
       if (C->Stats.RecoveryPhase == RecoveryPacket || !Registered(C))
         C->Jobs |= JOB_INITIAL_REGISTRATION;
       OpDone(C);
       return;
     }
+    if (C->Stats.RecoveryPhase != RecoveryRadio)
+      SetRecovery(C, RecoveryRadio);
     ClearSubscriberNetwork(C);
     PhoneReset(C, false);
     IndicateNetworkChanges(C);
@@ -4144,6 +4179,17 @@ static void RunRadio(MBIM_CORE *C, bool Set) {
     PhoneReset(C, false);
   } else if (Set && On && OpOk(C) && PhoneOnline(C)) {
     C->Jobs |= JOB_IMS_QUERY;
+  }
+  /* Keep trying an already accepted ON after a failed RF write or
+     a readback that found the modem off. Reuse the recovery budget. */
+  if ((!Set || !OpOk(C)) && !Op->Superseded && !C->SwRadioOn &&
+      C->DesiredRadioOn && C->AcceptedRadioOn) {
+    if (C->Stats.RecoveryPhase != RecoveryRadio) {
+      SetRecovery(C, RecoveryRadio);
+      ClearSubscriberNetwork(C);
+      IndicateNetworkChanges(C);
+    }
+    RetryRecovery(C);
   }
   if (Resume) {
     IndicateRadio(C);
@@ -4482,9 +4528,10 @@ static void RunPacket(MBIM_CORE *C, bool Set) {
   default:
     InfoBegin(C, &W, false);
     BuildPacketService(C, &W, Op->Cause);
-    OpRespond(C, Op->FinalStatus, &W);
-    C->IndicatedPacketState = PacketStateNow(C);
-    C->IndicatedPacketClass = PacketClassNow(C);
+    if (OpRespond(C, Op->FinalStatus, &W) && Op->FinalStatus == MBIM_STATUS_SUCCESS) {
+      C->IndicatedPacketState = PacketStateNow(C);
+      C->IndicatedPacketClass = PacketClassNow(C);
+    }
     IndicateNetworkChanges(C);
     OpDone(C);
     return;
@@ -5581,7 +5628,7 @@ static bool CanStartDeferredActivation(const MBIM_CORE *C) {
 }
 
 static void ScheduleActivationRecovery(MBIM_CORE *C) {
-  if (!C->DesiredRadioOn || C->RecoveryAt)
+  if (!C->DesiredRadioOn || C->RecoveryAt || C->RecoveryTries)
     return;
   if (C->Stats.RecoveryPhase == RecoveryRadio && C->Op.Routine != RtRadioResume &&
       !(C->Standby & MbimStandbyDisplayOff))
@@ -5845,8 +5892,12 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
     /* A newer CONNECT owns its session, including its profile. */
     CancelDeferredActivations(C, Cmd->P.Connect.SessionId, MBIM_STATUS_BUSY);
     if (AtReady(C)) {
-      if (C->StandbyDataInterrupted && (C->Standby & MbimStandbySessionEnded) &&
-          DataOwner(C) && C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+      const bool StandbyReconnect =
+          C->StandbyDataInterrupted && (C->Standby & MbimStandbySessionEnded);
+      const bool AwaitingRadio = C->DesiredRadioOn &&
+          (!C->SwRadioOn || C->Stats.RecoveryPhase != RecoveryIdle);
+      if ((StandbyReconnect || AwaitingRadio) && DataOwner(C) &&
+          C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
           !CanStartDeferredActivation(C)) {
         /* Reserve room for the radio ON needed to complete this request. */
         if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS - 1U) {
@@ -5947,6 +5998,7 @@ static void HandleSubscribeList(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
   BuildSubscribeList(C, &W);
   SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
   RetrySubscriberNotice(C);
+  RetryNetworkIndications(C);
 }
 
 /* AccessString, UserName, Password, Compression and AuthProtocol at Off in the
@@ -6793,6 +6845,7 @@ static void ResetIndicated(MBIM_CORE *C) {
   C->IndicatedProviderId[0] = '\0';
   C->IndicatedPacketState = MBIM_PACKET_SERVICE_STATE_UNKNOWN;
   C->IndicatedPacketClass = 0;
+  C->RegisterNoticePending = C->PacketNoticePending = false;
   C->IndicatedLte = false;
   C->IndicatedRssi = MBIM_RSSI_UNKNOWN;
   C->IndicatedErrorRate = MBIM_ERROR_RATE_UNKNOWN;
@@ -7574,6 +7627,7 @@ MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer,
     Core->OutUsed -= Used;
     Core->OutFragment = 0;
     RetrySubscriberNotice(Core);
+    RetryNetworkIndications(Core);
   }
   *More = Core->OutUsed != 0;
   return MbimCoreOk;

@@ -520,6 +520,8 @@ typedef struct {
   char IndicatedProviderId[8];
   uint32_t IndicatedPacketState;
   uint32_t IndicatedPacketClass;
+  bool RegisterNoticePending;
+  bool PacketNoticePending;
   uint32_t Rssi;           /* coded like +CSQ: 0..31, 99 unknown */
   uint32_t ErrorRate;      /* 0..7, 99 unknown */
   uint32_t SignalInterval; /* seconds */

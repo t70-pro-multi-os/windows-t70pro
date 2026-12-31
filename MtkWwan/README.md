@@ -126,6 +126,15 @@ The driver schedules up to three additional checks after 1, 3 and 10
 seconds. A new radio-off request cancels the timer. No timer selects a
 carrier or starts a data connection.
 
+0.1.5.62 also holds a Windows CONNECT for the current SIM during RF or
+packet recovery before the first bearer comes up. If boot or wake finds
+an already requested radio off, the driver retries that request with a
+bounded delay. A shared modem's CFUN=1 response does not confirm an
+individual SIM's radio. If the client was unsubscribed or the response
+queue was full, the driver publishes the latest registration and packet
+state when the client can receive it. Windows still supplies the data
+profile and sends CONNECT.
+
 A missing or unrecognized status on a successful SIM status query uses
 the bounded SIM read retry schedule. A subsequent display wake can start
 another check on a failed line. Absent and PIN-locked cards stay untouched.

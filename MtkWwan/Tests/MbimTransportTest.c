@@ -809,8 +809,7 @@ static void AccessPoints(void) {
 }
 
 /* Session 0 on PDN 5 and network interface 203, that is ccmni3. */
-static void Bearer(void) {
-  Activate(0);
+static void FinishBearer(void) {
   AccessPoints();
   Expect("AT+EAPNACT=1,\"internet\",\"default\",0",
          "+EIF: 203,ifup,1,10.1.2.3,1450\r\n+CGEV: ME PDN ACT 5\r\n" OK);
@@ -819,6 +818,11 @@ static void Bearer(void) {
   Expect("AT+CGCONTRDP=5",
          "+CGCONTRDP: 5,5,\"internet\",\"10.1.2.3.255.0.0.0\",\"\",\"10.0.0.53\",\"10.0.0.54\"\r\n" OK);
   Idle();
+}
+
+static void Bearer(void) {
+  Activate(0);
+  FinishBearer();
 }
 
 static void CheckHostImsBlock(void) {
@@ -1280,6 +1284,79 @@ static void CheckServices(void) {
   assert(!Fetch());
 }
 
+static void SubscribeRegisterPacket(void) {
+  uint8_t List[12 + 28] = {0};
+  Put32(List, 1);
+  Put32(List + 4, 12);
+  Put32(List + 8, 28);
+  memcpy(List + 12, Basic, 16);
+  Put32(List + 28, 2);
+  Put32(List + 32, MBIM_CID_REGISTER_STATE);
+  Put32(List + 36, MBIM_CID_PACKET_SERVICE);
+  Command(Basic, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST, MBIM_COMMAND_TYPE_SET, List, sizeof(List));
+  const uint8_t *Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info) == 1 &&
+         !memcmp(Info + Get32(Info + 4), Basic, 16));
+}
+
+static void ExpectNetworkLossNotices(void) {
+  unsigned RegisterCount = 0, PacketCount = 0;
+  while (Fetch()) {
+    if (Get32(Message) != MBIM_INDICATE_STATUS_MSG) continue;
+    const uint8_t *Info = Message + MBIM_INDICATE_STATUS_HEADER_SIZE;
+    if (Get32(Message + 36) == MBIM_CID_REGISTER_STATE) {
+      ++RegisterCount;
+      assert(Get32(Info + 4) == MBIM_REGISTER_STATE_UNKNOWN);
+    } else if (Get32(Message + 36) == MBIM_CID_PACKET_SERVICE) {
+      ++PacketCount;
+      assert(Get32(Info + 4) == MBIM_PACKET_SERVICE_STATE_DETACHED);
+    }
+  }
+  assert(RegisterCount == 1 && PacketCount == 1);
+}
+
+static void CheckNetworkNoticeRetry(void) {
+  /* A physical network change while basic CIDs are unsubscribed must be
+     replayed from current state when those CIDs are subscribed again. */
+  Start();
+  Discard();
+  uint8_t List[12 + 24] = {0};
+  Put32(List, 1);
+  Put32(List + 4, 12);
+  Put32(List + 8, 24);
+  memcpy(List + 12, Extensions, 16);
+  Put32(List + 28, 1);
+  Put32(List + 32, MBIM_CID_LTE_ATTACH_STATUS);
+  Command(Basic, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST, MBIM_COMMAND_TYPE_SET, List, sizeof(List));
+  assert(Answer(MBIM_STATUS_SUCCESS));
+  MbimCoreSetModemState(&Core, MbimModemFailed, ++Now);
+  while (Fetch()) {
+    /* The still subscribed LTE attach CID can report the loss independently. */
+    assert(Get32(Message) == MBIM_INDICATE_STATUS_MSG &&
+           !memcmp(Message + 20, Extensions, 16) &&
+           Get32(Message + 36) == MBIM_CID_LTE_ATTACH_STATUS);
+  }
+  SubscribeRegisterPacket();
+  ExpectNetworkLossNotices();
+
+  /* Rejected indications must be rebuilt when the host frees queue space. */
+  Start();
+  Discard();
+  assert(Core.IndicatedRegisterState == MBIM_REGISTER_STATE_HOME &&
+         Core.IndicatedPacketState == MBIM_PACKET_SERVICE_STATE_ATTACHED);
+  while (Core.OutUsed < MBIM_CORE_OUT_QUEUE_BYTES - MBIM_CORE_INDICATION_HEADROOM + 256U) {
+    const size_t Before = Core.OutUsed;
+    Query(MBIM_CID_PACKET_STATISTICS);
+    assert(Core.OutUsed > Before);
+  }
+  MbimCoreSetModemState(&Core, MbimModemFailed, ++Now);
+  assert(Core.IndicatedRegisterState == MBIM_REGISTER_STATE_HOME &&
+         Core.IndicatedPacketState == MBIM_PACKET_SERVICE_STATE_ATTACHED);
+  ExpectNetworkLossNotices();
+  assert(Core.IndicatedRegisterState == MBIM_REGISTER_STATE_UNKNOWN &&
+         Core.IndicatedPacketState == MBIM_PACKET_SERVICE_STATE_DETACHED);
+}
+
 static void CheckPacketDetach(void) {
   const uint32_t Detach = MBIM_PACKET_SERVICE_ACTION_DETACH;
   const uint8_t *Info;
@@ -1540,12 +1617,12 @@ static void CheckStandbyRegistration(void) {
   Expect("AT+EREG?", "+EREG: 3,1,\"01\",\"02\",4096,0,0\r\n" OK);
   Operator();
   Activate(0);
-  assert(Answer(MBIM_STATUS_NOT_REGISTERED));
-  assert(Core.Stats.ActivationBlocked == 1 && Core.Stats.FailedRadioOff == 1);
+  assert(Core.PendingCount == 1 && !Port.LinkUp);
+  assert(Core.Stats.ActivationDeferred == 1 && Core.Stats.FailedRadioOff == 1);
   Tick(1000);
   Registration();
   assert(!Core.Stats.RecoveryPhase && !Core.RecoveryAt);
-  Bearer();
+  FinishBearer();
   assert(Answer(MBIM_STATUS_SUCCESS) && Port.LinkUp == 1);
 
   Start();
@@ -2696,6 +2773,7 @@ int main(void) {
   CheckLteAttach();
   CheckProvisionedContexts();
   CheckServices();
+  CheckNetworkNoticeRetry();
   CheckPacketDetach();
   CheckRadioPreference();
   CheckRadio();
