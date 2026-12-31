@@ -874,7 +874,8 @@ static int SpmReadAllowed(MTK_CAM_POWER_REGION R, ULONG O)
 }
 static NTSTATUS NTAPI SpmAcquire(PVOID C, PULONGLONG T)
 {
-    CHECK(C == &SpmLeased && Irql == PASSIVE_LEVEL && !SpmLeased);
+    CHECK(C == &SpmLeased && Irql == PASSIVE_LEVEL);
+    if (SpmLeased) return STATUS_DEVICE_BUSY;
     SpmLeased = 1; *T = Token;
     return STATUS_SUCCESS;
 }
@@ -1882,6 +1883,27 @@ static void TestPrepareFailures(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestSpmAcquireBusy(void)
+{
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    SpmLeased = 1; /* Model an existing CAM owner at the provider. */
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_BUSY);
+    CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed &&
+          Record()->FailStage == MtkCameraHubStageLease &&
+          Record()->FailStatus == (uint32_t)STATUS_DEVICE_BUSY);
+    CHECK(!Ctx->Token && !Ctx->LeaseHeld && !Ctx->SpmQueried && !Ctx->SpmTarget);
+    CHECK(SpmLeased && !SpmRefs && !OpenTargets());
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && SpmLeased);
+
+    SpmLeased = 0; /* The previous owner releases its token. */
+    CHECK(!Leaks());
+    GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Ctx->LeaseHeld && Ctx->Token == Token && SpmLeased && SpmRefs == 1);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestSpmIdleToken(void)
 {
     Fresh();
@@ -2585,6 +2607,7 @@ int main(void)
     TestRefocus();
     TestLensCompatibility();
     TestPrepareFailures();
+    TestSpmAcquireBusy();
     TestSpmIdleToken();
     TestSpmReleaseFailure();
     TestDeferredBuffers();
