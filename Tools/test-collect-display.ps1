@@ -358,6 +358,22 @@ if ((ConvertFrom-T70OpticalBootStatus $optic) -notlike '*bootLogger=True dramSna
 [BitConverter]::GetBytes([uint32]0x10000).CopyTo($optic,36)
 Seal-OpticalBootFixture
 Assert-InvalidOpticalBootStatus $optic
+$stockIo=[byte[]]::new(80)
+[Array]::Copy($optic,$stockIo,68)
+$optic=$stockIo
+$optic[4]=80
+$optic[8]=4
+[BitConverter]::GetBytes([uint32]0x30007).CopyTo($optic,36)
+$optic[68]=7
+$optic[72]=5
+$optic[76]=4
+Seal-OpticalBootFixture
+if ((ConvertFrom-T70OpticalBootStatus $optic) -notlike '*vio18=alreadyOn vaux18=unconfirmed vio28=enabledAtBoot') {
+    throw 'Stock I/O rail states were decoded incorrectly.'
+}
+$optic[76]=2
+Seal-OpticalBootFixture
+Assert-InvalidOpticalBootStatus $optic
 Write-Output 'SCP optical boot status tests passed.'
 
 $power=[pscustomobject]@{Step=0xC3; Begin=$false; Sequence=97; BootMs=300; Status=0; Values=@(3,10,2550,4500)}
