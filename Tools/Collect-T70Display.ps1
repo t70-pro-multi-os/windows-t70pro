@@ -193,22 +193,67 @@ function ConvertFrom-T70HubStatus([byte[]]$Bytes) {
         $stage,$status,$flags,[BitConverter]::ToUInt32($Bytes,48),[BitConverter]::ToUInt32($Bytes,52),$handoff,$detail)
 }
 
-function Get-T70HubStatus {
-    try {
-        if (-not ('T70.HubFirmware' -as [type])) {
-            Add-Type -Namespace T70 -Name HubFirmware -MemberDefinition @'
+function Read-T70AcpiTable([uint32]$Id,[byte[]]$Buffer) {
+    if (-not ('T70.HubFirmware' -as [type])) {
+        Add-Type -Namespace T70 -Name HubFirmware -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll")]
 public static extern uint GetSystemFirmwareTable(uint provider, uint id,
     [System.Runtime.InteropServices.Out] byte[] buffer, uint size);
 '@
-        }
-        # ACPI provider and little-endian table ID (GetSystemFirmwareTable).
+    }
+    return [T70.HubFirmware]::GetSystemFirmwareTable(0x41435049,$Id,$Buffer,$Buffer.Length)
+}
+
+function Get-T70HubStatus {
+    try {
         $bytes=[byte[]]::new(56)
-        $length=[T70.HubFirmware]::GetSystemFirmwareTable(0x41435049,0x43533754,$bytes,56)
+        $length=Read-T70AcpiTable 0x43533754 $bytes
         if ($length -eq 0) { return 'T7SC absent or inaccessible.' }
         if ($length -ne $bytes.Length) { return 'Unexpected T7SC size.' }
         return ConvertFrom-T70HubStatus $bytes
     } catch { return 'T7SC unavailable or invalid.' }
+}
+
+function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -ne 60 -or
+        [Text.Encoding]::ASCII.GetString($Bytes,0,4) -cne 'T7SO' -or
+        [BitConverter]::ToUInt32($Bytes,4) -ne 60 -or $Bytes[8] -ne 1 -or
+        [Text.Encoding]::ASCII.GetString($Bytes,10,14) -cne 'T70PROT70OPT01') {
+        throw 'Invalid T7SO header.'
+    }
+    $sum=0
+    foreach ($byte in $Bytes) { $sum+=$byte }
+    if ($sum -band 255) { throw 'Invalid T7SO checksum.' }
+
+    $flags=[BitConverter]::ToUInt32($Bytes,36)
+    $pinModes=[BitConverter]::ToUInt32($Bytes,40)
+    $deviceId=[BitConverter]::ToUInt32($Bytes,44)
+    if (($flags -band 0x7F) -ne $flags -or
+        (($flags -band 0x7C) -ne 0 -and ($flags -band 2) -eq 0) -or
+        (($flags -band 0x78) -ne 0 -and ($flags -band 4) -eq 0) -or
+        (($flags -band 1) -ne 0 -and $pinModes -gt 255) -or
+        (($flags -band 8) -ne 0 -and $deviceId -gt 255)) {
+        throw 'Invalid T7SO fields.'
+    }
+    $pins=if ($flags -band 1) {
+        'gpio148={0} gpio149={1} expected=2/2' -f ($pinModes -band 15),($pinModes -shr 4)
+    } else { 'pinModes=unknown' }
+    $line='T7SO {0} loggerDescriptor={1} logSnapshot={2}' -f $pins,[bool]($flags -band 2),[bool]($flags -band 4)
+    if ($flags -band 8) { $line+=' deviceId=0x{0:X2}' -f $deviceId }
+    if ($flags -band 16) { $line+=' probeStatus=' + [BitConverter]::ToInt32($Bytes,48) }
+    if ($flags -band 32) { $line+=' i2cStatus=' + [BitConverter]::ToInt32($Bytes,52) }
+    if ($flags -band 64) { $line+=' registerStatus=' + [BitConverter]::ToInt32($Bytes,56) }
+    return $line
+}
+
+function Get-T70OpticalBootStatus {
+    try {
+        $bytes=[byte[]]::new(60)
+        $length=Read-T70AcpiTable 0x4F533754 $bytes
+        if ($length -eq 0) { return 'T7SO absent or inaccessible.' }
+        if ($length -ne $bytes.Length) { return 'Unexpected T7SO size.' }
+        return ConvertFrom-T70OpticalBootStatus $bytes
+    } catch { return 'T7SO unavailable or invalid.' }
 }
 
 function ConvertFrom-T70AutoRotationFlags([uint32]$State) {
@@ -637,6 +682,7 @@ function Invoke-T70DisplayCollection {
             $binding.Present,$binding.Status,$binding.Problem,$binding.Service,$binding.Version))
         if ($binding.Service -cne 'maliwddm') { $lines.Add('Current display service is not maliwddm.') }
         $lines.Add((Get-T70HubStatus))
+        $lines.Add((Get-T70OpticalBootStatus))
         $orientationWatch=Start-T70OrientationWatch
         Add-T70AutoRotationSnapshot $lines 'before' $orientationWatch
         $lastOrientation=Get-T70SimpleOrientation $orientationWatch

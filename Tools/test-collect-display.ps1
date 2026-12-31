@@ -291,6 +291,49 @@ try { ConvertFrom-T70HubStatus $hub } catch { $rejected=$true }
 if (!$rejected) { throw 'Bad SCP checksum was accepted.' }
 Write-Output 'SCP firmware status tests passed.'
 
+$optic=[byte[]]::new(60)
+[Text.Encoding]::ASCII.GetBytes('T7SO').CopyTo($optic,0)
+$optic[4]=60
+$optic[8]=1
+[Text.Encoding]::ASCII.GetBytes('T70PROT70OPT01').CopyTo($optic,10)
+function Seal-OpticalBootFixture {
+    $optic[9]=0
+    $sum=0
+    foreach ($value in $optic) { $sum+=$value }
+    $optic[9]=[byte]((-$sum) -band 255)
+}
+Seal-OpticalBootFixture
+if ((ConvertFrom-T70OpticalBootStatus $optic) -cne 'T7SO pinModes=unknown loggerDescriptor=False logSnapshot=False') {
+    throw 'Missing optical evidence was reported as available.'
+}
+$optic[36]=0x7F
+$optic[40]=0x32
+$optic[44]=0x12
+[BitConverter]::GetBytes([int]-19).CopyTo($optic,48)
+[BitConverter]::GetBytes([int]-121).CopyTo($optic,52)
+[BitConverter]::GetBytes([int]-5).CopyTo($optic,56)
+Seal-OpticalBootFixture
+$opticalLine='T7SO gpio148=2 gpio149=3 expected=2/2 loggerDescriptor=True logSnapshot=True deviceId=0x12 probeStatus=-19 i2cStatus=-121 registerStatus=-5'
+if ((ConvertFrom-T70OpticalBootStatus $optic) -cne $opticalLine) { throw 'Optical fields were decoded incorrectly.' }
+
+function Assert-InvalidOpticalBootStatus([byte[]]$Bytes) {
+    try { $null=ConvertFrom-T70OpticalBootStatus $Bytes } catch { return }
+    throw 'Invalid optical boot record was accepted.'
+}
+Assert-InvalidOpticalBootStatus ([byte[]]::new(59))
+$optic[8]=2
+Seal-OpticalBootFixture
+Assert-InvalidOpticalBootStatus $optic
+$optic[8]=1
+$optic[36]=8
+Seal-OpticalBootFixture
+Assert-InvalidOpticalBootStatus $optic
+$optic[36]=0x7F
+Seal-OpticalBootFixture
+$optic[44]=0
+Assert-InvalidOpticalBootStatus $optic
+Write-Output 'SCP optical boot status tests passed.'
+
 $power=[pscustomobject]@{Step=0xC3; Begin=$false; Sequence=97; BootMs=300; Status=0; Values=@(3,10,2550,4500)}
 if ((Format-T70DisplayRecord $power) -notlike '*RPM_ON reason=3 count=10 onUs=2550 sinceAskUs=4500') {throw 'GPU wake latency.'}
 $power.Step=0xD4
