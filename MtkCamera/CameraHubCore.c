@@ -459,7 +459,7 @@ static void PowerDown(MTK_HUB *H, unsigned Slot)
     ReleaseAuxPdn(H);
     MtkCamSocPowerOff(&H->Soc);
     H->Io.Lock(H->Io.Context);
-    if (!H->MainDmaMayWrite) ResetRing(H);
+    if (!H->MainDmaMayWrite && !H->Soc.DmaMayWrite) ResetRing(H);
     H->Io.Unlock(H->Io.Context);
 }
 
@@ -570,7 +570,11 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
     if (!Ready(H) || Slot >= H->SlotCount) return MtkHubInvalid;
     if (!OwnsSlot(H, Slot)) return MtkHubNoSensor;
     if (H->Active >= 0) return MtkHubBusy;
-    if (H->MainEnabled && (H->MainPower.Owned || H->Soc.PowerStarted) && MtkCamHubStop(H) != MtkHubOk) return MtkHubSocFailed;
+    /* A failed start or stop can leave the writer and CAM domain owned
+     * with no active slot. Retire them before contacting the next sensor. */
+    if ((H->Soc.PowerStarted || H->Soc.DmaMayWrite || (H->MainEnabled && H->MainPower.Owned)) &&
+        MtkCamHubStop(H) != MtkHubOk)
+        return MtkHubSocFailed;
     R = MtkCamHubMode(H, Slot, &T.Width, &T.Height, &T.Stride, &Bytes);
     if (R != MtkHubOk) return R;
     if (H->BufferCount < MTK_HUB_BUFFERS_MIN || H->BufferBytes < MtkCamHubDmaBytes(Bytes)) return MtkHubInvalid;
@@ -650,13 +654,19 @@ MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H)
     MTK_HUB_STATUS R = MtkHubOk; unsigned Slot;
     if (!Ready(H)) return MtkHubInvalid;
     if (H->Active < 0) {
-        if (!H->MainEnabled) return MtkHubOk;
-        if (StopMain(H) != MtkCamOk || MtkCamSocStop(&H->Soc) != MtkCamOk)
-            return Fail(H, MtkHubSocFailed);
-        if (RetireSensors(H)) R = MtkHubSensorFailed;
+        if (!H->MainEnabled && !H->Soc.PowerStarted && !H->Soc.DmaMayWrite) return MtkHubOk;
+        if (H->MainEnabled && StopMain(H) != MtkCamOk) return Fail(H, MtkHubSocFailed);
+        if (MtkCamSocStop(&H->Soc) != MtkCamOk) {
+            if (H->MainEnabled) return Fail(H, MtkHubSocFailed);
+            R = MtkHubSocFailed;
+        }
+        if (RetireSensors(H) && R == MtkHubOk) R = MtkHubSensorFailed;
         if (ReleaseAuxPdn(H) && R == MtkHubOk) R = MtkHubLineFailed;
-        if (MtkCamSocPowerOff(&H->Soc) != MtkCamOk && R == MtkHubOk) R = MtkHubSocFailed;
-        H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
+        if ((MtkCamSocPowerOff(&H->Soc) != MtkCamOk || H->Soc.DmaMayWrite) && R == MtkHubOk)
+            R = MtkHubSocFailed;
+        H->Io.Lock(H->Io.Context);
+        if (!H->MainDmaMayWrite && !H->Soc.DmaMayWrite) ResetRing(H);
+        H->Io.Unlock(H->Io.Context);
         return Fail(H, R);
     }
     Slot = (unsigned)H->Active;
@@ -670,7 +680,7 @@ MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H)
     if (H->Lines[MtkHubLineFlash] && Line(H, MtkHubLineFlash, 0) && R == MtkHubOk) R = MtkHubLineFailed;
     if (MtkCamSocPowerOff(&H->Soc) != MtkCamOk && R == MtkHubOk) R = MtkHubSocFailed;
     H->Io.Lock(H->Io.Context);
-    if (!H->MainDmaMayWrite) ResetRing(H);
+    if (!H->MainDmaMayWrite && !H->Soc.DmaMayWrite) ResetRing(H);
     H->Io.Unlock(H->Io.Context);
     H->Active = -1;
     return Fail(H, R);

@@ -495,6 +495,30 @@ static void TestFailedPowerOffHandoff(void)
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
 }
 
+/* The previous slot can be gone before CAMSV and its bus are retired. */
+static void TestFailedCamDomainHandoff(void)
+{
+    Board();
+    Fit(0, MtkSensorCandidate(0, 1), 0x10);
+    Fit(1, MtkSensorCandidate(1, 1), 0x36);
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, 1) == MtkHubOk);
+    const uint8_t Armed = Hub.ArmedBuffer;
+    CHECK(Armed < Hub.BufferCount);
+    M.DmaBusy = 1;
+    M.ProtectNoAck = 0xFu;
+    CHECK(MtkCamHubStop(&Hub) == MtkHubSocFailed);
+    CHECK(Hub.Active == -1 && Hub.Soc.PowerStarted && Hub.Soc.DmaMayWrite);
+    CHECK(Hub.Buffer[Armed].State != MtkHubBufferFree && Nothing());
+    const unsigned Transfers = E.Transfers;
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubSocFailed && E.Transfers == Transfers);
+    CHECK(Hub.Soc.DmaMayWrite && Hub.Buffer[Armed].State != MtkHubBufferFree);
+    M.DmaBusy = 0;
+    M.ProtectNoAck = 0;
+    CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk && Take(0) == 1);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && !M.Hang);
+}
+
 static void TestStream(int CountAtEnd, int QueueAtStart)
 {
     uint32_t Index, Dropped, Lines, Gain, I, Before; uint64_t Seq; int64_t Time;
@@ -1305,6 +1329,7 @@ int main(void)
     TestTabletSwitch(MtkCamsv2);
     TestTabletSwitch(MtkCamsv4);
     TestFailedPowerOffHandoff();
+    TestFailedCamDomainHandoff();
     for (int I = 0; I < 4; I++) TestStream(I & 1, I >> 1);
     TestHeld();
     TestEvents();
