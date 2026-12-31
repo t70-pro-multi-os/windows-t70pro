@@ -343,6 +343,21 @@ $optic[36]=0x7F
 Seal-OpticalBootFixture
 $optic[44]=0
 Assert-InvalidOpticalBootStatus $optic
+$native=[byte[]]::new(68)
+[Array]::Copy($optic,$native,60)
+$optic=$native
+$optic[4]=68
+$optic[8]=3
+[BitConverter]::GetBytes([uint32]0xF0007).CopyTo($optic,36)
+[BitConverter]::GetBytes([uint32]2147483650).CopyTo($optic,60)
+[BitConverter]::GetBytes([uint32]0x120).CopyTo($optic,64)
+Seal-OpticalBootFixture
+if ((ConvertFrom-T70OpticalBootStatus $optic) -notlike '*bootLogger=True dramSnapshot=True controllerAck=0x80000002 controllerBus=0x120') {
+    throw 'Native optical controller errors were decoded incorrectly.'
+}
+[BitConverter]::GetBytes([uint32]0x10000).CopyTo($optic,36)
+Seal-OpticalBootFixture
+Assert-InvalidOpticalBootStatus $optic
 Write-Output 'SCP optical boot status tests passed.'
 
 $power=[pscustomobject]@{Step=0xC3; Begin=$false; Sequence=97; BootMs=300; Status=0; Values=@(3,10,2550,4500)}

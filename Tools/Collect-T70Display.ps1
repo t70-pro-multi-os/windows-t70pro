@@ -215,9 +215,11 @@ function Get-T70HubStatus {
 }
 
 function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
-    if ($null -eq $Bytes -or $Bytes.Length -ne 60 -or
+    if ($null -eq $Bytes -or $Bytes.Length -notin 60,68 -or
         [Text.Encoding]::ASCII.GetString($Bytes,0,4) -cne 'T7SO' -or
-        [BitConverter]::ToUInt32($Bytes,4) -ne 60 -or $Bytes[8] -notin 1,2 -or
+        [BitConverter]::ToUInt32($Bytes,4) -ne $Bytes.Length -or
+        ($Bytes.Length -eq 60 -and $Bytes[8] -notin 1,2) -or
+        ($Bytes.Length -eq 68 -and $Bytes[8] -ne 3) -or
         [Text.Encoding]::ASCII.GetString($Bytes,10,14) -cne 'T70PROT70OPT01') {
         throw 'Invalid T7SO header.'
     }
@@ -228,10 +230,10 @@ function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
     $flags=[BitConverter]::ToUInt32($Bytes,36)
     $pinModes=[BitConverter]::ToUInt32($Bytes,40)
     $deviceId=[BitConverter]::ToUInt32($Bytes,44)
-    $known=if ($Bytes[8] -eq 1) { 0x7F } else { 0xFFFF }
+    $known=@(0,0x7F,0xFFFF,0xFFFFF)[$Bytes[8]]
     if (($flags -band $known) -ne $flags -or
         (($flags -band 0x7C) -ne 0 -and ($flags -band 2) -eq 0) -or
-        (($flags -band 0x1878) -ne 0 -and ($flags -band 4) -eq 0) -or
+        (($flags -band 0x31878) -ne 0 -and ($flags -band 4) -eq 0) -or
         (($flags -band 0xC700) -ne 0 -and ($flags -band 0x80) -eq 0) -or
         (($flags -band 1) -ne 0 -and $pinModes -gt 255) -or
         (($flags -band 0x408) -ne 0 -and $deviceId -gt 255)) {
@@ -245,7 +247,7 @@ function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
     if ($flags -band 16) { $line+=' probeStatus=' + [BitConverter]::ToInt32($Bytes,48) }
     if ($flags -band 32) { $line+=' i2cStatus=' + [BitConverter]::ToInt32($Bytes,52) }
     if ($flags -band 64) { $line+=' registerStatus=' + [BitConverter]::ToInt32($Bytes,56) }
-    if ($Bytes[8] -eq 2) {
+    if ($Bytes[8] -ge 2) {
         $line+=' lateSample=' + [bool]($flags -band 0x2000)
         if ($flags -band 0x80) {
             $line+=' probeEntered={0} busConfigured={1}' -f [bool]($flags -band 0x100),[bool]($flags -band 0x200)
@@ -255,15 +257,21 @@ function ConvertFrom-T70OpticalBootStatus([byte[]]$Bytes) {
         if ($flags -band 0x800) { $line+=' moduleInitFailed=True' }
         if ($flags -band 0x1000) { $line+=' boardKeyMissing=True' }
     }
+    if ($Bytes[8] -eq 3) {
+        $line+=' bootLogger={0} dramSnapshot={1}' -f [bool]($flags -band 0x40000),[bool]($flags -band 0x80000)
+    }
+    if ($flags -band 0x10000) { $line+=' controllerAck=0x{0:X}' -f [BitConverter]::ToUInt32($Bytes,60) }
+    if ($flags -band 0x20000) { $line+=' controllerBus=0x{0:X}' -f [BitConverter]::ToUInt32($Bytes,64) }
     return $line
 }
 
 function Get-T70OpticalBootStatus {
     try {
-        $bytes=[byte[]]::new(60)
+        $bytes=[byte[]]::new(68)
         $length=Read-T70AcpiTable 0x4F533754 $bytes
         if ($length -eq 0) { return 'T7SO absent or inaccessible.' }
-        if ($length -ne $bytes.Length) { return 'Unexpected T7SO size.' }
+        if ($length -eq 60) { $bytes=[byte[]]$bytes[0..59] }
+        elseif ($length -ne $bytes.Length) { return 'Unexpected T7SO size.' }
         return ConvertFrom-T70OpticalBootStatus $bytes
     } catch { return 'T7SO unavailable or invalid.' }
 }
