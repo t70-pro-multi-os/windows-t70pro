@@ -69,6 +69,7 @@ static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
 static uint8_t Regs[HUB_I2C][0x10000];
+static int SpmReleaseFails;
 static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput, ChangeDmaTail;
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
@@ -912,6 +913,7 @@ static VOID NTAPI SpmLeave(PVOID C, ULONGLONG T, BOOLEAN Quarantine)
 static NTSTATUS NTAPI SpmRelease(PVOID C, ULONGLONG T)
 {
     CHECK(C == &SpmLeased && T == Token && SpmLeased && !SpmEntered && Irql == PASSIVE_LEVEL);
+    if (SpmReleaseFails) return STATUS_DEVICE_BUSY;
     SpmLeased = 0;
     return STATUS_SUCCESS;
 }
@@ -1124,7 +1126,7 @@ static void Fresh(void)
     MainIspMapFailAt = -1;
     PresenceClient = NULL;
     InterruptAtTimeout = DroppedOutput = ChangeDmaTail = 0;
-    RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
+    RearSensor = 1; NoSpm = SpmQueryFails = SpmReleaseFails = 0; FramesOnWait = 1; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
     SceneFocus = SceneHigh = SceneLow = 0;
@@ -1879,6 +1881,22 @@ static void TestPrepareFailures(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestSpmReleaseFailure(void)
+{
+    Fresh();
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    SpmReleaseFails = 1;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_DEVICE_BUSY);
+    CHECK(Ctx->LeaseHeld && Ctx->SpmQueried && Ctx->SpmTarget && Ctx->Token == Token);
+    CHECK(SpmLeased && SpmRefs == 1);
+    CHECK(Record()->Reason == MtkCameraHubDiagRelease && Record()->FailStage == MtkCameraHubStageLease);
+    CHECK(Record()->FailStatus == (uint32_t)STATUS_DEVICE_BUSY);
+    SpmReleaseFails = 0;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    CHECK(!Ctx->LeaseHeld && !Ctx->SpmQueried && !Ctx->SpmTarget && !Ctx->Token);
+}
+
 static void TestDeferredBuffers(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
@@ -2542,6 +2560,7 @@ int main(void)
     TestRefocus();
     TestLensCompatibility();
     TestPrepareFailures();
+    TestSpmReleaseFailure();
     TestDeferredBuffers();
     TestFirmwareDmaPool();
     TestNoFrames();

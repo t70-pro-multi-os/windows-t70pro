@@ -101,7 +101,7 @@ typedef enum {
   MtkCameraHubEventOpen = 4,
   MtkCameraHubEventClose = 5,     /* Value frames still held, released here */
   MtkCameraHubEventFlash = 6,     /* Detail on, Value timeout ms, Status NTSTATUS */
-  MtkCameraHubEventLease = 7,     /* Detail 1 query, 2 acquire; Status NTSTATUS */
+  MtkCameraHubEventLease = 7,     /* Detail 1 query, 2 acquire, 3 query V2, 4 release; Status NTSTATUS */
   MtkCameraHubEventTarget = 8,    /* Detail resource index (I2C 0-6, GPIO 16-24,
                                      clock 32-34), Status NTSTATUS.
                                      GPIO Value 0 open, 1 initial low write. */

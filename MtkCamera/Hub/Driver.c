@@ -1891,9 +1891,15 @@ static NTSTATUS HubAcquireLease(HUB_DEVICE *D) {
   return STATUS_SUCCESS;
 }
 
-static VOID HubReleaseLease(HUB_DEVICE *D) {
+static NTSTATUS HubReleaseLease(HUB_DEVICE *D) {
   if (D->LeaseHeld) {
-    D->Spm.Release(D->Spm.Header.Context, D->Token);
+    NTSTATUS Status = D->Spm.Release(D->Spm.Header.Context, D->Token);
+    if (!NT_SUCCESS(Status)) {
+      HubDiagEvent(D, MtkCameraHubEventLease, 0xFF, 4, Status, 0);
+      HubDiagFail(D, MtkCameraHubStageLease, Status);
+      return Status;
+    }
+    D->Token = 0;
     D->LeaseHeld = FALSE;
   }
   if (D->SpmQueried) {
@@ -1905,6 +1911,7 @@ static VOID HubReleaseLease(HUB_DEVICE *D) {
   RtlZeroMemory(&D->SpmV2, sizeof(D->SpmV2));
 #endif
   HubCloseTarget(&D->SpmTarget);
+  return STATUS_SUCCESS;
 }
 
 /* ---- Resources --------------------------------------------------------------- */
@@ -2234,6 +2241,13 @@ static VOID HubReserveBuffers(HUB_DEVICE *D) {
 }
 
 #if defined(MTK_CAMERA_NATIVE_ISP)
+static BOOLEAN HubMainHardwareActive(const HUB_DEVICE *D) {
+  return D->Hub.MainDmaMayWrite || D->Hub.MainPower.Owned ||
+         D->Hub.Soc.DmaMayWrite || D->Hub.Soc.PowerStarted || D->Hub.Soc.Powered ||
+         D->HubB.MainDmaMayWrite || D->HubB.MainPower.Owned ||
+         D->HubB.Soc.DmaMayWrite || D->HubB.Soc.PowerStarted || D->HubB.Soc.Powered;
+}
+
 static NTSTATUS HubReleaseMainDma(HUB_DEVICE *D) {
   NTSTATUS Status;
   if (!D->MainDmaOpened) return STATUS_SUCCESS;
@@ -2434,9 +2448,7 @@ Fail:
 
 static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   ULONG I;
-#if defined(MTK_CAMERA_NATIVE_ISP)
-  NTSTATUS Status = STATUS_SUCCESS;
-#endif
+  NTSTATUS Status;
   WdfWaitLockAcquire(D->Control, NULL);
   if (D->CoreReady) {
 #if defined(MTK_CAMERA_NATIVE_ISP)
@@ -2449,11 +2461,7 @@ static NTSTATUS HubTeardown(HUB_DEVICE *D) {
       Status = !NT_SUCCESS(AStop) ? AStop : BStop;
       if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
       if (NT_SUCCESS(Status) && D->MainLinked) Status = HubStatus(MtkCamHubQuiesce(&D->HubB));
-      if (NT_SUCCESS(Status) && (D->Hub.MainDmaMayWrite || D->Hub.MainPower.Owned ||
-                                 D->Hub.Soc.DmaMayWrite || D->Hub.Soc.PowerStarted || D->Hub.Soc.Powered ||
-                                 D->HubB.MainDmaMayWrite || D->HubB.MainPower.Owned ||
-                                 D->HubB.Soc.DmaMayWrite || D->HubB.Soc.PowerStarted || D->HubB.Soc.Powered))
-        Status = STATUS_DEVICE_HARDWARE_ERROR;
+      if (NT_SUCCESS(Status) && HubMainHardwareActive(D)) Status = STATUS_DEVICE_HARDWARE_ERROR;
       if (!NT_SUCCESS(Status)) {
         D->MainQuarantined = TRUE;
         HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, Status);
@@ -2478,6 +2486,15 @@ static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   WdfWaitLockRelease(D->Control);
 #if defined(MTK_CAMERA_NATIVE_ISP)
   if (D->MainIspAssigned) {
+    if (HubMainHardwareActive(D)) {
+      D->MainQuarantined = TRUE;
+      HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, STATUS_DEVICE_HARDWARE_ERROR);
+      return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    /* The camera engines are off. VCU owns the IOMMU cleanup and no
+     * longer needs this hub's camera power lease to retire translations. */
+    Status = HubReleaseLease(D);
+    if (!NT_SUCCESS(Status)) return Status;
     Status = HubReleaseMainDma(D);
     if (!NT_SUCCESS(Status)) {
       D->MainQuarantined = TRUE;
@@ -2502,7 +2519,10 @@ static NTSTATUS HubTeardown(HUB_DEVICE *D) {
     D->DmaPool = NULL;
     D->DmaPoolBase = 0;
   }
-  HubReleaseLease(D);
+  if (D->LeaseHeld || D->SpmQueried || D->SpmTarget) {
+    Status = HubReleaseLease(D);
+    if (!NT_SUCCESS(Status)) return Status;
+  }
   for (I = 0; I < HUB_MAIN_ISP_WINDOWS; ++I) {
     if (D->MainIspMap[I]) MmUnmapIoSpace(D->MainIspMap[I], HubMainIspWindow[I].Length);
     D->MainIspMap[I] = NULL;
