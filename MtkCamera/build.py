@@ -38,7 +38,7 @@ HUB_INF = HUB / "MtkCameraHub.inf"
 HUB_IDS = (r"ACPI\HANA67AB", r"ACPI\HANA67AF")
 NATIVE_HUB_ID = r"ACPI\HANA67D1"
 HUB_VERSION = "12/30/2026,0.2.0.0"
-NATIVE_HUB_VERSION = "12/31/2026,0.0.0.3"
+NATIVE_HUB_VERSION = "12/31/2026,0.0.0.4"
 HUB_TARGET = "NTarm64.10.0...26100"
 MODELS = f"Models.{HUB_TARGET}"
 VCU_HEADERS = wdk.ROOT.parent / "wddm-mali-g52" / "drivers" / "common"
@@ -77,7 +77,7 @@ def write_hub_inf(destination, main_isp):
     check_inf(destination, main_isp=True)
 
 
-def host_tests(work):
+def host_tests(work, main_isp):
     results = {}
     results["isp"] = wdk.host_test(work, "isp-test", [CAMERA / "CameraIspTest.c", CAMERA / "CameraIsp.c",
                                                     *wdk.SENSOR_SOURCES])
@@ -92,6 +92,11 @@ def host_tests(work):
     results["hub_driver"] = wdk.host_test(work, "hub-driver-test", [HUB / "Tests/HubDriverTest.c", *HUB_SOURCES[1:]],
                                           include=[HUB / "Tests/include"],
                                           flags=["-Wno-multichar", "-Wno-gnu-variable-sized-type-not-at-end"])
+    if main_isp:
+        results["native_power_lifecycle"] = wdk.host_test(
+            work, "hub-native-power-test", [HUB / "Tests/HubDriverTest.c", *HUB_SOURCES[1:]],
+            defines=["MTK_CAMERA_NATIVE_ISP=1"], include=[HUB / "Tests/include", VCU_HEADERS],
+            flags=["-Wno-multichar", "-Wno-gnu-variable-sized-type-not-at-end", "-Wno-unused-function"])
     # The generated sensor parameters must match their generator.
     regenerated = Path(work) / "sensor-info"
     regenerated.mkdir()
@@ -177,7 +182,7 @@ def main():
     hub_ids = (NATIVE_HUB_ID,) if args.main_isp else HUB_IDS
     with tempfile.TemporaryDirectory(prefix="woa-camera-") as temporary:
         work = Path(temporary)
-        tests = host_tests(work)
+        tests = host_tests(work, args.main_isp)
         for name, line in tests.items():
             print(f"{name}: {line}")
         wdk.run(sys.executable, wdk.WINDOWS / "test-kmdf-bind.py")

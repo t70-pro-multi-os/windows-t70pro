@@ -11,6 +11,13 @@
 static unsigned Checks, Failures;
 #define CHECK(X) do { ++Checks; if (!(X)) { ++Failures; fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #X); } } while (0)
 
+#if defined(MTK_CAMERA_NATIVE_ISP)
+#include <stdint.h>
+typedef uintptr_t PFN_NUMBER;
+typedef struct _MDL *PMDL;
+typedef struct { uintptr_t Reserved; } KMUTEX;
+#define MAXULONG UINT32_MAX
+#endif
 #include "../Driver.c"
 #include "../../CameraSocModel.h"
 
@@ -68,6 +75,10 @@ static int AuxSensor, FailPresence;
 static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+static int GpioUnavailable;
+static unsigned LateGpioWrites;
+#endif
 static uint8_t Regs[HUB_I2C][0x10000];
 static int SpmReleaseFails;
 static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, InterruptAtTimeout, DroppedOutput, ChangeDmaTail;
@@ -758,6 +769,9 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
     }
     CHECK(O->Kind == KTarget && O->Open);
     if (O->TargetKind == TGpio) {
+#if defined(MTK_CAMERA_NATIVE_ISP)
+        if (GpioUnavailable) { ++LateGpioWrites; return STATUS_DEVICE_NOT_READY; }
+#endif
         CHECK(Code == IOCTL_GPIO_WRITE_PINS && In && Out && In->BufferType.Length == 1 && Out->BufferType.Length == 1);
         if (GpioWrites < SetupGpios && !SpmLeased) {
             CHECK((unsigned)O->Index == GpioWrites && GpioOpens == GpioWrites + 1);
@@ -2593,9 +2607,93 @@ static void TestLargeCamsvResources(void)
     }
 }
 
+#if defined(MTK_CAMERA_NATIVE_ISP)
+/* This fixture exercises idle native controllers, before any VCU buffers
+ * have been allocated. A DMA call is an unexpected dependency in this test. */
+NTSTATUS MtkCameraDmaOpen(WDFDEVICE Device, PMTK_CAMERA_DMA Dma)
+{
+    (void)Device; (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaAcquire(PMTK_CAMERA_DMA Dma)
+{
+    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaAllocateFrame(PMTK_CAMERA_DMA Dma, ULONG Bytes, MTK_CAMERA_DMA_BUFFER *Buffer)
+{
+    (void)Dma; (void)Bytes; (void)Buffer; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaAllocateCq(PMTK_CAMERA_DMA Dma, MTK_CAMERA_DMA_BUFFER *Shadow,
+                               MTK_CAMERA_DMA_BUFFER *Entries)
+{
+    (void)Dma; (void)Shadow; (void)Entries; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaFree(PMTK_CAMERA_DMA Dma, PMTK_CAMERA_DMA_BUFFER Buffer)
+{
+    (void)Dma; (void)Buffer; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaRecover(PMTK_CAMERA_DMA Dma)
+{
+    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+NTSTATUS MtkCameraDmaClose(PMTK_CAMERA_DMA Dma)
+{
+    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+}
+
+static void PrepareNativeIdle(void)
+{
+    GpioUnavailable = 0;
+    LateGpioWrites = 0;
+    Fresh();
+    RearSensor = 0;
+    Resources(HUB_BASE_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(SpmLeased && Ctx->LeaseHeld && Ctx->CoreReady && !BufferLive);
+    MTK_HUB_IO PeerIo = Ctx->Hub.Io;
+    PeerIo.Soc.Context = &Ctx->SocContext[MtkCamMainB];
+    CHECK(MtkCamHubInitialize(&Ctx->HubB, &PeerIo, MTK_CAMERA_SLOT_AUX_REAR) == MtkHubOk);
+    Ctx->Hub.MainEnabled = Ctx->HubB.MainEnabled = 1;
+    Ctx->MainIspAssigned = Ctx->MainLinked = Ctx->InD0 = TRUE;
+}
+
+static void TestNativePowerTeardown(void)
+{
+    PrepareNativeIdle();
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(!Ctx->InD0 && !Ctx->LeaseHeld && !SpmLeased && SpmRefs == 1);
+    GpioUnavailable = 1;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS);
+    CHECK(!LateGpioWrites && !Leaks());
+    GpioUnavailable = 0;
+    if (Leaks()) (void)Pnp.EvtDeviceReleaseHardware(Dev, &Res);
+
+    PrepareNativeIdle();
+    GpioUnavailable = 1;
+    CHECK(!NT_SUCCESS(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final)));
+    CHECK(LateGpioWrites && Ctx->LeaseHeld && SpmLeased && SpmRefs == 1);
+    unsigned Writes = LateGpioWrites;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    CHECK(LateGpioWrites == Writes);
+    GpioUnavailable = 0;
+
+    PrepareNativeIdle();
+    Ctx->Hub.ClockOn[MTK_CAMERA_SLOT_REAR] = 1; /* Shutdown was never confirmed. */
+    GpioUnavailable = 1;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(!LateGpioWrites && Ctx->LeaseHeld && SpmLeased && SpmRefs == 1);
+    Ctx->Hub.ClockOn[MTK_CAMERA_SLOT_REAR] = 0;
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+    CHECK(!LateGpioWrites);
+    GpioUnavailable = 0;
+}
+#endif
+
 int main(void)
 {
     (void)Io;
+#if defined(MTK_CAMERA_NATIVE_ISP)
+    TestNativePowerTeardown();
+#else
     TestLargeCamsvResources();
     TestCsiCalibration();
     TestMainIspDiscovery();
@@ -2618,6 +2716,7 @@ int main(void)
     TestInterleavings();
     TestIrqTimelineOverflow();
     TestFlashPulses();
+#endif
     if (Dev) free(Dev->Context);
     if (Failures) {
         fprintf(stderr, "camera hub driver: %u of %u checks failed\n", Failures, Checks);

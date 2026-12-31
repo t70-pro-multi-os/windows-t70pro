@@ -2274,19 +2274,43 @@ static BOOLEAN HubMainHardwareActive(const HUB_DEVICE *D) {
          D->HubB.Soc.DmaMayWrite || D->HubB.Soc.PowerStarted || D->HubB.Soc.Powered;
 }
 
-/* Both engines share the SPM token. A prepared but idle hub only
- * keeps its query-interface reference and takes a token on the next start. */
-static NTSTATUS HubReleaseMainIdlePower(HUB_DEVICE *D) {
+static BOOLEAN HubMainPowerIdle(const HUB_DEVICE *D) {
   const MTK_HUB *Engines[] = {&D->Hub, &D->HubB};
   ULONG Count = D->MainLinked ? 2 : 1;
-  if (HubMainHardwareActive(D)) return STATUS_SUCCESS;
+  if (HubMainHardwareActive(D)) return FALSE;
   for (ULONG Index = 0; Index < Count; ++Index) {
     const MTK_HUB *Hub = Engines[Index];
-    if (Hub->Active >= 0 || Hub->Streaming) return STATUS_SUCCESS;
+    if (Hub->Active >= 0 || Hub->Streaming) return FALSE;
     for (ULONG Slot = 0; Slot < Hub->SlotCount; ++Slot) {
       if (Hub->ClockOn[Slot] || Hub->Sensor[Slot].Powered || Hub->Sensor[Slot].PowerDirty)
-        return STATUS_SUCCESS;
+        return FALSE;
     }
+  }
+  return TRUE;
+}
+
+/* Both engines share the SPM token. An idle hub keeps the interface
+ * reference so the next stream can take a new token. */
+static NTSTATUS HubReleaseMainIdlePower(HUB_DEVICE *D) {
+  return HubMainPowerIdle(D) ? HubReleasePowerToken(D) : STATUS_SUCCESS;
+}
+
+/* Control is held and sensor connections are still accessible. */
+static NTSTATUS HubQuiesceMainLocked(HUB_DEVICE *D) {
+  (void)HubFlashLocked(D, FALSE, 0);
+  NTSTATUS Status = D->Hub.Active >= 0 ? HubStopMainLocked(D, (ULONG)D->Hub.Active) :
+      HubStatus(MtkCamHubStop(&D->Hub));
+  if (D->MainLinked) {
+    NTSTATUS PeerStatus = D->HubB.Active >= 0 ? HubStopMainLocked(D, MTK_CAMERA_SLOT_FRONT) :
+        HubStatus(MtkCamHubStop(&D->HubB));
+    if (NT_SUCCESS(Status)) Status = PeerStatus;
+  }
+  if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
+  if (NT_SUCCESS(Status) && D->MainLinked) Status = HubStatus(MtkCamHubQuiesce(&D->HubB));
+  if (NT_SUCCESS(Status) && !HubMainPowerIdle(D)) Status = STATUS_DEVICE_HARDWARE_ERROR;
+  if (!NT_SUCCESS(Status)) {
+    HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, Status);
+    return Status;
   }
   return HubReleasePowerToken(D);
 }
@@ -2489,25 +2513,26 @@ Fail:
 }
 #endif
 
-static NTSTATUS HubTeardown(HUB_DEVICE *D) {
+static NTSTATUS HubTeardown(HUB_DEVICE *D, BOOLEAN HardwareAvailable) {
   ULONG I;
   NTSTATUS Status;
+#if !defined(MTK_CAMERA_NATIVE_ISP)
+  UNREFERENCED_PARAMETER(HardwareAvailable);
+#endif
   WdfWaitLockAcquire(D->Control, NULL);
   if (D->CoreReady) {
 #if defined(MTK_CAMERA_NATIVE_ISP)
     if (D->MainIspAssigned) {
-      HubFlashLocked(D, FALSE, 0);
-      NTSTATUS AStop = D->Hub.Active >= 0 ? HubStopMainLocked(D, (ULONG)D->Hub.Active) :
-          HubStatus(MtkCamHubStop(&D->Hub));
-      NTSTATUS BStop = D->MainLinked ? (D->HubB.Active >= 0 ? HubStopMainLocked(D, MTK_CAMERA_SLOT_FRONT) :
-          HubStatus(MtkCamHubStop(&D->HubB))) : STATUS_SUCCESS;
-      Status = !NT_SUCCESS(AStop) ? AStop : BStop;
-      if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
-      if (NT_SUCCESS(Status) && D->MainLinked) Status = HubStatus(MtkCamHubQuiesce(&D->HubB));
-      if (NT_SUCCESS(Status) && HubMainHardwareActive(D)) Status = STATUS_DEVICE_HARDWARE_ERROR;
+      Status = STATUS_SUCCESS;
+      if (HardwareAvailable) {
+        Status = HubQuiesceMainLocked(D);
+      } else if (!HubMainPowerIdle(D)) {
+        /* ReleaseHardware can run with GPIO and I2C already powered down. */
+        Status = STATUS_DEVICE_HARDWARE_ERROR;
+        HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, Status);
+      }
       if (!NT_SUCCESS(Status)) {
         D->MainQuarantined = TRUE;
-        HubDiagFail(D, MtkCameraHubStageCoreBase + MtkHubStageStop, Status);
         WdfWaitLockRelease(D->Control);
         return Status; /* retain the SPM lease, IOMMU mappings and raw windows */
       }
@@ -2738,7 +2763,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   if (NeedsCleanup) {
     /* A reprepare can follow an incomplete ReleaseHardware. Retire
      * the prior resources before replacing its targets or interfaces. */
-    Status = HubTeardown(D);
+    Status = HubTeardown(D, FALSE);
     if (!NT_SUCCESS(Status)) {
       HubDiagWrite(D, MtkCameraHubDiagPrepareFailed);
       return (NTSTATUS)T70_TRACE_RESULT(Status);
@@ -2847,7 +2872,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   if (!NT_SUCCESS(Status)) {
     HubDiagFail(D, D->Diag.StageNow, Status);
     HubDiagWrite(D, MtkCameraHubDiagPrepareFailed);
-    NTSTATUS Cleanup = HubTeardown(D);
+    NTSTATUS Cleanup = HubTeardown(D, TRUE);
     if (!NT_SUCCESS(Cleanup)) Status = Cleanup;
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
@@ -2903,7 +2928,7 @@ static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
   NTSTATUS Status;
   UNREFERENCED_PARAMETER(Translated);
   ++D->Diag.Releases;
-  Status = HubTeardown(D);
+  Status = HubTeardown(D, FALSE);
   if (!NT_SUCCESS(Status)) {
     HubDiagWrite(D, MtkCameraHubDiagRelease);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
@@ -2978,17 +3003,7 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   if (D->CoreReady) {
 #if defined(MTK_CAMERA_NATIVE_ISP)
     if (D->MainIspAssigned) {
-      if (D->Hub.Active >= 0) Status = HubStopMainLocked(D, (ULONG)D->Hub.Active);
-      else Status = HubStatus(MtkCamHubStop(&D->Hub));
-      if (D->HubB.Active >= 0) {
-        NTSTATUS PeerStatus = HubStopMainLocked(D, (ULONG)D->HubB.Active);
-        if (NT_SUCCESS(Status)) Status = PeerStatus;
-      } else {
-        NTSTATUS PeerStatus = HubStatus(MtkCamHubStop(&D->HubB));
-        if (NT_SUCCESS(Status)) Status = PeerStatus;
-      }
-      (void)MtkCamHubQuiesce(&D->Hub);
-      if (D->MainLinked) (void)MtkCamHubQuiesce(&D->HubB);
+      Status = HubQuiesceMainLocked(D);
       if (!NT_SUCCESS(Status)) D->MainQuarantined = TRUE;
     } else
 #endif
