@@ -29,12 +29,18 @@ uint32_t MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain, uint32_t Minimum,
   /* An unachievable wish clamps to the ceiling; a real floor (Minimum above
    * it) still wins (MSDN PEP_PPM_PERF_SET absolute bounds). */
   if (Target > Maximum) Target = Minimum > Maximum ? Minimum : Maximum;
-  uint32_t Index = 0;
-  while (Index + 1U < Domain->Count &&
-         (Domain->Performance[Index + 1U] >= Target ||
-          (Target <= Maximum && Domain->Performance[Index] > Maximum)))
-    ++Index;
-  return Index;
+  uint32_t First = 0, Last = Domain->Count ? Domain->Count - 1U : 0;
+  /* Both tests become false at most once as the table goes down. The second
+   * permits the first slower OPP when no OPP in the request window exists. */
+  while (First < Last) {
+    uint32_t Middle = First + (Last - First + 1U) / 2U;
+    if (Domain->Performance[Middle] >= Target ||
+        (Target <= Maximum && Domain->Performance[Middle - 1U] > Maximum))
+      First = Middle;
+    else
+      Last = Middle - 1U;
+  }
+  return First;
 }
 
 int MtkCpuPpmUidFromDeviceId(const uint16_t *Id,uint32_t Characters,uint32_t *Uid) {

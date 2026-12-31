@@ -552,15 +552,17 @@ static VOID TestDvfs(VOID) {
     Registers[1][CPU_STATE / 4] = 0;
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
-    CHECK(TestDelays == 40 && EnableWrites == 2 && Writes == 1 && Registers[0][CPU_PERFORMANCE / 4] == 0);
+    CHECK(TestDelays == 20 && EnableWrites == 2 && Writes == 1 && Registers[0][CPU_PERFORMANCE / 4] == 0);
     CHECK(!CpuDvfsDomains[1].Registers && !InboxStart(Processors[6], &Perf[6]));
     (VOID)Feedback(6, FALSE);
     CHECK(Record.Domain[1].Status == STATUS_DEVICE_NOT_READY && Speed(0) == 2000);
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     TestDelays = 0;
-    ReadyAfterDelays[1] = 23;
+    ReadyAfterDelays[1] = 13;
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(TestDelays == 23 && Writes == 3 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(TestDelays == 20 && Writes == 3 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(Record.Domain[0].HardwareState == CPU_STATE_CPUFREQ &&
+        Record.Domain[1].HardwareState == (CPU_STATE_CPUFREQ | CPU_STATE_SVS));
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
 
@@ -583,6 +585,23 @@ static VOID TestDvfs(VOID) {
         CHECK(CpuDvfsDomains[0].Registers == (Tables[Index].Opps ? Registers[0] : NULL));
         CHECK(CpuDvfsDomains[0].NominalMhz == (Version == 2 ? 4500u : 2000u));
     }
+    // A repeat D0 entry still replays policy, but the unchanged record needs no registry write.
+    ResetFixture();
+    RegisterProcessors();
+    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Set(6, 725, 2200) && Set(7, 2200, 2200) && Speed(6) == 2200);
+    ULONG SavedRecords = RecordWrites;
+    ULONG OppWrites = Writes;
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(RecordWrites == SavedRecords && Writes == OppWrites + 1);
+    CHECK(CpuDpmNotify(PEP_DPM_UNREGISTER_DEVICE, &(PEP_UNREGISTER_DEVICE){Processors[7]}));
+    CHECK(Speed(6) == 725 && !CpuPpmProcessors[7].Requested);
+    CHECK(CpuDpmNotify(PEP_DPM_UNREGISTER_DEVICE, &(PEP_UNREGISTER_DEVICE){Processors[6]}));
+    CHECK(!CpuDvfsDomains[1].Requested && CpuDvfsDomains[1].Desired == 0);
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
     CpuIdleParameters.Buffer = NULL;
 }
 
@@ -632,6 +651,8 @@ static VOID TestPpm(VOID) {
         CHECK(CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Idle) && Idle.Completed);
         CHECK(!CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Foreign) && !Foreign.Completed);
     }
+    Power.DeviceHandle = (PEPHANDLE)((ULONG_PTR)Processor + 1);
+    CHECK(!CpuDpmNotify(PEP_DPM_DEVICE_POWER_STATE, &Power));
     Power.DeviceHandle = Processor;
     CHECK(CpuDpmNotify(PEP_DPM_DEVICE_POWER_STATE, &Power));
     CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_ENTER_SYSTEM_STATE, &Enter));
@@ -805,7 +826,7 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Title, U
     }
     if (Name->Length == sizeof(PageName) - sizeof(WCHAR) &&
         RtlEqualMemory(Name->Buffer, PageName, Name->Length)) {
-        CHECK(TestIdleGuardHeld && Type == REG_BINARY && Bytes == sizeof(CpuIdlePageCopy));
+        CHECK(TestIdleGuardHeld && Type == REG_BINARY && Bytes == sizeof(CpuIdleScratch.Page));
         ++TestShutdownPages;
     }
     if (Name->Length == sizeof(MarkerName) - sizeof(WCHAR) &&
@@ -876,34 +897,64 @@ static VOID TestDeepIdle(VOID) {
     CHECK(!CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query));
     CHECK(!CpuPpmNotify(NULL, PEP_NOTIFY_PPM_QUERY_VETO_REASONS, &Reasons));
 
-    /* A prior release's automatically persisted policy is not an opt-in.
-       Test an active always-on timer and both clean and interrupted upgrades. */
+    /* A previous package's automatically saved policy still boots with WFI. */
+    {
+        MTK_IDLE_GUARD Existing;
+        uint32_t Flags = 0;
+        MtkIdleGuardDefaults(&Existing);
+        Existing.Confirmed = MTK_IDLE_LEVEL_MAX;
+        CHECK(CpuIdleBootLevel(&Existing, &Flags, TRUE, FALSE) == MTK_IDLE_STATE_WFI &&
+            Existing.Boots == 1 && Flags == 0);
+    }
+
+    /* Opted-in boots still step through the guard and require this boot's timer. */
     for (uint32_t Policy = 1; Policy <= MTK_IDLE_LEVEL_MAX; ++Policy) {
         for (uint32_t Running = 0; Running <= MTK_IDLE_LEVEL_MAX; ++Running) {
             MTK_IDLE_GUARD Existing = {0};
             uint32_t Flags = 0;
+            ULONG Expected = Running == 0 ? Policy : MTK_IDLE_STATE_WFI;
             MtkIdleGuardDefaults(&Existing);
             Existing.Policy = Policy;
             Existing.Confirmed = Policy;
             Existing.Running = Running;
-            CpuIdleLevel = CpuIdleStableBootLevel(&Existing, &Flags, TRUE);
+            CpuIdleLevel = CpuIdleBootLevel(&Existing, &Flags, TRUE, TRUE);
             CpuIdleStatesReported = CpuIdleLevel != 0;
-            CHECK(CpuIdleLevel == MTK_IDLE_STATE_WFI && !CpuIdleStatesReported &&
+            CHECK(CpuIdleLevel == Expected && CpuIdleStatesReported == (Expected != 0) &&
                 Existing.Running == 0 && Existing.Boots == 1);
             CHECK(((Flags & MTK_IDLE_GUARD_FALLBACK) != 0) == (Running != 0));
-            CpuPpmKernelInformation.ProcessorHalt = TestProcessorHalt;
-            CHECK(!CpuIdleArmLocked((HANDLE)(ULONG_PTR)0x100) && !TestMarkerWrites);
+            RtlZeroMemory(&Caps, sizeof(Caps));
+            Lpi.OverrideLpiStates = FALSE;
             CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps) &&
-                Caps.IdleStateCount == 0 && Caps.PerformanceStatesSupported);
-            CHECK(!CpuPpmNotify(Big, PEP_NOTIFY_PPM_LPI_SUPPORTED, &Lpi) && !Lpi.OverrideLpiStates);
-            Execute.ProcessorState = Policy;
-            CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_IDLE_EXECUTE, &Execute) &&
-                Execute.Status == STATUS_NOT_SUPPORTED && HaltCalls == 0);
+                Caps.IdleStateCount == (Expected != 0 ? Expected + 1U : 0) && Caps.PerformanceStatesSupported);
+            CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_LPI_SUPPORTED, &Lpi) == (Expected != 0) &&
+                Lpi.OverrideLpiStates == (Expected != 0));
+            Query.Count = MTK_IDLE_STATES;
+            CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query) == (Expected != 0));
+            if (Expected != 0) CHECK(Query.Count == Expected + 1U);
         }
     }
 
-    /* Exercise the retained lab machinery in isolation: this synthetic
-       state is not reachable through the stable boot path above. */
+    /* A normal guard level is still suppressed when TimerActive is false,
+       including the actual false result from an uninitialized record page. */
+    {
+        MTK_IDLE_GUARD Existing = {0};
+        uint32_t Flags = 0;
+        MtkIdleGuardDefaults(&Existing);
+        Existing.Confirmed = MTK_IDLE_LEVEL_MAX - 1u;
+        CHECK(CpuIdleBootLevel(&Existing, &Flags, FALSE, TRUE) == MTK_IDLE_STATE_WFI &&
+            (Flags & MTK_IDLE_GUARD_NO_TIMER) && Existing.Boots == 1);
+
+        RtlZeroMemory(TestIdlePage, sizeof(TestIdlePage));
+        MtkIdleBootAdvance(TestIdlePage);
+        CHECK(!MtkIdleTimerActive(TestIdlePage));
+        MtkIdleGuardDefaults(&Existing);
+        Existing.Confirmed = MTK_IDLE_LEVEL_MAX - 1u;
+        Flags = 0;
+        CHECK(CpuIdleBootLevel(&Existing, &Flags, MtkIdleTimerActive(TestIdlePage), TRUE) == MTK_IDLE_STATE_WFI &&
+            (Flags & MTK_IDLE_GUARD_NO_TIMER) && Existing.Boots == 1);
+    }
+
+    /* Exercise an opted-in boot that is capped at cluster power-down. */
     CpuIdleCounterHz = 13000000;
     for (ULONG Cluster = 0; Cluster < 2; ++Cluster)
         for (ULONG State = 0; State < MTK_IDLE_STATES; ++State) {
@@ -920,15 +971,16 @@ static VOID TestDeepIdle(VOID) {
     CpuIdleAllowed = 0;
     CpuPpmKernelInformation.ProcessorHalt = TestProcessorHalt;
 
-    CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps) && Caps.IdleStateCount == MTK_IDLE_STATES);
+    CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps) && Caps.IdleStateCount == 3);
     CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_LPI_SUPPORTED, &Lpi) && Lpi.OverrideLpiStates);
-    Query.Count = MTK_IDLE_STATES - 1;
+    Query.Count = 2;
     CHECK(!CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query));
     Query.Count = MTK_IDLE_STATES;
-    CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query) && Query.Count == MTK_IDLE_STATES);
-    CHECK(Query.States[0].Ulong == 0x87 && Query.States[1].Ulong == 0x81 && Query.States[3].Ulong == 0x81);
+    Query.States[3].Ulong = 0xA5;
+    CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query) && Query.Count == 3);
+    CHECK(Query.States[0].Ulong == 0x87 && Query.States[1].Ulong == 0x81 && Query.States[3].Ulong == 0xA5);
     CHECK(Query.States[1].Latency == 1500 && Query.States[1].BreakEvenDuration == 14000);
-    CHECK(Query.States[2].BreakEvenDuration == 19000 && Query.States[3].Latency == 10500);
+    CHECK(Query.States[2].BreakEvenDuration == 19000);
     CHECK(CpuPpmNotify(Little, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query) &&
         Query.States[1].BreakEvenDuration == 16000 && Query.States[2].BreakEvenDuration == 21000);
 
