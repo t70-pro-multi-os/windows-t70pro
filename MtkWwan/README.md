@@ -151,6 +151,12 @@ Ring pressure can delay a channel reopen without using up the peer retry
 budget. The runtime control-ring reader yields after a bounded round-robin
 pass so modem traffic cannot indefinitely delay MBIM or CMUX work.
 
+0.1.5.64 writes MBIM alignment bytes individually. A Windows 0x1E dump
+from 0.1.5.63 located the fault at a CRT memset call in DEVICE_CAPS string
+padding. The writer validates its buffer and remaining space before a
+write. The ARM64 test checks the basic and extended capability replies,
+including the zero bytes after odd-length UTF-16 strings.
+
 A missing or unrecognized status on a successful SIM status query uses
 the bounded SIM read retry schedule. A subsequent display wake can start
 another check on a failed line. Absent and PIN-locked cards stay untouched.

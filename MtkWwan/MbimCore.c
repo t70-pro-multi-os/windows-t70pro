@@ -426,7 +426,7 @@ static void MwInit(MW *W, uint8_t *Buf, size_t Cap) {
 }
 
 static bool MwRoom(MW *W, size_t N) {
-  if (W->Overflow || N > W->Cap - W->Len) {
+  if (W->Overflow || !W->Buf || W->Len > W->Cap || N > W->Cap - W->Len) {
     W->Overflow = true;
     return false;
   }
@@ -453,12 +453,16 @@ static void MwBytes(MW *W, const void *Data, size_t N) {
 }
 
 static void MwPad(MW *W) {
-  while ((W->Len & 3U) != 0) {
-    if (!MwRoom(W, 1)) {
-      return;
-    }
-    W->Buf[W->Len++] = 0;
-  }
+  const size_t Pad = (4U - (W->Len & 3U)) & 3U;
+  if (!Pad || !MwRoom(W, Pad)) return;
+
+  /* Keep these bytes as scalar stores. The Windows ARM64 build folded
+     the loop into a CRT memset call that faulted while padding DEVICE_CAPS. */
+  volatile uint8_t *Tail = W->Buf + W->Len;
+  Tail[0] = 0;
+  if (Pad > 1U) Tail[1] = 0;
+  if (Pad > 2U) Tail[2] = 0;
+  W->Len += Pad;
 }
 
 static void MwSet32(MW *W, size_t Pos, uint32_t V) {
@@ -498,13 +502,16 @@ static void MwOlString(MW *W, size_t OlPos, size_t Base, const char *S,
   }
   MwPad(W);
   Start = W->Len;
-  for (I = 0; I < N; I++) {
-    if (!MwRoom(W, 2)) {
-      return;
-    }
-    W->Buf[W->Len++] = (uint8_t)S[I];
-    W->Buf[W->Len++] = 0;
+  if (!MwRoom(W, 0)) return;
+  if (N > (W->Cap - W->Len) / 2U) {
+    W->Overflow = true;
+    return;
   }
+  for (I = 0; I < N; I++) {
+    W->Buf[Start + 2U * I] = (uint8_t)S[I];
+    W->Buf[Start + 2U * I + 1U] = 0;
+  }
+  W->Len += N * 2U;
   MwSet32(W, OlPos, (uint32_t)(Start - Base));
   MwSet32(W, OlPos + 4U, (uint32_t)(N * 2U));
   MwPad(W);

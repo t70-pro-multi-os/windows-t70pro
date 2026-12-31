@@ -99,7 +99,7 @@ def main():
     inputs = [*sources, net_source, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
               WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70NetTx.h",
               *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmDiskTest", "MdmControlTest",
-                                                       "MdmDeviceTest", "MdmNetTest")],
+                                                       "MdmDeviceTest", "MdmNetTest", "MbimCapsTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, net_inf, Path(__file__).resolve(),
               *sorted(set([*libs, *net_libs]))]
@@ -156,6 +156,7 @@ def main():
                 "CcciCcifCore", "FsTransport", "FsServer")
         emulate("driver object, modem thread and stop order", "Tests/MdmDeviceTest", "MdException", "MdmVoice")
         emulate("MBBCx/NetAdapterCx client executor and packet rings", "Tests/MdmNetTest")
+        emulate("MBIM device-capability response and padding", "Tests/MbimCapsTest", "MbimCore", "AtEngine")
 
         package = work / "package"
         package.mkdir()
