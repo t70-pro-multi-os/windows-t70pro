@@ -157,6 +157,7 @@ typedef struct _MTK_HUB {
     MTK_CAM_ROUTE Route[MTK_SENSOR_SLOTS];
     uint8_t CaptureFound;
     uint8_t RearFourPixels;  /* OV13855 bus mode, reset on probe */
+    uint8_t SkipLeader[MTK_SENSOR_SLOTS];  /* measured one-row skew per slot, reset on probe */
     uint16_t RouteTries, CaptureTries; /* packed into the two halves of Diag.Tries */
     /* Ring */
     MTK_HUB_BUFFER Buffer[MTK_HUB_BUFFERS_MAX];

@@ -2557,8 +2557,11 @@ static void TestLargeCamsvResources(void)
             DroppedOutput = 2;
             unsigned BeforeTail = Record()->EventCount;
             ChangeDmaTail = 1;
-            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && !Ctx->Hub.RearFourPixels);
-            CHECK(Register(0x1A09413Cu) == 0x06200000u && !Record()->Published);
+            /* The measured extra leader line retries with the same bus
+             * and a shifted grab. A failed shifted attempt restores row
+             * zero and the next open alternates the pixel mode. */
+            CHECK(Itf.Start(Rear) == STATUS_IO_TIMEOUT && Ctx->Hub.RearFourPixels);
+            CHECK(Register(0x1A09413Cu) == 0x06210001u && !Record()->Published);
             ChangeDmaTail = 0;
             unsigned EndEvent = Record()->EventCount;
             CHECK(EndEvent - BeforeTail <= MTK_CAMERA_HUB_DIAG_EVENTS);
@@ -2574,7 +2577,7 @@ static void TestLargeCamsvResources(void)
             CHECK(!CamDomainOn() && Ctx->IrqHead == Ctx->IrqTail && !Ctx->IrqFault && !Ctx->OutputFault);
             DroppedOutput = 1;
             CHECK(Itf.Start(Rear) == STATUS_SUCCESS && Ctx->Lens == HUB_CN3969);
-            CHECK(Ctx->Hub.RearFourPixels && *Cr(MtkCamCamsv, 0x13C) == 0x06200000u);
+            CHECK(Ctx->Hub.RearFourPixels && *Cr(MtkCamCamsv, 0x13C) == 0x06210001u);
             CHECK(Ctx->Hub.Stream.Height == Info.Height && Ctx->Hub.Stream.Stride == Info.Stride);
             CHECK(!Ctx->Hub.Stream.TwoPixels && (*Cr(MtkCamSeninf, 0x570) & 3u) == 2u);
             CHECK(Regs[1][0x3808] == 8 && Regs[1][0x3809] == 0x40 && Regs[1][0x0100] == 1);

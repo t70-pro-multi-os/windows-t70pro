@@ -246,7 +246,7 @@ static void TestMclk(void)
 
 static MTK_CAM_STREAM Stream4(void)
 {
-    MTK_CAM_STREAM T = {{0, 4}, 2104, 1560, 2640, 1080, 0x2B, 0, 0};
+    MTK_CAM_STREAM T = {{0, 4}, 2104, 1560, 2640, 1080, 0x2B, 0, 0, 0};
     return T;
 }
 
@@ -258,6 +258,8 @@ static void TestValidate(void)
     B = T; B.Route.Lanes = 1; CHECK(MtkCamSocValidate(&B) == MtkCamOk);
     B = T; B.Route.Port = 3; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B = T; B.TwoPixels = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
+    B = T; B.SkipLeader = 1; CHECK(MtkCamSocValidate(&B) == MtkCamOk);
+    B = T; B.SkipLeader = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B = T; B.GrabX = 4; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B = T; B.GrabX = 2; CHECK(MtkCamSocValidate(&B) == MtkCamInvalid);
     B.GrabX = 8192u - B.Width; CHECK(MtkCamSocValidate(&B) == MtkCamOk);
@@ -402,6 +404,38 @@ static void TestNoFrame(void)
     CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
     CHECK(MtkCamSocNoFrame(&S) == MtkCamNoFrame && S.FailedStage == MtkCamStageFrame && S.FailedStatus == MtkCamNoFrame);
     CHECK(S.FailedValue == (0x2Bu | (2630u << 16)));
+    /* The tablet delivered one leader line with the mux and the timing
+     * generator agreeing. Claim the skew only on that full agreement and
+     * never while the grab already starts on the second line. */
+    S.CaptureErrors = MTK_CAM_SV_IMGO_ERROR;
+    M.PacketCounters = (1561u << 16) | 1561u;
+    *Cr(MtkCamSeninf, 0x2D30) = (1560u << 16) | 2104u;
+    *Cr(MtkCamCamsv, 0x168) = (2104u << 16) | 1561u;
+    CHECK(MtkCamSocNoFrame(&S) == MtkCamNoFrame && S.ExtraInputLine == 1);
+    S.ExtraInputLine = 0;
+    M.PacketCounters = (1561u << 16) | 1560u;
+    CHECK(MtkCamSocNoFrame(&S) == MtkCamNoFrame && S.ExtraInputLine == 0);
+    M.PacketCounters = (1561u << 16) | 1561u;
+    CHECK(MtkCamSocStop(&S) == MtkCamOk);
+    T.SkipLeader = 1;
+    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+    S.CaptureErrors = MTK_CAM_SV_IMGO_ERROR;
+    CHECK(MtkCamSocNoFrame(&S) == MtkCamNoFrame && S.ExtraInputLine == 0);
+    M.PacketCounters = 0;
+    CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+}
+
+/* A reported leader line moves the vertical grab without changing the
+ * output geometry. */
+static void TestGrabShift(void)
+{
+    MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); MTK_CAM_DMA_SAMPLE Sample;
+    Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+    T.SkipLeader = 1;
+    CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+    CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Sample) == MtkCamOk && S.Streaming);
+    CHECK(*Cr(MtkCamCamsv, 0x13C) == (1u | ((T.Height + 1u) << 16)));
+    CHECK(*Cr(MtkCamCamsv, 0x434) == T.Height - 1u);
     CHECK(MtkCamSocStop(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
 }
 
@@ -585,7 +619,7 @@ static int ReadIrqProgress(void *Context, unsigned Region, unsigned Offset, uint
 static void TestPhasedCapture(void)
 {
     MTK_CAM_SOC S;
-    MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1};
+    MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1, 0};
     MTK_CAM_DMA_SAMPLE Sample;
 
     Reset();
@@ -629,7 +663,7 @@ static void TestPhasedCapture(void)
  * No extra submission during startup may reach a running viewfinder. */
 static void TestFirstSubmission(void)
 {
-    const MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1};
+    const MTK_CAM_STREAM T = {{1, 4}, 1280u, 1568u, 1600u, 540u, 0x2Bu, 416u, 1, 0};
     for (unsigned Failure = 0; Failure < 4; ++Failure) {
         MTK_CAM_SOC S;
         MTK_CAM_DMA_SAMPLE Sample;
@@ -677,7 +711,7 @@ static void TestDisabledFbc(void)
 
 static void TestReceiverCropCommit(void)
 {
-    const MTK_CAM_STREAM T = {{0, 2}, 1536u, 1224u, 1920u, 720u, 0x2Bu, 48u, 0};
+    const MTK_CAM_STREAM T = {{0, 2}, 1536u, 1224u, 1920u, 720u, 0x2Bu, 48u, 0, 0};
     for (unsigned Drop = 0; Drop < 2; ++Drop) {
         MTK_CAM_SOC S;
         Reset();
@@ -748,8 +782,8 @@ static void TestSnapshot(void)
 static void TestT70ImgoLayouts(void)
 {
     static const MTK_CAM_STREAM Streams[] = {
-        {{0, 2}, 1632, 1224, 2048, 720, 0x2B, 0, 0},
-        {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0}
+        {{0, 2}, 1632, 1224, 2048, 720, 0x2B, 0, 0, 0},
+        {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0, 0}
     };
     static const uint32_t LineBytesExpected[] = {2040, 2640};
     MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES];
@@ -782,7 +816,7 @@ static void TestT70ImgoLayouts(void)
 
 static void TestLargeCamsvBandwidth(void)
 {
-    const MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0};
+    const MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2B, 0, 0, 0};
     MTK_CAM_SOC_IO Large = Io;
     MTK_CAM_SOC Soc;
     MTK_CAM_REGISTER Reg[MTK_CAM_SNAPSHOT_ENTRIES];
@@ -813,7 +847,7 @@ static void TestLargeCamsvBandwidth(void)
 
 static void TestMainReceiver(void)
 {
-    const MTK_CAM_STREAM Stream = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1};
+    const MTK_CAM_STREAM Stream = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1, 0};
     MTK_CAM_SOC Soc;
     MTK_CAM_DMA_SAMPLE Sample;
     MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
@@ -847,8 +881,8 @@ static void TestMainReceiver(void)
 static void TestSharedMain(void)
 {
     MTK_CAM_SOC A, B;
-    MTK_CAM_STREAM Front = {{0, 4}, 2104, 1560, 2640, 1080, 0x2b, 0, 0};
-    MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1};
+    MTK_CAM_STREAM Front = {{0, 4}, 2104, 1560, 2640, 1080, 0x2b, 0, 0, 0};
+    MTK_CAM_STREAM Rear = {{1, 4}, 2112, 1568, 2640, 900, 0x2b, 0, 1, 0};
     Reset();
     MTK_CAM_SOC_IO IoA = Io, IoB = Io; IoB.Context = &B;
     CHECK(MtkCamSocInitialize(&A, &IoA) == MtkCamOk);
@@ -918,7 +952,7 @@ int main(void)
     TestMainReceiver();
     TestLargeCamsvBandwidth();
     TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
-    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestReceiverCropCommit(); TestUncommittedLayout();
+    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestGrabShift(); TestCapture(); TestPhasedCapture(); TestFirstSubmission(); TestDisabledFbc(); TestReceiverCropCommit(); TestUncommittedLayout();
     TestSnapshot(); TestT70ImgoLayouts();
     printf("camera SoC: %u checks passed\n", Checks);
     return 0;

@@ -12,7 +12,7 @@ them into NV12 or YUY2 for the Windows camera stack.
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
 | rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
-MtkCameraHub 0.2.0.1 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+MtkCameraHub 0.2.0.2 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The hub reads the two chip ID
 registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
 calling `C2PR` after probing a supported sensor and validating its mode.
@@ -214,6 +214,18 @@ mode. The driver checks the crop after mux reset and reads back the DMA
 geometry after committing the buffered registers, before submitting the
 first frame. The sensor mode and public centered crops retain their
 dimensions.
+
+Testing 0.2.0.1 on the tablet still reported `SV_IMGO_ERR` on the rear with
+`STATUS_TIMEOUT`. The snapshot showed the new 1920-byte layout applied with
+1568 mux rows, both packet counters at 1569 and the timing generator at
+1536x1569: the sensor delivers one leader line more than the 1568-row grab.
+Hub 0.2.0.2 keeps the bus mode and the output geometry on that measured skew
+and shifts the vertical grab to start on the second line through the existing
+fenced restart. The shift is claimed only when the packet counters, the mux
+raster and the timing generator all agree on Height + 1. A failed shifted
+attempt restores row zero and the next open alternates the pixel mode as
+before. A working shift is reused until reprobe, and every frame of a failed
+start is still discarded.
 
 The capture ISP corrects the sensor's installed angle when it builds the
 YUV frame. ACPI records the front and back panel positions with zero

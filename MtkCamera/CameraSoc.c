@@ -533,7 +533,8 @@ MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *T)
     if (R->Port > 2 || (R->Lanes != 1 && R->Lanes != 2 && R->Lanes != 4)) return MtkCamInvalid;
     if (T->Width < 64 || T->Width > 8192 || T->Height < 64 || T->Height > 8192 || (T->Width & 7)) return MtkCamInvalid;
     /* The SENINF horizontal crop has 8-pixel granularity. */
-    if ((T->GrabX & 7u) || T->GrabX > 8192u - T->Width || T->TwoPixels > 1) return MtkCamInvalid;
+    if ((T->GrabX & 7u) || T->GrabX > 8192u - T->Width || T->TwoPixels > 1 ||
+        T->SkipLeader > 1 || T->Height + T->SkipLeader > 8192u) return MtkCamInvalid;
     if (T->Stride & 15u || T->Stride < LineBytes(T) || T->Stride > 0xFFF0u) return MtkCamInvalid;
     if (T->DataType != 0x2B || !T->LaneMbps || T->LaneMbps > 2500) return MtkCamInvalid;
     return MtkCamOk;
@@ -832,7 +833,8 @@ static MTK_CAM_STATUS CaptureLayout(MTK_CAM_SOC *C, int ReadBack)
     const MTK_CAM_STREAM *T = &C->Stream;
     const CAM_PIXEL_CLOCK *Clock = &PixelClock[T->TwoPixels];
     const FIELD Layout[] = {
-        {SV_TG_GRAB_PXL, ~0u, T->Width << 16}, {SV_TG_GRAB_LIN, ~0u, T->Height << 16},
+        {SV_TG_GRAB_PXL, ~0u, T->Width << 16},
+        {SV_TG_GRAB_LIN, ~0u, T->SkipLeader | ((T->Height + T->SkipLeader) << 16)},
         {SV_FMT_SEL, ~0u, 1u}, {SV_PAK, 0x7Fu, Clock->Packer},
         {SV_IMGO_OFST, ~0u, 0}, {SV_IMGO_CROP, ~0u, 0},
         {SV_IMGO_XSIZE, ~0u, LineBytes(T) - 1u}, {SV_IMGO_YSIZE, ~0u, T->Height - 1u},
@@ -900,6 +902,7 @@ MTK_CAM_STATUS MtkCamSocPrepareCapture(MTK_CAM_SOC *C, uint32_t Address, MTK_CAM
     C->DmaMayWrite = 1;
     C->MaskedErrors = C->CaptureErrors = C->CamsvStatus = 0;
     C->FirstDmaFault = (MTK_CAM_DMA_FAULT){0};
+    C->ExtraInputLine = 0;
     C->StartFbcValid = 0;
     Stage(C, MtkCamStageCamsv);
     MTK_CAM_STATUS S = WriteCaptureRegister(C, SV_INT_EN, 0);
@@ -1054,6 +1057,18 @@ MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *C)
     if (S != MtkCamOk) return Fail(C, S, Base);
     if (!Packets) return Fail(C, MtkCamNoSignal, V);
     Stage(C, MtkCamStageFrame);
+    /* An IMGO error alone cannot tell whether the sensor sent one extra
+     * line. Claim the skew only when the packet counters, the mux raster
+     * and the timing generator all agree on Height + 1 on this port, and
+     * while the grab still starts on line zero. */
+    if ((C->CaptureErrors & MTK_CAM_SV_IMGO_ERROR) && !C->Stream.SkipLeader) {
+        uint32_t Mux, Tg;
+        const uint32_t Height = C->Stream.Height, Width = C->Stream.Width;
+        if ((Packets & 0xffffu) == Height + 1u && (Packets >> 16) == Height + 1u &&
+            Rd(C, MtkCamSeninf, Base + MUX_SIZE, &Mux) == MtkCamOk && Mux == ((Height << 16) | Width) &&
+            Rd(C, MtkCamCamsv, SV_TG_FRMSIZE_ST, &Tg) == MtkCamOk && Tg == ((Width << 16) | (Height + 1u)))
+            C->ExtraInputLine = 1;
+    }
     return Fail(C, MtkCamNoFrame, V);
 }
 

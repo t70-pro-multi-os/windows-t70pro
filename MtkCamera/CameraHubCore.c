@@ -362,6 +362,7 @@ MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H)
     Mark(H, MtkHubStageProbe);
     if (RetireSensors(H)) return Fail(H, MtkHubSensorFailed);
     H->RearFourPixels = 0;
+    for (unsigned S = 0; S < MTK_SENSOR_SLOTS; S++) H->SkipLeader[S] = 0;
     for (unsigned S = 0; S < H->SlotCount; S++) {
         MTK_SENSOR_IO Io;
         MTK_SENSOR_STATUS Status;
@@ -582,6 +583,7 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
      * accept that rate on the two-pixel bus with all four lanes live. */
     const int Ov13855 = Slot == MTK_SENSOR_SLOT_REAR && S->Desc->Id == OV13855_SENSOR_ID;
     T.TwoPixels = Ov13855 && !H->RearFourPixels;
+    T.SkipLeader = !H->MainEnabled && H->SkipLeader[Slot];
     T.Route.Port = SlotConfig[Slot].Port; T.Route.Lanes = S->Desc->Lanes;
     T.LaneMbps = S->Desc->LaneMbps; T.DataType = S->Desc->CsiDataType;
     H->Stream = T; H->Route[Slot] = T.Route;
@@ -626,9 +628,18 @@ MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
         H->RouteFound[Slot] = R == MtkHubNoFrame;
         /* Counts include short packets. They do not establish a row
          * offset. Preserve all image lines on both attempts and change
-         * bus width only on the existing IMGO timeout recovery. */
-        if (!H->MainEnabled && Ov13855 && R == MtkHubNoFrame && (H->Soc.CaptureErrors & MTK_CAM_SV_IMGO_ERROR))
+         * bus width only on the existing IMGO timeout recovery. A
+         * measured extra leader line keeps the bus and the output
+         * geometry and shifts the grab start instead. */
+        if (!H->MainEnabled && Ov13855 && R == MtkHubNoFrame &&
+            (H->Soc.CaptureErrors & MTK_CAM_SV_IMGO_ERROR) && !H->Soc.ExtraInputLine)
             H->RearFourPixels = T.TwoPixels;
+        /* The exact one-row skew retries through the existing fenced
+         * restart with the second input line as the first grabbed line.
+         * A failed shifted attempt restores row zero for the next open;
+         * a working one stays until reprobe. */
+        if (!H->MainEnabled && R == MtkHubNoFrame)
+            H->SkipLeader[Slot] = T.SkipLeader ? 0 : H->Soc.ExtraInputLine;
         goto Out;
     }
     H->RouteFound[Slot] = H->CaptureFound = 1;
