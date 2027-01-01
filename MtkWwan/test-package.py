@@ -17,7 +17,12 @@ mdm_inf=(here/'MtkMdm.inf').read_text()
 mdm_device=(here/'MdmDevice.c').read_text()
 memory_ranges=[]
 for source_path in sorted(acpi_dir.glob('*.asl')):
-    source_text=re.sub(r'//.*$', '', source_path.read_text(), flags=re.M)
+    source_text=source_path.read_text()
+    if source_path.name in ('Modem.asl', 'Connectivity.asl'):
+        # Inspect silicon descriptors in the board device that owns them.
+        source_text=re.sub(r'^\s*#include "([^"\n]+\.asi)"[ \t]*$',
+            lambda match: (source_path.parent/match[1]).read_text(), source_text, flags=re.M)
+    source_text=re.sub(r'//.*$', '', source_text, flags=re.M)
     depth=0
     devices=[]
     pending_device=None
