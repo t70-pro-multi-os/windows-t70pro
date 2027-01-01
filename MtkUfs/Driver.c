@@ -1551,9 +1551,13 @@ static BOOLEAN UfsCompleteBlock(UFS_DEVICE *D,ULONG Slot,const MTK_UFS_IO_RESULT
       Status|=SRB_STATUS_AUTOSENSE_VALID;
     }
   } else {
-    if(Bytes && !Io->Write)
-      UfsCopyOut(S->DataBuffer,D->Dma+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET,Bytes);
     Status=Bytes==S->DataTransferLength?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN;
+    if(!Io->Write) {
+      if(Status==SRB_STATUS_SUCCESS)
+        UfsCopyOut(S->DataBuffer,D->Dma+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET,Bytes);
+      else
+        Bytes=0; /* no part of a short block read uses the reused DMA buffer */
+    }
   }
   UfsLockInterrupt(D,&Lock);
   if(UfsLatchedErrorsFatal(D) || D->IrqMaskUnverified)
@@ -2231,7 +2235,8 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
    * can be checked and queued, but cannot pass the outstanding flush. */
   if(D->Pending) {
     if(UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) &&
-       (!Write || UfsGptWriteAllowed(D,S,Cdb,CdbLength,Bytes))) {
+       (Write ? UfsGptWriteAllowed(D,S,Cdb,CdbLength,Bytes) :
+                MtkUfsTransportReadCdb(Cdb,CdbLength,Bytes))) {
       Timeout=(ULONGLONG)S->TimeOutValue*10000000ULL;
       if(!Timeout || Timeout>UFS_MAX_TIMEOUT_100NS) Timeout=UFS_MAX_TIMEOUT_100NS;
       if(UfsQueueBlockLocked(D,S,Cdb,CdbLength,Bytes,Write,Timeout)) return TRUE;

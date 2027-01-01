@@ -1865,6 +1865,20 @@ static void CheckQueuedIo(void) {
   CHECK(Interrupt() && S.SrbStatus==SRB_STATUS_SUCCESS && Completes==6 &&
         !D.Transport.Active && !D.TimerArmed && D.Io.CopyWrites==1);
 
+  /* Reuse a slot without pre-clearing. A short or overflowing DMA
+   * never copies bytes left from an earlier command into this request. */
+  ReadyWithQueue(32,0,TRUE);
+  RtlFillMemory(Dma+MTK_UFS_DATA_OFFSET,MTK_UFS_BLOCK_BYTES,0xaa);
+  QueueBlock(0,100,FALSE); RunDpcs();
+  CHECK(Dma[MTK_UFS_DATA_OFFSET]==0xaa && Dma[MTK_UFS_DATA_OFFSET+4095]==0xaa);
+  FinishSlot(0,FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+14]=8;
+  CHECK(Interrupt() && QueueRequest[0].SrbStatus==SRB_STATUS_DATA_OVERRUN &&
+        CompletedBytes==0 && QueueData[0][0]==0x40 && QueueData[0][4095]==0x40);
+  QueueBlock(1,102,FALSE); RunDpcs(); FinishSlot(0,FALSE);
+  Dma[MTK_UFS_RESPONSE_OFFSET+1]=0x40;
+  CHECK(Interrupt() && QueueRequest[1].SrbStatus==SRB_STATUS_ERROR &&
+        CompletedBytes==0 && QueueData[1][0]==0x41 && D.Stage==UfsReady);
+
   /* A read and a write may arrive while a flush waits for one old write.
    * They must remain behind it even when another hardware slot is free. */
   ReadyWithQueue(32,0,TRUE);
