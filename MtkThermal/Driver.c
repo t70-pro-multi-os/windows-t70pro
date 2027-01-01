@@ -552,19 +552,44 @@ NTSTATUS NtcD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Target) {
         STATUS_SUCCESS, STATUS_SUCCESS, Cleanup);
 }
 
-/* readl_poll_timeout: the 1 ms sleep can last a whole 15.6 ms tick, so the
- * time is taken before the read and the last read follows the timeout. */
+static EXT_CALLBACK NtcSamplePollReady;
+
+static VOID NtcSamplePollReady(PEX_TIMER Timer, PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+}
+
+/* Like Linux readl_poll_timeout, take a final sample at the deadline. A
+ * coarse Windows sleep may overshoot the entire hardware budget. Allocate
+ * a high-resolution timer only if the first register read needs a retry. */
 static NTSTATUS NtcWaitSample(PULONG Register, BOOLEAN Ready, PULONG Value) {
     ULONGLONG Counter;
     ULONGLONG Start = KeQueryInterruptTimePrecise(&Counter);
+    PEX_TIMER Timer = NULL;
+    BOOLEAN TimerAttempted = FALSE;
+    KEVENT Poll;
+    NTSTATUS Status;
+
     for (;;) {
-        BOOLEAN Expired = KeQueryInterruptTimePrecise(&Counter) - Start >= AUXADC_TIMEOUT_100NS;
+        ULONGLONG Elapsed = KeQueryInterruptTimePrecise(&Counter) - Start;
         *Value = READ_REGISTER_ULONG(Register);
-        if (*Value == MAXULONG) return STATUS_DEVICE_DATA_ERROR;
-        if (((*Value & AUXADC_READY) != 0) == Ready) return STATUS_SUCCESS;
-        if (Expired) return STATUS_IO_TIMEOUT;
-        NtcDelayMs();
+        if (*Value == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; break; }
+        if (((*Value & AUXADC_READY) != 0) == Ready) { Status = STATUS_SUCCESS; break; }
+        if (Elapsed >= AUXADC_TIMEOUT_100NS) { Status = STATUS_IO_TIMEOUT; break; }
+        if (!TimerAttempted) {
+            TimerAttempted = TRUE;
+            KeInitializeEvent(&Poll, SynchronizationEvent, FALSE);
+            Timer = ExAllocateTimer(NtcSamplePollReady, &Poll, EX_TIMER_HIGH_RESOLUTION);
+        }
+        if (Timer) {
+            (void)ExSetTimer(Timer, -(LONGLONG)min(10000ULL, AUXADC_TIMEOUT_100NS - Elapsed), 0, NULL);
+            (void)KeWaitForSingleObject(&Poll, Executive, KernelMode, FALSE, NULL);
+        } else {
+            NtcDelayMs();
+        }
     }
+    if (Timer) (void)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
+    return Status;
 }
 
 /* Stock mt6577_auxadc_read (mt6577_auxadc.c:253-323), serialized by the queue. */

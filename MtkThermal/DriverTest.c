@@ -9,6 +9,19 @@ static VOID TestUnmap(PVOID Address, SIZE_T Bytes);
 static ULONGLONG TestTime(PULONGLONG Counter);
 static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 static VOID TestStall(ULONG Microseconds);
+static VOID TestPollEventInit(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
+static LONG TestPollSignal(PRKEVENT Event, KPRIORITY Increment, BOOLEAN Wait);
+static NTSTATUS TestPollWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable,
+                             PLARGE_INTEGER Timeout);
+static PEX_TIMER TestPollAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes);
+static BOOLEAN TestPollArm(PEX_TIMER Timer, LONGLONG Due, LONGLONG Period, PEXT_SET_PARAMETERS Parameters);
+static BOOLEAN TestPollDelete(PEX_TIMER Timer, BOOLEAN Cancel, BOOLEAN Wait, PEXT_DELETE_PARAMETERS Parameters);
+#define KeInitializeEvent TestPollEventInit
+#define KeSetEvent TestPollSignal
+#define KeWaitForSingleObject TestPollWait
+#define ExAllocateTimer TestPollAllocate
+#define ExSetTimer TestPollArm
+#define ExDeleteTimer TestPollDelete
 static KIRQL CurrentIrql;
 static KIRQL TestCurrentIrql(VOID) { return CurrentIrql; }
 static NTSTATUS TestGetInterfaces(const GUID *Guid, PDEVICE_OBJECT Physical, ULONG Flags, PZZWSTR *List);
@@ -112,7 +125,12 @@ static ULONG RestoreClockCalls, CkstCalls, CkstDataLength;
 static UCHAR CkstType;
 static ULONG Maps, Unmaps, MapFailure, Writes, ChannelReads, LastTrigger;
 static BOOLEAN StaleReady, MissingReady, RejectPower;
-static ULONGLONG Now, Tick, ReadyAt;
+static ULONGLONG Now, Tick, ReadyAt, SampleDue;
+static BOOLEAN SampleTimerFail, SampleSignaled;
+static ULONG SampleAllocations, SampleDeletes, SampleWakes;
+static PEXT_CALLBACK SampleCallback;
+static PVOID SampleContext;
+#define SAMPLE_TIMER ((PEX_TIMER)(ULONG_PTR)0x2991)
 static NTSTATUS Completed;
 static ULONG_PTR Information;
 static union { ULONG Channel; MTK_NTC_READING Reading; } BufferedIo;
@@ -242,6 +260,55 @@ static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGE
     Now += Tick;
     return STATUS_SUCCESS;
 }
+static VOID TestPollEventInit(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State) {
+    CHECK(Event && Type == SynchronizationEvent && !State && !SampleContext);
+    SampleSignaled = FALSE;
+}
+
+static LONG TestPollSignal(PRKEVENT Event, KPRIORITY Increment, BOOLEAN Wait) {
+    CHECK(Event == SampleContext && Increment == IO_NO_INCREMENT && !Wait && !SampleSignaled);
+    SampleSignaled = TRUE;
+    return 0;
+}
+
+static NTSTATUS TestPollWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable,
+                             PLARGE_INTEGER Timeout) {
+    CHECK(Object == SampleContext && Reason == Executive && Mode == KernelMode && !Alertable &&
+          !Timeout && SampleDue > Now && !SampleSignaled);
+    Now = SampleDue;
+    SampleDue = 0;
+    SampleCallback(SAMPLE_TIMER, SampleContext);
+    CHECK(SampleSignaled);
+    SampleSignaled = FALSE;
+    ++SampleWakes;
+    return STATUS_SUCCESS;
+}
+
+static PEX_TIMER TestPollAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes) {
+    CHECK(Callback == NtcSamplePollReady && Context && Attributes == EX_TIMER_HIGH_RESOLUTION &&
+          !SampleContext);
+    ++SampleAllocations;
+    if (SampleTimerFail) return NULL;
+    SampleContext = Context;
+    SampleCallback = Callback;
+    return SAMPLE_TIMER;
+}
+
+static BOOLEAN TestPollArm(PEX_TIMER Timer, LONGLONG Due, LONGLONG Period, PEXT_SET_PARAMETERS Parameters) {
+    CHECK(Timer == SAMPLE_TIMER && SampleContext && !SampleDue && Due < 0 && Due >= -10000 &&
+          !Period && !Parameters);
+    SampleDue = Now + (ULONGLONG)-Due;
+    return FALSE;
+}
+
+static BOOLEAN TestPollDelete(PEX_TIMER Timer, BOOLEAN Cancel, BOOLEAN Wait, PEXT_DELETE_PARAMETERS Parameters) {
+    CHECK(Timer == SAMPLE_TIMER && SampleContext && !SampleDue && Cancel && Wait && !Parameters);
+    SampleContext = NULL;
+    SampleCallback = NULL;
+    ++SampleDeletes;
+    return FALSE;
+}
+
 static VOID TestStall(ULONG Microseconds) {
     CHECK(Microseconds == 25 || (LvtsResetCalls && Microseconds && Microseconds <= 50));
     Now += Microseconds * 10;
@@ -683,6 +750,9 @@ static VOID ResetFixture(VOID) {
     MemoryDeletes = DeviceCreates = QueueCreates = InterfaceCreates = WaitLockCreates = 0;
     MapFailure = Maps = Unmaps = Writes = ChannelReads = LastTrigger = 0;
     StaleReady = MissingReady = RejectPower = FALSE;
+    CHECK(!SampleContext && !SampleDue);
+    SampleAllocations = SampleDeletes = SampleWakes = 0;
+    SampleTimerFail = FALSE;
     Now = ReadyAt = 0;
     Tick = 10000;
     RawCode = 2048;
@@ -1597,7 +1667,7 @@ int TestMain(VOID) {
     Read(0, STATUS_SUCCESS);
     CHECK(BufferedIo.Reading.RawCode == 2048 && BufferedIo.Reading.MilliCelsius == 32263);
     CHECK(BufferedIo.Reading.DeciKelvin == 3054 && LastTrigger == 1 && TriggerMask == 5);
-    CHECK(Writes == BaselineWrites + 2 && ChannelReads == 2);
+    CHECK(Writes == BaselineWrites + 2 && ChannelReads == 2 && !SampleAllocations);
     StaleReady = TRUE;
     Read(1, STATUS_IO_TIMEOUT);
     CHECK(LastTrigger == 1 && TriggerMask == 5);  // No trigger until stale ready clears.
@@ -1607,11 +1677,21 @@ int TestMain(VOID) {
     Read(1, STATUS_IO_TIMEOUT);
     CHECK(LastTrigger == 2 && Now - Started >= 100000 && Now - Started < 120000);
     MissingReady = FALSE;
-    /* A 1 ms sleep of one 15.6 ms tick passes the 10 ms limit: read once more. */
+    /* A late sample still completes in about 2 ms with a 15.6 ms system tick. */
     Tick = 156250;
+    Started = Now;
+    ReadyAt = Now + 20000;
+    ULONG PrevWakes = SampleWakes;
+    Read(1, STATUS_SUCCESS);
+    CHECK(BufferedIo.Reading.RawCode == 2048 && Now - Started == 20250 &&
+          SampleWakes == PrevWakes + 2 && SampleAllocations == SampleDeletes);
+    /* If allocation fails, a coarse sleep can overshoot: still take the final sample. */
+    SampleTimerFail = TRUE;
+    Started = Now;
     ReadyAt = Now + 20000;
     Read(1, STATUS_SUCCESS);
-    CHECK(BufferedIo.Reading.RawCode == 2048);
+    CHECK(Now - Started == 156500 && SampleAllocations == SampleDeletes + 1);
+    SampleTimerFail = FALSE;
     Tick = 10000;
     RawCode = 0;
     Read(1, STATUS_DEVICE_DATA_ERROR);
