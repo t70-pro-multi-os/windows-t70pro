@@ -40,6 +40,7 @@
 #define SNS_ACK_ATTEMPTS 11U  /* sensor_comm.c:95-108: ten retries */
 #define SNS_BUSY_MS 10U       /* ipi_comm.c:56-59: ten 1 ms sleeps */
 #define SNS_READY_MS 5000U    /* ready.c:85 */
+#define SNS_PNP_READY_MS 20U /* quick mailbox handshake before deferred recovery */
 #define SNS_READY_RETRIES 2U
 #define SNS_READY_RECHECK_MS 1000U
 #define SNS_AWAKE_IO_MS 2000U /* exceeds the provider's 1 s acknowledgement budget */
@@ -555,12 +556,14 @@ static VOID SnsReleaseAwake(SNS_DEVICE *D)
 
 /* The caller owns one awake vote until the response or the deadline. */
 static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes,
-                            BOOLEAN Ready, const MTK_HUB_LINK *Next)
+                            ULONG ReadyMs, const MTK_HUB_LINK *Next)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     const ULONG Bit = 1U << Pin;
-    for (unsigned Waited = 0; SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET) & Bit; ++Waited) {
-        if (Waited >= SNS_BUSY_MS) {
+    const ULONGLONG Start = GetTickCount64();
+    while (SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET) & Bit) {
+        /* Sleep(1) can consume a whole system timer tick. */
+        if (GetTickCount64() - Start >= SNS_BUSY_MS) {
             Status = STATUS_DEVICE_BUSY;
             break;
         }
@@ -578,21 +581,21 @@ static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
                      (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24));
         }
         MemoryBarrier();
-        if (Ready) D->Diag.ReadyTxHeader = SnsRead(D, SnsMbox, Pin * 8U);
+        if (ReadyMs) D->Diag.ReadyTxHeader = SnsRead(D, SnsMbox, Pin * 8U);
         /* Only a frame actually handed to the SCP consumes a sequence.
          * Both pins and the reply callbacks are serialized by D->Lock. */
         D->Link = *Next;
         SnsWrite(D, SnsMbox, MTK_HUB_MBOX_SET, Bit);
-        if (Ready) {
+        if (ReadyMs) {
             ++D->Diag.ReadyTxCount;
             D->Diag.ReadyTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
         }
     }
-    if (Ready) {
+    if (ReadyMs) {
         D->Diag.ReadyTxStatus = Status;
         if (NT_SUCCESS(Status)) {
             /* Keep the hub awake while its sensor task prepares its startup reply. */
-            if (!SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_DEVICE_NOT_READY;
+            if (!SnsWaitFlag(D, &D->ReadySeen, ReadyMs)) Status = STATUS_DEVICE_NOT_READY;
             D->Diag.ReadyWaitTxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_SET);
             D->Diag.ReadyWaitRxSet = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
         }
@@ -618,7 +621,7 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
         if (!Bytes) return STATUS_INVALID_PARAMETER;
         Status = SnsAcquireAwake(D, FALSE);
         if (NT_SUCCESS(Status)) {
-            Status = SnsPostHeld(D, MTK_HUB_PIN_CONTROL, Frame, Bytes, FALSE, &Next);
+            Status = SnsPostHeld(D, MTK_HUB_PIN_CONTROL, Frame, Bytes, 0, &Next);
             if (!NT_SUCCESS(Status)) SnsReleaseAwake(D);
         }
         if (!NT_SUCCESS(Status)) {
@@ -648,15 +651,14 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
     return Status;
 }
 
-static NTSTATUS SnsNotify(SNS_DEVICE *D, uint8_t Command)
+static NTSTATUS SnsNotify(SNS_DEVICE *D, uint8_t Command, ULONG ReadyMs)
 {
     uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
     MTK_HUB_LINK Next = D->Link;
     if (!MtkHubBuildNotify(&Next, 0, Command, NULL, Frame)) return STATUS_INVALID_PARAMETER;
-    const BOOLEAN Ready = Command == MtkHubNotifyReady;
-    NTSTATUS Status = SnsAcquireAwake(D, Ready);
+    NTSTATUS Status = SnsAcquireAwake(D, ReadyMs != 0);
     if (!NT_SUCCESS(Status)) return Status;
-    Status = SnsPostHeld(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame), Ready, &Next);
+    Status = SnsPostHeld(D, MTK_HUB_PIN_NOTIFY_OUT, Frame, sizeof(Frame), ReadyMs, &Next);
     if (NT_SUCCESS(Status) && Command == MtkHubNotifyList) {
         D->ListPending = TRUE;
         if (!SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) Status = STATUS_IO_TIMEOUT;
@@ -1386,7 +1388,7 @@ static BOOLEAN SnsReadListReply(SNS_DEVICE *D)
     D->ListSeen = FALSE;
     D->ListWrite = 0;
     ++D->Diag.ListRequests;
-    if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) || D->RestartPending) return FALSE;
+    if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList, 0)) || D->RestartPending) return FALSE;
     /* A list reply starts at byte zero in its dedicated ring. Parse only
      * complete records from a validated snapshot. */
     if (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Bytes) != MtkHubOk ||
@@ -1438,26 +1440,26 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D, unsigned Attempts)
     return STATUS_DEVICE_NOT_READY;
 }
 
-/* One READY and up to five seconds for the answer (ready.c:76-85). Stock
- * then resets the SCP; here a later READY interrupt continues the start. */
-static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
+/* A slow reply leaves startup pending for a later interrupt or the D0
+ * retry timer. Give the timer the full stock budget (ready.c:76-85). */
+static NTSTATUS SnsRequestReady(SNS_DEVICE *D, ULONG ReadyMs)
 {
     const ULONGLONG Start = GetTickCount64();
     /* Drop what the previous owner of the mailbox left behind. */
-    while (SnsPoll(D) && GetTickCount64() - Start < SNS_READY_MS) { }
+    while (SnsPoll(D) && GetTickCount64() - Start < ReadyMs) { }
     D->ReadySeen = FALSE;
-    NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady);
+    NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady, ReadyMs);
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
     SnsStage(D, MtkSnsStageReady, Status);
     return Status;
 }
 
-static NTSTATUS SnsInitialReady(SNS_DEVICE *D)
+static NTSTATUS SnsInitialReady(SNS_DEVICE *D, ULONG ReadyMs)
 {
     UCHAR Table[MTK_HUB_FIRMWARE_STATUS_BYTES];
     /* ACPI provider, little-endian table ID "T7SC". */
     ULONG Size = GetSystemFirmwareTable(0x41435049U, 0x43533754U, Table, sizeof(Table));
-    if (!MtkHubFirmwareReady(Table, Size)) return SnsRequestReady(D);
+    if (!MtkHubFirmwareReady(Table, Size)) return SnsRequestReady(D, ReadyMs);
     D->ReadySeen = TRUE;
     D->Diag.ReadyWaitMs = 0;
     SnsStage(D, MtkSnsStageReady, STATUS_SUCCESS);
@@ -2269,7 +2271,7 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
         SnsLoadCalibration(D);
         D->Running = FALSE;
         D->StartupPending = TRUE;
-        Status = SnsInitialReady(D);
+        Status = SnsInitialReady(D, SNS_PNP_READY_MS);
         if (NT_SUCCESS(Status)) Status = SnsInitializeHub(D);
         /* A silent hub leaves the driver loaded, waiting for the next READY. */
         if (Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY || Status == STATUS_IO_TIMEOUT)
@@ -2290,7 +2292,7 @@ VOID SnsSyncTimer(WDFTIMER Timer)
         /* SPM0 can be published after SensorsCx enters D0. Retry the
          * operation after PnP has returned, without resetting the SCP. */
         --D->ReadyRetries;
-        if (D->ReadySeen || NT_SUCCESS(SnsInitialReady(D))) (VOID)SnsContinueStartup(D);
+        if (D->ReadySeen || NT_SUCCESS(SnsInitialReady(D, SNS_READY_MS))) (VOID)SnsContinueStartup(D);
         if (!D->HubUp) SnsStartTimeSync(D);
     } else if (D->InD0 && D->HubUp) {
         if (SnsCanConfigure(D)) {
@@ -2477,7 +2479,7 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
             /* A new firmware boot starts at READY sequence zero. */
             D->Link.Sequence = 0;
             /* SnsD0Ready continues a start that was still pending. */
-            if (!NT_SUCCESS(SnsInitialReady(D))) D->HubUp = FALSE;
+            if (!NT_SUCCESS(SnsInitialReady(D, SNS_PNP_READY_MS))) D->HubUp = FALSE;
             D->Running = D->RestartPending = D->HubUp;
             D->StartupPending = !D->HubUp;
         }

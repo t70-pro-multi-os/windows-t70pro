@@ -209,10 +209,12 @@ static void QueueNotify(UCHAR Type, UCHAR Cmd, const LONG *Values);
 static void AnswerList(void);
 static void QueueAck(UCHAR Seq, UCHAR Type, UCHAR Cmd, signed char Status);
 ULONGLONG TestTick(void) { return Tick; }
+static ULONG SleepFloorMs;
+
 VOID TestSleep(DWORD Ms)
 {
     CHECK(Ms >= 1 && Ms <= 10);
-    Tick += Ms;
+    Tick += Ms < SleepFloorMs ? SleepFloorMs : Ms;
     if (Scp.AckDue && !(Scp.NotifyBlocksAck && (Scp.Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)))) {
         Scp.AckDue = FALSE;
         if (AwakeHeld) QueueAck(Scp.LastSeq, Scp.LastType, Scp.LastCmd, 0);
@@ -975,6 +977,7 @@ static void Fresh(void)
     Depth = Unmaps = Opens = Closes = SpmClears = BadAccess = 0;
     DiagWrites = 0;
     Tick = 1000;
+    SleepFloorMs = 0;
     memset(Res, 0, sizeof(Res)); memset(RawRes, 0, sizeof(RawRes));
     Memory(0, CFG_PHYS, 0x1000); Memory(1, MBOX_PHYS, 0x110); Memory(2, DATA_PHYS, 0x100000); Memory(3, AUX_PHYS, 0x13200);
     Res[4].Type = RawRes[4].Type = CmResourceTypeInterrupt;
@@ -1755,15 +1758,27 @@ static void FailureTest(void)
     CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && !Unmaps);
     CHECK(Tick - Start >= SNS_BUSY_MS && Tick - Start < 100 && AwakeAcquires == 1 && AwakeReleases == 1 && !AwakeHeld);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+    Fresh();
+    Scp.Busy = 1U << MTK_HUB_PIN_NOTIFY_OUT;
+    SleepFloorMs = 16;
+    Start = Tick;
+    CHECK(Prepare() == STATUS_SUCCESS && Tick - Start == 16 && !Scp.Readies);
+    CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && AwakeAcquires == AwakeReleases && !AwakeHeld);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     /* A buffered READY from before Prepare cannot start a new transport session. */
     Fresh();
     Scp.NoReady = TRUE;
     QueueNotify(0, MtkHubNotifyReady, NULL);
     Start = Tick;
-    CHECK(Prepare() == STATUS_SUCCESS && Tick - Start >= 5000 && Tick - Start < 5100);
+    CHECK(Prepare() == STATUS_SUCCESS && Tick - Start >= SNS_PNP_READY_MS && Tick - Start < 100);
     CHECK(Scp.Readies == 1);
-    CHECK(Diag()->FailedStage == MtkSnsStageReady && Diag()->FailedStatus == STATUS_DEVICE_NOT_READY && Diag()->ReadyWaitMs >= 5000);
+    CHECK(Diag()->FailedStage == MtkSnsStageReady && Diag()->FailedStatus == STATUS_DEVICE_NOT_READY &&
+          Diag()->ReadyWaitMs >= SNS_PNP_READY_MS && Diag()->ReadyWaitMs < 100);
     CHECK(!Unmaps && !SensorCount && !Scp.Controls && !DeviceContext.HubUp && DeviceContext.StartupPending);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Start = Tick;
+    SnsSyncTimer(SYNC_TIMER);
+    CHECK(Scp.Readies == 2 && Tick - Start >= SNS_READY_MS && !DeviceContext.HubUp && SyncDue);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
     /* Without the registry key the hub still starts and nothing is stored. */
     Fresh();
