@@ -34,6 +34,8 @@ static NTSTATUS TestDelayExecutionThread(KPROCESSOR_MODE WaitMode,BOOLEAN Alerta
 #define PMIC_PRM_NOW TestQueryInterruptTime
 #define KeStallExecutionProcessor TestStall
 #define KeDelayExecutionThread TestDelayExecutionThread
+static BOOLEAN TestPreciseAdcSleep(ULONG Microseconds);
+#define PMIC_ADC_SLEEP TestPreciseAdcSleep
 #include "PmicPrm.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c"
@@ -317,7 +319,7 @@ static void TestClockAdvanced(void) {
     if(FsmClearAtUs && TimeUs>=FsmClearAtUs) {FsmClearAtUs=0;Fsm=0;}
 }
 static VOID TestStall(ULONG Microseconds) {
-    CHECK(Microseconds==10);++Stalls;
+    CHECK(Microseconds && Microseconds<=40);++Stalls;
     if(FsmClearAfterStalls && (ULONG)Stalls>=FsmClearAfterStalls) {FsmClearAfterStalls=0;Fsm=0;}
     TimeUs+=Microseconds;Time100ns+=(ULONGLONG)Microseconds*10;
     TestClockAdvanced();
@@ -333,6 +335,11 @@ static NTSTATUS TestDelayExecutionThread(KPROCESSOR_MODE WaitMode,BOOLEAN Alerta
     Time100ns+=(ULONGLONG)(-Interval->QuadPart);
     TestClockAdvanced();
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN TestPreciseAdcSleep(ULONG Microseconds) {
+    LARGE_INTEGER Interval = {.QuadPart = -(LONGLONG)Microseconds * 10};
+    return TestDelayExecutionThread(KernelMode, FALSE, &Interval) == STATUS_SUCCESS;
 }
 
 static void Reset(void) {
@@ -999,6 +1006,13 @@ static void SlowConversions(void) {
         Reset();AdcTakes=Takes;LookDelay=Delay;
         CHECK(MtkSpmPmicPrmReadThermalSite(2,&Raw,NULL)==MaliOk && Raw==0x602U && !Core.GaugeLeaseToken);
     }
+    Reset();AccdetRaw=0x0400U;
+    ULONG Before = Stalls;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Sample)==MaliOk && Sample==450U && !Core.GaugeLeaseToken);
+    CHECK(Stalls>=Before+2 && !Delays && Time100ns>=800U && Time100ns<10000U);
+    Reset();AdcTakes=500000U;
+    CHECK(TestAdcRaw(MtkPmicBatteryAdcTemperature,&Sample)==MaliTimeout &&
+          Delays>0 && LastDelay==-10000 && !Core.GaugeLeaseToken);
     Reset();OtpTakes=299000U;
     CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliOk && Raw==0x601U && Trim[5]==0x4aU &&
           !Core.GaugeLeaseToken);

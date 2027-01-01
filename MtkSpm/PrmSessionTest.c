@@ -9,6 +9,18 @@ static NTSTATUS TestGet(ULONG, PPRM_INTERFACE);
 static ULONGLONG TestPrecise(PULONG64 Counter);
 static VOID TestStall(ULONG Microseconds);
 static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alert, PLARGE_INTEGER Interval);
+static PEX_TIMER TestTimerAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes);
+static BOOLEAN TestTimerSet(PEX_TIMER Timer, LONGLONG Due, LONGLONG Period, PEXT_SET_PARAMETERS Params);
+static BOOLEAN TestTimerDelete(PEX_TIMER Timer, BOOLEAN Cancel, BOOLEAN Wait, PEXT_DELETE_PARAMETERS Params);
+static VOID TestEventInit(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
+static LONG TestSignal(PRKEVENT Event, KPRIORITY Increment, BOOLEAN Wait);
+static NTSTATUS TestWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alert, PLARGE_INTEGER Timeout);
+#define ExAllocateTimer TestTimerAllocate
+#define ExSetTimer TestTimerSet
+#define ExDeleteTimer TestTimerDelete
+#define KeInitializeEvent TestEventInit
+#define KeSetEvent TestSignal
+#define KeWaitForSingleObject TestWait
 static KIRQL TestIrql;
 #define ExGetPrmInterface TestGet
 #undef KeGetCurrentIrql
@@ -31,7 +43,7 @@ static ULONG Failure;
 
 #define MS(Value) ((Value) * 10000ULL)
 #define FOREVER MAXULONGLONG
-static ULONGLONG Time;
+static ULONGLONG Time, CoarseSleep100ns;
 /* Until when another caller is inside the module, or another client holds it. */
 static ULONGLONG InsideUntil, OthersUntil;
 static BOOLEAN Closed, Locked, RealRtc, RealPmic, RealLease;
@@ -55,8 +67,75 @@ static VOID TestStall(ULONG Microseconds) { Time+=Microseconds*10ULL; }
 static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alert, PLARGE_INTEGER Interval)
 {
     CHECK(Mode==KernelMode && !Alert && Interval->QuadPart==-10000 && TestIrql==PASSIVE_LEVEL);
-    Time+=MS(1);
+    Time+=CoarseSleep100ns ? CoarseSleep100ns : MS(1);
     return STATUS_SUCCESS;
+}
+
+#define TEST_ADC_TIMER ((PEX_TIMER)(ULONG_PTR)0x2710)
+static PEXT_CALLBACK AdcTimerCallback;
+static PVOID AdcTimerContext;
+static ULONGLONG AdcTimerDue;
+static BOOLEAN TimerFail, TimerSignaled;
+
+static PEX_TIMER TestTimerAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes)
+{
+    CHECK(Callback==PmicAdcDelayDone && Context && Attributes==EX_TIMER_HIGH_RESOLUTION);
+    if (TimerFail) return NULL;
+    AdcTimerCallback=Callback;
+    AdcTimerContext=Context;
+    return TEST_ADC_TIMER;
+}
+
+static BOOLEAN TestTimerSet(PEX_TIMER Timer, LONGLONG Due, LONGLONG Period, PEXT_SET_PARAMETERS Params)
+{
+    CHECK(Timer==TEST_ADC_TIMER && !AdcTimerDue && Due<0 && !Period && !Params);
+    AdcTimerDue=Time-Due;
+    return FALSE;
+}
+
+static BOOLEAN TestTimerDelete(PEX_TIMER Timer, BOOLEAN Cancel, BOOLEAN Wait, PEXT_DELETE_PARAMETERS Params)
+{
+    CHECK(Timer==TEST_ADC_TIMER && Cancel && Wait && !Params && !AdcTimerDue);
+    AdcTimerContext=NULL;
+    return FALSE;
+}
+
+static VOID TestEventInit(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
+{
+    CHECK(Event && Type==SynchronizationEvent && !State);
+    TimerSignaled=FALSE;
+}
+
+static LONG TestSignal(PRKEVENT Event, KPRIORITY Increment, BOOLEAN Wait)
+{
+    CHECK(Event==AdcTimerContext && !Increment && !Wait);
+    TimerSignaled=TRUE;
+    return 0;
+}
+
+static NTSTATUS TestWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alert, PLARGE_INTEGER Timeout)
+{
+    CHECK(Object==AdcTimerContext && Reason==Executive && Mode==KernelMode && !Alert &&
+          !Timeout && AdcTimerDue>Time && !TimerSignaled);
+    Time=AdcTimerDue;
+    AdcTimerDue=0;
+    AdcTimerCallback(TEST_ADC_TIMER,AdcTimerContext);
+    CHECK(TimerSignaled);
+    return STATUS_SUCCESS;
+}
+
+static VOID TestAdcDelay(VOID)
+{
+    TestIrql=PASSIVE_LEVEL;
+    Time=0;
+    CoarseSleep100ns=156250;
+    CHECK(PmicBatteryAdcDelay(80) && Time==800 && !AdcTimerContext);
+    CHECK(PmicBatteryAdcDelay(1280) && Time==13600 && !AdcTimerContext);
+    CHECK(PmicAdcPollPause(0,26) && Time==23600 && !AdcTimerContext);
+    TimerFail=TRUE;
+    CHECK(PmicBatteryAdcDelay(1000) && Time==179850 && !AdcTimerContext);
+    TimerFail=FALSE;
+    CoarseSleep100ns=0;
 }
 
 static BOOLEAN KnownHandler(LPGUID Handler)
@@ -487,5 +566,6 @@ int TestMain(void)
     TestInvokeWait();
     TestProbe();
     TestClients();
+    TestAdcDelay();
     return (int)Failure;
 }

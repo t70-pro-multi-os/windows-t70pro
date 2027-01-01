@@ -1161,10 +1161,52 @@ static BOOLEAN PmicBatteryAdcParameters(
     }
 }
 
+#define PMIC_SHORT_SETTLE_US 80U
+#define PMIC_ADC_FAST_POLL_100NS 10000ULL
+#define PMIC_ADC_SLEEP_US 1000U
+
+#ifndef PMIC_ADC_SLEEP
+static EXT_CALLBACK PmicAdcDelayDone;
+
+static VOID PmicAdcDelayDone(PEX_TIMER Timer, PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+}
+
+static BOOLEAN PmicAdcSleep(ULONG Microseconds) {
+    LARGE_INTEGER Interval = {.QuadPart = -(LONGLONG)Microseconds * 10};
+    KEVENT Done;
+    KeInitializeEvent(&Done, SynchronizationEvent, FALSE);
+    PEX_TIMER Timer = ExAllocateTimer(PmicAdcDelayDone, &Done, EX_TIMER_HIGH_RESOLUTION);
+    if (!Timer)
+        return KeDelayExecutionThread(KernelMode, FALSE, &Interval) == STATUS_SUCCESS;
+    (VOID)ExSetTimer(Timer, Interval.QuadPart, 0, NULL);
+    NTSTATUS Status = KeWaitForSingleObject(&Done, Executive, KernelMode, FALSE, NULL);
+    (VOID)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
+    return Status == STATUS_SUCCESS;
+}
+#define PMIC_ADC_SLEEP PmicAdcSleep
+#endif
+
+/* Linux's mt635x ADC and efuse delays are in microseconds. A coarse thread
+ * sleep for 13-80 us can hold the gauge lease for a whole scheduler tick.
+ * Keep each stall short. Sleep on a precise timer for millisecond waits. */
 static BOOLEAN PmicBatteryAdcDelay(ULONG Microseconds) {
-    LARGE_INTEGER Interval;
-    Interval.QuadPart=-(LONGLONG)Microseconds*10;
-    return KeDelayExecutionThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS;
+    if (Microseconds > PMIC_SHORT_SETTLE_US) return PMIC_ADC_SLEEP(Microseconds);
+    if (Microseconds > 40U) {
+        KeStallExecutionProcessor(40U);
+        Microseconds -= 40U;
+    }
+    if (Microseconds) KeStallExecutionProcessor(Microseconds);
+    return TRUE;
+}
+
+/* Make the usual short conversion quick. A slow conversion or a stuck
+ * ready bit yields the processor after the first millisecond rather than
+ * spinning through the full 30/32 ms hardware deadline. */
+static BOOLEAN PmicAdcPollPause(ULONGLONG Started, ULONG DelayUs) {
+    return PmicBatteryAdcDelay(PmicNow()-Started < PMIC_ADC_FAST_POLL_100NS ?
+        DelayUs : PMIC_ADC_SLEEP_US);
 }
 
 /* OTP reads gate these clocks off and turn them back on (set alias). */
@@ -1332,7 +1374,7 @@ static MALI_RESULT PmicBatteryAdcReadWithLease(
             break;
         }
         if(Expired)Result=MaliTimeout;
-        else if(!PmicBatteryAdcDelay(PMIC_AUXADC_POLL_DELAY_US))Result=MaliFault;
+        else if(!PmicAdcPollPause(Started,PMIC_AUXADC_POLL_DELAY_US))Result=MaliFault;
     }
     if(BifRestoreNeeded) {
         RestoreResult=MtkSpmPmicPrmGaugeWrite16(Lease,PMIC_AUXADC_BIF_CONTROL_ADDRESS,BifControl);
@@ -1382,7 +1424,7 @@ static MALI_RESULT PmicBatteryReadFuseWordWithLease(
         if(Status!=MaliOk)return Status;
         if((Busy&1U)==0U)break;
         if(Expired)return MaliTimeout;
-        if(!PmicBatteryAdcDelay(PMIC_OTP_POLL_DELAY_US))return MaliFault;
+        if(!PmicAdcPollPause(Started,PMIC_OTP_POLL_DELAY_US))return MaliFault;
     }
     if(!PmicBatteryAdcDelay(30U))return MaliFault;
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_DATA,&Sample);
@@ -1533,7 +1575,7 @@ MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *T
             if(Status!=MaliOk)break;
             if(Value&PMIC_AUXADC_READY) {Value&=0x0FFFU;break;}
             if(Expired) {Status=MaliTimeout;break;}
-            if(!PmicBatteryAdcDelay(PMIC_AUXADC_POLL_DELAY_US)) {Status=MaliFault;break;}
+            if(!PmicAdcPollPause(Started,PMIC_AUXADC_POLL_DELAY_US)) {Status=MaliFault;break;}
         }
     }
 Release:
@@ -1875,7 +1917,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts) {
         Result=PmicAccdetJob(Lease,AccdetReadAdc,&Sample);
         if(Result!=MaliOk || (Sample&PMIC_AUXADC_READY))break;
         if(Expired)Result=MaliTimeout;
-        else if(!PmicBatteryAdcDelay(PMIC_AUXADC_POLL_DELAY_US))Result=MaliFault;
+        else if(!PmicAdcPollPause(Started,PMIC_AUXADC_POLL_DELAY_US))Result=MaliFault;
     }
     {
         MALI_RESULT ReleaseResult=MtkSpmPmicPrmReleaseGaugeLease(Lease);
