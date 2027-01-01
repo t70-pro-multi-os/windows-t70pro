@@ -887,8 +887,17 @@ static NTSTATUS HmD0EntryDone(DEVICE_CONTEXT *D,LONG Step,NTSTATUS StepStatus,NT
 static HM_STATUS HmStart(DEVICE_CONTEXT *D,BOOLEAN Initial) {
   static const UCHAR Clear[4]={0,0,0,0};
   UCHAR Flag[4]; ULONG I; HM_STATUS Status=HmOk;
-  if (Initial) Status=HmEnter(&D->HimaxIo,HmEntryInitialHandoff);
-  if (Status==HmOk) Status=HmEnter(&D->HimaxIo,HmEntryRetainedResume);
+  if (Initial) {
+    Status=HmEnter(&D->HimaxIo,HmEntryInitialHandoff);
+    /* The handoff already identified this chip. Check only the firmware
+     * state after enabling sensing. A later D0 return verifies both. */
+    if (Status==HmOk) {
+      Status=HmRegisterRead(&D->HimaxIo,0x900000a8U,Flag,sizeof(Flag));
+      if (Status==HmOk && Flag[0]!=0x05) Status=HmStateError;
+    }
+  } else {
+    Status=HmEnter(&D->HimaxIo,HmEntryRetainedResume);
+  }
   InterlockedExchange(&D->Diag.LastEnterStatus,(LONG)Status);
   if (Status!=HmStateError) return Status;
   Status=HmRegisterWrite(&D->HimaxIo,HM_FW_RELOAD,Clear,sizeof(Clear));

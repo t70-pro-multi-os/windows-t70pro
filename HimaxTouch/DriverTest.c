@@ -748,8 +748,8 @@ int TestMain(void) {
   CHECK(LastDiag.LastEnterStatus==0xffffffffUL && LastDiag.IsrCalls==0 && LastDiag.ReportsSubmitted==0);
   AcpiReady=1; AcpiWideInteger=TRUE;
   CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(D.Active==1 && D.InitialEntryCompleted && IoctlCalls==37);
-  CHECK(SequenceCalls==35&&EventReads==1&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==1);
+  CHECK(D.Active==1 && D.InitialEntryCompleted && IoctlCalls==32);
+  CHECK(SequenceCalls==30&&EventReads==1&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==1);
   CHECK(D.PenMode==HmPenModeFormat2&&PenRegisterReads==2&&LastEventLength==EVENT_BYTES);
   CHECK(DiagWrites==2 && LastDiag.Writes==2 && LastDiag.D0Entries==2 && LastDiag.D0Step==HM_D0_STEP_DONE);
   CHECK(LastDiag.D0StepStatus==STATUS_SUCCESS && LastDiag.LastEnterStatus==HmOk && LastDiag.D0SnapshotFrames==1);
@@ -782,7 +782,7 @@ int TestMain(void) {
   CHECK(LastDiag.BusFailures==0 && SequenceCalls==0);
   Init(); D.Active=0; D.ReadyValidated=0; D.PenMode=HmPenModeUnverified; InterfaceValid=FALSE;
   CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted&&SequenceCalls==71&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==11);
+  CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted&&SequenceCalls==66&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==11);
 
   /* Board evidence gates SPB access. Idle firmware is restarted. */
   Init(); D.Active=0; D.ReadyValidated=0; D.PenMode=HmPenModeUnverified;
