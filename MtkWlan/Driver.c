@@ -32,6 +32,7 @@
 #include "Device.h"
 #include "ReservedMemory.h"
 #include "../MtkNvData/MtkNvData.h"
+#include "../MtkConn/RadioNvramInterface.h"
 #define T70_TRACE_DRIVER "MtkWlan"
 #define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
@@ -1319,15 +1320,20 @@ NTSTATUS WlanPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontPrepare(&Wlan->Front);
+    MTK_CONN_RADIO_NVRAM_INTERFACE Nvram;
+    NTSTATUS NvStatus = Status == STATUS_SUCCESS ? ConnQueryRadioNvram(Wlan->Target, &Nvram) : Status;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
     if (Status == STATUS_SUCCESS) {
-        /* KMDF serializes PrepareHardware before D0 entry. Read this unit's
-         * record before taking a radio lease, outside the core and lifetime
-         * locks. Never wait for disk arrival in a PnP callback. gen4m
-         * wlanLoadManufactureData sends settings only with NVRAM present. */
-        MTK_NV_RECORD Record;
-        NTSTATUS NvStatus = MtkNvReadRecord(NULL, "APCFG/APRDEB/WIFI", Wlan->Nvram,
-                                            sizeof(Wlan->Nvram), NULL, 0, &Record);
+        /* BTIF has usually loaded the records before CONN exposes WLAN.
+         * The interface reference lets a cache miss read disk outside LifeLock. */
+        if (NvStatus == STATUS_SUCCESS) {
+            NvStatus = Nvram.Read(Nvram.Header.Context, ConnNvramWlan, Wlan->Nvram, sizeof(Wlan->Nvram));
+            Nvram.Header.InterfaceDereference(Nvram.Header.Context);
+        } else if (NvStatus == STATUS_NOT_SUPPORTED) {
+            MTK_NV_RECORD Record;
+            NvStatus = MtkNvReadRecord(NULL, "APCFG/APRDEB/WIFI", Wlan->Nvram,
+                                        sizeof(Wlan->Nvram), NULL, 0, &Record);
+        }
         Wlan->Platform.Nvram = NvStatus == STATUS_SUCCESS ? Wlan->Nvram : NULL;
         WlanRecordLifecycle(Wlan, L"MtkWlanNvramStatus", "read calibration", NvStatus);
     }

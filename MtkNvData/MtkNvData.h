@@ -62,6 +62,18 @@ NTSTATUS MtkNvImport(PDRIVER_OBJECT Driver, HANDLE Store, PKEVENT Cancel, ULONG 
 NTSTATUS MtkNvReadRecord(PDRIVER_OBJECT Driver, PCSTR Path, PVOID Buffer, ULONG Bytes, PKEVENT Cancel, ULONG Seconds,
                          MTK_NV_RECORD *Record);
 
+#define MTK_NV_WLAN_BYTES 2048U
+#define MTK_NV_BT_BYTES 0x17f8U
+#define MTK_NV_BT_ADDRESS_BYTES 6U
+typedef struct {
+    NTSTATUS WlanStatus, BtStatus;
+    UCHAR Wlan[MTK_NV_WLAN_BYTES];
+    UCHAR BtAddress[MTK_NV_BT_ADDRESS_BYTES];
+} MTK_NV_RADIO_DATA;
+
+/* Open and mount once. A successful mount reports each record's own status. */
+NTSTATUS MtkNvReadRadioRecords(MTK_NV_RADIO_DATA *Data);
+
 /* Any partition of that disk, byte by byte. */
 typedef struct {
     ULONGLONG Bytes;  /* of the selected partition */

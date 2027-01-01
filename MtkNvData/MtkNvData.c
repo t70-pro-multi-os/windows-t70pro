@@ -247,8 +247,7 @@ static NTSTATUS Result(WORK *W, MTK_EXT4_STATUS Status)
     }
 }
 
-/* Leaves the file or folder at Path in W->File. */
-static NTSTATUS Find(WORK *W, PCWSTR Partition, PCSTR Path)
+static NTSTATUS Mount(WORK *W, PCWSTR Partition)
 {
     MTK_NV_RECORD *R = W->Record;
     NTSTATUS Status = MtkNvSelect(&W->Disk, Partition);
@@ -261,11 +260,19 @@ static NTSTATUS Find(WORK *W, PCWSTR Partition, PCSTR Path)
     R->Features = W->Fs.Incompat;
     R->Journal = W->Fs.JournalIncompat;
     R->Replayed = W->Fs.Replayed;
-    if (!Ext4) {
-        R->Step = MtkNvStepFind;
-        Ext4 = MtkExt4Find(&W->Fs, Path, &W->File);
-    }
     return Result(W, Ext4);
+}
+
+static NTSTATUS FindMounted(WORK *W, PCSTR Path)
+{
+    W->Record->Step = MtkNvStepFind;
+    return Result(W, MtkExt4Find(&W->Fs, Path, &W->File));
+}
+
+static NTSTATUS Find(WORK *W, PCWSTR Partition, PCSTR Path)
+{
+    NTSTATUS Status = Mount(W, Partition);
+    return NT_SUCCESS(Status) ? FindMounted(W, Path) : Status;
 }
 
 static NTSTATUS OpenAt(HANDLE Folder, PCWSTR Name, ACCESS_MASK Access, ULONG Disposition, ULONG Options, HANDLE *Handle)
@@ -574,7 +581,7 @@ NTSTATUS MtkNvImport(PDRIVER_OBJECT Driver, HANDLE Store, PKEVENT Cancel, ULONG 
 
 /* NVM_CheckFile (libnvram.so 0x15de0): a record ends with 0xaa and a sum of
  * the bytes before that adds those at even places and xors the others. */
-static NTSTATUS ReadRecord(WORK *W, PVOID Buffer, ULONG Bytes)
+static NTSTATUS ReadRecord(WORK *W, PVOID Buffer, ULONG Bytes, ULONG OutputBytes)
 {
     const ULONG Size = (ULONG)min(W->File.Bytes, MAXULONG);
     UCHAR Sum = 0;
@@ -589,7 +596,7 @@ static NTSTATUS ReadRecord(WORK *W, PVOID Buffer, ULONG Bytes)
         if (W->Data[Bytes] != 0xaa || W->Data[Bytes + 1] != Sum)
             return STATUS_CRC_ERROR;
     }
-    RtlCopyMemory(Buffer, W->Data, Bytes);
+    RtlCopyMemory(Buffer, W->Data, OutputBytes);
     W->Record->Files = 1;
     W->Record->Bytes = Bytes;
     return STATUS_SUCCESS;
@@ -610,7 +617,7 @@ NTSTATUS MtkNvReadRecord(PDRIVER_OBJECT Driver, PCSTR Path, PVOID Buffer, ULONG 
         Record->Status = Find(W, L"nvdata", Path);
         if (NT_SUCCESS(Record->Status)) {
             Record->Step = MtkNvStepCopy;
-            Record->Status = ReadRecord(W, Buffer, Bytes);
+            Record->Status = ReadRecord(W, Buffer, Bytes, Bytes);
         }
         MtkNvCloseDisk(&W->Disk);
     }
@@ -618,4 +625,31 @@ NTSTATUS MtkNvReadRecord(PDRIVER_OBJECT Driver, PCSTR Path, PVOID Buffer, ULONG 
     if (NT_SUCCESS(Record->Status))
         Record->Step = MtkNvStepDone;
     return Record->Status;
+}
+
+/* Both records are on the same filesystem. Check each independently so a
+ * missing or invalid Bluetooth record does not suppress usable WLAN data. */
+NTSTATUS MtkNvReadRadioRecords(MTK_NV_RADIO_DATA *Data)
+{
+    WORK *W = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*W), NV_TAG);
+    if (!W)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    MTK_NV_RECORD Record = {0};
+    W->Record = &Record;
+    NTSTATUS Status = MtkNvOpenDisk(&W->Disk, NULL, NULL, 0);
+    if (NT_SUCCESS(Status)) {
+        Status = Mount(W, L"nvdata");
+        if (NT_SUCCESS(Status)) {
+            Data->WlanStatus = FindMounted(W, "APCFG/APRDEB/WIFI");
+            if (NT_SUCCESS(Data->WlanStatus))
+                Data->WlanStatus = ReadRecord(W, Data->Wlan, sizeof(Data->Wlan), sizeof(Data->Wlan));
+            Data->BtStatus = FindMounted(W, "APCFG/APRDEB/BT_Addr");
+            if (NT_SUCCESS(Data->BtStatus))
+                Data->BtStatus = ReadRecord(W, Data->BtAddress, MTK_NV_BT_BYTES, sizeof(Data->BtAddress));
+        }
+        MtkNvCloseDisk(&W->Disk);
+    }
+    RtlSecureZeroMemory(W->Data, sizeof(W->Data));
+    ExFreePool(W);
+    return Status;
 }

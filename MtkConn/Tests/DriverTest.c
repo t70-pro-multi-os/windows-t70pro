@@ -4,10 +4,28 @@
 #include <stdlib.h>
 
 #include "../ScoCvsd.h"
+#include <ntddk.h>
+
+typedef const char *PCSTR;
+typedef KEVENT *PKEVENT;
 
 static void EncodeDuringDriverTest(MTK_HFP_CVSD_ENCODER *, const int16_t *, uint8_t *, size_t);
 #define MtkHfpCvsdEncode EncodeDuringDriverTest
 #include "../Driver.c"
+
+static unsigned NvramReads;
+static MTK_CONN_RADIO_NVRAM_INTERFACE NvramInterface;
+
+NTSTATUS MtkNvReadRadioRecords(MTK_NV_RADIO_DATA *Data)
+{
+    if (++NvramReads == 1)
+        return STATUS_DEVICE_NOT_READY;
+    Data->WlanStatus = STATUS_SUCCESS;
+    Data->BtStatus = STATUS_NOT_SUPPORTED;
+    memset(Data->Wlan, 0x5a, sizeof(Data->Wlan));
+    return STATUS_SUCCESS;
+}
+
 #undef MtkHfpCvsdEncode
 
 typedef struct {
@@ -29,7 +47,7 @@ static WDF_PNPPOWER_EVENT_CALLBACKS PowerCallbacks;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS *Preprocess;
 static TARGET Targets[ConnProviderCount];
 static unsigned Pdos[5], PdoRefs[5], InterfaceRefs[ConnProviderCount];
-static unsigned DriverObject, Init, Lock, WlanStopLock;
+static unsigned DriverObject, Init, Lock, WlanStopLock, NvramLock;
 static unsigned Invalidations, Failures, Starts, Stops, Releases, Loads, Frees;
 static BOOLEAN ReadyTimerArmed, ReadyLink;
 static BOOLEAN LegacySpm;
@@ -479,6 +497,12 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
 {
     assert(Device == &DeviceState[0] && !BtifPublished && !Lock);
     assert(Query->Interface->Context == Device);
+    if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_RADIO_NVRAM_INTERFACE, sizeof(GUID))) {
+        assert(BtifInterface.Acquire && Query->Interface->Size == sizeof(NvramInterface) &&
+               Query->Interface->Version == MTK_CONN_RADIO_NVRAM_VERSION);
+        memcpy(&NvramInterface, Query->Interface, sizeof(NvramInterface));
+        return STATUS_SUCCESS;
+    }
     if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_WLAN_INTERFACE_V2, sizeof(GUID))) {
         assert(BtifInterface.Acquire && Query->Interface->Size == sizeof(WlanInterface) &&
                Query->Interface->Version == MTK_CONN_WLAN_INTERFACE_VERSION);
@@ -633,13 +657,14 @@ PDRIVER_OBJECT WdfDriverWdmGetDriverObject(WDFDRIVER Driver)
 NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *Attributes, WDFWAITLOCK *Result)
 {
     assert(Attributes->ParentObject == &DriverState || Attributes->ParentObject == &DeviceState[0]);
-    *Result = Attributes->ParentObject == &DriverState ? &Lock : &WlanStopLock;
+    *Result = Attributes->ParentObject == &DriverState ? &Lock :
+        Result == &DeviceState[0].NvramLock ? &NvramLock : &WlanStopLock;
     return STATUS_SUCCESS;
 }
 
 VOID WdfWaitLockAcquire(WDFWAITLOCK Handle, const LARGE_INTEGER *Timeout)
 {
-    assert((Handle == &Lock || Handle == &WlanStopLock) && !*(unsigned *)Handle &&
+    assert((Handle == &Lock || Handle == &WlanStopLock || Handle == &NvramLock) && !*(unsigned *)Handle &&
            !Timeout && !RaisedIrql);
     if (Handle == &WlanStopLock) assert(!Lock);
     ++*(unsigned *)Handle;
@@ -647,7 +672,7 @@ VOID WdfWaitLockAcquire(WDFWAITLOCK Handle, const LARGE_INTEGER *Timeout)
 
 VOID WdfWaitLockRelease(WDFWAITLOCK Handle)
 {
-    assert((Handle == &Lock || Handle == &WlanStopLock) && *(unsigned *)Handle == 1);
+    assert((Handle == &Lock || Handle == &WlanStopLock || Handle == &NvramLock) && *(unsigned *)Handle == 1);
     --*(unsigned *)Handle;
 }
 
@@ -2473,6 +2498,14 @@ int main(void)
     RtlInitUnicodeString(&Path, L"Mock");
     assert(DriverEntry(&DriverObject, &Path) == STATUS_SUCCESS);
     assert(DriverCallbacks.EvtDriverDeviceAdd(&DriverState, &Init) == STATUS_SUCCESS);
+    UCHAR Wlan[MTK_NV_WLAN_BYTES], Bt[MTK_NV_BT_ADDRESS_BYTES];
+    PVOID Conn = NvramInterface.Header.Context;
+    memset(Bt, 0x77, sizeof(Bt));
+    assert(NvramInterface.Read(Conn, ConnNvramWlan, Wlan, sizeof(Wlan)) == STATUS_DEVICE_NOT_READY);
+    assert(NvramInterface.Read(Conn, ConnNvramBtAddress, Bt, sizeof(Bt)) == STATUS_NOT_SUPPORTED &&
+           Bt[0] == 0x77 && Bt[sizeof(Bt) - 1] == 0x77);
+    assert(NvramInterface.Read(Conn, ConnNvramWlan, Wlan, sizeof(Wlan)) == STATUS_SUCCESS &&
+           NvramReads == 2 && Wlan[0] == 0x5a && Wlan[sizeof(Wlan) - 1] == 0x5a);
 
     Raw.Descriptors[0].Type = 0;
     assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);

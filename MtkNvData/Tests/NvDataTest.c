@@ -945,6 +945,14 @@ static void Records(void)
         CheckStore(FALSE);
     }
     MakeStore();
+    MTK_NV_RADIO_DATA Radio = {0};
+    CHECK(MtkNvReadRadioRecords(&Radio) == STATUS_SUCCESS && DiskOpens == 1 &&
+          Radio.WlanStatus == STATUS_SUCCESS && Radio.BtStatus == STATUS_SUCCESS);
+    CHECK(!MtkNvReadRecord(NULL, "APCFG/APRDEB/WIFI", Buffer, MTK_NV_WLAN_BYTES, NULL, 0, &R));
+    CHECK(!memcmp(Radio.Wlan, Buffer, sizeof(Radio.Wlan)));
+    CHECK(!MtkNvReadRecord(NULL, "APCFG/APRDEB/BT_Addr", Buffer, MTK_NV_BT_BYTES, NULL, 0, &R));
+    CHECK(!memcmp(Radio.BtAddress, Buffer, sizeof(Radio.BtAddress)));
+    MakeStore();
     CHECK(!MtkNvReadRecord(NULL, "APCFG/APRDEB/WIFI", Buffer, 2048, NULL, 0, &R));
     const ULONG Total = Calls;
     for (ULONG At = 1; At <= Total; ++At) {

@@ -38,6 +38,7 @@ typedef struct { int Type; LONG State; } KEVENT, *PKEVENT;
 #define RTL_NUMBER_OF(A) (sizeof(A) / sizeof((A)[0]))
 #define UNREFERENCED_PARAMETER(P) (void)(P)
 #define min(A, B) ((A) < (B) ? (A) : (B))
+#define RtlSecureZeroMemory(D, N) memset((D), 0, (N))
 #define RtlZeroMemory(P, N) memset(P, 0, N)
 #define RtlCopyMemory memcpy
 #define NT_SUCCESS(S) ((NTSTATUS)(S) >= 0)

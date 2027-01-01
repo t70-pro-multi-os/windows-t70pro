@@ -964,6 +964,8 @@ NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Target, const GUID *Id, INTERF
                                     USHORT Size, USHORT Version, void *Data)
 {
     CHECK(Target == TARGET && !S.Lock && !Data);
+    if (!memcmp(Id, &GUID_MTK_CONN_RADIO_NVRAM_INTERFACE, sizeof(*Id)))
+        return STATUS_NOT_SUPPORTED;
     CHECK(!memcmp(Id, &GUID_MTK_CONN_BTIF_INTERFACE, sizeof(*Id)) &&
           Size == sizeof(MTK_CONN_BTIF_INTERFACE) && Version == MTK_CONN_BTIF_INTERFACE_VERSION);
     if (S.RemoveDuringQuery) {
@@ -2801,8 +2803,8 @@ static void TestFactoryAddress(void)
     S.FactoryNvram = TRUE;
     S.BdAddress[0] = 0x22;
     S.BdStored = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && S.FactoryReads == 1);
-    CHECK(Start() == STATUS_SUCCESS && Owner.VendorReady && !S.RandomCalls);
+    CHECK(Prepare() == STATUS_SUCCESS && S.FactoryReads == 0);
+    CHECK(Start() == STATUS_SUCCESS && Owner.VendorReady && !S.RandomCalls && S.FactoryReads == 1);
     CHECK(S.VendorDiag.AddressSource == MtkBtAddressFactory &&
           !memcmp(S.BdAddress, FactoryAddressFixture, sizeof(FactoryAddressFixture)));
     Settle();

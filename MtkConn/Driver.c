@@ -11,6 +11,8 @@
 #include "ScoInterface.h"
 #include "ScoCvsd.h"
 #include "RadioPdo.h"
+#include "RadioNvramInterface.h"
+#include "../MtkNvData/MtkNvData.h"
 
 #define CONN_RELATIONS_TAG 'rCnC'
 #define CONN_SCO_REGISTER_FIRST 0x50140U
@@ -118,7 +120,9 @@ typedef struct {
     MTK_CONN_BOOTSTRAP *Hardware;
     // Always-on INFRACFG_AO+0xF00 (BTCVSD IRQ mask), mapped for the ISR only.
     PULONG ScoIrqMask;
-    WDFWAITLOCK WlanStopLock;
+    WDFWAITLOCK WlanStopLock, NvramLock;
+    MTK_NV_RADIO_DATA Nvram;
+    BOOLEAN NvramMounted;
     WLAN_WAITER WlanWaiter;
     CM_PARTIAL_RESOURCE_DESCRIPTOR WlanIrqResource;
     PKINTERRUPT WlanInterrupt;
@@ -2412,6 +2416,31 @@ NTSTATUS ConnQueryRelations(WDFDEVICE Device, PIRP Irp)
     return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 }
 
+/* The target holds a reference to this device for the call. Disk work does
+ * not need the WMT, hardware, or lease locks. Retry an unavailable disk on
+ * the next consumer, and hold no disk handles between calls. */
+static NTSTATUS NTAPI ConnReadRadioNvram(PVOID InterfaceContext, MTK_CONN_NV_RADIO Radio, PVOID Buffer, ULONG Bytes)
+{
+    CONN_DEVICE *Context = ConnDevice(InterfaceContext);
+    ULONG Expected = Radio == ConnNvramWlan ? MTK_NV_WLAN_BYTES :
+        Radio == ConnNvramBtAddress ? MTK_NV_BT_ADDRESS_BYTES : 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Buffer || !Expected || Bytes != Expected)
+        return STATUS_INVALID_PARAMETER;
+    WdfWaitLockAcquire(Context->NvramLock, NULL);
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (!Context->NvramMounted) {
+        Status = MtkNvReadRadioRecords(&Context->Nvram);
+        Context->NvramMounted = NT_SUCCESS(Status);
+    }
+    if (Status == STATUS_SUCCESS) {
+        Status = Radio == ConnNvramWlan ? Context->Nvram.WlanStatus : Context->Nvram.BtStatus;
+        if (Status == STATUS_SUCCESS)
+            RtlCopyMemory(Buffer, Radio == ConnNvramWlan ? Context->Nvram.Wlan : Context->Nvram.BtAddress, Bytes);
+    }
+    WdfWaitLockRelease(Context->NvramLock);
+    return Status;
+}
+
 NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
     T70_TRACE_ENTRY();
@@ -2445,6 +2474,8 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attributes, &Context->WlanStopLock);
+    if (Status == STATUS_SUCCESS)
+        Status = WdfWaitLockCreate(&Attributes, &Context->NvramLock);
     if (Status != STATUS_SUCCESS) {
         return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
@@ -2461,6 +2492,14 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_QUERY_INTERFACE_CONFIG Query;
     WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Btif.Header, &GUID_MTK_CONN_BTIF_INTERFACE, NULL);
     Status = WdfDeviceAddQueryInterface(Device, &Query);
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_RADIO_NVRAM_INTERFACE Nvram = {
+            {sizeof(Nvram), MTK_CONN_RADIO_NVRAM_VERSION, Device,
+             BtifInterfaceReference, BtifInterfaceDereference}, ConnReadRadioNvram
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Nvram.Header, &GUID_MTK_CONN_RADIO_NVRAM_INTERFACE, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
     if (Status == STATUS_SUCCESS) {
         MTK_CONN_WLAN_INTERFACE Wlan = {
             {sizeof(Wlan), MTK_CONN_WLAN_INTERFACE_VERSION, Device,

@@ -14,6 +14,7 @@
 #include "Thermal.h"
 #include "../MtkConn/BtifInterface.h"
 #include "../MtkNvData/MtkNvData.h"
+#include "../MtkConn/RadioNvramInterface.h"
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD BtifDeviceAdd;
@@ -63,6 +64,7 @@ typedef struct {
     ULONG VendorAttempts;
     UCHAR VendorAddressSource;
     UCHAR FactoryAddress[MTK_BT_ADDRESS_BYTES];
+    BOOLEAN FactoryAddressRead;
     BOOLEAN VendorReady;  // Bluetooth is open to BTHX
     ULONGLONG Token, ModeSession;
     PVOID Mapping[3];
@@ -665,18 +667,27 @@ static NTSTATUS BtifPrepareHardware(WDFDEVICE Device, BTIF_OWNER *Owner, WDFCMRE
 static VOID BtifReadFactoryAddress(BTIF_OWNER *Owner)
 {
     RtlZeroMemory(Owner->FactoryAddress, sizeof(Owner->FactoryAddress));
-    UCHAR *Data = ExAllocatePool2(POOL_FLAG_PAGED, MTK_BT_NVRAM_RECORD_BYTES, 'aB70');
-    if (!Data) return;
-    MTK_NV_RECORD Record;
-    NTSTATUS Status = MtkNvReadRecord(NULL, "APCFG/APRDEB/BT_Addr", Data,
-                                      MTK_BT_NVRAM_RECORD_BYTES, NULL, 0, &Record);
-    const BOOLEAN Usable = Status == STATUS_SUCCESS && MtkBtAddressValid(Data);
-    if (Usable)
-        RtlCopyMemory(Owner->FactoryAddress, Data, sizeof(Owner->FactoryAddress));
+    UCHAR Address[MTK_BT_ADDRESS_BYTES] = {0};
+    MTK_CONN_RADIO_NVRAM_INTERFACE Nvram;
+    NTSTATUS Status = ConnQueryRadioNvram(Owner->Target, &Nvram);
+    if (Status == STATUS_SUCCESS) {
+        Status = Nvram.Read(Nvram.Header.Context, ConnNvramBtAddress, Address, sizeof(Address));
+        Nvram.Header.InterfaceDereference(Nvram.Header.Context);
+    } else if (Status == STATUS_NOT_SUPPORTED) {
+        UCHAR *Data = ExAllocatePool2(POOL_FLAG_PAGED, MTK_BT_NVRAM_RECORD_BYTES, 'aB70');
+        if (!Data) return;
+        MTK_NV_RECORD Record;
+        Status = MtkNvReadRecord(NULL, "APCFG/APRDEB/BT_Addr", Data,
+                                 MTK_BT_NVRAM_RECORD_BYTES, NULL, 0, &Record);
+        if (Status == STATUS_SUCCESS) RtlCopyMemory(Address, Data, sizeof(Address));
+        RtlSecureZeroMemory(Data, MTK_BT_NVRAM_RECORD_BYTES);
+        ExFreePool(Data);
+    }
+    const BOOLEAN Usable = Status == STATUS_SUCCESS && MtkBtAddressValid(Address);
+    if (Usable) RtlCopyMemory(Owner->FactoryAddress, Address, sizeof(Address));
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
         "MtkBtif: factory address record status 0x%08lx usable %u\n", (ULONG)Status, (unsigned)Usable);
-    RtlSecureZeroMemory(Data, MTK_BT_NVRAM_RECORD_BYTES);
-    ExFreePool(Data);
+    Owner->FactoryAddressRead = TRUE;
 }
 
 NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
@@ -687,7 +698,7 @@ NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     BtifMark(Device, MtkBtifStageResources);
     BTIF_OWNER *Owner = BtifContext(Device);
     NTSTATUS Status = BtifPrepareHardware(Device, Owner, Raw, Translated, &Detail);
-    if (Status == STATUS_SUCCESS) BtifReadFactoryAddress(Owner);
+    if (Status == STATUS_SUCCESS) Owner->FactoryAddressRead = FALSE;
     else BtifFinish(Device, Status, Detail);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
@@ -1668,6 +1679,7 @@ static VOID BtifRecover(WDFDEVICE Device)
             BtifRecordFault(Device, MtkBtifStageStarted, Status, Detail);
             BtifDetach(Owner);
         }
+        if (!Owner->FactoryAddressRead) BtifReadFactoryAddress(Owner);
         Usable = BtifBringUp(Device);
         (void)KeSetEvent(&Owner->Settled, IO_NO_INCREMENT, FALSE);
     }

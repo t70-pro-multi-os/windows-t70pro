@@ -34,6 +34,7 @@ RADIO_PDO = PORT / "RadioPdo.c"
 SCO_PACKET = PORT / "ScoPacket.c"
 SCO_STREAM = PORT / "ScoStream.c"
 SCO_CVSD = PORT / "ScoCvsd.c"
+NV_DATA = [WINDOWS / "MtkNvData" / name for name in ("MtkNvData.c", "MtkExt4.c")]
 PMIC = [WINDOWS / "MtkSpm" / name for name in ("PmicClient.c", "PmicLeaseClient.c")]
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
@@ -169,7 +170,7 @@ def main():
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
         sources = (DRIVER, PORT / "ConnAcpiReady.c", BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
-                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, *PMIC, *CONN_CORE)
+                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, *PMIC, *CONN_CORE, *NV_DATA)
         objects = []
         for source in sources:
             obj = work / (source.stem + ".obj")
