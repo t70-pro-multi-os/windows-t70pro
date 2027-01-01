@@ -29,6 +29,7 @@
 #define BUTTONS_KPD_GSIV     138U
 #define BUTTONS_PMIC_TOPSTATUS 0x28U
 #define BUTTONS_POLL_MS      20U
+#define BUTTONS_IDLE_MS     100U
 #define BUTTONS_KEY_RETRY_MS 200U
 #define BUTTONS_EDGE_SLOTS   16U
 
@@ -78,6 +79,7 @@ typedef struct {
   WDFWORKITEM Work;
   WDFWORKITEM DiagWork;
   WDFTIMER Timer;
+  WDFTIMER IdleTimer;        /* screen on, keys on interrupts, no analog accessory */
   WDFTIMER KeyTimer;         /* only while dark and without a working PMIC interrupt */
   WDFTIMER RunningTimer;     /* selected under Lock */
   WDFINTERRUPT Interrupt;
@@ -142,7 +144,7 @@ typedef struct {
   ULONGLONG HeadsetRouteNotifyToken, HeadsetRouteNextToken;
   uint32_t HeadsetRouteNotifiedFlags;
   MTK_TYPEC_ACCESSORY_INTERFACE Port;
-  BOOLEAN PortRetry, PortPolling;
+  BOOLEAN PortRetry, PortPolling, AudioAttached;
   uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
   VHFHANDLE Media;
   BOOLEAN MediaDown, MediaReleasePending;
@@ -1058,6 +1060,7 @@ static VOID ButtonsPinsDrop(BUTTONS_DEVICE *D) {
 }
 
 static VOID ButtonsPortDrop(BUTTONS_DEVICE *D) {
+  D->AudioAttached = FALSE;
   (void)ButtonsIsolate(D);
   ButtonsPortForget(D);
   D->PortBackoffSequence = 0;
@@ -1343,6 +1346,7 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now, BOOLEAN *Publish
   if (D->AccdetRestorePending && !D->PinsSequence && !ButtonsIsolate(D)) return;
   if (D->HeadsetSession || !D->Core.VolumeBaselineValid || !ButtonsPortConnect(D, Now)) return;
   Sequence = ButtonsAudioSequence(D,&PowerFlags);
+  D->AudioAttached = Sequence != 0;
   if (Sequence != D->PortSequence) ButtonsPortForget(D);
   if ((D->PinsToken || D->AccdetRestorePending) &&
       !ButtonsRouteMatches(D,Sequence,PowerFlags) && !ButtonsIsolate(D)) {
@@ -1430,7 +1434,10 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now, BOOLEAN *Publish
   (void)MtkButtonsCoreSampleHeadset(&D->Core, &Sample, ButtonsNowMs());
 }
 
-/* The normal timer cannot wake an idle processor. PWK0 may hold the
+/* The screen-on timers cannot wake an idle processor. When both keys
+   have an interrupt path, only accessory discovery needs a background
+   check. Recover failed input or writes and sample attached headsets at
+   the original rate. PWK0 may hold the
    interface with its GPIO quarantined and never drain a single key. In
    that case keep a slower, bounded-delay check of the retained power key
    while the display is off. A working interrupt needs neither timer
@@ -1440,12 +1447,21 @@ static VOID ButtonsSelectTimer(BUTTONS_DEVICE *D) {
   BOOLEAN Dark = (BOOLEAN)InterlockedCompareExchange(&D->DisplayOff, 0, 0);
   BOOLEAN Retry = D->Core.Count && D->Core.Queue[D->Core.Head].QueuedMs != D->OpenTriedMs;
   WDFTIMER Next = D->Timer;
-  if (Dark) Next = (!D->KeyInterrupt || Retry) ? D->KeyTimer : NULL;
+  ULONG Period = BUTTONS_POLL_MS;
+  if (Dark) {
+    Next = (!D->KeyInterrupt || Retry) ? D->KeyTimer : NULL;
+    Period = BUTTONS_KEY_RETRY_MS;
+  } else if (D->IdleTimer && D->KeyInterrupt && D->InterruptPresent &&
+             D->Core.VolumeBaselineValid && !D->KpdInvalid && !Retry && !D->AudioAttached &&
+             !D->HeadsetSession && !D->PinsToken && !D->AccdetRestorePending) {
+    Next = D->IdleTimer;
+    Period = BUTTONS_IDLE_MS;
+  }
   if (!InterlockedCompareExchange(&D->Active, 0, 0) || Next == D->RunningTimer) return;
   if (D->RunningTimer) WdfTimerStop(D->RunningTimer, FALSE);
   D->RunningTimer = Next;
   D->DiagEventPending = TRUE;
-  if (Next) WdfTimerStart(Next, WDF_REL_TIMEOUT_IN_MS(Dark ? BUTTONS_KEY_RETRY_MS : BUTTONS_POLL_MS));
+  if (Next) WdfTimerStart(Next, WDF_REL_TIMEOUT_IN_MS(Period));
 }
 
 VOID ButtonsWork(WDFWORKITEM Work) {
@@ -1737,12 +1753,13 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
 
 static VOID ButtonsStopWork(BUTTONS_DEVICE *D) {
   InterlockedExchange(&D->Active, 0);
-  /* Finish any timer switch already in progress before either synchronous
+  /* Finish any timer switch already in progress before the synchronous
      stop. Active prevents a racing display notification from restarting it. */
   WdfWaitLockAcquire(D->Lock, NULL);
   D->RunningTimer = NULL;
   WdfWaitLockRelease(D->Lock);
   WdfTimerStop(D->Timer, TRUE);
+  if (D->IdleTimer) WdfTimerStop(D->IdleTimer, TRUE);
   WdfTimerStop(D->KeyTimer, TRUE);
   WdfWorkItemFlush(D->Work);
 }
@@ -1884,7 +1901,7 @@ static VOID PowerKeyDereference(PVOID Context) {
   BUTTONS_DEVICE *D = (BUTTONS_DEVICE *)Context;
   if (InterlockedDecrement(&D->KeyClients) == 0) {
     InterlockedExchange(&D->KeyDelivered, FALSE);
-    if (InterlockedCompareExchange(&D->DisplayOff, 0, 0)) ButtonsQueueWork(D);
+    ButtonsQueueWork(D);
   }
   HeadsetDereference(Context);
 }
@@ -2144,6 +2161,12 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
   if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+
+  WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_IDLE_MS);
+  TimerConfig.AutomaticSerialization = FALSE;
+  TimerConfig.TolerableDelay = TolerableDelayUnlimited;
+  /* If the optional idle timer cannot be created, the existing timer works. */
+  (void)WdfTimerCreate(&TimerConfig, &Attributes, &D->IdleTimer);
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_KEY_RETRY_MS);
   TimerConfig.AutomaticSerialization = FALSE;

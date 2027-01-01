@@ -131,6 +131,7 @@ static MTK_TYPEC_ACCESSORY_STATE PortState;
 #define TEST_DIAG_WORK ((WDFWORKITEM)(ULONG_PTR)0x1044)
 #define TEST_TIMER ((WDFTIMER)(ULONG_PTR)0x1005)
 #define TEST_KEY_TIMER ((WDFTIMER)(ULONG_PTR)0x1045)
+#define TEST_IDLE_TIMER ((WDFTIMER)(ULONG_PTR)0x1046)
 #define TEST_INTERRUPT ((WDFINTERRUPT)(ULONG_PTR)0x1006)
 #define TEST_LOCK ((WDFWAITLOCK)(ULONG_PTR)0x1007)
 #define TEST_RAW_LIST ((WDFCMRESLIST)(ULONG_PTR)0x1101)
@@ -172,8 +173,8 @@ static ULONG PowerKeyPublications;
 static NTSTATUS mWorkCreateStatus, mDiagWorkCreateStatus, mTimerCreateStatus, mInterruptCreateStatus;
 static ULONG mMapCalls, mUnmapCalls, mInterruptCreates, mDpcQueues;
 static ULONG mWorkEnqueues, mWorkFlushes, mTimerStarts, mTimerWaitStops;
-static BOOLEAN mKeyTimerRunning;
-static ULONG mKeyTimerDue;
+static BOOLEAN mKeyTimerRunning, mIdleTimerRunning;
+static ULONG mKeyTimerDue, mIdleTimerDue;
 static NTSTATUS mKeyTimerCreateStatus;
 static ULONG mKpdReads, mKpdWrites, mKpdWriteOffset[TEST_LOG], mKpdWriteValue[TEST_LOG];
 static BOOLEAN mKpdReadOffsets[TEST_REG_BYTES / 2U];
@@ -377,6 +378,11 @@ static NTSTATUS TestTimerCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_TIMER_CONFIG C
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Config != NULL && Config->EvtTimerFunc == ButtonsTimer && !Config->AutomaticSerialization);
   CHECK(Attributes != NULL && Attributes->ParentObject == TEST_DEVICE);
+  if (Config->Period == BUTTONS_IDLE_MS) {
+    CHECK(Config->TolerableDelay == TolerableDelayUnlimited && Timer == &mDevice.IdleTimer);
+    *Timer = TEST_IDLE_TIMER;
+    return STATUS_SUCCESS;
+  }
   if (Config->Period == BUTTONS_KEY_RETRY_MS) {
     CHECK(Config->TolerableDelay == 0 && Timer == &mDevice.KeyTimer);
     if (NT_SUCCESS(mKeyTimerCreateStatus)) *Timer = TEST_KEY_TIMER;
@@ -442,7 +448,7 @@ static WDFOBJECT TestWorkParent(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
 
 static WDFOBJECT TestTimerParent(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER);
+  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER || Timer == TEST_IDLE_TIMER);
   return TEST_DEVICE;
 }
 
@@ -500,8 +506,12 @@ static VOID TestWorkFlush(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
 
 static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGLONG DueTime) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(mLockHeld && mDevice.Active && !mKeyTimerRunning && !mTimerRunning);
-  if (Timer == TEST_KEY_TIMER) {
+  CHECK(mLockHeld && mDevice.Active && !mKeyTimerRunning && !mTimerRunning && !mIdleTimerRunning);
+  if (Timer == TEST_IDLE_TIMER) {
+    CHECK(DueTime == -(LONGLONG)BUTTONS_IDLE_MS * 10000LL);
+    mIdleTimerRunning = TRUE;
+    mIdleTimerDue = mNowMs + BUTTONS_IDLE_MS;
+  } else if (Timer == TEST_KEY_TIMER) {
     CHECK(DueTime == -(LONGLONG)BUTTONS_KEY_RETRY_MS * 10000LL);
     mKeyTimerRunning = TRUE;
     mKeyTimerDue = mNowMs + BUTTONS_KEY_RETRY_MS;
@@ -515,10 +525,11 @@ static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGL
 
 static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEAN Wait) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER);
+  CHECK(Timer == TEST_TIMER || Timer == TEST_KEY_TIMER || Timer == TEST_IDLE_TIMER);
   CHECK(Wait ? (!mLockHeld && !mDevice.Active) : mLockHeld);
   if (Wait) ++mTimerWaitStops;
-  BOOLEAN *Running = Timer == TEST_TIMER ? &mTimerRunning : &mKeyTimerRunning;
+  BOOLEAN *Running = Timer == TEST_TIMER ? &mTimerRunning :
+                     Timer == TEST_IDLE_TIMER ? &mIdleTimerRunning : &mKeyTimerRunning;
   BOOLEAN WasRunning = *Running;
   *Running = FALSE;
   return WasRunning;
@@ -1220,7 +1231,7 @@ static void TestReset(void) {
   mNowMs = 100000U;
   mIrql = PASSIVE_LEVEL;
   mLockHeld = mWorkPending = mDiagWorkPending = mInWork = FALSE;
-  mInterruptAlive = mTimerRunning = mKeyTimerRunning = FALSE;
+  mInterruptAlive = mTimerRunning = mKeyTimerRunning = mIdleTimerRunning = FALSE;
   mKeyTimerCreateStatus = STATUS_SUCCESS;
   mMapFailure = mInterruptNoHandle = FALSE;
   mDeviceCreateStatus = mLockCreateStatus = mTargetCreateStatus = STATUS_SUCCESS;
@@ -1296,6 +1307,12 @@ static void Tick(void) {
     ButtonsTimer(TEST_TIMER);
     mIrql = PASSIVE_LEVEL;
   }
+  if (mIdleTimerRunning && ButtonsDue(mNowMs, mIdleTimerDue)) {
+    mIdleTimerDue += BUTTONS_IDLE_MS;
+    mIrql = DISPATCH_LEVEL;
+    ButtonsTimer(TEST_IDLE_TIMER);
+    mIrql = PASSIVE_LEVEL;
+  }
   if (mKeyTimerRunning && ButtonsDue(mNowMs, mKeyTimerDue)) {
     mKeyTimerDue += BUTTONS_KEY_RETRY_MS;
     mIrql = DISPATCH_LEVEL;
@@ -1318,7 +1335,7 @@ static void Release(void) {
 
 static void ExitD0(void) {
   CHECK(ButtonsD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-  CHECK(!mTimerRunning && !mKeyTimerRunning && !mLockHeld);
+  CHECK(!mTimerRunning && !mKeyTimerRunning && !mIdleTimerRunning && !mLockHeld);
 }
 
 static void Start(BOOLEAN WithInterrupt, MALI_RESULT Query) {
@@ -3223,6 +3240,47 @@ static void TestDisplayOffPowerKey(void) {
   Release();
 }
 
+static void TestDisplayOnIdlePoll(void) {
+  PortPresent = TRUE;
+  PortState = (MTK_TYPEC_ACCESSORY_STATE){.Size = sizeof(PortState), .Sequence = 1};
+  Start(TRUE, MaliOk);
+  PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
+  Run(BUTTONS_PMIC_RETRY_MS);
+  CHECK(mTimerRunning && !mIdleTimerRunning);
+  CHECK(PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mDevice.KeyInterrupt && mIdleTimerRunning && !mTimerRunning);
+  ULONG Ticks = (ULONG)mDevice.TimerTicks;
+  Run(1000);
+  CHECK((ULONG)mDevice.TimerTicks == Ticks + 10 && mIdleTimerRunning);
+
+  /* IRQ input is delivered before the next accessory poll. */
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mInbox[MtkButtonVolumeUp] && (ULONG)mDevice.TimerTicks == Ticks + 10);
+  SetKeys(0);
+  Interrupt();
+  RunPendingWork();
+  CHECK(!mInbox[MtkButtonVolumeUp]);
+
+  PortState.Kind = MtkTypecAccessoryAudio;
+  ++PortState.Sequence;
+  Run(BUTTONS_IDLE_MS);
+  CHECK(mDevice.AudioAttached && mTimerRunning && !mIdleTimerRunning);
+  PortState.Kind = MtkTypecAccessoryNone;
+  ++PortState.Sequence;
+  Tick();
+  CHECK(!mDevice.AudioAttached && !mTimerRunning && mIdleTimerRunning);
+
+  PowerKey.Header.InterfaceDereference(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(!mDevice.KeyInterrupt && mTimerRunning && !mIdleTimerRunning);
+  ExitD0();
+  Release();
+  PortPresent = FALSE;
+}
+
 int TestMain(void) {
   TestInstallWdfFunctions();
   TestDeviceAddAndFailures();
@@ -3241,6 +3299,7 @@ int TestMain(void) {
   TestKeyLeaseAfterFirmwareRestart();
   TestPowerKeyPath();
   TestDisplayOffPowerKey();
+  TestDisplayOnIdlePoll();
   TestKeypadInterruptOnly();
   TestTargetLifecycle();
   TestTargetRemoval();
