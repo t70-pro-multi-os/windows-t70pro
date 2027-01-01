@@ -53,8 +53,8 @@
 /* MbbCx.sys waits 10 s for the first DEVICE_CAPS and drops the adapter
    without it. */
 #define MBIM_CORE_CAPS_WAIT_MS 8000U
-/* Bound the wait for RF and packet registration before starting CONNECT. */
-#define MBIM_CORE_STANDBY_CONNECT_WAIT_MS 20000U
+/* Bound the wait for subscriber readiness, RF and packet registration. */
+#define MBIM_CORE_CONNECT_WAIT_MS 20000U
 /* "MB miniport driver performance requirements": PDP activation. */
 #define MBIM_CORE_INTERFACE_WAIT_MS 10000U
 
@@ -277,6 +277,7 @@ typedef struct {
     struct {
       uint32_t SessionId;
       MBIM_CORE_ACCESS Access;
+      bool WaitForSubscriber; /* CONNECT arrived during initial readiness */
     } Connect;
     struct {
       MBIM_CORE_ATTACH Contexts[MBIM_CORE_ATTACH_CONTEXTS];

@@ -5531,6 +5531,21 @@ static bool AtReady(const MBIM_CORE *C) {
   return C->ModemState == MbimModemReady && C->InitDone && !C->TransportDown;
 }
 
+static uint32_t SubscriberStatus(const MBIM_CORE *C) {
+  switch (C->ReadyState) {
+  case MBIM_SUBSCRIBER_READY_INITIALIZED:
+    return MBIM_STATUS_SUCCESS;
+  case MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED:
+    return MBIM_STATUS_SIM_NOT_INSERTED;
+  case MBIM_SUBSCRIBER_READY_BAD_SIM:
+    return MBIM_STATUS_BAD_SIM;
+  case MBIM_SUBSCRIBER_READY_DEVICE_LOCKED:
+    return MBIM_STATUS_PIN_REQUIRED;
+  default:
+    return MBIM_STATUS_NOT_INITIALIZED;
+  }
+}
+
 /* Answers a command that needs the modem while the modem is not ready. */
 static void AnswerNotReady(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
   MW W;
@@ -5592,10 +5607,20 @@ static void CancelPendingActivations(MBIM_CORE *C, uint32_t Session, uint32_t St
 static uint32_t DeferredActivationError(const MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
   if (Cmd->SimGeneration != C->SimGeneration || C->SimAbsent)
     return MBIM_STATUS_SIM_NOT_INSERTED;
-  if (!AtReady(C))
+  const bool WaitForSubscriber = Cmd->P.Connect.WaitForSubscriber;
+  if (!AtReady(C) &&
+      !(WaitForSubscriber && C->ModemState == MbimModemReady &&
+        C->InitPending && !C->TransportDown))
     return MBIM_STATUS_NOT_INITIALIZED;
   if (!DataOwner(C))
     return MBIM_STATUS_BUSY;
+  if (WaitForSubscriber) {
+    if (C->ReadyState != MBIM_SUBSCRIBER_READY_NOT_INITIALIZED &&
+        C->ReadyState != MBIM_SUBSCRIBER_READY_INITIALIZED)
+      return SubscriberStatus(C);
+    if (C->Now >= Cmd->DueMs && C->ReadyState != MBIM_SUBSCRIBER_READY_INITIALIZED)
+      return MBIM_STATUS_NOT_INITIALIZED;
+  }
   if (C->Now < Cmd->DueMs)
     return MBIM_STATUS_SUCCESS;
   if (!C->DesiredRadioOn || !C->SwRadioOn)
@@ -5655,7 +5680,7 @@ static bool PeerChangingRadio(const MBIM_CORE *C) {
 }
 
 static bool CanStartDeferredActivation(const MBIM_CORE *C) {
-  return !C->At.Draining && C->DesiredRadioOn &&
+  return AtReady(C) && !C->At.Draining && C->DesiredRadioOn &&
          C->AcceptedRadioOn && C->SwRadioOn &&
          C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED && !C->SubscriberAt &&
          C->Stats.RecoveryPhase == RecoveryIdle && RegKind(C->Reg[REG_PS].Stat) <= 1U &&
@@ -5697,10 +5722,11 @@ static bool BlockActivation(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
   } else if (C->Stats.RecoveryPhase == RecoveryPacket) {
     ScheduleActivationRecovery(C, false);
     Status = MBIM_STATUS_NOT_REGISTERED;
-  } else if (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE || C->SubscriberAt) {
-    if (C->DesiredRadioOn && C->SwRadioOn && !C->SubscriberAt &&
+  } else if (C->ReadyState != MBIM_SUBSCRIBER_READY_INITIALIZED || C->SubscriberAt) {
+    if (C->ReadyState == MBIM_SUBSCRIBER_READY_FAILURE &&
+        C->DesiredRadioOn && C->SwRadioOn && !C->SubscriberAt &&
         C->Op.Routine != RtSubscriber) RecoverSubscriber(C);
-    Status = MBIM_STATUS_NOT_INITIALIZED;
+    Status = C->SubscriberAt ? MBIM_STATUS_NOT_INITIALIZED : SubscriberStatus(C);
   } else return false;
   ReplyActivation(C, Cmd, Status);
   C->Stats.ActivationBlocked++;
@@ -5718,6 +5744,37 @@ static uint32_t RunnableJobs(const MBIM_CORE *C) {
   if (C->Cpin == CpinNoReply && C->SubscriberAt)
     Jobs &= ~(JOB_REGISTRATION | JOB_INITIAL_REGISTRATION | JOB_DEFERRED_REGISTRATION | JOB_SIGNAL);
   return Jobs;
+}
+
+static bool IsHostImsAccess(const MBIM_CORE_ACCESS *Access) {
+  static const uint8_t Ims[16] = MBIM_CONTEXT_TYPE_IMS_BYTES;
+  const char *Apn = Access->Apn;
+  /* The host may also submit a qualified IMS APN as an Internet context. */
+  return UuidEqual(Access->ContextType, Ims) ||
+         (Lower(Apn[0]) == 'i' && Lower(Apn[1]) == 'm' && Lower(Apn[2]) == 's' &&
+          (Apn[3] == '\0' || Apn[3] == '.'));
+}
+
+static void ResolveConnectAccess(MBIM_CORE *C, MBIM_CORE_ACCESS *Access) {
+  /* A blank APN requests the SIM's current provisioned context. Resolve
+     it when the request runs, after the SIM has been identified. */
+  if (Access->Apn[0] == '\0') {
+    const MBIM_CORE_PROVISIONED *Prov =
+        ProvisionedFindType(C, Access->ContextType);
+    if (Prov != NULL && Prov->Access.Apn[0] != '\0') {
+      StrSet(Access->Apn, sizeof(Access->Apn), Prov->Access.Apn,
+             StrLen(Prov->Access.Apn, sizeof(Prov->Access.Apn) - 1U));
+      if (Access->User[0] == '\0' && Access->Password[0] == '\0' &&
+          Access->Auth == MBIM_AUTH_PROTOCOL_NONE) {
+        StrSet(Access->User, sizeof(Access->User), Prov->Access.User,
+               StrLen(Prov->Access.User, sizeof(Prov->Access.User) - 1U));
+        StrSet(Access->Password, sizeof(Access->Password),
+               Prov->Access.Password,
+               StrLen(Prov->Access.Password, sizeof(Prov->Access.Password) - 1U));
+        Access->Auth = Prov->Access.Auth;
+      }
+    }
+  }
 }
 
 static bool PendingRunnable(const MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
@@ -5776,10 +5833,21 @@ static bool StartNextOp(MBIM_CORE *C) {
         PendingRemove(C, I);
         return true;
       }
-      if (!Switch && C->Pending[I].Routine == RtConnect && AtReady(C) &&
-          BlockActivation(C, &C->Pending[I])) {
-        PendingRemove(C, I);
-        return true;
+      MBIM_CORE_COMMAND *Pending = &C->Pending[I];
+      if (Pending->Routine == RtConnect && AtReady(C)) {
+        if (!Switch && BlockActivation(C, Pending)) {
+          PendingRemove(C, I);
+          return true;
+        }
+        MBIM_CORE_ACCESS *Access = &Pending->P.Connect.Access;
+        if (C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED)
+          ResolveConnectAccess(C, Access);
+        if (C->Config.BlockHostIms && IsHostImsAccess(Access)) {
+          C->Stats.HostImsBlocks++;
+          SendDone(C, Pending, MBIM_STATUS_CONTEXT_NOT_SUPPORTED, NULL);
+          PendingRemove(C, I);
+          return true;
+        }
       }
       if (!Switch && Dual(C) && C->Routes->Executors == SIM_COUNT && AtReady(C) &&
           C->Pending[I].Routine == RtConnect &&
@@ -5941,25 +6009,29 @@ static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   else if (Routine == RtConnect) {
     /* A newer CONNECT owns any queued request for its session. */
     CancelPendingActivations(C, Cmd->P.Connect.SessionId, MBIM_STATUS_BUSY);
-    if (AtReady(C)) {
-      const bool StandbyReconnect =
-          C->StandbyDataInterrupted && (C->Standby & MbimStandbySessionEnded);
-      const bool AwaitingRadio = C->DesiredRadioOn &&
-          (!C->SwRadioOn || C->Stats.RecoveryPhase != RecoveryIdle);
-      if ((StandbyReconnect || AwaitingRadio) && DataOwner(C) &&
-          C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
-          !CanStartDeferredActivation(C)) {
-        /* Reserve room for the radio ON needed to complete this request. */
-        if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS - 1U) {
-          ReplyActivation(C, Cmd, MBIM_STATUS_BUSY);
-          C->Stats.ActivationBlocked++;
-          return;
-        }
-        Cmd->DueMs = C->Now + MBIM_CORE_STANDBY_CONNECT_WAIT_MS;
-        C->Stats.ActivationDeferred++;
-      } else if (BlockActivation(C, Cmd)) {
+    const bool WaitForSubscriber = C->ModemState == MbimModemReady &&
+        !C->TransportDown && C->DesiredRadioOn && !C->SimAbsent &&
+        C->ReadyState == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
+    const bool StandbyReconnect =
+        C->StandbyDataInterrupted && (C->Standby & MbimStandbySessionEnded);
+    const bool AwaitingRadio = C->DesiredRadioOn &&
+        (!C->SwRadioOn || C->Stats.RecoveryPhase != RecoveryIdle);
+    const bool WaitForRadio = AtReady(C) && (StandbyReconnect || AwaitingRadio) &&
+        C->ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED &&
+        !CanStartDeferredActivation(C);
+    if (DataOwner(C) && (WaitForSubscriber || WaitForRadio)) {
+      /* A CONNECT can arrive before the AT initialization or SIM read
+         finishes. Keep the same host request and reserve one radio slot. */
+      if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS - 1U) {
+        ReplyActivation(C, Cmd, MBIM_STATUS_BUSY);
+        C->Stats.ActivationBlocked++;
         return;
       }
+      Cmd->P.Connect.WaitForSubscriber = WaitForSubscriber;
+      Cmd->DueMs = C->Now + MBIM_CORE_CONNECT_WAIT_MS;
+      C->Stats.ActivationDeferred++;
+    } else if (AtReady(C) && BlockActivation(C, Cmd)) {
+      return;
     }
   }
   /* These queries can be answered while RtInit is still using the AT port. */
@@ -6089,15 +6161,6 @@ static uint32_t InAccess(const uint8_t *B, size_t Len, size_t Base, size_t Off,
   return MBIM_STATUS_SUCCESS;
 }
 
-static bool IsHostImsAccess(const MBIM_CORE_ACCESS *Access) {
-  static const uint8_t Ims[16] = MBIM_CONTEXT_TYPE_IMS_BYTES;
-  const char *Apn = Access->Apn;
-  /* The host may also submit a qualified IMS APN as an Internet context. */
-  return UuidEqual(Access->ContextType, Ims) ||
-         (Lower(Apn[0]) == 'i' && Lower(Apn[1]) == 'm' && Lower(Apn[2]) == 's' &&
-          (Apn[3] == '\0' || Apn[3] == '.'));
-}
-
 static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
                              const uint8_t *Info, size_t Len) {
   MBIM_CORE_ACCESS *Access = &Cmd->P.Connect.Access;
@@ -6119,23 +6182,6 @@ static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
     SendDone(C, Cmd, Status, NULL);
     return;
   }
-  if (Access->Apn[0] == '\0') {
-    const MBIM_CORE_PROVISIONED *Prov =
-        ProvisionedFindType(C, Access->ContextType);
-    if (Prov != NULL && Prov->Access.Apn[0] != '\0') {
-      StrSet(Access->Apn, sizeof(Access->Apn), Prov->Access.Apn,
-             StrLen(Prov->Access.Apn, sizeof(Prov->Access.Apn) - 1U));
-      if (Access->User[0] == '\0' && Access->Password[0] == '\0' &&
-          Access->Auth == MBIM_AUTH_PROTOCOL_NONE) {
-        StrSet(Access->User, sizeof(Access->User), Prov->Access.User,
-               StrLen(Prov->Access.User, sizeof(Prov->Access.User) - 1U));
-        StrSet(Access->Password, sizeof(Access->Password),
-               Prov->Access.Password,
-               StrLen(Prov->Access.Password, sizeof(Prov->Access.Password) - 1U));
-        Access->Auth = Prov->Access.Auth;
-      }
-    }
-  }
   if (C->Config.BlockHostIms && IsHostImsAccess(Access)) {
     C->Stats.HostImsBlocks++;
     SendDone(C, Cmd, MBIM_STATUS_CONTEXT_NOT_SUPPORTED, NULL);
@@ -6144,25 +6190,10 @@ static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
   Queue(C, Cmd, RtConnect);
 }
 
-static uint32_t ProvisionedSimStatus(const MBIM_CORE *C) {
-  switch (C->ReadyState) {
-  case MBIM_SUBSCRIBER_READY_INITIALIZED:
-    return MBIM_STATUS_SUCCESS;
-  case MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED:
-    return MBIM_STATUS_SIM_NOT_INSERTED;
-  case MBIM_SUBSCRIBER_READY_BAD_SIM:
-    return MBIM_STATUS_BAD_SIM;
-  case MBIM_SUBSCRIBER_READY_DEVICE_LOCKED:
-    return MBIM_STATUS_PIN_REQUIRED;
-  default:
-    return MBIM_STATUS_NOT_INITIALIZED;
-  }
-}
-
 static void HandleProvisionedContexts(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
                                       const uint8_t *Info, size_t Len) {
   const bool Set = Cmd->CommandType == MBIM_COMMAND_TYPE_SET;
-  uint32_t Status = ProvisionedSimStatus(C);
+  uint32_t Status = SubscriberStatus(C);
   MW W;
   if (Status != MBIM_STATUS_SUCCESS) {
     SendDone(C, Cmd, Status, NULL);

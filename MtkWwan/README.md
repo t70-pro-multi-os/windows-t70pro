@@ -163,6 +163,12 @@ another check on a failed line. Absent and PIN-locked cards stay untouched.
 Starting in 0.1.5.65, a bare ERROR on the subscriber read after a usable SIM
 status also follows that retry schedule before Windows sees a failure.
 
+In 0.1.5.66, an early CONNECT on the selected data SIM waits for
+subscriber readiness and packet registration using the existing 20-second
+deadline. For a request with no APN, the driver resolves the current
+SIM's provisioned context when starting activation. SIM removal cancels
+the request.
+
 Zero-based DWORDs 35 through 38 in MtkMdmMbimDiag record the recovery
 phase (0 idle, 1 waiting for RF, 2 waiting for packet registration), the
 number of failed radio-off requests, the number of activations blocked

@@ -2703,6 +2703,68 @@ static const uint8_t *ProvisionedAt(const uint8_t *Info, uint32_t Index, uint32_
   return Ctx;
 }
 
+/* The first Windows client may send CONNECT while AT initialization
+ * is still in progress. It has no previously saved APN on a clean OS. */
+static void CheckConnectDuringInit(void) {
+  Initialize();
+  Discard();
+  Modem("+EIND: 128\r\n");
+  MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Internet, "", "", "",
+          MBIM_AUTH_PROTOCOL_NONE, MBIM_CONTEXT_IP_TYPE_DEFAULT);
+  const uint32_t Request = Tid;
+  Handshake();
+  Settings();
+  Expect("AT+CPIN?", "+CPIN: READY\r\n" OK);
+  Expect("AT+CIMI", "450050000000001\r\n" OK);
+  Expect("AT+ICCID?", "+ICCID: 8901000000000000001F\r\n" OK);
+  Expect("AT+CNUM", OK);
+  AttachDefault();
+  Registration();
+
+  /* The original request uses the APN derived once the SIM is known. */
+  Expect("AT+EAPNLOCK=1", OK);
+  Expect("AT+EAPNSET", OK);
+  Expect("AT+EAPNSET=\"lte.sktelecom.com\",1,\"\",\"\"", OK);
+  Expect(PARAMETERS("lte.sktelecom.com", "2", "default", "IPV4V6", "0"), OK);
+  Expect("AT+EAPNLOCK=0", OK);
+  Expect("AT+EAPNACT=1,\"lte.sktelecom.com\",\"default\",0",
+         "+EIF: 202,ifup,1,10.5.6.7,1450\r\n+CGEV: ME PDN ACT 7\r\n" OK);
+  Expect("AT+EIF=202, \"ifst\", \"up\", 1", OK);
+  Expect("AT+EPDN=7,\"ifst\",20", "+EPDN: 7, \"new\", 7, 202, 1450, 1, \"10.5.6.7\"\r\n" OK);
+  Expect("AT+CGCONTRDP=7", OK);
+  const uint8_t *Info = AnswerTransaction(Request, MBIM_STATUS_SUCCESS);
+  assert(Info && Get32(Info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED && Port.LinkUp == 1);
+  SmsSetup();
+  ImsQuery();
+  Expect("AT+ECSQ", OK);
+  Idle();
+}
+
+static void CheckInitConnectCancelled(void) {
+  for (unsigned Remove = 0; Remove < 2; ++Remove) {
+    Initialize();
+    Discard();
+    Modem("+EIND: 128\r\n");
+    MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+    Connect(0, MBIM_ACTIVATION_COMMAND_ACTIVATE, Internet, "", "", "",
+            MBIM_AUTH_PROTOCOL_NONE, MBIM_CONTEXT_IP_TYPE_DEFAULT);
+    assert(Core.PendingCount == 1);
+    if (Remove) {
+      Modem("+CPIN: REMOVED\r\n");
+      assert(Answer(MBIM_STATUS_SIM_NOT_INSERTED));
+    } else {
+      Expect("AT", "");
+      const uint64_t Due = Core.Pending[0].DueMs;
+      Tick((uint32_t)(Due - Now - 1U));
+      assert(Core.PendingCount == 1);
+      Tick(1);
+      assert(Answer(MBIM_STATUS_NOT_INITIALIZED));
+    }
+    assert(!Core.PendingCount && !Port.LinkUp);
+  }
+}
+
 static void CheckProvisionedContexts(void) {
   static const uint8_t None[16] = MBIM_CONTEXT_TYPE_NONE_BYTES;
   static const uint8_t Mms[16] = MBIM_CONTEXT_TYPE_MMS_BYTES;
@@ -2922,6 +2984,8 @@ int main(void) {
   CheckRefusals();
   CheckNetworkRelease();
   CheckLteAttach();
+  CheckConnectDuringInit();
+  CheckInitConnectCancelled();
   CheckProvisionedContexts();
   CheckServices();
   CheckNetworkNoticeRetry();
