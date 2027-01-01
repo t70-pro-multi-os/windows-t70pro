@@ -113,13 +113,12 @@ static void TestView(uint32_t Block, uint32_t Chunk) {
   MtkGptViewInit(&V,Block);
   CHECK(!MtkGptViewRead(&V,2,D.ArrayBlocks,At(&D,2)) && !memcmp(D.Disk,Truth.Disk,(size_t)D.Blocks*Block));
   N=ReadAll(&V,&D,Chunk);
-  CHECK(N==2*23 && V.Array[0].Known && V.Array[1].Known && V.Shown==N);
+  CHECK(N==2*21 && V.Array[0].Known && V.Array[1].Known && V.Shown==N);
   CHECK(HeaderOk(&D,1) && HeaderOk(&D,Last) && !memcmp(At(&D,1),At(&Truth,1),Block) && !memcmp(At(&D,Last),At(&Truth,Last),Block));
   for(I=0;I<27;I++) {
     const uint8_t *E=At(&D,2)+(size_t)I*MTK_GPT_ENTRY_BYTES,*T=At(&Truth,2)+(size_t)I*MTK_GPT_ENTRY_BYTES;
     uint64_t Want=G64(T+48);
     if(I<19) Want^=MtkGptViewMask[6];
-    else if(I<=20) Want^=MtkGptViewMask[2]; /* super and userdata are hidden but removable. */
     if(I==25) Want^=MtkGptViewMask[0];
     if(I==26) Want^=MtkGptViewMask[5];
     CHECK(G64(E+48)==Want && !memcmp(E,T,48) && !memcmp(E+56,T+56,72));
@@ -133,7 +132,7 @@ static void TestView(uint32_t Block, uint32_t Chunk) {
     DISK W=D; uint8_t *Copy=malloc((size_t)D.Blocks*Block); W.Disk=Copy;
     memcpy(Copy,D.Disk,(size_t)D.Blocks*Block);
     N=MtkGptViewWrite(&V,1,1+D.ArrayBlocks,At(&W,1))+MtkGptViewWrite(&V,Last-D.ArrayBlocks,D.ArrayBlocks+1,At(&W,Last-D.ArrayBlocks));
-    CHECK(N==2*23 && !memcmp(Copy,Truth.Disk,(size_t)D.Blocks*Block));
+    CHECK(N==2*21 && !memcmp(Copy,Truth.Disk,(size_t)D.Blocks*Block));
     /* Data blocks are never touched, whatever they hold. */
     memcpy(At(&W,100),At(&D,2),Block);
     CHECK(!MtkGptViewWriteTouches(&V,100,1) && !MtkGptViewWrite(&V,100,1,At(&W,100)) && !memcmp(At(&W,100),At(&D,2),Block));
@@ -201,7 +200,7 @@ static void TestRewrite(uint32_t Block, int HeaderFirst) {
     }
     memcpy(W.Disk,Out,(size_t)D.Blocks*Block); free(Out);
   }
-  CHECK(HeaderOk(&W,1) && HeaderOk(&W,Last) && V.Restored==2*22);
+  CHECK(HeaderOk(&W,1) && HeaderOk(&W,Last) && V.Restored==2*20);
   for(I=0;I<27;I++) {
     const uint8_t *T=At(&Truth,2)+(size_t)I*MTK_GPT_ENTRY_BYTES,*P=FindId(&W,2,T+16),*B=FindId(&W,Last-D.ArrayBlocks,T+16);
     if(I==5) { CHECK(!P && !B); continue; }
@@ -248,11 +247,11 @@ static void TestWindowsHeader(uint32_t Block) {
   Bytes=(size_t)(1+D.ArrayBlocks)*Block; Out=malloc(Bytes); H=Out;
   memcpy(Out,At(&D,1),Bytes);
   P64(H+72,First-D.ArrayBlocks); P32(H+16,0); P32(H+16,MtkGptCrc32(H,92));
-  CHECK(MtkGptViewWrite(&V,1,1+D.ArrayBlocks,Out)==23 && V.HeadersFixed==1);
+  CHECK(MtkGptViewWrite(&V,1,1+D.ArrayBlocks,Out)==21 && V.HeadersFixed==1);
   CHECK(G64(H+72)==2 && !memcmp(Out,At(&Truth,1),Bytes) && V.Array[0].Lba==2);
   /* A consistent header is left alone. */
   memcpy(Out,At(&D,1),Bytes);
-  CHECK(MtkGptViewWrite(&V,1,1+D.ArrayBlocks,Out)==23 && V.HeadersFixed==1 && !memcmp(Out,At(&Truth,1),Bytes));
+  CHECK(MtkGptViewWrite(&V,1,1+D.ArrayBlocks,Out)==21 && V.HeadersFixed==1 && !memcmp(Out,At(&Truth,1),Bytes));
   /* So is one whose entries in the transfer do not match its entry CRC, and
    * a header written alone. */
   memcpy(Out,At(&D,1),Bytes);
@@ -282,7 +281,8 @@ static void TestGuard(uint32_t Block) {
   Build(&D,Block,128,4096); Last=D.Blocks-1; AB=D.ArrayBlocks;
   Nvram=2+AB+2*18; Super=2+AB+2*19;
   MtkGptViewInit(&V,Block);
-  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)));
+  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)) &&
+        V.WriteReject==MtkGptWriteUnverified && V.WriteRejectDetail==1);
   CHECK(!MtkGptViewUnmapAllowed(&V,0,1+AB));
   MtkGptViewRead(&V,1,1,At(&D,1));
   CHECK(MtkGptViewCheckLayout(&V,At(&D,2),AB*Block));
@@ -315,7 +315,8 @@ static void TestGuard(uint32_t Block) {
   P64(P+Block+21*MTK_GPT_ENTRY_BYTES+32,Nvram);
   P64(P+Block+21*MTK_GPT_ENTRY_BYTES+40,Nvram+1);
   Reseal(P,P+Block,D.Count);
-  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P)); Refused++;
+  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P) &&
+        V.WriteReject==MtkGptWriteOverlappingPartition && V.WriteRejectDetail==21); Refused++;
   /* The converted layout as read, and with a Windows partition deleted: primary (header first) and
    * backup (entries first) pass; so does Windows' wrong entry LBA. */
   memcpy(P,At(&D,1),Bytes); memcpy(B,At(&D,Last-AB),Bytes);
@@ -360,6 +361,111 @@ static void TestGuard(uint32_t Block) {
   CHECK(V.Refused==Refused);
   free(P); free(B); free(Zero); free(D.Disk);
 }
+/* Stock MTK LU2 table has 61 entries (2 blocks of 4 KiB = 64 slots) with
+ * FirstUsable=8 and LastUsable=Last-3:
+ *  - CheckLayout computes the 64-entry padded CRC;
+ *  - Read presents 64 entries on both headers with trailing slots zeroed so
+ *    Windows has enough slots for ESP+MSR+OS+WinRE and writes exact CRCs;
+ *  - A raw 61-entry write carrying Windows' 64-entry sector-padded CRC is
+ *    also accepted and repaired to Count=64 (and Primary EntryLBA=2) on both
+ *    primary and backup headers;
+ *  - Deleting super+userdata and adding 4 Windows partitions (63 total)
+ *    passes while deleting or overlapping any of the 59 firmware entries fails. */
+static void TestStock61To64(void) {
+  DISK D; MTK_GPT_VIEW V; uint64_t Last,FirstUsable=8,LastUsable,Lba;
+  uint32_t I,AB,Refused=0,PerBlock=4096/MTK_GPT_ENTRY_BYTES;
+  uint8_t *P,*B,*H; size_t Bytes;
+  D.Block=4096; D.Count=61; D.Blocks=4096; Last=D.Blocks-1;
+  D.ArrayBlocks=(D.Count*MTK_GPT_ENTRY_BYTES+D.Block-1)/D.Block; AB=D.ArrayBlocks;
+  CHECK(AB==2 && PerBlock==32);
+  LastUsable=Last-1-AB;
+  D.Disk=calloc((size_t)D.Blocks,D.Block);
+  Lba=FirstUsable;
+  for(I=0;I<61;I++) {
+    char N[16];
+    if(I==58) strcpy(N,"super");
+    else if(I==59) strcpy(N,"userdata");
+    else if(I==60) strcpy(N,"flashinfo");
+    else snprintf(N,sizeof(N),"fw_%u",I+1);
+    Entry(At(&D,2)+(size_t)I*MTK_GPT_ENTRY_BYTES,BasicData,I+1,Lba,Lba+15,0,N);
+    Lba+=16;
+  }
+  /* Old bytes after slot 60 lie outside the validated table. Only the
+   * Windows view clears them before announcing the three spare slots. */
+  At(&D,3)[29*MTK_GPT_ENTRY_BYTES]=0xaa;
+  memcpy(At(&D,Last-AB),At(&D,2),(size_t)AB*D.Block);
+  Header(&D,1,Last,2); Header(&D,Last,1,Last-AB);
+  SetFirst(&D,FirstUsable);
+  MtkGptViewInit(&V,D.Block);
+  MtkGptViewRead(&V,1,1,At(&D,1));
+  CHECK(G32(At(&D,1)+80)==61 && !V.Writable && !V.PaddedCount);
+  CHECK(MtkGptViewCheckLayout(&V,At(&D,2),(size_t)AB*D.Block));
+  CHECK(V.Writable && V.KeptCount==59 && V.OrigCount==61 && V.PaddedCount==64 &&
+        V.FirstUsable==FirstUsable && V.LastUsable==LastUsable);
+  /* Now Windows reads both primary and backup GPTs: sees Count=64 with valid CRCs. */
+  Bytes=(size_t)(1+AB)*D.Block; P=malloc(Bytes); B=malloc(Bytes);
+  memcpy(P,At(&D,1),Bytes); memcpy(B,At(&D,Last-AB),Bytes);
+  CHECK(MtkGptViewRead(&V,1,1,P)==0 && G32(P+80)==64 && G32(P+88)==V.PaddedCrc);
+  CHECK(MtkGptViewRead(&V,2,AB,P+D.Block)==59);
+  CHECK(MtkGptCrc32(P+D.Block,64*MTK_GPT_ENTRY_BYTES)==G32(P+88));
+  CHECK(MtkGptViewRead(&V,Last,1,B+(size_t)AB*D.Block)==0 && G32(B+(size_t)AB*D.Block+80)==64);
+  CHECK(MtkGptViewRead(&V,Last-AB,AB,B)==59);
+  CHECK(MtkGptCrc32(B,64*MTK_GPT_ENTRY_BYTES)==G32(B+(size_t)AB*D.Block+88));
+  CHECK(At(&D,3)[29*MTK_GPT_ENTRY_BYTES]==0xaa && At(&D,Last-1)[29*MTK_GPT_ENTRY_BYTES]==0xaa);
+  CHECK(!G64(P+D.Block+58*MTK_GPT_ENTRY_BYTES+48) && !G64(P+D.Block+59*MTK_GPT_ENTRY_BYTES+48));
+  /* Raw 61-entry write carrying Windows' 64-entry CRC and elba=6 passes and is repaired. */
+  {
+    uint8_t *RawP=malloc(Bytes), *RawB=malloc(Bytes);
+    memcpy(RawP,P,Bytes); memcpy(RawB,B,Bytes);
+    Drop(RawP+D.Block,64,58); /* delete super */
+    Drop(RawB,64,58);
+    P32(RawP+80,61); P64(RawP+72,FirstUsable-AB);
+    P32(RawP+88,MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES));
+    P32(RawP+16,0); P32(RawP+16,MtkGptCrc32(RawP,92));
+    H=RawB+(size_t)AB*D.Block;
+    P32(H+80,61); P32(H+88,MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES));
+    P32(H+16,0); P32(H+16,MtkGptCrc32(H,92));
+    CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,RawP));
+    CHECK(MtkGptViewWriteAllowed(&V,Last-AB,1+AB,RawB));
+    /* Non-zero byte past slot 60 with Count=61 must be refused. */
+    RawP[D.Block+61*MTK_GPT_ENTRY_BYTES]=1;
+    P32(RawP+88,MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES));
+    P32(RawP+16,0); P32(RawP+16,MtkGptCrc32(RawP,92));
+    CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,RawP) &&
+          V.WriteReject==MtkGptWriteBadArray && V.WriteRejectDetail==61); Refused++;
+    RawP[D.Block+61*MTK_GPT_ENTRY_BYTES]=0;
+    P32(RawP+88,MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES));
+    P32(RawP+16,0); P32(RawP+16,MtkGptCrc32(RawP,92));
+    CHECK(MtkGptViewWrite(&V,1,1+AB,RawP)==59 && V.HeadersFixed==1);
+    CHECK(G32(RawP+80)==64 && G64(RawP+72)==2 &&
+          MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES)==G32(RawP+88));
+    CHECK(MtkGptViewWrite(&V,Last-AB,1+AB,RawB)==59 && V.HeadersFixed==2);
+    CHECK(G32(H+80)==64 && G64(H+72)==Last-AB &&
+          MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES)==G32(H+88));
+    free(RawP); free(RawB);
+  }
+  /* Delete both super and userdata, then create 4 Windows partitions (ESP+MSR+OS+WinRE = 63). */
+  Drop(P+D.Block,64,58); Drop(P+D.Block,64,58); /* removes super and userdata; flashinfo is now 58 */
+  {
+    uint64_t Base=FirstUsable+58*16;
+    Entry(P+D.Block+59*MTK_GPT_ENTRY_BYTES,Esp,201,Base,Base+3,0,"EFI system partition");
+    Entry(P+D.Block+60*MTK_GPT_ENTRY_BYTES,BasicData,202,Base+4,Base+7,0,"Microsoft reserved partition");
+    Entry(P+D.Block+61*MTK_GPT_ENTRY_BYTES,BasicData,203,Base+8,Base+23,0,"Basic data partition");
+    Entry(P+D.Block+62*MTK_GPT_ENTRY_BYTES,BasicData,204,Base+24,Base+31,0,"Basic data partition");
+    P64(P+72,FirstUsable-AB);
+    Reseal(P,P+D.Block,64);
+    CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,P));
+    /* Overlapping flashinfo (Base+32) must still be refused. */
+    P64(P+D.Block+62*MTK_GPT_ENTRY_BYTES+40,Base+32);
+    Reseal(P,P+D.Block,64);
+    CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P)); Refused++;
+    P64(P+D.Block+62*MTK_GPT_ENTRY_BYTES+40,Base+31);
+    Reseal(P,P+D.Block,64);
+    CHECK(MtkGptViewWrite(&V,1,1+AB,P)==59 && G32(P+80)==64 && G64(P+72)==2);
+  }
+  CHECK(V.Refused==Refused);
+  free(P); free(B); free(D.Disk);
+}
 static int Image(const char *Path, uint32_t Block, int Show) {
   FILE *F=fopen(Path,"r+b"); uint8_t *Head,*Area; MTK_GPT_VIEW V; long long Size; uint64_t Blocks,First,Last,Alt; uint32_t N;
   if(!F || fseek(F,0,SEEK_END) || (Size=ftell(F))<=0) { fprintf(stderr,"cannot open %s\n",Path); return 2; }
@@ -393,6 +499,7 @@ int main(int argc, char **argv) {
   TestHeaders();
   TestWindowsHeader(4096); TestWindowsHeader(512);
   TestGuard(4096); TestGuard(512);
+  TestStock61To64();
   TestReadTouches(4096); TestReadTouches(512);
   if(Failures) { fprintf(stderr,"GptView: %u of %u checks failed\n",Failures,Checks); return 1; }
   printf("GptView host tests passed: %u checks\n",Checks);

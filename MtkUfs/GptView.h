@@ -8,12 +8,11 @@
  * them every drive letter and Explorer offers to format them (11-29 device
  * run: 124 volumes, launcher "No free drive letter").
  *
- * Reads of the partition entry arrays show those partitions with
- * GPT_BASIC_DATA_ATTRIBUTE_HIDDEN|NO_DRIVE_LETTER, so the mount manager never
- * gives them a volume name or a letter. All Android partitions other than
- * super and userdata are platform required. The miniport reads and checks the
- * primary GPT before advertising the LU. With a valid layout, super and
- * userdata are the only Android ranges Windows may replace. Every other
+ * The view marks retained Android partitions hidden, without a drive
+ * letter, and platform required. It leaves super and userdata's original
+ * attributes visible to Setup. The miniport reads and checks the primary
+ * GPT before advertising the LU. With a valid layout, super and userdata are
+ * the only Android ranges Windows may replace. Every other
  * known Android/firmware range stays protected; an incomplete or invalid GPT
  * remains read-only. On a converted Windows disk the firmware partitions are
  * still protected:
@@ -21,13 +20,14 @@
  *    fixed XOR masks: bits 62/63/0 plus 32 bits in reserved bits 16..47
  *    chosen so the mask, as a polynomial, is a multiple of the CRC-32
  *    polynomial. The entry array CRC in both headers therefore stays valid
- *    wherever the entry sits, and headers are read unchanged;
+ *    wherever the entry sits. Short entry arrays can be extended in the
+ *    view to the end of their already allocated blocks, using zero entries;
  *  - every write into the GPT areas has the mask taken off again before it
  *    reaches the device, so a layout Windows writes (Setup, diskpart) keeps
  *    the stored attributes; reordered or added entries do not matter because
  *    the mask is CRC-neutral at any position;
  *  - a primary header Windows writes pointing away from the entries it
- *    wrote with it is pointed back at them (GptView.c FixPrimary), so the
+ *    wrote with it is pointed back at them (GptView.c FixHeader), so the
  *    preloader, LK and UEFI keep a valid primary table;
  *  - writes that would delete, move or overwrite a firmware partition, or
  *    wipe the table, are refused as write protected
@@ -52,6 +52,25 @@ typedef struct {           /* a firmware partition seen in a read */
   uint64_t First, Last;
 } MTK_GPT_KEPT;
 
+/* MtkInit records the reason and an LBA, entry index, or entry count. */
+typedef enum {
+  MtkGptWriteAccepted = 0,
+  MtkGptWriteUnverified,
+  MtkGptWriteOutsideDisk,
+  MtkGptWriteProtectedRange,
+  MtkGptWriteBadMbr,
+  MtkGptWriteBadHeader,
+  MtkGptWriteHeaderLocation,
+  MtkGptWriteFirstUsable,
+  MtkGptWriteLastUsable,
+  MtkGptWriteBadArray,
+  MtkGptWriteMissingPartition,
+  MtkGptWriteBadExtent,
+  MtkGptWriteMovedPartition,
+  MtkGptWriteOverlappingPartition,
+  MtkGptWritePartialArray
+} MTK_GPT_WRITE_REJECT;
+
 typedef struct {
   uint32_t BlockBytes;
   uint8_t PrimaryKnown;
@@ -59,9 +78,13 @@ typedef struct {
   uint64_t FirstUsable, LastUsable, Alternate;
   MTK_GPT_ARRAY Array[2];   /* primary, backup */
   uint32_t Shown, Restored; /* entries changed by reads and by writes */
-  uint32_t HeadersFixed;    /* primary headers pointed back at their entries */
+  uint32_t HeadersFixed;    /* primary/padded headers fixed for LK/UEFI */
+  uint32_t OrigCount, OrigCrc;     /* stock non-block-aligned entry count and CRC */
+  uint32_t PaddedCount, PaddedCrc; /* block-aligned entry count (e.g. 61 -> 64) and CRC */
   MTK_GPT_KEPT Kept[MTK_GPT_MAX_KEPT];
   uint32_t KeptCount, Refused;
+  MTK_GPT_WRITE_REJECT WriteReject;
+  uint32_t WriteRejectDetail;
 } MTK_GPT_VIEW;
 
 void MtkGptViewInit(MTK_GPT_VIEW *View, uint32_t BlockBytes);

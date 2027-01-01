@@ -2025,7 +2025,7 @@ ULONG TestMain(void) {
   CHECK(NativeStartIo(&D,&S) && D.Pending==&S && !D.Transport.Active && DpcQueued &&
         !Completes && S.SrbStatus==SRB_STATUS_PENDING && WriteCount==Before);
   RunDpcs(); CHECK(D.Transport.Active && Dma[MTK_UFS_COMMAND_OFFSET+16]==0x28);
-  Second=S; Second.Cdb[5]=2;
+  Second=S; Second.Cdb[5]=10;  /* retry a data block, outside the GPT view */
   CHECK(UfsStartIo(&D,&Second) && Completes==1 && CompletedStatus==SRB_STATUS_BUSY && D.Pending==&S);
   CHECK(CompletedBytes==MTK_UFS_BLOCK_BYTES && Second.DataTransferLength==MTK_UFS_BLOCK_BYTES);
   for(I=0;I<4096;I++) Dma[MTK_UFS_DATA_OFFSET+I]=(UCHAR)I;
@@ -2036,7 +2036,7 @@ ULONG TestMain(void) {
   CHECK(Data[4096]==0x7a && Dma[MTK_UFS_DMA_BYTES]==0xa5);
   CHECK(!Interrupt()); UfsTimer(&D); CHECK(Completes==2 && !D.TimerArmed);
   CHECK(UfsStartIo(&D,&Second) && D.Pending==&Second && D.Transport.Active &&
-        Dma[MTK_UFS_COMMAND_OFFSET+21]==2);
+        Dma[MTK_UFS_COMMAND_OFFSET+21]==10);
   RtlFillMemory(Dma+MTK_UFS_DATA_OFFSET,MTK_UFS_BLOCK_BYTES,0x32);
   Finish(FALSE); CHECK(Interrupt() && Completes==3 && CompletedStatus==SRB_STATUS_SUCCESS &&
                        CompletedBytes==MTK_UFS_BLOCK_BYTES && Data[0]==0x32 && Data[4095]==0x32);

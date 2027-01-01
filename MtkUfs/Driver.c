@@ -1369,9 +1369,11 @@ static BOOLEAN UfsGptWriteAllowed(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,const UCHA
     D->Gpt.Refused++;
   } else if(Cdb[0]==0x42) {
     if(UfsUnmapAllowed(D,S->DataBuffer,Bytes,&Lba,&Blocks)) return TRUE;
-  } else if(UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) && (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES==Bytes &&
-            MtkGptViewWriteAllowed(&D->Gpt,Lba,Blocks,S->DataBuffer))
-    return TRUE;
+  } else if(UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) && (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES==Bytes) {
+    if(MtkGptViewWriteAllowed(&D->Gpt,Lba,Blocks,S->DataBuffer)) return TRUE;
+    if(!D->GptRefusedNoted)
+      UfsNote(D,D->Gpt.WriteReject,D->Gpt.WriteRejectDetail);
+  }
   if(!D->GptRefusedNoted) {
     D->GptRefusedNoted=TRUE;
     UfsNote(D,Blocks,(ULONG)Lba);

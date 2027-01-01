@@ -27,13 +27,28 @@ static void Put64(uint8_t *P, uint64_t V) {
 static void Put32(uint8_t *P, uint32_t V) {
   unsigned I; for(I=0;I<4;I++) P[I]=(uint8_t)(V>>(I*8));
 }
-uint32_t MtkGptCrc32(const uint8_t *Data, size_t Bytes) {
-  uint32_t C=0xffffffffU; size_t I; unsigned K;
+static uint32_t Crc32Step(uint32_t C, const uint8_t *Data, size_t Bytes) {
+  size_t I; unsigned K;
   for(I=0;I<Bytes;I++) {
-    C^=Data[I];
+    C^=Data?Data[I]:0U;
     for(K=0;K<8;K++) C=(C>>1)^(0xedb88320U&(0U-(C&1U)));
   }
-  return ~C;
+  return C;
+}
+uint32_t MtkGptCrc32(const uint8_t *Data, size_t Bytes) {
+  return ~Crc32Step(0xffffffffU,Data,Bytes);
+}
+static int AllZero(const uint8_t *P, size_t N) {
+  size_t I; for(I=0;I<N;I++) if(P[I]) return 0;
+  return 1;
+}
+static uint32_t PaddedEntryCount(const MTK_GPT_VIEW *View, uint32_t Count) {
+  uint32_t PerBlock, Blocks, Padded;
+  if(!Count || View->BlockBytes<512 || View->BlockBytes%MTK_GPT_ENTRY_BYTES) return Count;
+  PerBlock=View->BlockBytes/MTK_GPT_ENTRY_BYTES;
+  Blocks=(Count+PerBlock-1)/PerBlock;
+  Padded=Blocks*PerBlock;
+  return Padded<=MTK_GPT_MAX_ENTRIES?Padded:Count;
 }
 void MtkGptViewInit(MTK_GPT_VIEW *View, uint32_t BlockBytes) {
   uint8_t *P=(uint8_t *)View; size_t I;
@@ -103,8 +118,8 @@ static int AndroidEntry(const uint8_t *E) {
   return Same(E,BasicData,16) && !(Le64(E+48)&RESERVED) &&
          (E[56] || E[57]) && !Named(E,"Basic data partition");
 }
-static int ReclaimableAndroidEntry(const uint8_t *E) {
-  return AndroidEntry(E) && (Named(E,"super") || Named(E,"userdata"));
+static int Reclaimable(const uint8_t *E) {
+  return Named(E,"super") || Named(E,"userdata");
 }
 static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
   uint32_t I; MTK_GPT_KEPT *K;
@@ -125,6 +140,8 @@ int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes)
   if(!View) return 0;
   View->Writable=0;
   View->KeptCount=0;
+  View->OrigCount=0; View->OrigCrc=0;
+  View->PaddedCount=0; View->PaddedCrc=0;
   Primary=&View->Array[0];
   if(!Data || !View->PrimaryKnown || !Primary->Known || !Primary->Count ||
      Primary->Count>MTK_GPT_MAX_ENTRIES ||
@@ -139,7 +156,7 @@ int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes)
     Last=Le64(Entry+40);
     if(First<View->FirstUsable || Last>View->LastUsable || Last<First ||
        Same(Entry+16,Empty,sizeof(Empty))) return 0;
-    if(Named(Entry,"super") || Named(Entry,"userdata")) {
+    if(Reclaimable(Entry)) {
       if(!AndroidEntry(Entry) || ReclaimCount>=2) return 0;
       if(Named(Entry,"super")) {
         if(SeenSuper) return 0;
@@ -165,15 +182,25 @@ int MtkGptViewCheckLayout(MTK_GPT_VIEW *View, const uint8_t *Data, size_t Bytes)
         return 0;
   }
   View->Writable=1;
+  {
+    uint32_t Padded=PaddedEntryCount(View,Primary->Count);
+    if(Padded>Primary->Count) {
+      /* Only the validated entries are part of the disk's array. The view
+       * appends zeros within the same blocks, even if their padding on disk
+       * contains old bytes outside the verified array. */
+      uint32_t Crc=Crc32Step(0xffffffffU,Data,(size_t)Primary->Count*MTK_GPT_ENTRY_BYTES);
+      View->OrigCount=Primary->Count;
+      View->OrigCrc=Primary->Crc;
+      View->PaddedCount=Padded;
+      View->PaddedCrc=~Crc32Step(Crc,NULL,(size_t)(Padded-Primary->Count)*MTK_GPT_ENTRY_BYTES);
+    }
+  }
   return 1;
 }
 static int Mask(MTK_GPT_VIEW *View, uint8_t *E) {
-  uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER,Add;
-  if(!AndroidEntry(E)) return 0;
-  if(!ReclaimableAndroidEntry(E)) {
-    Keep(View,E);
-    Want|=REQUIRED;
-  }
+  uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER|REQUIRED,Add;
+  if(!AndroidEntry(E) || Reclaimable(E)) return 0;
+  Keep(View,E);
   Add=Want&~Attributes;
   if(!Add) return 0;
   Put64(E+48,Attributes^MtkGptViewMask[((Add>>62)|((Add&REQUIRED)<<2))-1]);
@@ -201,11 +228,44 @@ static uint32_t Walk(MTK_GPT_VIEW *View, const MTK_GPT_ARRAY *A, uint64_t Lba, u
   }
   return Changed;
 }
+static void ClearReadPadding(const MTK_GPT_VIEW *View,const MTK_GPT_ARRAY *A,
+                             uint64_t Lba,uint32_t Blocks,uint8_t *Data) {
+  uint64_t Tail;
+  uint32_t Padding,Offset,I;
+  if(!A->Known || A->Count!=View->OrigCount || A->Crc!=View->OrigCrc) return;
+  Tail=A->Lba+A->Blocks-1;
+  if(Tail<Lba || Tail-Lba>=Blocks) return;
+  Padding=(View->PaddedCount-View->OrigCount)*MTK_GPT_ENTRY_BYTES;
+  Offset=View->BlockBytes-Padding;
+  Data+=(size_t)(Tail-Lba)*View->BlockBytes;
+  for(I=Offset;I<View->BlockBytes;I++) Data[I]=0;
+}
 uint32_t MtkGptViewRead(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data) {
   uint32_t N;
   if(!View || !Data || !Blocks || View->BlockBytes<512 || View->BlockBytes%MTK_GPT_ENTRY_BYTES) return 0;
   NoteHeaders(View,Lba,Blocks,Data);
   N=Walk(View,&View->Array[0],Lba,Blocks,Data,Mask)+Walk(View,&View->Array[1],Lba,Blocks,Data,Mask);
+  /* Windows computes PartitionEntryArrayCRC32 over sector-rounded entry arrays
+   * on write, and Windows Setup also needs >2 free slots (ESP+MSR+OS+WinRE)
+   * on the stock 61-entry MTK table. Return zero entries within the
+   * existing array blocks (61 -> 64) with their matching CRC. */
+  if(View->Writable && View->PaddedCount>View->OrigCount) {
+    uint32_t B;
+    ClearReadPadding(View,&View->Array[0],Lba,Blocks,Data);
+    ClearReadPadding(View,&View->Array[1],Lba,Blocks,Data);
+    for(B=0;B<Blocks;B++) {
+      uint64_t L=Lba+B; uint8_t *P=Data+(size_t)B*View->BlockBytes;
+      if(L==1 || (View->PrimaryKnown && L==View->Alternate)) {
+        uint32_t Size=HeaderOk(View,P);
+        if(Size && Le32(P+80)==View->OrigCount && Le32(P+88)==View->OrigCrc) {
+          Put32(P+80,View->PaddedCount);
+          Put32(P+88,View->PaddedCrc);
+          Put32(P+16,0);
+          Put32(P+16,MtkGptCrc32(P,Size));
+        }
+      }
+    }
+  }
   View->Shown+=N;
   return N;
 }
@@ -220,19 +280,24 @@ int MtkGptViewWriteTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Bloc
   return 0;
 }
 /* The entries of header H when they are inside this write with the
- * header's CRC: at its entry LBA or, for the primary, at LBA 2 (FixPrimary). */
+ * header's CRC: at its entry LBA or, for the primary, at LBA 2 (FixHeader).
+ * Also accepts Windows' sector-rounded entry CRC when trailing slots are empty. */
 static const uint8_t *EntriesIn(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data,
                                 const uint8_t *H, uint32_t *Count) {
-  uint64_t At[2]; uint32_t ArrayBlocks,I;
+  uint64_t At[2]; uint32_t ArrayBlocks,Padded,I;
   *Count=Le32(H+80);
   if(Le32(H+84)!=MTK_GPT_ENTRY_BYTES || !*Count || *Count>MTK_GPT_MAX_ENTRIES) return 0;
   ArrayBlocks=(*Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
+  Padded=PaddedEntryCount(View,*Count);
   At[0]=Le64(H+72); At[1]=Le64(H+24)==1?2:At[0];
   for(I=0;I<2;I++) {
     const uint8_t *A;
     if(!Within(At[I],ArrayBlocks,Lba,Lba+Blocks)) continue;
     A=Data+(size_t)(At[I]-Lba)*View->BlockBytes;
     if(MtkGptCrc32(A,(size_t)*Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) return A;
+    if(Padded>*Count &&
+       AllZero(A+(size_t)*Count*MTK_GPT_ENTRY_BYTES,(size_t)(Padded-*Count)*MTK_GPT_ENTRY_BYTES) &&
+       MtkGptCrc32(A,(size_t)Padded*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) return A;
   }
   return 0;
 }
@@ -253,6 +318,12 @@ int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Block
   }
   return 0;
 }
+static int RejectWrite(MTK_GPT_VIEW *View,MTK_GPT_WRITE_REJECT Reason,uint32_t Detail) {
+  View->Refused++;
+  View->WriteReject=Reason;
+  View->WriteRejectDetail=Detail;
+  return 0;
+}
 /* Refused once the firmware entries are known (an earlier read):
  *  - data into a firmware partition (format, raw writes);
  *  - block 0 without the protective MBR (clean, convert);
@@ -266,26 +337,37 @@ int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, co
   static const uint8_t Empty[16]={0};
   uint32_t B,K,I,Count,Headers=0;
   if(!View || !Data) return 0;
+  View->WriteReject=MtkGptWriteAccepted;
+  View->WriteRejectDetail=0;
   if(!Blocks) return 1;
-  if(!View->Writable || !View->PrimaryKnown || Lba>View->Alternate ||
-     Blocks-1>View->Alternate-Lba) goto Refuse;
+  if(!View->Writable || !View->PrimaryKnown)
+    return RejectWrite(View,MtkGptWriteUnverified,(uint32_t)Lba);
+  if(Lba>View->Alternate || Blocks-1>View->Alternate-Lba)
+    return RejectWrite(View,MtkGptWriteOutsideDisk,(uint32_t)Lba);
   if(!View->KeptCount) return 1;
   for(K=0;K<View->KeptCount;K++)
-    if(Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last)) goto Refuse;
-  if(Lba==0 && (Data[510]!=0x55 || Data[511]!=0xaa || Data[450]!=0xee)) goto Refuse;
+    if(Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last))
+      return RejectWrite(View,MtkGptWriteProtectedRange,K);
+  if(Lba==0 && (Data[510]!=0x55 || Data[511]!=0xaa || Data[450]!=0xee))
+    return RejectWrite(View,MtkGptWriteBadMbr,0);
   for(B=0;B<Blocks;B++) {
     uint64_t L=Lba+B; const uint8_t *H=Data+(size_t)B*View->BlockBytes,*A;
     if(L!=1 && L!=View->Alternate) continue;
-    if(!HeaderOk(View,H) || Le64(H+24)!=L ||
-       Le64(H+40)!=View->FirstUsable || Le64(H+48)!=View->LastUsable ||
-       !(A=EntriesIn(View,Lba,Blocks,Data,H,&Count))) goto Refuse;
+    if(!HeaderOk(View,H)) return RejectWrite(View,MtkGptWriteBadHeader,(uint32_t)L);
+    if(Le64(H+24)!=L) return RejectWrite(View,MtkGptWriteHeaderLocation,(uint32_t)Le64(H+24));
+    if(Le64(H+40)!=View->FirstUsable)
+      return RejectWrite(View,MtkGptWriteFirstUsable,(uint32_t)Le64(H+40));
+    if(Le64(H+48)!=View->LastUsable)
+      return RejectWrite(View,MtkGptWriteLastUsable,(uint32_t)Le64(H+48));
+    A=EntriesIn(View,Lba,Blocks,Data,H,&Count);
+    if(!A) return RejectWrite(View,MtkGptWriteBadArray,Count);
     for(K=0;K<View->KeptCount;K++) {
       const MTK_GPT_KEPT *P=&View->Kept[K];
       for(I=0;I<Count;I++) {
         const uint8_t *E=A+(size_t)I*MTK_GPT_ENTRY_BYTES;
         if(Same(E+16,P->Id,16) && Same(E,BasicData,16) && Le64(E+32)==P->First && Le64(E+40)==P->Last) break;
       }
-      if(I==Count) goto Refuse;
+      if(I==Count) return RejectWrite(View,MtkGptWriteMissingPartition,K);
     }
     /* A new Windows partition may use the super/userdata extents, but it
      * must never overlap any retained Android, firmware, or calibration range. */
@@ -294,14 +376,17 @@ int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, co
       uint64_t First,Last;
       if(Same(E,Empty,sizeof(Empty))) continue;
       First=Le64(E+32); Last=Le64(E+40);
-      if(First<View->FirstUsable || Last>View->LastUsable || Last<First) goto Refuse;
+      if(First<View->FirstUsable || Last>View->LastUsable || Last<First)
+        return RejectWrite(View,MtkGptWriteBadExtent,I);
       for(K=0;K<View->KeptCount;K++) {
         const MTK_GPT_KEPT *P=&View->Kept[K];
         if(Same(E+16,P->Id,16)) {
-          if(!Same(E,BasicData,16) || First!=P->First || Last!=P->Last) goto Refuse;
+          if(!Same(E,BasicData,16) || First!=P->First || Last!=P->Last)
+            return RejectWrite(View,MtkGptWriteMovedPartition,I);
           break;
         }
-        if(First<=P->Last && P->First<=Last) goto Refuse;
+        if(First<=P->Last && P->First<=Last)
+          return RejectWrite(View,MtkGptWriteOverlappingPartition,I);
       }
     }
     Headers++;
@@ -309,12 +394,10 @@ int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, co
   if(!Headers)
     for(I=0;I<2;I++) {
       const MTK_GPT_ARRAY *A=&View->Array[I];
-      if(A->Known && Overlaps(Lba,Blocks,A->Lba,A->Lba+A->Blocks-1)) goto Refuse;
+      if(A->Known && Overlaps(Lba,Blocks,A->Lba,A->Lba+A->Blocks-1))
+        return RejectWrite(View,MtkGptWritePartialArray,(uint32_t)Lba);
     }
   return 1;
-Refuse:
-  View->Refused++;
-  return 0;
 }
 int MtkGptViewUnmapAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
   uint32_t K; int Refuse;
@@ -333,26 +416,47 @@ int MtkGptViewUnmapAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
 /* Windows writes the primary header and its entries in one transfer from
  * LBA 1, so the entries land at LBA 2, but stores FirstUsable minus the entry
  * blocks as PartitionEntryLBA (2016 on a disk whose first usable LBA is 2048;
- * WinPE 26100, QEMU write trace 11-30, also without MtkUfs). The primary
- * table is then invalid for the preloader, LK and UEFI. When the entries in
- * that transfer match the header's entry CRC and the header points
- * elsewhere, the header is pointed at LBA 2. */
-static void FixPrimary(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data) {
-  uint8_t *H; uint32_t Size,Count,ArrayBlocks; uint64_t Entries;
-  if(Lba>1 || Lba+Blocks<=1) return;
-  H=Data+(size_t)(1-Lba)*View->BlockBytes;
-  if(!(Size=HeaderOk(View,H)) || Le64(H+24)!=1 || Le32(H+84)!=MTK_GPT_ENTRY_BYTES) return;
+ * WinPE 26100, QEMU write trace 11-30, also without MtkUfs). On a table whose
+ * count is not a multiple of the entries per block (stock MTK 61 entries on
+ * 4 KiB blocks), Windows also computes PartitionEntryArrayCRC32 over the full
+ * sector-rounded array (64 entries). Both make the GPT invalid for preloader,
+ * LK and UEFI; repair PartitionEntryLBA -> 2 and Count -> block-aligned count
+ * when the entries in the transfer match. */
+static void FixHeader(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data, uint64_t HeaderLba) {
+  uint8_t *H, *A=0; uint32_t Size,Count,ArrayBlocks,Padded,Changed=0; uint64_t Entries;
+  if(Lba>HeaderLba || Lba+Blocks<=HeaderLba) return;
+  H=Data+(size_t)(HeaderLba-Lba)*View->BlockBytes;
+  if(!(Size=HeaderOk(View,H)) || Le64(H+24)!=HeaderLba || Le32(H+84)!=MTK_GPT_ENTRY_BYTES) return;
   Entries=Le64(H+72); Count=Le32(H+80);
-  if(Entries==2 || !Count || Count>MTK_GPT_MAX_ENTRIES) return;
+  if(!Count || Count>MTK_GPT_MAX_ENTRIES) return;
   ArrayBlocks=(Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
-  if(2+ArrayBlocks>Le64(H+40) || 2+ArrayBlocks>Lba+Blocks ||
-     MtkGptCrc32(Data+(size_t)(2-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)!=Le32(H+88))
-    return;
-  if(Within(Entries,ArrayBlocks,Lba,Lba+Blocks) &&
-     MtkGptCrc32(Data+(size_t)(Entries-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88))
-    return;  /* the entries are also where it points */
-  Put64(H+72,2); Put32(H+16,0); Put32(H+16,MtkGptCrc32(H,Size));
-  View->HeadersFixed++;
+  Padded=PaddedEntryCount(View,Count);
+  if(Within(Entries,ArrayBlocks,Lba,Lba+Blocks)) {
+    uint8_t *Cand=Data+(size_t)(Entries-Lba)*View->BlockBytes;
+    if(MtkGptCrc32(Cand,(size_t)Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) return;
+    if(Padded>Count &&
+       AllZero(Cand+(size_t)Count*MTK_GPT_ENTRY_BYTES,(size_t)(Padded-Count)*MTK_GPT_ENTRY_BYTES) &&
+       MtkGptCrc32(Cand,(size_t)Padded*MTK_GPT_ENTRY_BYTES)==Le32(H+88))
+      A=Cand;
+  }
+  if(!A && HeaderLba==1 && Entries!=2 && 2+ArrayBlocks<=Le64(H+40) &&
+     Within(2,ArrayBlocks,Lba,Lba+Blocks)) {
+    uint8_t *Cand=Data+(size_t)(2-Lba)*View->BlockBytes;
+    if(MtkGptCrc32(Cand,(size_t)Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) {
+      Put64(H+72,2); Changed=1;
+    } else if(Padded>Count &&
+              AllZero(Cand+(size_t)Count*MTK_GPT_ENTRY_BYTES,(size_t)(Padded-Count)*MTK_GPT_ENTRY_BYTES) &&
+              MtkGptCrc32(Cand,(size_t)Padded*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) {
+      Put64(H+72,2); A=Cand; Changed=1;
+    }
+  }
+  if(A) {
+    Put32(H+80,Padded); Changed=1;
+  }
+  if(Changed) {
+    Put32(H+16,0); Put32(H+16,MtkGptCrc32(H,Size));
+    View->HeadersFixed++;
+  }
 }
 /* Every whole entry in a GPT area block is unmasked, not only the arrays the
  * last headers named: Windows writes the entries before the header. */
@@ -365,7 +469,8 @@ uint32_t MtkGptViewWrite(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint
     if(!InArea(View,Lba+B) || Same(P,(const uint8_t *)"EFI PART",8)) continue;
     for(I=0;I<PerBlock;I++) N+=(uint32_t)Unmask(P+(size_t)I*MTK_GPT_ENTRY_BYTES);
   }
-  FixPrimary(View,Lba,Blocks,Data);
+  FixHeader(View,Lba,Blocks,Data,1);
+  if(View->PrimaryKnown) FixHeader(View,Lba,Blocks,Data,View->Alternate);
   NoteHeaders(View,Lba,Blocks,Data);
   View->Restored+=N;
   return N;
