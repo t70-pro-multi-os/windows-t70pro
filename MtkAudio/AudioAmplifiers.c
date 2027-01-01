@@ -118,7 +118,7 @@ static void Release(MTK_AUDIO_AMPLIFIERS *A){
 }
 NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo,
   const CM_PARTIAL_RESOURCE_DESCRIPTOR *Channel0,const CM_PARTIAL_RESOURCE_DESCRIPTOR *Channel1,
-  MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *Result){
+  BOOLEAN BootDiagnostics,MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *Result){
   Note(Result,STATUS_INVALID_PARAMETER,MtkAudioStageAmpOpen,2,0);
   if(!Fdo||!Pdo||!Channel0||!Channel1||!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
   *Out=NULL;
@@ -142,9 +142,15 @@ NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo,
     if(S!=STATUS_SUCCESS){Release(A);Note(Result,S,MtkAudioStageAmpIdentify,C,Id);return S;}
     A->Info[C].ChipId=Id;
   }
-  /* Record what each amplifier holds before the reset (diagnostics only; a
-   * failed read changes nothing below). */
-  for(unsigned C=0;C<2;C++)Observe(A,C,&A->Found[C]);
+  /* These snapshots add up to 64 I2C reads to PnP start. Enable them
+   * only for a boot diagnostic session. */
+  for(unsigned C=0;C<2;C++){
+    if(BootDiagnostics)Observe(A,C,&A->Found[C]);
+    else{
+      A->Found[C].Ms=MTK_RENDER_DIAG_NO_TIME;
+      A->Found[C].Status=(uint32_t)STATUS_NOT_SUPPORTED;
+    }
+  }
   /* Both amplifiers keep battery power across a warm restart, with whatever
    * state an earlier OS session, driver or firmware left. Return both to
    * their power-on defaults before any profile or stop sequence, as Awinic's
@@ -158,7 +164,7 @@ NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo,
   }
   /* Diagnostics only: which registers the reset changed, i.e. what the
    * earlier session left behind. */
-  for(unsigned C=0;C<2;C++){
+  for(unsigned C=0;BootDiagnostics&&C<2;C++){
     MTK_RENDER_DIAG_AMP After;Observe(A,C,&After);
     uint32_t Both=A->Found[C].Valid&After.Valid,Changed=0;
     for(unsigned I=0;I<MTK_RENDER_DIAG_AMP_REGISTERS;I++)

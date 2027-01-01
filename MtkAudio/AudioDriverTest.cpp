@@ -57,7 +57,8 @@ extern "C" NTSTATUS MtkAudioPlatformVerify(MTK_AUDIO_PLATFORM_RESULT *R){
 struct _MTK_AUDIO_AMPLIFIERS {unsigned Magic;};static _MTK_AUDIO_AMPLIFIERS AmpObject;
 static NTSTATUS AmpUpStatus,AmpDownStatus;static unsigned AmpUps,AmpDowns;
 extern "C" NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT F,PDEVICE_OBJECT P,const CM_PARTIAL_RESOURCE_DESCRIPTOR *C0,
- const CM_PARTIAL_RESOURCE_DESCRIPTOR *C1,MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *R){
+ const CM_PARTIAL_RESOURCE_DESCRIPTOR *C1,BOOLEAN BootDiagnostics,MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *R){
+ C(!BootDiagnostics);
  C(F==ExpectedDevice&&P==AssociatedPdo&&!FrameworkLive&&Out&&R&&C0&&C1&&PlatformCalls);
  C(C0->u.Connection.IdLowPart==2&&C1->u.Connection.IdLowPart==3&&C0->u.Connection.IdHighPart==1&&C1->u.Connection.IdHighPart==1);
  if(FailFramework){R->Status=STATUS_INSUFFICIENT_RESOURCES;R->Stage=MtkAudioStageAmpOpen;return R->Status;}
@@ -136,6 +137,7 @@ extern "C" MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT F,PDEVICE_OBJECT
  C(F==ExpectedDevice&&P==AssociatedPdo&&Irql==PASSIVE_LEVEL);++NotesHeld;++NotesTaken;return (MTK_AUDIO_NOTES *)P;
 }
 extern "C" void MtkAudioNotesRelease(MTK_AUDIO_NOTES *N){C(NOTES(N));--NotesHeld;}
+extern "C" BOOLEAN MtkAudioBootDiagnostics(const MTK_AUDIO_NOTES *){return FALSE;}
 static unsigned Records;static ULONG LastStage,LastValue;static NTSTATUS LastRecord;
 static ULONG LastLocation;static unsigned Interrupts;static NTSTATUS InterruptStatus;static ULONG InterruptLocation,InterruptValue;
 extern "C" void MtkAudioRecordStart(MTK_AUDIO_NOTES *N,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){

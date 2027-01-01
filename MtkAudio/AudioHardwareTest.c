@@ -62,7 +62,7 @@ NTSTATUS AwSpbResourcesAcquire(MTK_AW_SPB_RESOURCES *O,const MTK_AW_SPB_RESOURCE
 NTSTATUS AwSpbResourcesRelease(MTK_AW_SPB_RESOURCES *O){C(O->Open&&!O->Target[0].ActiveUses&&!O->Target[1].ActiveUses);O->Open=0;Releases++;return 0;}
 NTSTATUS AwSpbTargetBegin(MTK_AW_SPB_TARGET_OWNER *O){C(O->Target&&!O->ActiveUses);O->ActiveUses++;Leases++;return 0;}
 NTSTATUS AwSpbTargetEnd(MTK_AW_SPB_TARGET_OWNER *O){C(O->ActiveUses==1);O->ActiveUses--;return 0;}
-static unsigned BadId;
+static unsigned BadId,RegisterReads;
 NTSTATUS AwSpbIdentify88261(WDFIOTARGET T,USHORT *Id){
   unsigned Ch=(unsigned)((uintptr_t)T-0xa0);C(Ch<2&&Id);
   if(BadId==Ch+1)return STATUS_NO_SUCH_DEVICE;*Id=0x2113;return 0;
@@ -73,6 +73,7 @@ NTSTATUS AwSpbIdentify88261(WDFIOTARGET T,USHORT *Id){
 static uint16_t Chip[2][256],Defaults[256];static unsigned FailWrite[2],WritesTo[2],PllNever[2],NoReset[2],Resets[2],FailRead[2];
 NTSTATUS AwSpbReadRegister(WDFIOTARGET T,USHORT R,USHORT *V){
   unsigned Ch=(unsigned)((uintptr_t)T-0xa0);C(Ch<2&&R<256&&Irql==0);
+  RegisterReads++;
   if(FailRead[Ch]&&R==FailRead[Ch])return STATUS_IO_DEVICE_ERROR;
   if(R==0){*V=NoReset[Ch]?0x55aa:0x2113;return 0;}
   if(R==1){*V=PllNever[Ch]?0x0200:0x0311;return 0;}*V=Chip[Ch][R];return 0;
@@ -148,12 +149,12 @@ static size_t MakeBin(uint8_t *B,const uint16_t (*Rec)[2],uint32_t N){
 }
 static void Reset(void){
   Allocs=AllocCalls=Frees=FailAllocAt=Maps=Unmaps=FailMapAt=Creates=Deletes=FailCreate=Acquires=Releases=Leases=0;
-  AcquireStatus=0;BadId=0;memset(Chip,0,sizeof Chip);FailWrite[0]=FailWrite[1]=WritesTo[0]=WritesTo[1]=0;
+  AcquireStatus=0;BadId=RegisterReads=0;memset(Chip,0,sizeof Chip);FailWrite[0]=FailWrite[1]=WritesTo[0]=WritesTo[1]=0;
   NoReset[0]=NoReset[1]=Resets[0]=Resets[1]=FailRead[0]=FailRead[1]=0;
   PllNever[0]=PllNever[1]=0;Sleeps=0;FileSize=sizeof AcfFile;Handles=Closed=FailOpen=FailDir=ShortRead=Directory=PairFail=0;
 }
 static NTSTATUS Open(MTK_AUDIO_AMPLIFIERS **A,MTK_AUDIO_AMP_RESULT *R,CM_PARTIAL_RESOURCE_DESCRIPTOR *Conn){
-  Expected[0]=&Conn[0];Expected[1]=&Conn[1];return MtkAudioAmplifiersOpen(&Fdo,&Pdo,&Conn[0],&Conn[1],A,R);
+  Expected[0]=&Conn[0];Expected[1]=&Conn[1];return MtkAudioAmplifiersOpen(&Fdo,&Pdo,&Conn[0],&Conn[1],TRUE,A,R);
 }
 static void Released(void){C(Allocs==Frees&&Creates==Deletes&&Acquires==Releases&&Handles==Closed);}
 static void TestStopRetry(CM_PARTIAL_RESOURCE_DESCRIPTOR *Conn){
@@ -337,6 +338,14 @@ int main(void){
       MtkAudioAmplifiersClose(A);Released();
     }
   }
+  /* Normal open reads the reset ID on each channel and skips 64
+   * diagnostic reads. It leaves the same safe profile on the hardware. */
+  Reset();memcpy(Chip[0],Defaults,sizeof Defaults);memcpy(Chip[1],Defaults,sizeof Defaults);
+  C(MtkAudioAmplifiersOpen(&Fdo,&Pdo,&Conn[0],&Conn[1],FALSE,&A,&R)==STATUS_SUCCESS);
+  C(RegisterReads==2&&Resets[0]==1&&Resets[1]==1&&Chip[0][4]==0x4103&&Chip[1][4]==0x4103);
+  { MTK_RENDER_DIAG_AMP Found[2];MtkAudioAmplifiersDescribe(A,NULL,Found);
+    C(Found[0].Status==(ULONG)STATUS_NOT_SUPPORTED&&!Found[0].Valid&&!Found[1].Valid); }
+  MtkAudioAmplifiersClose(A);Released();
   /* Diagnostic reads: one leased target, the fixed register list, no write;
    * a failing read is reported in the snapshot and changes nothing else. */
   { MTK_RENDER_DIAG_AMP O;MTK_RENDER_DIAG_AMP_INFO Info[2];MTK_RENDER_DIAG_AMP Found[2];
@@ -391,7 +400,7 @@ int main(void){
                          Resets[0]==1&&(Chip[0][4]&0x0103)==0x0103&&Handles==0);
   }
   Reset();Irql=2;C(Open(&A,&R,Conn)==STATUS_INVALID_PARAMETER&&!AllocCalls);Irql=0;
-  C(MtkAudioAmplifiersOpen(&Fdo,&Pdo,NULL,&Conn[1],&A,&R)==STATUS_INVALID_PARAMETER);
+  C(MtkAudioAmplifiersOpen(&Fdo,&Pdo,NULL,&Conn[1],FALSE,&A,&R)==STATUS_INVALID_PARAMETER);
   C(MtkAudioAmplifiersPowerUp(NULL,&R)==STATUS_INVALID_PARAMETER&&MtkAudioAmplifiersPowerDown(NULL)==STATUS_INVALID_PARAMETER);
   MtkAudioAmplifiersClose(NULL);
   /* Start record: four DWORDs, then the time as it was noted, through the

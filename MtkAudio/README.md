@@ -1117,7 +1117,11 @@ fails Start with Code 10, releases what was acquired, and records the stage):
    from the driver package directory (as MtkConn reads its ROMs), register
    profile 0 applied to both amplifiers by `AwStart.c` (stock record loop and
    SYSCTRL/TX policies; VSNTM1 0x50 left at its factory value). They stay
-   powered down. Without the file see "Optional ACF" below.
+   powered down. Without the file see "Optional ACF" below. Start normally
+   leaves diagnostic registry writes to Windows' lazy writer and skips the
+   before/after reset amplifier snapshots. In the audio device's Device
+   Parameters key, MtkAudioBootDiagnostics (REG_DWORD 1) enables both the
+   snapshots and forced registry flushes for an investigation.
 4. Board `PowerOn` (`AfeBringup.c`): CLK_AFE, runtime-resume registers, AFE_ON
    with readback, IRQ0 routed to AP (`set_afe_dl_irq_target(0)`), then the
    existing PortCls/IRQ path connects GSIV 266.
@@ -1478,15 +1482,14 @@ power callbacks likewise. So no start, stream, power or teardown path of this
 driver writes or flushes the registry. Markers, records and `MtkRenderDiag`
 are noted in memory (`MTK_AUDIO_NOTES`, callable up to DISPATCH_LEVEL with
 any lock held); one system thread per device key, holding no lock, writes
-what was noted and flushes batches with marker/build/retry changes, failed
-stage records or cleanup status. Successful stage records and MtkRenderDiag
-snapshots rely on the registry lazy writer. The notes are what a later
-start of the same device reads, written or not, and the thread ends by itself
-after the last release once pending notes are written. Recovery-state
-changes and failed records are flushed off the stream path; successful records
-rely on the registry lazy writer. A reset before the recovery flush completes
-can leave earlier registry state, and a reset before a successful end marker
-is durable can make the next start report an interrupted attempt.
+what was noted. The registry lazy writer persists these values by default.
+When MtkAudioBootDiagnostics is 1, the thread forces a flush for marker,
+build or retry changes, failed stages and cleanup status. Successful stages
+and routine MtkRenderDiag snapshots always use the lazy writer. A later
+start of the same device can read notes that are still in memory. The thread
+ends after the last release once pending notes are written. A reset before
+the writes reach disk can leave earlier registry state. If an end marker
+is still pending, the next start can report an interrupted attempt.
 `MtkStartBuild`/`MtkCaptureBuild`/`MtkFmCaptureBuild` hold the DriverVer of
 the driver that started last (one byte per field) and
 `MtkStartRetry`/`MtkCaptureRetry`/`MtkFmCaptureRetry` count the interrupted

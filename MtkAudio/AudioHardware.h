@@ -67,7 +67,7 @@ NTSTATUS MtkAudioPlatformVerify(MTK_AUDIO_PLATFORM_RESULT *Result);
  * releases everything it created. */
 NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo,
   const CM_PARTIAL_RESOURCE_DESCRIPTOR *Channel0,const CM_PARTIAL_RESOURCE_DESCRIPTOR *Channel1,
-  MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *Result);
+  BOOLEAN BootDiagnostics,MTK_AUDIO_AMPLIFIERS **Out,MTK_AUDIO_AMP_RESULT *Result);
 /* TRUE when Open applied register profile 0 from aw882xx_acf.bin. */
 void *MtkAudioAmplifiersFrameworkDevice(MTK_AUDIO_AMPLIFIERS *);
 BOOLEAN MtkAudioAmplifiersProfiled(const MTK_AUDIO_AMPLIFIERS *);

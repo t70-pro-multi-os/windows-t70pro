@@ -89,7 +89,10 @@ static void Put(const char *S,ULONG Type,ULONG Length,ULONG Data){
   VALUE *V=Find(NULL,S);if(!V){V=Slot();strcpy(V->Name,S);}
   V->Type=Type;V->Length=Length;V->Data=Data;V->Present=1;V->At=Writes;
 }
-static void Wipe(void){memset(Values,0,sizeof Values);QueryFail=SetFail=DeleteFail=NULL;}
+static void Wipe(void){
+  memset(Values,0,sizeof Values);QueryFail=SetFail=DeleteFail=NULL;
+  Put("MtkAudioBootDiagnostics",REG_DWORD,4,1);
+}
 static int Has(const char *S,ULONG Data){VALUE *V=Find(NULL,S);return V&&V->Type==REG_DWORD&&V->Length==4&&V->Data==Data;}
 static int Absent(const char *S){return !Find(NULL,S);}
 void RtlInitUnicodeString(UNICODE_STRING *U,PCWSTR S){size_t L=0;while(S[L])L++;U->Buffer=(WCHAR *)S;U->Length=(USHORT)(L*2);U->MaximumLength=(USHORT)(L*2+2);}
@@ -190,6 +193,21 @@ int main(void){
   C(Build&&Build!=OLD_BUILD);
   MtkAudioNotesInitialize();C(LockInits==1);
 
+  /* Default: markers and failure records are written without a forced hive flush. */
+  Open();
+  C(!MtkAudioBootDiagnostics(N));
+  const unsigned DefaultFlushes=Flushes;
+  MtkAudioAttemptBegin(N,&A);
+  MtkAudioAttemptStage(N,MtkAudioStageAmpIdentify);
+  MtkAudioRecordStart(N,MtkAudioStageAmpIdentify,STATUS_IO_TIMEOUT,0,0);
+  Run();
+  C(Has("MtkStartAttempt",0x100u|MtkAudioStageAmpIdentify)&&Flushes==DefaultFlushes&&Unflushed);
+  MtkAudioAttemptEnd(N);
+  MtkAudioNotesRelease(N);N=NULL;Run();
+  C(Absent("MtkStartAttempt")&&Flushes==DefaultFlushes);
+  Unflushed=0; /* Windows' lazy writer persists these records. */
+  memset(Rec,0,sizeof Rec);
+
   /* ---- what a marker means ---- */
   MtkAudioAttemptDecide(0,0,0,Build,&A);C(A.Result==MtkAudioAttemptClean&&!A.Previous&&!A.Retry);
   MtkAudioAttemptDecide(0,7,OLD_BUILD,Build,&A);C(A.Result==MtkAudioAttemptClean&&!A.Retry);
@@ -217,10 +235,10 @@ int main(void){
      * once; nothing is written until the thread runs, and then the build is
      * written before the marker and one flush follows ---- */
     PutOthers(O);Put(Marker,REG_DWORD,4,First);
-    unsigned F=Flushes,W=Writes,R=Reads;Open();C(Reads==R+9);
+    unsigned F=Flushes,W=Writes,R=Reads;Open();C(Reads==R+10);
     Irql=DISPATCH_LEVEL;BEGIN();Irql=PASSIVE_LEVEL;
     C(A.Result==MtkAudioAttemptOtherBuild&&A.Previous==First&&!A.Retry);
-    C(Absent(Owned)&&Writes==W&&Flushes==F&&Reads==R+9);
+    C(Absent(Owned)&&Writes==W&&Flushes==F&&Reads==R+10);
     Irql=DISPATCH_LEVEL;STAGE(StageLater);Irql=PASSIVE_LEVEL;C(Has(Marker,First)&&Writes==W);
     Run();
     C(Has(Owned,Build)&&Has(Marker,Later)&&Absent(Retry)&&Writes==W+2&&Flushes==F+1&&Find(NULL,Owned)->At<Find(NULL,Marker)->At);
@@ -232,13 +250,13 @@ int main(void){
     STAGE(StageFirst);STAGE(StageFirst);Run();C(Has(Marker,First)&&Writes==W+4&&Flushes==F+3);
     STAGE(StageFirst);Run();C(Writes==W+4&&Flushes==F+3); /* the same marker again */
     END();Run();
-    BEGIN();Run();C(A.Result==MtkAudioAttemptClean&&!A.Previous&&Writes==W+5&&Flushes==F+4&&Reads==R+9);
+    BEGIN();Run();C(A.Result==MtkAudioAttemptClean&&!A.Previous&&Writes==W+5&&Flushes==F+4&&Reads==R+10);
 
     /* ---- a start of the same device joins the notes a thread still holds,
      * and reads what was noted, written or not ---- */
     STAGE(StageLater);
     { const unsigned T=Created,K=Opens;MTK_AUDIO_NOTES *Second=MtkAudioNotesAcquire(&Fdo,&Pdo);
-      C(Second==N&&Created==T&&Opens==K&&Reads==R+9&&Absent(Marker));
+      C(Second==N&&Created==T&&Opens==K&&Reads==R+10&&Absent(Marker));
       Owners[O].Begin(Second,&A);C(A.Result==MtkAudioAttemptRetried&&A.Previous==Later&&A.Retry==1);
       /* The first start's reference goes; the thread stays for the second. */
       const unsigned E=Ended;MtkAudioNotesRelease(N);Run();C(Ended==E&&Has(Marker,Later)&&Has(Retry,1));

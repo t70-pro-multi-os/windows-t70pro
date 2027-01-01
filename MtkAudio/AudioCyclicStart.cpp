@@ -684,7 +684,8 @@ public:
   if(O->CaptureOnly)return STATUS_SUCCESS;
   O->StartMark(MtkAudioStageAmpOpen);
   MTK_AUDIO_AMP_RESULT Amp={};
-  S=MtkAudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],&O->Amplifiers,&Amp);
+  S=MtkAudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],
+    MtkAudioBootDiagnostics(O->Notes),&O->Amplifiers,&Amp);
   if(S!=STATUS_SUCCESS){
    O->Amplifiers=nullptr;S=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
    O->Record(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;

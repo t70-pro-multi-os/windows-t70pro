@@ -55,6 +55,7 @@ typedef struct {
 struct MTK_AUDIO_NOTES {
   PDEVICE_OBJECT Pdo;HANDLE Key;KEVENT Wake;
   ULONG Users,Pending;
+  BOOLEAN BootDiagnostics;
   NOTE_OWNER Owner[MtkAudioAttemptOwners];
   NTSTATUS Original,Cleanup;
   MTK_RENDER_DIAG_RECORD Render,RenderOut;
@@ -85,7 +86,7 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   if(Pending&NOTE_CLEANUP)MtkAudioRecordStartCleanupKey(N->Key,Original,Cleanup);
   if(Pending&NOTE_RENDER)MtkAudioRecordRenderKey(N->Key,&N->RenderOut,sizeof N->RenderOut);
   /* Successful records and render snapshots use the lazy writer. */
-  if(Flush){
+  if(Flush&&N->BootDiagnostics){
     const NTSTATUS S=ZwFlushKey(N->Key);
     if(!NT_SUCCESS(S))DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: notes flush 0x%08lx\n",(ULONG)S);
   }
@@ -116,6 +117,8 @@ MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo){
   if(!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo,PLUGPLAY_REGKEY_DEVICE,KEY_QUERY_VALUE|KEY_SET_VALUE,&N->Key))){
     ExFreePoolWithTag(N,NOTES_TAG);return NULL;
   }
+  ULONG BootDiagnostics=0;
+  N->BootDiagnostics=ReadDword(N->Key,L"MtkAudioBootDiagnostics",&BootDiagnostics)==1&&BootDiagnostics==1;
   for(ULONG Owner=0;Owner<MtkAudioAttemptOwners;Owner++){
     NOTE_OWNER *O=&N->Owner[Owner];
     if(ReadDword(N->Key,Names[Owner].Marker,&O->Marker)<0)O->Marker=MAXULONG;
@@ -133,6 +136,7 @@ MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo){
   KeAcquireSpinLock(&NotesLock,&Q);NotesNow=N;KeReleaseSpinLock(&NotesLock,Q);
   return N;
 }
+BOOLEAN MtkAudioBootDiagnostics(const MTK_AUDIO_NOTES *N){return N&&N->BootDiagnostics;}
 /* The event is set under the lock: the thread cannot free it meanwhile. */
 void MtkAudioNotesRelease(MTK_AUDIO_NOTES *N){
   KIRQL Q;
