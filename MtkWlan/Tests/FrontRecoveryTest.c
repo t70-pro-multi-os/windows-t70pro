@@ -172,7 +172,7 @@ static void Recorded(uint32_t Stage, int32_t Status, uint32_t Detail)
 
 static void Started(void)
 {
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_SUCCESS && FrontRunning(&Front));
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_SUCCESS && FrontRunning(&Front));
     Recorded(MtkWlanFrontStarted, FRONT_STATUS_SUCCESS, 0x6631);
 }
 
@@ -214,15 +214,15 @@ static void FailedStart(void)
 {
     Prepared();
     M.Acquire = FRONT_STATUS_IO_TIMEOUT;
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_IO_TIMEOUT && !M.Releases && !M.CoreStops);
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_IO_TIMEOUT && !M.Releases && !M.CoreStops);
     Recorded(MtkWlanFrontLease, FRONT_STATUS_IO_TIMEOUT, 0);
 
     M.Acquire = 0, M.Load = FRONT_STATUS_DEVICE_NOT_READY;
-    CHECK(FrontD0Entry(&Front) == M.Load && M.Releases == 1 && !M.CoreStops && M.Quiesced && !M.Reset);
+    CHECK(FrontD0Entry(&Front, false) == M.Load && M.Releases == 1 && !M.CoreStops && M.Quiesced && !M.Reset);
     Recorded(MtkWlanFrontFirmware, M.Load, 0x6631);
 
     M.Load = 0, M.Start = MtkWlanTimeout;
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_IO_TIMEOUT);
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_IO_TIMEOUT);
     CHECK(M.Releases == 2 && M.CoreStops == 1 && M.Quiesced && M.Reset && !Front.StartCleanupStatus);
     Recorded(MtkWlanFrontCoreStart, FRONT_STATUS_IO_TIMEOUT, 0x1234);
 
@@ -232,7 +232,7 @@ static void FailedStart(void)
     CHECK(FrontD0Exit(&Front, 4) == FRONT_STATUS_SUCCESS && M.Releases == 3 && !M.Reset);
 
     M.Address = MtkWlanDeviceError;
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_IO_DEVICE_ERROR && !Front.Running && M.StationStarts == 1);
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_IO_DEVICE_ERROR && !Front.Running && M.StationStarts == 1);
     Recorded(MtkWlanFrontAddress, FRONT_STATUS_IO_DEVICE_ERROR, MtkWlanDeviceError);
 }
 
@@ -244,7 +244,7 @@ static void StuckDma(void)
     CHECK(FrontD0Exit(&Front, 4) == FRONT_STATUS_IO_TIMEOUT && M.Releases == 1 && !M.Quiesced && M.Reset);
     /* CONN decides when WLAN may run again. */
     M.Acquire = FRONT_STATUS_DEVICE_NOT_READY;
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_DEVICE_NOT_READY);
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_DEVICE_NOT_READY);
     Recorded(MtkWlanFrontLease, FRONT_STATUS_DEVICE_NOT_READY, 0);
     M.Acquire = 0, M.DmaStuck = M.StopResets = false, M.Stop = MtkWlanOk;
     Started();
@@ -306,6 +306,24 @@ static void RecoverRevoked(void)
     CHECK(FrontRelease(&Front) == FRONT_STATUS_SUCCESS);
 }
 
+static void ResumeWithWmtPending(void)
+{
+    Prepared();
+    Started();
+    CHECK(FrontD0Exit(&Front, 3) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_PENDING;
+    CHECK(FrontD0Entry(&Front, true) == FRONT_STATUS_PENDING);
+    CHECK(!Front.Leased && Front.Revoked && !FrontRunning(&Front) && M.StationStarts == 1);
+    M.Acquire = FRONT_STATUS_SUCCESS;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_SUCCESS && FrontRunning(&Front) &&
+          M.StationStarts == 2);
+    CHECK(FrontD0Exit(&Front, 3) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_PENDING;
+    CHECK(FrontD0Entry(&Front, true) == FRONT_STATUS_PENDING);
+    CHECK(FrontD0Exit(&Front, 3) == FRONT_STATUS_SUCCESS && M.Cancellations == 1);
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE);
+}
+
 static void RecoverAfterWmt(void)
 {
     Prepared();
@@ -323,7 +341,7 @@ static void RecoverAfterWmt(void)
     CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_SUCCESS && FrontRunning(&Front));
     CHECK(M.Leases == 2 && M.Releases == 1 && M.Recoveries == 3 && M.Records == 2);
     CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE && FrontRunning(&Front));
-    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE && FrontRunning(&Front));
+    CHECK(FrontD0Entry(&Front, false) == FRONT_STATUS_INVALID_DEVICE_STATE && FrontRunning(&Front));
 
     CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
     M.Acquire = FRONT_STATUS_PENDING;
@@ -349,6 +367,7 @@ int main(void)
     Fault();
     Revoke();
     RecoverRevoked();
+    ResumeWithWmtPending();
     RecoverAfterWmt();
     puts("Front end start, stop, reset and revoke sequences passed");
     return 0;

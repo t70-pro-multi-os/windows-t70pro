@@ -98,4 +98,14 @@ typedef struct {
     VOID (NTAPI *CancelReady)(PVOID Context, PVOID ClientContext);
 } MTK_CONN_WLAN_RECOVERY_INTERFACE;
 
+/* Optional view of CONN's validated image. It is immutable while the lease is
+ * owned. After revoke returns or Release is called the view cannot be used. */
+static const GUID GUID_MTK_CONN_WLAN_FIRMWARE_INTERFACE =
+    {0xf58b52a6,0x9594,0x4ed2,{0x89,0x78,0x03,0x21,0x66,0x85,0x99,0xe4}};
+#define MTK_CONN_WLAN_FIRMWARE_VERSION 1U
+typedef struct {
+    INTERFACE Header;
+    NTSTATUS (NTAPI *GetImage)(PVOID Context, ULONGLONG Token, ULONG Adie, const UCHAR **Image, SIZE_T *Bytes);
+} MTK_CONN_WLAN_FIRMWARE_INTERFACE;
+
 #endif

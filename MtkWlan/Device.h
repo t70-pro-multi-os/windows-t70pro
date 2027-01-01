@@ -50,6 +50,7 @@ typedef struct {
     KSPIN_LOCK ProviderLock;
     PDEVICE_OBJECT Provider;
     MTK_CONN_WLAN_INTERFACE Conn;
+    MTK_CONN_WLAN_FIRMWARE_INTERFACE FirmwareProvider;
     MTK_CONN_WLAN_RECOVERY_INTERFACE Recovery; /* optional on earlier WCN0 builds */
     BOOLEAN ConnHeld;
     ULONGLONG Token;

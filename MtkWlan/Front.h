@@ -103,7 +103,7 @@ void FrontInit(FRONT *Front, const FRONT_OS *Os, MTK_WLAN_CORE *Core,
  * FRONT_STATUS_DEVICE_NOT_READY) and map the DMA region. */
 int32_t FrontPrepare(FRONT *Front);
 /* D0 entry: lease, firmware, core init/start, address. */
-int32_t FrontD0Entry(FRONT *Front);
+int32_t FrontD0Entry(FRONT *Front, bool WaitAsynchronously);
 /* D0 exit (TargetState is the WDF_POWER_DEVICE_STATE for the record). */
 int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState);
 /* WCN0 revoke callback, PASSIVE. When registers are inaccessible, gate

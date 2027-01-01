@@ -266,11 +266,11 @@ static int32_t Start(FRONT *Front, bool Recovery)
     return Status;
 }
 
-int32_t FrontD0Entry(FRONT *Front)
+int32_t FrontD0Entry(FRONT *Front, bool WaitAsynchronously)
 {
     if (!Front->Prepared || Front->Leased || Front->Running || Front->Revoked)
         return FRONT_STATUS_INVALID_DEVICE_STATE;
-    return Start(Front, false);
+    return Start(Front, WaitAsynchronously);
 }
 
 int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState)

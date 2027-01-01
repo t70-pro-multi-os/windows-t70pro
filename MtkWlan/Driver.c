@@ -461,6 +461,10 @@ NTSTATUS WlanProviderQueryRemove(WDFIOTARGET Target)
 
 static VOID WlanDropInterface(WLAN_DEVICE *Wlan)
 {
+    if (Wlan->FirmwareProvider.Header.InterfaceDereference) {
+        Wlan->FirmwareProvider.Header.InterfaceDereference(Wlan->FirmwareProvider.Header.Context);
+        RtlZeroMemory(&Wlan->FirmwareProvider, sizeof(Wlan->FirmwareProvider));
+    }
     if (Wlan->Recovery.Header.InterfaceDereference) {
         Wlan->Recovery.Header.InterfaceDereference(Wlan->Recovery.Header.Context);
         RtlZeroMemory(&Wlan->Recovery, sizeof(Wlan->Recovery));
@@ -572,6 +576,17 @@ static int32_t OsQueryInterface(void *Context)
     }
     Wlan->Conn = Conn;
     Wlan->ConnHeld = TRUE;
+    MTK_CONN_WLAN_FIRMWARE_INTERFACE Firmware = {0};
+    Status = WdfIoTargetQueryForInterface(Wlan->Target, &GUID_MTK_CONN_WLAN_FIRMWARE_INTERFACE,
+        &Firmware.Header, sizeof(Firmware), MTK_CONN_WLAN_FIRMWARE_VERSION, NULL);
+    if (Status == STATUS_SUCCESS &&
+        Firmware.Header.Size == sizeof(Firmware) &&
+        Firmware.Header.Version == MTK_CONN_WLAN_FIRMWARE_VERSION &&
+        Firmware.Header.Context && Firmware.Header.InterfaceDereference && Firmware.GetImage) {
+        Wlan->FirmwareProvider = Firmware;
+    } else if (Status == STATUS_SUCCESS && Firmware.Header.InterfaceDereference) {
+        Firmware.Header.InterfaceDereference(Firmware.Header.Context);
+    }
 
     /* Older suppliers still provide normal D0 startup. A reset on those
      * versions uses the framework's device restart instead of a blocking
@@ -825,6 +840,11 @@ static NTSTATUS WlanReadFile(HANDLE Directory, PCWSTR Filename, PUCHAR *Data, SI
 static int32_t OsLoadFirmware(void *Context, uint32_t Adie, const uint8_t **Image, size_t *Bytes)
 {
     WLAN_DEVICE *Wlan = Context;
+    if (Wlan->FirmwareProvider.GetImage) {
+        NTSTATUS Status = Wlan->FirmwareProvider.GetImage(Wlan->FirmwareProvider.Header.Context,
+                                                           Wlan->Token, Adie, Image, Bytes);
+        if (Status != STATUS_NOT_FOUND) return ExactStatus(Status);
+    }
     // Stock gen4m soc2_2: A-die 0x6631 is flavor 1d, 0x6635 flavor 1e.
     PCWSTR Name = Adie == 0x6631U ? L"WIFI_RAM_CODE_soc2_2_1d_1.bin" :
                   Adie == 0x6635U ? L"WIFI_RAM_CODE_soc2_2_1e_1.bin" : NULL;
@@ -1349,7 +1369,12 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     WlanPrepareCoreStart(Wlan);
-    NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
+    // On resume WiFiCx already has the firmware capabilities. Let the
+    // existing recovery worker take the lease when WMT signals readiness.
+    const BOOLEAN Defer = !Wlan->Removed && Wlan->CapabilitiesSet && Wlan->Recovery.AcquireWhenReady;
+    if (Defer) InterlockedExchange(&Wlan->D0Active, 1);
+    NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front, Defer != FALSE);
+    if (Defer && Status == STATUS_PENDING) Status = STATUS_SUCCESS;
     InterlockedExchange(&Wlan->D0Active, Status == STATUS_SUCCESS);
     if (!NT_SUCCESS(Status))
         DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,

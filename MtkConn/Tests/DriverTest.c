@@ -11,6 +11,8 @@ typedef KEVENT *PKEVENT;
 
 static void EncodeDuringDriverTest(MTK_HFP_CVSD_ENCODER *, const int16_t *, uint8_t *, size_t);
 #define MtkHfpCvsdEncode EncodeDuringDriverTest
+#define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
+#define RtlEqualMemory(A,B,N) (memcmp((A),(B),(N)) == 0)
 #include "../Driver.c"
 
 VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
@@ -518,6 +520,12 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
                Query->Interface->Version == MTK_CONN_WLAN_RECOVERY_VERSION);
         memcpy(&WlanRecovery, Query->Interface, sizeof(WlanRecovery));
         assert(WlanRecovery.AcquireWhenReady && WlanRecovery.CancelReady);
+        return STATUS_SUCCESS;
+    }
+    if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_WLAN_FIRMWARE_INTERFACE, sizeof(GUID))) {
+        const MTK_CONN_WLAN_FIRMWARE_INTERFACE *Firmware = (const void *)Query->Interface;
+        assert(Firmware->Header.Size == sizeof(*Firmware) &&
+               Firmware->Header.Version == MTK_CONN_WLAN_FIRMWARE_VERSION && Firmware->GetImage);
         return STATUS_SUCCESS;
     }
     if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_SCO_INTERFACE_V1, sizeof(GUID))) {
@@ -1233,8 +1241,12 @@ NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Hardware)
     return Hardware->Emi ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
-NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Object, ULONG Adie, PUCHAR Memory, SIZE_T Bytes)
+VOID MtkConnFreeWlanFirmware(MTK_CONN_WLAN_FIRMWARE *Firmware) { memset(Firmware, 0, sizeof(*Firmware)); }
+
+NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Object, ULONG Adie, PUCHAR Memory, SIZE_T Bytes,
+                            MTK_CONN_WLAN_FIRMWARE *Firmware)
 {
+    assert(Firmware == &DeviceState[0].WlanFirmware);
     assert(Object == &DriverObject && Lock == 1 && Adie == START_ADIE && Memory == Emi);
     assert(Bytes == MTK_CONN_EMI_SIZE && !DeviceState[0].Ready && !DriverState.BtifToken);
     // An unavailable WLAN image must still allow the BT interface to start.

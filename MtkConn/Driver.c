@@ -94,7 +94,8 @@ typedef struct {
     KEVENT WmtReady;
     MTK_CONN_BTIF_RESET *BtifReset;
     PVOID BtifResetContext;
-    BOOLEAN WlanStaged;
+    BOOLEAN WlanStaged, WlanEmiPreloaded;
+    MTK_CONN_WLAN_FIRMWARE WlanFirmware;
     ULONG ReadyRadioMask;
     BOOLEAN PublishOnly, PrmAcquireRecorded, AcpiReadyConfirmed, BootDiagnostics;
     WDFINTERRUPT ScoInterrupt;
@@ -888,6 +889,32 @@ static NTSTATUS NTAPI WlanAcquireWhenReady(PVOID InterfaceContext, const MTK_CON
     return AcquireWlanLease(InterfaceContext, Client, Ready, Token, Lease);
 }
 
+static NTSTATUS NTAPI WlanGetImage(PVOID InterfaceContext, ULONGLONG Token, ULONG Adie,
+                                   const UCHAR **Image, SIZE_T *Bytes)
+{
+    if (!Token || !Image || !Bytes || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    *Image = NULL;
+    *Bytes = 0;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DEVICE *Context = ConnDevice(Device);
+    CONN_DRIVER *Driver = DriverFor(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = CheckWlanLease(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        if (Token != Context->WlanToken)
+            Status = STATUS_INVALID_PARAMETER;
+        else if (Context->WlanFirmware.Adie != Adie || !Context->WlanFirmware.Image.Data)
+            Status = STATUS_NOT_FOUND;
+        else {
+            *Image = Context->WlanFirmware.Image.Data;
+            *Bytes = Context->WlanFirmware.Image.Bytes;
+        }
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
 static NTSTATUS NTAPI WlanEmiWrite(PVOID InterfaceContext, ULONGLONG Token, ULONG Offset,
     const VOID *Data, ULONG Bytes)
 {
@@ -904,7 +931,22 @@ static NTSTATUS NTAPI WlanEmiWrite(PVOID InterfaceContext, ULONGLONG Token, ULON
     NTSTATUS Status = CheckWlanLease(Device, Driver, Context);
     if (Status == STATUS_SUCCESS) {
         if (Token == Context->WlanToken) {
-            RtlCopyMemory(Driver->Hardware.Emi + Offset, Data, Bytes);
+            PUCHAR Target = Driver->Hardware.Emi + Offset;
+            /* WMT may have touched the area after the CONN preload. Check it
+             * before skipping a second write of this same verified image. */
+            BOOLEAN Matches = FALSE;
+            if (Context->WlanEmiPreloaded) {
+                const MTK_CONN_WLAN_FIRMWARE *Firmware = &Context->WlanFirmware;
+                for (unsigned I = 0; I < Firmware->Plan.RegionCount; ++I) {
+                    const MTK_WLAN_RAM_REGION *Region = &Firmware->Plan.Regions[I];
+                    if (Region->Route == MtkWlanRamEmiCopy && Offset == Region->Destination &&
+                        Bytes == Region->Length && Data == Firmware->Image.Data + Region->ImageOffset) {
+                        Matches = RtlEqualMemory(Target, Data, Bytes);
+                        break;
+                    }
+                }
+            }
+            if (!Matches) RtlCopyMemory(Target, Data, Bytes);
             KeMemoryBarrier();
         } else {
             Status = STATUS_INVALID_PARAMETER;
@@ -995,6 +1037,7 @@ static NTSTATUS NTAPI WlanRelease(PVOID InterfaceContext, ULONGLONG Token, UCHAR
     if (Token == Context->WlanToken) {
         WlanDisconnect(Context);
         Context->WlanToken = 0;
+        Context->WlanEmiPreloaded = FALSE;
         if (!(Flags & DmaStopped)) {
             Context->WlanUnsafe = Context->ResetPending = TRUE;
         }
@@ -1027,6 +1070,7 @@ static VOID RevokeWlan(WDFDEVICE Device, BOOLEAN RegistersAccessible)
     RegistersAccessible = RegistersAccessible && ProvidersAvailable(Context);
     Context->Ready = FALSE;
     Context->WlanRevoking = Context->WlanToken != 0;
+    Context->WlanEmiPreloaded = FALSE;
     MTK_CONN_WLAN_CLIENT Client = Context->WlanClient;
     WlanDisconnect(Context);
     WdfWaitLockRelease(Driver->Lock);
@@ -2004,7 +2048,8 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                 MtkConnInitRadioHardware(Hardware, LnaStatus == STATUS_SUCCESS ? &Lna : NULL);
                 NTSTATUS WlanStatus = MtkConnStageWlanEmi(
                     WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
-                    Hardware->Adie, Hardware->Emi, MTK_CONN_EMI_SIZE);
+                    Hardware->Adie, Hardware->Emi, MTK_CONN_EMI_SIZE, &Context->WlanFirmware);
+                Context->WlanEmiPreloaded = WlanStatus == STATUS_SUCCESS;
                 // WLAN follows once WMT is up (BtifWmtReady).
                 Context->ReadyRadioMask = CONN_RADIO_BT;
                 Context->WlanStaged = WlanStatus == STATUS_SUCCESS;
@@ -2331,6 +2376,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
             ObDereferenceObject(Providers[Index]);
         }
     }
+    MtkConnFreeWlanFirmware(&Context->WlanFirmware);
     MtkConnFreeFirmware(&Context->Firmware);
 
     WdfWaitLockAcquire(Driver->Lock, NULL);
@@ -2520,6 +2566,14 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         };
         WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Recovery.Header,
                                         &GUID_MTK_CONN_WLAN_RECOVERY_INTERFACE, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_WLAN_FIRMWARE_INTERFACE Firmware = {
+            {sizeof(Firmware), MTK_CONN_WLAN_FIRMWARE_VERSION, Device,
+             BtifInterfaceReference, BtifInterfaceDereference}, WlanGetImage
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Firmware.Header, &GUID_MTK_CONN_WLAN_FIRMWARE_INTERFACE, NULL);
         Status = WdfDeviceAddQueryInterface(Device, &Query);
     }
     if (Status == STATUS_SUCCESS) {

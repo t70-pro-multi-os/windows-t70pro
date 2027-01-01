@@ -87,43 +87,53 @@ static NTSTATUS ReadImage(HANDLE Directory, PCWSTR Filename, ULONG Size,
 
 /* The two EMI sections are AP-mapped Wi-Fi runtime RAM. The other regions
  * belong to the WLAN command-DMA download, with firmware-side decryption. */
-NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Driver, ULONG Adie, PUCHAR Emi, SIZE_T EmiBytes)
+VOID MtkConnFreeWlanFirmware(MTK_CONN_WLAN_FIRMWARE *Firmware)
 {
-    if (!Driver || !Emi || EmiBytes != MTK_CONN_EMI_SIZE || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (Firmware->Image.Data)
+        ExFreePoolWithTag((PVOID)Firmware->Image.Data, CONN_FIRMWARE_TAG);
+    RtlZeroMemory(Firmware, sizeof(*Firmware));
+}
+
+NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Driver, ULONG Adie, PUCHAR Emi, SIZE_T EmiBytes,
+                            MTK_CONN_WLAN_FIRMWARE *Firmware)
+{
+    if (!Driver || !Emi || !Firmware || EmiBytes != MTK_CONN_EMI_SIZE || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     if (Adie != 0x6631U && Adie != 0x6635U)
         return STATUS_NOT_SUPPORTED;
 
-    const WLAN_IMAGE *File = &WlanImages[Adie == 0x6635U];
-    HANDLE Directory;
-    NTSTATUS Status = IoGetDriverDirectory(Driver, DriverDirectoryImage, 0, &Directory);
-    if (Status != STATUS_SUCCESS)
-        return NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
-    MTK_CONN_ROM_IMAGE Image = {0};
-    Status = ReadImage(Directory, File->Name, File->Size, &Image);
-    ZwClose(Directory);
-    if (Status != STATUS_SUCCESS)
-        return Status;
+    if (!Firmware->Image.Data || Firmware->Adie != Adie) {
+        MtkConnFreeWlanFirmware(Firmware);
+        const WLAN_IMAGE *File = &WlanImages[Adie == 0x6635U];
+        HANDLE Directory;
+        NTSTATUS Status = IoGetDriverDirectory(Driver, DriverDirectoryImage, 0, &Directory);
+        if (Status != STATUS_SUCCESS)
+            return NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
+        Status = ReadImage(Directory, File->Name, File->Size, &Firmware->Image);
+        ZwClose(Directory);
+        if (Status != STATUS_SUCCESS)
+            return Status;
 
-    UCHAR Hash[32];
-    MTK_WLAN_RAM_PLAN Plan;
-    Status = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)Image.Data, File->Size,
-                        Hash, sizeof(Hash));
-    if (Status == STATUS_SUCCESS && (memcmp(Hash, File->Sha256, sizeof(Hash)) != 0 ||
-        MtkWlanRamPlan(Image.Data, File->Size, &Plan) != MtkWlanRamOk))
-        Status = STATUS_INVALID_IMAGE_FORMAT;
-    if (Status == STATUS_SUCCESS) {
-        for (unsigned Index = 0; Index < Plan.RegionCount; ++Index) {
-            const MTK_WLAN_RAM_REGION *Region = &Plan.Regions[Index];
-            if (Region->Route != MtkWlanRamEmiCopy)
-                continue;
-            // Stock emi_mem_write (fw_dl.c:618).
-            RtlCopyMemory(Emi + Region->Destination, Image.Data + Region->ImageOffset, Region->Length);
+        UCHAR Hash[32];
+        Status = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)Firmware->Image.Data, File->Size,
+                            Hash, sizeof(Hash));
+        if (Status == STATUS_SUCCESS && (memcmp(Hash, File->Sha256, sizeof(Hash)) != 0 ||
+            MtkWlanRamPlan(Firmware->Image.Data, File->Size, &Firmware->Plan) != MtkWlanRamOk))
+            Status = STATUS_INVALID_IMAGE_FORMAT;
+        if (Status != STATUS_SUCCESS) {
+            MtkConnFreeWlanFirmware(Firmware);
+            return NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
         }
-        KeMemoryBarrier();
+        Firmware->Adie = Adie;
     }
-    ExFreePoolWithTag((PVOID)Image.Data, CONN_FIRMWARE_TAG);
-    return Status != STATUS_SUCCESS && NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
+
+    for (unsigned Index = 0; Index < Firmware->Plan.RegionCount; ++Index) {
+        const MTK_WLAN_RAM_REGION *Region = &Firmware->Plan.Regions[Index];
+        if (Region->Route == MtkWlanRamEmiCopy)
+            RtlCopyMemory(Emi + Region->Destination, Firmware->Image.Data + Region->ImageOffset, Region->Length);
+    }
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
 }
 
 VOID MtkConnFreeFirmware(MTK_CONN_FIRMWARE *Firmware)

@@ -803,7 +803,8 @@ static void CheckWlanStaging(const char *Directory)
     const unsigned Offsets[] = {0x2f0000, 0x386000};
     UCHAR *Emi = malloc(MTK_CONN_EMI_SIZE);
     CHECK(Emi);
-    CHECK(MtkConnStageWlanEmi(&TestDriver, 0, Emi, MTK_CONN_EMI_SIZE) == STATUS_NOT_SUPPORTED);
+    MTK_CONN_WLAN_FIRMWARE Firmware = {0};
+    CHECK(MtkConnStageWlanEmi(&TestDriver, 0, Emi, MTK_CONN_EMI_SIZE, &Firmware) == STATUS_NOT_SUPPORTED);
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         WlanAdie = Chips[Variant];
         char Path[1024];
@@ -815,8 +816,14 @@ static void CheckWlanStaging(const char *Directory)
             RomIo.Path = Directory;
             memset(Emi, GUARD, MTK_CONN_EMI_SIZE);
             CorruptWlan = (BOOLEAN)Bad;
-            NTSTATUS Status = MtkConnStageWlanEmi(&TestDriver, WlanAdie, Emi, MTK_CONN_EMI_SIZE);
+            NTSTATUS Status = MtkConnStageWlanEmi(&TestDriver, WlanAdie, Emi, MTK_CONN_EMI_SIZE, &Firmware);
             CHECK(Status == (Bad ? STATUS_INVALID_IMAGE_FORMAT : STATUS_SUCCESS));
+            if (!Bad) {
+                const unsigned char *Image = Firmware.Image.Data;
+                CHECK(MtkConnStageWlanEmi(&TestDriver, WlanAdie, Emi, MTK_CONN_EMI_SIZE, &Firmware) == STATUS_SUCCESS);
+                CHECK(Firmware.Image.Data == Image && !RomIo.Frees);
+                MtkConnFreeWlanFirmware(&Firmware);
+            }
             CHECK(RomIo.Pools == 1 && RomIo.Frees == 1 && RomIo.ClosedDirectories == 1 && RomIo.ClosedFiles == 1);
             for (unsigned Part = 0; Part < 2; ++Part) {
                 if (!Bad) {
