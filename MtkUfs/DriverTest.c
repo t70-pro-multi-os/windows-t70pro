@@ -1875,12 +1875,15 @@ static void CheckQueuedIo(void) {
   CHECK(D.DataQueueDepth==2);
   QueueBlock(0,100,TRUE); QueueBlock(1,100,FALSE); QueueBlock(2,101,FALSE);
   RunDpcs();
-  CHECK(Reg[0x58/4]==1 && D.WaitingCount==2 && !D.Transport.Exclusive);
-  FinishSlot(0,FALSE); CHECK(Interrupt() && Reg[0x58/4]==3 && !D.WaitingCount);
+  CHECK(Reg[0x58/4]==3 && D.WaitingCount==1 && !D.Transport.Exclusive &&
+        D.Running[1].Request==&QueueRequest[2]);
   FinishSlot(1,FALSE); Reg[0x20/4]=0;
   UfsTimer(&D);
   CHECK(QueueRequest[2].SrbStatus==SRB_STATUS_SUCCESS && D.Io.ByTimer==1 &&
-        D.BlockCount==1 && Reg[0x58/4]==1);
+        D.BlockCount==2 && D.WaitingCount==1 && Reg[0x58/4]==1);
+  FinishSlot(0,FALSE);
+  CHECK(Interrupt() && Reg[0x58/4]==1 && !D.WaitingCount &&
+        D.Running[0].Request==&QueueRequest[1]);
   Before=Completes;
   QueueBlock(3,100,TRUE); RunDpcs();
   CHECK(D.BlockCount==2 && D.WaitingCount==1 && Reg[0x58/4]==1);
@@ -1890,6 +1893,19 @@ static void CheckQueuedIo(void) {
   CHECK(!D.StopRequested && !D.DmaQuarantined && !D.BlockCount &&
         QueueRequest[1].SrbStatus==SRB_STATUS_BUS_RESET && QueueRequest[3].SrbStatus==SRB_STATUS_BUS_RESET &&
         Completes==Before+2);
+
+  /* A read cannot pass a queued write just because it can run beside the
+   * active read that blocks the write. An unrelated request still can. */
+  ReadyWithQueue(32,3,TRUE);
+  QueueBlock(0,100,FALSE); QueueBlock(1,100,TRUE);
+  QueueBlock(2,100,FALSE); QueueBlock(3,110,FALSE); RunDpcs();
+  CHECK(D.WaitingCount==2 && Reg[0x58/4]==3 && D.Running[1].Request==&QueueRequest[3]);
+  FinishSlot(0,FALSE);
+  CHECK(Interrupt() && D.WaitingCount==1 && D.Running[0].Request==&QueueRequest[1]);
+  FinishSlot(0,FALSE);
+  CHECK(Interrupt() && !D.WaitingCount && D.Running[0].Request==&QueueRequest[2]);
+  FinishSlot(0,FALSE); FinishSlot(1,FALSE);
+  CHECK(Interrupt() && !D.BlockCount && Completes==4);
 
   /* The timer can complete one request while timing out another slot. */
   ReadyWithQueue(32,2,TRUE);

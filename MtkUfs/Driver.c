@@ -1425,29 +1425,43 @@ static BOOLEAN UfsQueueBlockLocked(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,const UCH
   UfsQueueDpcLocked(D,UFS_DPC_WORK_START);
   return TRUE;
 }
-/* Take the FIFO head only when its range can run alongside the active I/O.
- * Two reads may overlap. If either access writes, preserve arrival order. */
+/* Keep arrival order for overlapping accesses when either writes. */
+static BOOLEAN UfsBlocksConflict(const UFS_BLOCK_IO *A,const UFS_BLOCK_IO *B) {
+  return (BOOLEAN)((A->Write || B->Write) &&
+    A->Lba<B->Lba+B->Blocks && B->Lba<A->Lba+A->Blocks);
+}
+
+static UFS_BLOCK_IO *UfsWaitingBlock(UFS_DEVICE *D,ULONG Offset) {
+  return &D->Waiting[(D->WaitingHead+Offset)%MTK_UFS_MAX_TRANSFER_SLOTS];
+}
+
+/* Pick the oldest eligible request. A blocked write must still precede
+ * overlapping queued reads, but it need not stall independent I/O. Only
+ * simple block requests reach this queue. Flush and ordered SRBs drain it. */
 static UFS_BLOCK_IO *UfsTakeBlockLocked(UFS_DEVICE *D,ULONG *Slot) {
-  UFS_BLOCK_IO *Head;
-  ULONG I,Free=D->DataQueueDepth;
+  ULONG Free=0,Offset,I;
   if(!D->WaitingCount || D->StopRequested) return NULL;
-  Head=&D->Waiting[D->WaitingHead];
-  for(I=0;I<D->DataQueueDepth;I++) {
-    const UFS_BLOCK_IO *Active=&D->Running[I];
-    if(!Active->Request) {
-      if(Free==D->DataQueueDepth) Free=I;
-    } else if((Head->Write || Active->Write) &&
-              Head->Lba<Active->Lba+Active->Blocks && Active->Lba<Head->Lba+Head->Blocks) {
-      return NULL;
-    }
-  }
+  while(Free<D->DataQueueDepth && D->Running[Free].Request) Free++;
   if(Free==D->DataQueueDepth) return NULL;
-  D->Running[Free]=*Head;
-  Head->Request=NULL;
-  D->WaitingHead=(D->WaitingHead+1)%MTK_UFS_MAX_TRANSFER_SLOTS;
-  D->WaitingCount--;
-  *Slot=Free;
-  return &D->Running[Free];
+  for(Offset=0;Offset<D->WaitingCount;Offset++) {
+    UFS_BLOCK_IO *Candidate=UfsWaitingBlock(D,Offset);
+    for(I=0;I<D->DataQueueDepth;I++)
+      if(D->Running[I].Request && UfsBlocksConflict(Candidate,&D->Running[I])) break;
+    if(I<D->DataQueueDepth) continue;
+    for(I=0;I<Offset;I++)
+      if(UfsBlocksConflict(Candidate,UfsWaitingBlock(D,I))) break;
+    if(I<Offset) continue;
+
+    D->Running[Free]=*Candidate;
+    /* Close the gap from the head so unrelated requests retain arrival order. */
+    for(I=Offset;I>0;I--) *UfsWaitingBlock(D,I)=*UfsWaitingBlock(D,I-1);
+    UfsWaitingBlock(D,0)->Request=NULL;
+    D->WaitingHead=(D->WaitingHead+1)%MTK_UFS_MAX_TRANSFER_SLOTS;
+    D->WaitingCount--;
+    *Slot=Free;
+    return &D->Running[Free];
+  }
+  return NULL;
 }
 static void UfsSubmitBlocks(UFS_DEVICE *D) {
   STOR_LOCK_HANDLE Lock;
