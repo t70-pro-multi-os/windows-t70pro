@@ -54,6 +54,7 @@
 #define UFS_TICK_US 10000U
 #define UFS_INIT_TIMEOUT_100NS 10000000ULL
 #define UFS_MAX_TIMEOUT_100NS 300000000ULL
+#define UFS_FLUSH_RETRIES 2U
 #define UFS_HIBERN8_TIMEOUT_100NS 150000ULL
 #define UFS_HIBERN8_POLL_US 1000U
 #define UFS_STOP_RETRY_US 1000U
@@ -200,15 +201,17 @@ typedef struct _UFS_DEVICE {
   ULONGLONG Physical;
   volatile UCHAR *Dma;
   MTK_UFS_TRANSPORT Transport;
-  /* Bulk SRBs wait in FIFO order before taking a hardware slot. Pending is
-   * the exclusive SRB, serviced after all earlier bulk SRBs have drained. */
+  /* Pending is the exclusive SRB. A cache flush can keep later simple
+   * block I/O queued, but can start only after its predecessors drain. */
   UFS_BLOCK_IO Waiting[MTK_UFS_MAX_TRANSFER_SLOTS], Running[MTK_UFS_MAX_TRANSFER_SLOTS];
   ULONG DmaSlots, DataQueueDepth, BlockCount, WaitingHead, WaitingCount;
+  ULONG BlocksBeforePending; /* in hardware or waiting, before the exclusive SRB */
   PSCSI_REQUEST_BLOCK Pending;
+  BOOLEAN PendingIsFlush;
   ULONGLONG Started, Timeout, PerformanceFrequency;
   UFS_STAGE Stage;
   BOOLEAN TimerArmed, DmaQuarantined, InitializationAttempted, Restartable;
-  UCHAR CapacityAttempts;
+  UCHAR CapacityAttempts, FlushRetries;
   BOOLEAN PendingWrite, PendingShutdown, PendingModeSense6;
   UFS_SHUTDOWN_PHASE ShutdownPhase;
   BOOLEAN DpcInitialized, DpcScheduled, DpcRunning, TimerExpired;
@@ -512,6 +515,7 @@ static BOOLEAN UfsCompletePending(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,UCHAR Stat
   }
   UfsIoDoneLocked(D,Status,Bytes);
   D->Pending=NULL; D->PendingCommand=FALSE; D->PendingWrite=FALSE; D->PendingDirect=FALSE;
+  D->PendingIsFlush=FALSE; D->BlocksBeforePending=0;
   D->PendingShutdown=FALSE; D->ShutdownPhase=UfsShutdownNone;
   UfsUnlockInterrupt(D,&Lock);
   UfsComplete(D,S,Status,Bytes);
@@ -1030,6 +1034,26 @@ static ULONG UfsModeSense10To6(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Got) {
   for(I=0;I<N;I++) Out[I]=I<4?Header[I]:M[8+I-4];
   return N;
 }
+/* A temporary failure must not let later I/O pass the cache flush.
+ * Retry the idempotent command within its original deadline. After the
+ * retry budget, report failure without a busy status that Storport retries
+ * outside this queue. */
+static void UfsRetryFlush(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
+  if(D->StopRequested) return;
+  S->ScsiStatus=0;
+  if(UfsTimedOut(D,D->Started,D->Timeout)) {
+    UfsStop(D,SRB_STATUS_TIMEOUT);
+    return;
+  }
+  if(D->FlushRetries<UFS_FLUSH_RETRIES) {
+    D->FlushRetries++;
+    MTK_UFS_IO_STATUS Status=MtkUfsTransportWriteScsi(&D->Transport,D->PendingCdb,D->PendingCdbLength,0,NULL);
+    if(Status!=MtkUfsIoSuccess) { UfsNoteFault(D,Status); UfsStop(D,SRB_STATUS_ERROR); }
+    return;
+  }
+  UfsCompletePending(D,S,SRB_STATUS_ERROR,0);
+}
+
 /* The slot completed but the controller or the device failed the command
  * (OCS, unexpected response UPIU). Linux completes such a command with
  * DID_ERROR, or DID_REQUEUE for an aborted/invalid OCS, and keeps the host;
@@ -1057,6 +1081,7 @@ static void UfsCommandFailed(UFS_DEVICE *D,const MTK_UFS_IO_RESULT *Result) {
   S=D->Pending;
   if(!S) { UfsStop(D,SRB_STATUS_ERROR); return; }
   if(D->PendingShutdown) { UfsShutdownStopAndComplete(D,S,SRB_STATUS_ERROR); return; }
+  if(D->PendingIsFlush && Result->Requeue) { UfsRetryFlush(D,S); return; }
   S->ScsiStatus=0;
   UfsCompletePending(D,S,Result->Requeue?SRB_STATUS_BUSY:SRB_STATUS_ERROR,0);
 }
@@ -1244,6 +1269,10 @@ static void UfsService(UFS_DEVICE *D) {
   if(Result.ScsiStatus) {
     ULONG N=Result.SenseLength;
     UfsNote(D,Result.ScsiStatus,((ULONG)D->PendingCdb[0]<<24)|(UfsSenseCode(&Result)&0xffffffU));
+    if(D->PendingIsFlush && (Result.ScsiStatus==SCSISTAT_BUSY || Result.ScsiStatus==SCSISTAT_QUEUE_FULL)) {
+      UfsRetryFlush(D,S);
+      return;
+    }
     UCHAR SrbStatus=SRB_STATUS_ERROR;
     if(N>S->SenseInfoBufferLength) N=S->SenseInfoBufferLength;
     if(N && S->SenseInfoBuffer) {
@@ -1439,11 +1468,16 @@ static UFS_BLOCK_IO *UfsWaitingBlock(UFS_DEVICE *D,ULONG Offset) {
  * overlapping queued reads, but it need not stall independent I/O. Only
  * simple block requests reach this queue. Flush and ordered SRBs drain it. */
 static UFS_BLOCK_IO *UfsTakeBlockLocked(UFS_DEVICE *D,ULONG *Slot) {
-  ULONG Free=0,Offset,I;
-  if(!D->WaitingCount || D->StopRequested) return NULL;
+  ULONG Free=0,Offset,I,Eligible=D->WaitingCount;
+  if(!Eligible || D->StopRequested) return NULL;
+  if(D->Pending) {
+    ULONG Running=D->BlockCount-D->WaitingCount;
+    if(D->BlocksBeforePending<=Running) return NULL;
+    Eligible=D->BlocksBeforePending-Running;
+  }
   while(Free<D->DataQueueDepth && D->Running[Free].Request) Free++;
   if(Free==D->DataQueueDepth) return NULL;
-  for(Offset=0;Offset<D->WaitingCount;Offset++) {
+  for(Offset=0;Offset<Eligible;Offset++) {
     UFS_BLOCK_IO *Candidate=UfsWaitingBlock(D,Offset);
     for(I=0;I<D->DataQueueDepth;I++)
       if(D->Running[I].Request && UfsBlocksConflict(Candidate,&D->Running[I])) break;
@@ -1531,6 +1565,7 @@ static BOOLEAN UfsCompleteBlock(UFS_DEVICE *D,ULONG Slot,const MTK_UFS_IO_RESULT
   UfsRecordIoLocked(D,S->Cdb[0],TRUE,Io->Write,FALSE,Io->QueuedAt,Status,Bytes);
   Io->Request=NULL;
   D->BlockCount--;
+  if(D->Pending) D->BlocksBeforePending--;
   UfsUnlockInterrupt(D,&Lock);
   UfsComplete(D,S,Status,Bytes);
   return TRUE;
@@ -1612,7 +1647,8 @@ static void UfsStopStep(UFS_DEVICE *D) {
       if(D->Waiting[I].Request) Aborted[Count++]=D->Waiting[I].Request;
       D->Running[I].Request=D->Waiting[I].Request=NULL;
     }
-    D->BlockCount=D->WaitingCount=D->WaitingHead=0;
+    D->BlockCount=D->WaitingCount=D->WaitingHead=D->BlocksBeforePending=0;
+    D->PendingIsFlush=FALSE;
     if(D->StopCompletePending) {
       S=D->Pending; D->Pending=NULL; D->StopCompletePending=FALSE;
     }
@@ -1628,7 +1664,7 @@ static void UfsStopStep(UFS_DEVICE *D) {
 static void UfsSubmitPending(UFS_DEVICE *D) {
   PSCSI_REQUEST_BLOCK S=D->Pending;
   MTK_UFS_IO_STATUS Status;
-  if(!D->PendingCommand || D->BlockCount || D->StopRequested) return;
+  if(!D->PendingCommand || D->BlocksBeforePending || D->StopRequested) return;
   if(!S) { UfsStop(D,SRB_STATUS_ERROR); return; }
   if(D->PendingDirect)
     Status=MtkUfsTransportScsiDirect(&D->Transport,D->PendingCdb,D->PendingCdbLength,D->PendingBytes,
@@ -2031,7 +2067,8 @@ VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgu
       (D->PendingShutdown && D->ShutdownPhase==UfsShutdownHibernate8))) {
     /* Whether the interrupt or only the backup timer found the completion. */
     D->ServiceWork=(UCHAR)(Work&(UFS_DPC_WORK_INTERRUPT|UFS_DPC_WORK_TIMER));
-    if(D->BlockCount) UfsServiceBlocks(D);
+    /* BlockCount may include requests waiting behind an active flush. */
+    if(D->Transport.Active && !D->Transport.Exclusive) UfsServiceBlocks(D);
     else UfsService(D);
     D->ServiceWork=0;
     if(D->MiniPowerActive && !UfsIoPending(D) && !D->StopRequested) UfsPowerService(D);
@@ -2132,6 +2169,8 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   PSCSI_REQUEST_BLOCK S=Start?Start->Request:NULL;
   UFS_DEVICE *D=Extension; ULONG N; ULONGLONG Timeout;
   BOOLEAN Write,Flush;
+  ULONGLONG Lba;
+  ULONG Blocks;
   UCHAR FlushCdb[10]={0x35};
   UCHAR ModeCdb[10]={0x5a},Command[16];
   const UCHAR *Cdb;
@@ -2151,7 +2190,9 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   if(S->Function==SRB_FUNCTION_IO_CONTROL) {
     UfsMiniportControlRequest(D,S); return TRUE;
   }
-  if(D->Pending) { UfsComplete(D,S,SRB_STATUS_BUSY,0); return TRUE; }
+  if(D->Pending && (!D->PendingIsFlush || Flush)) {
+    UfsComplete(D,S,SRB_STATUS_BUSY,0); return TRUE;
+  }
   /* Storport can send a final FLUSH before ScsiStopAdapter. PrepareDevice
    * already completed SYNCHRONIZE CACHE and WLUN power-down with writes
    * closed. Only that completed sequence can satisfy this extra flush. */
@@ -2186,6 +2227,17 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
     UfsSense(D,S,5,0x24); return TRUE;
   }
   Bytes=S->DataTransferLength;
+  /* A flush does not change the GPT view. Later simple block requests
+   * can be checked and queued, but cannot pass the outstanding flush. */
+  if(D->Pending) {
+    if(UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) &&
+       (!Write || UfsGptWriteAllowed(D,S,Cdb,CdbLength,Bytes))) {
+      Timeout=(ULONGLONG)S->TimeOutValue*10000000ULL;
+      if(!Timeout || Timeout>UFS_MAX_TIMEOUT_100NS) Timeout=UFS_MAX_TIMEOUT_100NS;
+      if(UfsQueueBlockLocked(D,S,Cdb,CdbLength,Bytes,Write,Timeout)) return TRUE;
+    }
+    UfsComplete(D,S,SRB_STATUS_BUSY,0); return TRUE;
+  }
   if(!Flush && !Write) {
     RtlCopyMemory(Command,S->Cdb,sizeof(Command));
     Bytes=UfsAllocation(Command,CdbLength,Bytes); Cdb=Command;
@@ -2219,7 +2271,10 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   if(!Timeout || Timeout>UFS_MAX_TIMEOUT_100NS) Timeout=UFS_MAX_TIMEOUT_100NS;
   if(!Flush && UfsQueueBlockLocked(D,S,Cdb,CdbLength,Bytes,Write,Timeout)) return TRUE;
   S->SrbStatus=SRB_STATUS_PENDING; D->Pending=S;
+  D->BlocksBeforePending=D->BlockCount; D->FlushRetries=0;
   D->PendingWrite=Write; D->PendingShutdown=(BOOLEAN)(S->Function==SRB_FUNCTION_SHUTDOWN);
+  D->PendingIsFlush=(BOOLEAN)(!D->PendingShutdown && !Bytes &&
+    ((CdbLength==10 && Cdb[0]==0x35) || (CdbLength==16 && Cdb[0]==0x91)));
   D->PendingModeSense6=ModeSense6;
   D->ShutdownPhase=D->PendingShutdown?UfsShutdownCache:UfsShutdownNone;
   D->PendingCdbLength=CdbLength; D->PendingBytes=Bytes;

@@ -1865,6 +1865,51 @@ static void CheckQueuedIo(void) {
   CHECK(Interrupt() && S.SrbStatus==SRB_STATUS_SUCCESS && Completes==6 &&
         !D.Transport.Active && !D.TimerArmed && D.Io.CopyWrites==1);
 
+  /* A read and a write may arrive while a flush waits for one old write.
+   * They must remain behind it even when another hardware slot is free. */
+  ReadyWithQueue(32,0,TRUE);
+  QueueBlock(0,100,TRUE); RunDpcs();
+  ReadRequest(); S.Function=SRB_FUNCTION_FLUSH; S.SrbFlags=0; S.DataTransferLength=0;
+  Second=S;
+  CHECK(NativeStartIo(&D,&Second) && D.Pending==&Second && D.BlocksBeforePending==1);
+  QueueBlock(1,110,FALSE); QueueBlock(2,112,TRUE); RunDpcs();
+  CHECK(D.BlockCount==3 && D.WaitingCount==2 && D.Transport.Active==1 && !D.Transport.Exclusive);
+  CHECK(QueueRequest[1].SrbStatus==SRB_STATUS_PENDING && QueueRequest[2].SrbStatus==SRB_STATUS_PENDING);
+  FinishSlot(0,FALSE);
+  CHECK(Interrupt() && D.BlocksBeforePending==0 && D.Transport.Exclusive && D.Transport.Active==1 &&
+        D.WaitingCount==2 && Dma[MTK_UFS_COMMAND_OFFSET+16]==0x35 && Completes==1);
+  QueueBlock(3,114,FALSE); RunDpcs();
+  CHECK(D.WaitingCount==3 && D.Transport.Active==1 && D.Transport.Exclusive);
+  ULONGLONG FlushStart=D.Started;
+  Finish(FALSE); Dma[8]=6;
+  CHECK(Interrupt());
+  CHECK(D.Pending==&Second);
+  CHECK(!D.StopRequested);
+  CHECK(D.FlushRetries==1);
+  CHECK(D.Transport.Active==1);
+  CHECK(D.Transport.Exclusive);
+  CHECK(D.WaitingCount==3 && Completes==1);
+  CHECK(D.Started==FlushStart);
+  Finish(FALSE);
+  CHECK(Interrupt() && Second.SrbStatus==SRB_STATUS_SUCCESS && !D.Pending && !D.PendingIsFlush &&
+        D.Transport.Active==7 && !D.Transport.Exclusive && !D.WaitingCount && Completes==2);
+  FinishSlot(0,FALSE); FinishSlot(1,FALSE); FinishSlot(2,FALSE);
+  CHECK(Interrupt() && !D.BlockCount && !D.TimerArmed && Completes==5);
+
+  ReadyWithQueue(32,0,TRUE);
+  ReadRequest(); Second=S; Second.Function=SRB_FUNCTION_FLUSH; Second.SrbFlags=0; Second.DataTransferLength=0;
+  CHECK(NativeStartIo(&D,&Second));
+  QueueBlock(0,110,TRUE); RunDpcs();
+  for(I=0;I<UFS_FLUSH_RETRIES;I++) {
+    Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=SCSISTAT_BUSY;
+    CHECK(Interrupt() && D.Pending==&Second && D.WaitingCount==1 && !Completes);
+  }
+  Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=SCSISTAT_QUEUE_FULL;
+  CHECK(Interrupt() && Second.SrbStatus==SRB_STATUS_ERROR && !Second.ScsiStatus && !D.Pending && D.Transport.Active==1 &&
+        !D.Transport.Exclusive && D.Running[0].Request==&QueueRequest[0] && Completes==1);
+  FinishSlot(0,FALSE);
+  CHECK(Interrupt() && !D.BlockCount && Completes==2);
+
   Reset(); Reg[0]|=31; DmaFail=2; Ready();
   CHECK(DmaCalls==2 && D.DmaSlots==1 && D.DataQueueDepth==1 && Config.MaxIOsPerLun==1);
   ReadyWithQueue(2,7,TRUE);
