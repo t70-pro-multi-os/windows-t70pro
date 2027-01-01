@@ -107,6 +107,10 @@ static NTSTATUS TestUnregisterPowerSettingCallback(PVOID Handle) {
 #define PoUnregisterPowerSettingCallback TestUnregisterPowerSettingCallback
 #include "Driver.c"
 
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+VOID MtkPmicClientDetach(VOID) {}
+
+
 __declspec(dllexport) uint32_t MtkButtonsAssertionCount;
 /* Last record the driver wrote; the test runner decodes it with the
    offline decoder to check the ARM64 layout end to end. */

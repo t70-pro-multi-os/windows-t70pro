@@ -43,6 +43,10 @@ static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
 }
 #define DbgPrintEx MockT70Debug
 #include "Driver.c"
+
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+VOID MtkPmicClientDetach(VOID) {}
+
 #undef KeGetCurrentIrql
 #undef DbgPrintEx
 

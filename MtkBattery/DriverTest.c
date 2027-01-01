@@ -74,6 +74,10 @@ static MALI_RESULT TestDrainKnownLock(void) { return DrainResult; }
 #define InterlockedExchange TestInterlockedExchange
 #define InterlockedCompareExchange TestInterlockedCompareExchange
 #include "Driver.c"
+
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+VOID MtkPmicClientDetach(VOID) {}
+
 #undef MtkBatteryCoreSuspend
 
 __declspec(dllexport) unsigned MtkBatteryAssertionCount;

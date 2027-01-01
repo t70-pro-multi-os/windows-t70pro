@@ -5,6 +5,7 @@
 #include "../Tools/T70DriverTrace.h"
 #include "AudioCyclicStart.h"
 #include "AudioHardware.h"
+#include "../MtkSpm/PmicClientLifetime.h"
 
 static MTK_PORTCLS_OWNER DriverOwner;
 static MTK_AUDIO_CYCLIC_DEVICE *DeviceState(PDEVICE_OBJECT D){
@@ -97,6 +98,7 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
    HfpRetired=Slot->Hfp;Slot->Hfp=nullptr;
    (void)MtkAudioCyclicRemove(Slot);
    if(Slot->Runtime)(void)MtkAudioCyclicRetire(Slot,&Retired);
+   if(Slot->PmicAttached){MtkPmicClientDetach();Slot->PmicAttached=false;}
    // Final REMOVE is not vetoable. Transfer any retained runtime out of the
    // soon-to-be-deleted extension. A dedicated OS-pinned thread can finish
    // eligible CPU-only cleanup; failed hardware remains explicitly retained.
@@ -143,6 +145,7 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
  auto Slot=DeviceState(D);
  if(!Slot)return STATUS_INVALID_DEVICE_STATE;
  PublishSpeech(Slot,false);
+ if(!Slot->PmicAttached){MtkPmicClientAttach(DriverOwner.Driver);Slot->PmicAttached=true;}
  const auto Status=MtkAudioCyclicStart(Slot,D,I,R);
  if(Status==STATUS_SUCCESS){
   (void)MtkHfpAudioStart(&Slot->Hfp,D);

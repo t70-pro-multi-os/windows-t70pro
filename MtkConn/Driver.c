@@ -12,6 +12,7 @@
 #include "ScoCvsd.h"
 #include "RadioPdo.h"
 #include "RadioNvramInterface.h"
+#include "../MtkSpm/PmicWdfClient.h"
 #include "../MtkNvData/MtkNvData.h"
 
 #define CONN_RELATIONS_TAG 'rCnC'
@@ -2447,6 +2448,8 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     UNREFERENCED_PARAMETER(Driver);
     WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Callbacks);
+    Callbacks.EvtDeviceSelfManagedIoInit = PmicClientIoInit;
+    Callbacks.EvtDeviceSelfManagedIoCleanup = PmicClientIoCleanup;
     Callbacks.EvtDevicePrepareHardware = ConnPrepareHardware;
     Callbacks.EvtDeviceReleaseHardware = ConnReleaseHardware;
     Callbacks.EvtDeviceD0Entry = ConnD0Entry;

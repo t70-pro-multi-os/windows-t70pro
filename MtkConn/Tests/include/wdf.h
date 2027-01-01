@@ -64,6 +64,8 @@ typedef struct {
     EVT_WDF_DEVICE_D0_EXIT *EvtDeviceD0Exit;
     EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED *EvtDeviceD0ExitPreInterruptsDisabled;
     EVT_WDF_DEVICE_SURPRISE_REMOVAL *EvtDeviceSurpriseRemoval;
+    NTSTATUS (*EvtDeviceSelfManagedIoInit)(WDFDEVICE);
+    VOID (*EvtDeviceSelfManagedIoCleanup)(WDFDEVICE);
 } WDF_PNPPOWER_EVENT_CALLBACKS;
 typedef struct {
     EVT_WDF_DRIVER_DEVICE_ADD *EvtDriverDeviceAdd;

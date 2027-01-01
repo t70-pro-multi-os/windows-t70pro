@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PmicInterface.h"
 #include "ConnPowerInterface.h"
+#include "PmicClientLifetime.h"
 
 /* Calls that did not reach MtkSpm: to the caller they look like a closed PRM.
  * Diagnostic only and without a lock, as the trace they are handed out with. */
@@ -8,6 +9,93 @@ static struct {
     ULONG Calls, Step;
     NTSTATUS Status;
 } PmicLookup;
+
+/* Keep a copy of the interface name, never a file or device reference.
+ * The PnP callback invalidates it on either arrival or departure. One copy
+ * and subscription serve all instances of this consumer driver image. */
+static EX_PUSH_LOCK PmicPathLock;
+static ULONG PmicClients;
+static PVOID PmicPnPNotification;
+static volatile LONG64 PmicPnPGeneration;
+static LONG64 PmicPathGeneration;
+static USHORT PmicPathLength;
+static WCHAR PmicPath[256];
+
+static DRIVER_NOTIFICATION_CALLBACK_ROUTINE PmicPathChanged;
+
+static NTSTATUS PmicPathChanged(PVOID Notification, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Notification);
+    UNREFERENCED_PARAMETER(Context);
+    InterlockedIncrement64(&PmicPnPGeneration);
+    return STATUS_SUCCESS;
+}
+
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver)
+{
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&PmicPathLock);
+    ++PmicClients;
+    if (!PmicPnPNotification) {
+        PVOID Notification = NULL;
+        if (IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange, 0,
+                (PVOID)&GUID_DEVINTERFACE_MTK_CONN_POWER, Driver, PmicPathChanged, NULL,
+                &Notification) == STATUS_SUCCESS) {
+            PmicPnPNotification = Notification;
+            PmicPathLength = 0;
+        }
+    }
+    ExReleasePushLockExclusive(&PmicPathLock);
+    KeLeaveCriticalRegion();
+}
+
+VOID MtkPmicClientDetach(VOID)
+{
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&PmicPathLock);
+    if (--PmicClients == 0 && PmicPnPNotification) {
+        /* PmicPathChanged does not acquire this lock. */
+        (void)IoUnregisterPlugPlayNotificationEx(PmicPnPNotification);
+        PmicPnPNotification = NULL;
+        PmicPathLength = 0;
+        InterlockedIncrement64(&PmicPnPGeneration);
+    }
+    ExReleasePushLockExclusive(&PmicPathLock);
+    KeLeaveCriticalRegion();
+}
+
+static LONG64 PmicGeneration(void)
+{
+    return InterlockedCompareExchange64(&PmicPnPGeneration, 0, 0);
+}
+
+static USHORT PmicReadPath(WCHAR *Buffer, LONG64 Generation)
+{
+    USHORT Length = 0;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&PmicPathLock);
+    if (PmicPathGeneration == Generation) {
+        Length = PmicPathLength;
+        RtlCopyMemory(Buffer, PmicPath, Length);
+    }
+    ExReleasePushLockShared(&PmicPathLock);
+    KeLeaveCriticalRegion();
+    return Length;
+}
+
+static void PmicWritePath(PCWSTR Buffer, USHORT Length, LONG64 Generation)
+{
+    if (Length > sizeof(PmicPath)) return;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&PmicPathLock);
+    if (PmicPnPNotification && PmicGeneration() == Generation) {
+        if (Length) RtlCopyMemory(PmicPath, Buffer, Length);
+        PmicPathLength = Length;
+        PmicPathGeneration = Generation;
+    }
+    ExReleasePushLockExclusive(&PmicPathLock);
+    KeLeaveCriticalRegion();
+}
 
 static NTSTATUS PmicQueryComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context)
 {
@@ -17,7 +105,7 @@ static NTSTATUS PmicQueryComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* Discover the started provider for each operation. The returned interface
+/* Open the current provider for each operation. The returned interface
  * reference pins it across the call and is released before the file object.
  * An unavailable provider can appear later without requiring device restart. */
 MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
@@ -33,18 +121,34 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
     ULONG Length = 0, Step = MtkPmicLookupInterface;
 
     if (!Request || KeGetCurrentIrql() != PASSIVE_LEVEL) return MaliInvalid;
-    Status = IoGetDeviceInterfaces((LPGUID)&GUID_DEVINTERFACE_MTK_CONN_POWER,
-                                   NULL, 0, &Paths);
-    if (Status != STATUS_SUCCESS || !Paths) goto Exit;
-    while (Length < 32766U && Paths[Length]) ++Length;
-    if (!Length || Length == 32766U || Paths[Length + 1]) goto Exit;
-    UNICODE_STRING Name;
-    Name.Buffer = Paths;
-    Name.Length = (USHORT)(Length * sizeof(WCHAR));
-    Name.MaximumLength = (USHORT)(Name.Length + sizeof(WCHAR));
-    Step = MtkPmicLookupOpen;
-    Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &File, &Device);
-    if (Status != STATUS_SUCCESS) goto Exit;
+    WCHAR Cached[RTL_NUMBER_OF(PmicPath)];
+    LONG64 Generation = PmicGeneration();
+    USHORT CachedLength = PmicReadPath(Cached, Generation);
+    UNICODE_STRING Name = {CachedLength, CachedLength, Cached};
+    if (CachedLength) {
+        Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &File, &Device);
+        if (Status != STATUS_SUCCESS)
+            File = NULL;
+        else if (PmicGeneration() != Generation) {
+            ObDereferenceObject(File);
+            File = NULL;
+        }
+        if (!File) PmicWritePath(NULL, 0, Generation);
+    }
+    if (!File) {
+        Generation = PmicGeneration();
+        Status = IoGetDeviceInterfaces((LPGUID)&GUID_DEVINTERFACE_MTK_CONN_POWER,
+                                       NULL, 0, &Paths);
+        if (Status != STATUS_SUCCESS || !Paths) goto Exit;
+        while (Length < 32766U && Paths[Length]) ++Length;
+        if (!Length || Length == 32766U || Paths[Length + 1]) goto Exit;
+        Name.Buffer = Paths;
+        Name.Length = (USHORT)(Length * sizeof(WCHAR));
+        Name.MaximumLength = (USHORT)(Name.Length + sizeof(WCHAR));
+        Step = MtkPmicLookupOpen;
+        Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &File, &Device);
+        if (Status != STATUS_SUCCESS) goto Exit;
+    }
     Step = MtkPmicLookupIrp;
     Irp = IoAllocateIrp(Device->StackSize, FALSE);
     if (!Irp) goto Exit;
@@ -69,6 +173,7 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
         if (Interface.Header.Size == sizeof(Interface) &&
             Interface.Header.Version == MTK_PMIC_INTERFACE_VERSION &&
             Interface.Header.Context && Interface.Header.InterfaceDereference && Interface.Execute) {
+            if (Paths) PmicWritePath(Name.Buffer, Name.Length, Generation);
             Step = MtkPmicLookupReached;
             Result = Interface.Execute(Interface.Header.Context, Request);
         }

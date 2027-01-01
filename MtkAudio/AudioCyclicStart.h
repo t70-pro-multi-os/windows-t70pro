@@ -17,6 +17,7 @@ struct MTK_AUDIO_CYCLIC_DEVICE {
  bool Removing=false;
  bool SurpriseRemoved=false;
  MTK_HFP_ADAPTER *Hfp=nullptr;
+ bool PmicAttached=false;
  bool SpeechPublished=false; // protected by the driver's control gate
 };
 // PASSIVE, serialized against FDO withdrawal by the driver. Null request ends

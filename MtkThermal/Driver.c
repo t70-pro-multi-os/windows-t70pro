@@ -10,6 +10,7 @@
 #include "ThermalIo.h"
 #include "../MtkBtif/Thermal.h"
 #include "../MtkSpm/PmicPrm.h"
+#include "../MtkSpm/PmicWdfClient.h"
 
 #define AUXADC_TRIGGER_SET 0x08
 #define AUXADC_TRIGGER_CLEAR 0x0c
@@ -983,6 +984,8 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Power);
+    Power.EvtDeviceSelfManagedIoInit = PmicClientIoInit;
+    Power.EvtDeviceSelfManagedIoCleanup = PmicClientIoCleanup;
     Power.EvtDevicePrepareHardware = NtcPrepare;
     Power.EvtDeviceReleaseHardware = NtcRelease;
     Power.EvtDeviceD0Entry = NtcD0Entry;

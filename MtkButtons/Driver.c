@@ -15,6 +15,7 @@
 #include "../MtkGpio/HeadsetPinsInterface.h"
 #include "ButtonsDiag.h"
 #include "../MtkSpm/PmicPrm.h"
+#include "../MtkSpm/PmicWdfClient.h"
 
 #define BUTTONS_KPD_PHYSICAL 0x10010000ULL
 #define BUTTONS_KPD_LENGTH   0x1000U
@@ -2111,6 +2112,8 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   UNREFERENCED_PARAMETER(Driver);
 
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+  Pnp.EvtDeviceSelfManagedIoInit = PmicClientIoInit;
+  Pnp.EvtDeviceSelfManagedIoCleanup = PmicClientIoCleanup;
   Pnp.EvtDevicePrepareHardware = ButtonsPrepareHardware;
   Pnp.EvtDeviceReleaseHardware = ButtonsReleaseHardware;
   Pnp.EvtDeviceD0Entry = ButtonsD0Entry;

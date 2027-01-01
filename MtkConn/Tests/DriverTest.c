@@ -13,6 +13,10 @@ static void EncodeDuringDriverTest(MTK_HFP_CVSD_ENCODER *, const int16_t *, uint
 #define MtkHfpCvsdEncode EncodeDuringDriverTest
 #include "../Driver.c"
 
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+VOID MtkPmicClientDetach(VOID) {}
+
+
 static unsigned NvramReads;
 static MTK_CONN_RADIO_NVRAM_INTERFACE NvramInterface;
 

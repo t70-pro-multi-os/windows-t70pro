@@ -13,6 +13,7 @@
 #include "Charger.h"
 #include "PmicTripInterface.h"
 #include "../MtkSpm/PmicPrm.h"
+#include "../MtkSpm/PmicWdfClient.h"
 #include "../MtkSpm/RtcEventsPrm.h"
 #include <initguid.h>
 #include "../MtkThermal/ThermalIo.h"
@@ -1334,6 +1335,8 @@ BatteryDeviceAdd (
     &mBatteryRegistryPath, WdfDriverGetRegistryPath(Driver));
 
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&PnpCallbacks);
+  PnpCallbacks.EvtDeviceSelfManagedIoInit = PmicClientIoInit;
+  PnpCallbacks.EvtDeviceSelfManagedIoCleanup = PmicClientIoCleanup;
   PnpCallbacks.EvtDevicePrepareHardware = BatteryPrepareHardware;
   PnpCallbacks.EvtDeviceReleaseHardware = BatteryReleaseHardware;
   PnpCallbacks.EvtDeviceD0Entry = BatteryD0Entry;

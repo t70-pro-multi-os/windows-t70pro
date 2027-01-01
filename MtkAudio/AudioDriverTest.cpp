@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+using VOID = void;
 #include "AudioDriver.cpp"
+
+extern "C" VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+extern "C" VOID MtkPmicClientDetach(VOID) {}
+
 #include "WaveCyclicBoard.h"
 #include "AudioEndpoint.h"
 #include "AudioCapture.h"

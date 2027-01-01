@@ -4,6 +4,7 @@
 #define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
+#include "../MtkSpm/PmicWdfClient.h"
 #include <acpiioct.h>
 #include "../MtkButtons/PowerKeyInterface.h"
 #include "../MtkBattery/PmicTripInterface.h"
@@ -878,6 +879,8 @@ NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)
   UNREFERENCED_PARAMETER(Driver);
 
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+  Pnp.EvtDeviceSelfManagedIoInit = PmicClientIoInit;
+  Pnp.EvtDeviceSelfManagedIoCleanup = PmicClientIoCleanup;
   Pnp.EvtDevicePrepareHardware=PmicWakePrepare;
   Pnp.EvtDeviceReleaseHardware=PmicWakeRelease;
   Pnp.EvtDeviceD0Entry=PmicWakeD0Entry;

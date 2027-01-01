@@ -67,6 +67,10 @@ static ULONG TestThermalDebug(ULONG Component, ULONG Level, PCSTR Format, ...) {
 #define MtkSpmPmicPrmReadThermalSite TestPmicSite
 #include "Driver.c"
 
+VOID MtkPmicClientAttach(PDRIVER_OBJECT Driver) { (void)Driver; }
+VOID MtkPmicClientDetach(VOID) {}
+
+
 #define LVTS_FIRST_CALIBRATION 0x54
 #define LVTS_CLOCK_ENABLE 0xe4
 #define LVTS_SAMPLE_VALID (1u << 16)

@@ -52,7 +52,7 @@ def production_sources(here):
 def shared_headers(here):
     """Headers outside this directory that the driver may include."""
     windows = here.parent
-    pmic = ('PmicLease.h', 'PmicPrm.h', 'PmicInterface.h', 'Result.h',
+    pmic = ('PmicLease.h', 'PmicPrm.h', 'PmicInterface.h', 'PmicClientLifetime.h', 'Result.h',
             'ConnPowerInterface.h', 'RtcEventsPrm.h')
     silicon = windows.parent / 'Silicon/MediaTek/MediaTekPkg/Include/Library'
     return [windows / 'MtkButtons/HeadsetRouteInterface.h',

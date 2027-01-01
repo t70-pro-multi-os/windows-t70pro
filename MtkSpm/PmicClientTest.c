@@ -14,6 +14,25 @@ static NTSTATUS TestWait(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_I
 static VOID TestFreePool(PVOID);
 static LONG_PTR TestDereference(PVOID);
 static KIRQL CurrentIrql;
+static VOID TestCritical(VOID);
+static VOID TestLock(PEX_PUSH_LOCK);
+static VOID TestUnlock(PEX_PUSH_LOCK);
+static NTSTATUS TestRegister(IO_NOTIFICATION_EVENT_CATEGORY, ULONG, PVOID, PDRIVER_OBJECT,
+                            PDRIVER_NOTIFICATION_CALLBACK_ROUTINE, PVOID, PVOID *);
+static NTSTATUS TestUnregister(PVOID);
+
+#define KeEnterCriticalRegion TestCritical
+#define KeLeaveCriticalRegion TestCritical
+#undef ExAcquirePushLockExclusive
+#undef ExAcquirePushLockShared
+#undef ExReleasePushLockExclusive
+#undef ExReleasePushLockShared
+#define ExAcquirePushLockExclusive TestLock
+#define ExAcquirePushLockShared TestLock
+#define ExReleasePushLockExclusive TestUnlock
+#define ExReleasePushLockShared TestUnlock
+#define IoRegisterPlugPlayNotification TestRegister
+#define IoUnregisterPlugPlayNotificationEx TestUnregister
 
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() CurrentIrql
@@ -39,6 +58,10 @@ __declspec(dllexport) ULONG MtkPmicClientAssertionCount;
 static ULONG Failure, PathsFreed, FilesReleased, IrpsFreed, ReferencesReleased, Calls;
 static BOOLEAN Available, Multiple, OpenFails, AllocateFails, QueryFails, Incomplete, Removed, Pending;
 static DEVICE_OBJECT Provider;
+static DRIVER_OBJECT Consumer;
+static PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Changed;
+static ULONG Enumerations, Registrations, Unregistrations, Locked;
+static BOOLEAN RemoveOnCachedOpen;
 static IRP FakeIrp;
 static IO_STACK_LOCATION Stacks[2];
 static PIO_COMPLETION_ROUTINE Completion;
@@ -48,17 +71,48 @@ static WCHAR TwoPaths[] = L"\\??\\MTK-SPM\0\\??\\OTHER\0";
 #define FILE_OBJECT_VALUE ((PFILE_OBJECT)(ULONG_PTR)0x1234)
 #define CHECK(Expression) do { ++MtkPmicClientAssertionCount; if (!(Expression) && !Failure) Failure=__LINE__; } while (0)
 
+static VOID TestCritical(VOID) {}
+static VOID TestLock(PEX_PUSH_LOCK Lock) { CHECK(Lock == &PmicPathLock && !Locked); Locked++; }
+static VOID TestUnlock(PEX_PUSH_LOCK Lock) { CHECK(Lock == &PmicPathLock && Locked == 1); Locked--; }
+static NTSTATUS TestRegister(IO_NOTIFICATION_EVENT_CATEGORY Category, ULONG Flags, PVOID Guid,
+                             PDRIVER_OBJECT Driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Callback,
+                             PVOID Context, PVOID *Token)
+{
+    CHECK(Category == EventCategoryDeviceInterfaceChange && !Flags && Driver == &Consumer &&
+          RtlEqualMemory(Guid, &GUID_DEVINTERFACE_MTK_CONN_POWER, sizeof(GUID)));
+    CHECK(!Context && Callback && !Changed && Token);
+    ++Registrations;
+    Changed = Callback;
+    *Token = &Registrations;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestUnregister(PVOID Token)
+{
+    CHECK(Changed && Token == &Registrations);
+    Changed = NULL;
+    ++Unregistrations;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS TestInterfaces(const GUID *Class, PDEVICE_OBJECT Pdo, ULONG Flags, PWSTR *Paths)
 {
     CHECK(Class && RtlEqualMemory(Class, &GUID_DEVINTERFACE_MTK_CONN_POWER, sizeof(*Class)));
     CHECK(!Pdo && !Flags && Paths);
+    ++Enumerations;
     *Paths = Available ? (Multiple ? TwoPaths : OnePath) : NULL;
     return STATUS_SUCCESS;
 }
 static NTSTATUS TestOpen(PUNICODE_STRING Name, ACCESS_MASK Access, PFILE_OBJECT *File, PDEVICE_OBJECT *Device)
 {
-    CHECK(Name && Name->Buffer == OnePath && Access == FILE_READ_ATTRIBUTES);
+    CHECK(Name && Name->Length == sizeof(OnePath) - 2*sizeof(WCHAR) &&
+          RtlEqualMemory(Name->Buffer, OnePath, Name->Length) && Access == FILE_READ_ATTRIBUTES && !Locked);
     if (OpenFails) return STATUS_DEVICE_NOT_READY;
+    if (RemoveOnCachedOpen) {
+        CHECK(Name->Buffer != OnePath && Changed);
+        RemoveOnCachedOpen = FALSE;
+        Available = FALSE;
+        CHECK(Changed(NULL, NULL) == STATUS_SUCCESS);
+    }
     *File = FILE_OBJECT_VALUE;
     *Device = &Provider;
     return STATUS_SUCCESS;
@@ -263,5 +317,29 @@ int TestMain(void)
     Removed = FALSE;
     CHECK(MtkPmicLeaseRelease(&Lease) == STATUS_SUCCESS && Lease.Lease == 0);
     CHECK(MtkPmicLeaseRelease(&Lease) == STATUS_SUCCESS);
+    MtkPmicClientAttach(&Consumer);
+    MtkPmicClientAttach(&Consumer);
+    CHECK(Registrations == 1 && !Unregistrations);
+    ULONG Before = Enumerations;
+    ULONG Released = FilesReleased;
+    for (ULONG I = 0; I < 64; ++I)
+        CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk);
+    CHECK(Enumerations == Before + 1 && FilesReleased == Released + 64);
+    MtkPmicClientDetach();
+    CHECK(!Unregistrations);
+    CHECK(Changed(NULL, NULL) == STATUS_SUCCESS);
+    Multiple = TRUE;
+    NotReached(MtkPmicLookupInterface, STATUS_SUCCESS);
+    Multiple = FALSE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk);
+    RemoveOnCachedOpen = TRUE;
+    NotReached(MtkPmicLookupInterface, STATUS_SUCCESS);
+    Available = TRUE;
+    CHECK(Changed(NULL, NULL) == STATUS_SUCCESS);
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk);
+    MtkPmicClientDetach();
+    CHECK(Unregistrations == 1 && !PmicPathLength && !Changed);
+    Before = Enumerations;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk && Enumerations == Before + 1);
     return (int)Failure;
 }
