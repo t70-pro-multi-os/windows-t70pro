@@ -44,6 +44,7 @@ typedef struct {
     KEVENT Work;            // a bring-up, a recovery or the end is due
     BOOLEAN WorkerExit;
     KEVENT Settled;         // the bring-up of this D0 entry has ended
+    KEVENT ControlProgress; // TX or RX DMA serviced during a control exchange
     WDFTIMER RetryTimer;
     KSPIN_LOCK RetryTimerLock;
     BOOLEAN RetryTimerArmed, RetryTimerStopping, SharedWakePending;
@@ -829,10 +830,13 @@ static ULONGLONG BtifUtcUs(void)
     return (ULONGLONG)(Time.QuadPart - 116444736000000000LL) / 10U;
 }
 
-static VOID BtifPollDelay(void)
+static VOID BtifWaitForControl(BTIF_OWNER *Owner)
 {
-    LARGE_INTEGER Delay = { .QuadPart = -10000 };
-    (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    /* Like the stock RX completion, wake on DMA progress. The timed poll
+     * still serves short tails below the RX threshold and advances deadlines
+     * when the peer sends nothing. The event latches an IRQ before the wait. */
+    LARGE_INTEGER Timeout = { .QuadPart = -10000 };
+    (void)KeWaitForSingleObject(&Owner->ControlProgress, Executive, KernelMode, FALSE, &Timeout);
 }
 
 static VOID NTAPI BtifWakeSharedRadio(PVOID Context)
@@ -1387,7 +1391,7 @@ static NTSTATUS BtifConfigureVendor(WDFDEVICE Device)
         }
         WdfWaitLockRelease(Owner->Lock);
         if (Status != STATUS_PENDING) return ExactStatus(Status);
-        BtifPollDelay();
+        BtifWaitForControl(Owner);
         Status = STATUS_SUCCESS;
     }
     return Status;
@@ -1439,11 +1443,12 @@ static NTSTATUS BtifSwitchRadio(BTIF_OWNER *Owner, BOOLEAN Enable)
         }
         WdfWaitLockRelease(Owner->Lock);
         if (Status != STATUS_PENDING) return Status;
-        BtifPollDelay();
+        BtifWaitForControl(Owner);
     }
 }
 
-/* Poll both DMA channels during the WMT handshake. */
+/* Service both DMA channels during the WMT handshake, until an IRQ or the
+ * timed fallback wakes the next pass. */
 static NTSTATUS BtifStartMode(BTIF_OWNER *Owner)
 {
     MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
@@ -1464,7 +1469,7 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner)
                        (ULONG)Owner->Mode.FirmwareVersion, (ULONG)Owner->Mode.FailedSteps);
             return ExactStatus(Status);
         }
-        BtifPollDelay();
+        BtifWaitForControl(Owner);
     }
 }
 
@@ -1840,7 +1845,11 @@ static BOOLEAN BtifServiceLoop(BTIF_OWNER *Owner, ULONG Line)
         KeReleaseSpinLock(&Owner->RetryTimerLock, TimerIrql);
         MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
         NTSTATUS Status = Conn->Access(Conn->Header.Context, Owner->Token, BtifServiceFifo, &Io);
-        if (Io.Claimed) Claimed = TRUE;
+        if (Io.Claimed) {
+            Claimed = TRUE;
+            if (Bit && (Io.Negotiating || Owner->Radio.Link || (!Owner->Online && Owner->HciEpoch)))
+                (void)KeSetEvent(&Owner->ControlProgress, IO_NO_INCREMENT, FALSE);
+        }
         if (Io.Negotiating) {
             // BtifStartMode meets the same latched result in its next poll.
             if (Status != STATUS_SUCCESS && Status != STATUS_PENDING &&
@@ -1999,13 +2008,16 @@ NTSTATUS BtifChildD0Entry(WDFDEVICE Child, WDF_POWER_DEVICE_STATE PreviousState)
     // reset storms (audit 26); the end of the bring-up enumerates the radio again.
     const NTSTATUS Waited = KeWaitForSingleObject(&Owner->Settled, Executive, KernelMode, FALSE, &Timeout);
     WdfWaitLockAcquire(Owner->Lock, NULL);
-    if (Waited != STATUS_SUCCESS && !Owner->Online) {
-        Owner->ChildLate = TRUE;
+    if (!Owner->Online || !Owner->VendorReady || Owner->Stopped || Owner->Removed) {
+        // Settled also signals a failed bring-up. There is no BTHX
+        // transport to attach until the vendor script completes.
+        if (Waited == STATUS_TIMEOUT && !Owner->Stopped && !Owner->Removed)
+            Owner->ChildLate = TRUE;
         WdfWaitLockRelease(Owner->Lock);
         return STATUS_DEVICE_NOT_READY;
     }
     Owner->Child = Child;
-    if (Owner->VendorReady) MtkBtHciFlush(&Owner->Hci);
+    MtkBtHciFlush(&Owner->Hci);
     WdfWaitLockRelease(Owner->Lock);
     return STATUS_SUCCESS;
 }
@@ -2248,6 +2260,7 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeSpinLock(&Owner->RetryTimerLock);
     KeInitializeEvent(&Owner->Work, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Owner->Settled, NotificationEvent, FALSE);
+    KeInitializeEvent(&Owner->ControlProgress, SynchronizationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attributes, &Owner->Lock);

@@ -1785,8 +1785,9 @@ static VOID TestWlanInterrupt(VOID)
     assert(Prepare() == STATUS_SUCCESS && !WlanConnected && WlanInterruptCreates == Creates);
     ULONGLONG Rejected = 99;
     MTK_CONN_WLAN_LEASE Lease = {.Size = sizeof(Lease)};
+    const unsigned BeforeStart = WmtWaits;
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
-           !Rejected && !Lease.Window && !WlanRefs);
+           !Rejected && !Lease.Window && !WlanRefs && WmtWaits == BeforeStart);
     assert(Keys[0].LeaseRecord[3] == ConnLeaseNotReady &&
            Keys[0].LeaseRecord[4] == (ULONG)STATUS_DEVICE_NOT_READY && Keys[0].LeaseRecord[5] == 1234);
     assert(Enter() == STATUS_SUCCESS && !WlanConnected && WlanInterruptCreates == Creates);

@@ -116,6 +116,7 @@ static struct {
     unsigned Acquires, Access, Releases, Quiesced, Lock, StartLock, Guard, BarrierPending;
     unsigned Paths, BadInterface, RemoveDuringQuery, Lost;
     unsigned Worker, WorkerWoke, WorkHeld, FlushPending, Threads, Connected, NeedReset, Resets, Boots, WmtReadies;
+    unsigned ControlWakes, ControlTimeouts;
     unsigned TxUsed, TxFrames, Acks, PowerSteps, RejectStep, BtOn;
     unsigned Silent, SilentBoots, RejectMode, DelayAck, RemoveDuringWait, RadioSilent, AssertBoots, AssertStep;
     unsigned PdoIds, QueueCreates, ChildAdds, ChildDrops, Completions, Canceled;
@@ -1127,13 +1128,15 @@ VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql)
 
 VOID KeInitializeEvent(KEVENT *Event, int Type, BOOLEAN State)
 {
-    CHECK(Event == &Owner.Work ? Type == SynchronizationEvent : Event == &Owner.Settled && Type == NotificationEvent);
+    CHECK(Event == &Owner.Work || Event == &Owner.ControlProgress ?
+          Type == SynchronizationEvent : Event == &Owner.Settled && Type == NotificationEvent);
     Event->Signaled = State;
 }
 
 LONG KeSetEvent(KEVENT *Event, LONG Increment, BOOLEAN Wait)
 {
-    CHECK((Event == &Owner.Work || Event == &Owner.Settled) && !Increment && !Wait);
+    CHECK((Event == &Owner.Work || Event == &Owner.Settled || Event == &Owner.ControlProgress) &&
+          !Increment && !Wait);
     const LONG Old = Event->Signaled;
     Event->Signaled = TRUE;
     return Old;
@@ -1143,7 +1146,20 @@ VOID KeClearEvent(KEVENT *Event) { CHECK(Event == &Owner.Settled); Event->Signal
 
 NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alertable, LARGE_INTEGER *Timeout)
 {
-    CHECK(Reason == Executive && Mode == KernelMode && !Alertable && !S.Lock && !S.StartLock);
+    CHECK(Reason == Executive && Mode == KernelMode && !Alertable && !S.Lock);
+    if (Object == &Owner.ControlProgress) {
+        CHECK(Timeout && Timeout->QuadPart == -10000 && S.StartLock);
+        if (!Owner.ControlProgress.Signaled)
+            (void)KeDelayExecutionThread(Mode, Alertable, Timeout);
+        if (!Owner.ControlProgress.Signaled) {
+            ++S.ControlTimeouts;
+            return STATUS_TIMEOUT;
+        }
+        ++S.ControlWakes;
+        Owner.ControlProgress.Signaled = FALSE;
+        return STATUS_SUCCESS;
+    }
+    CHECK(!S.StartLock);
     if (Object == &Owner.Work) {
         CHECK(S.Worker && !Timeout && (S.WorkerWoke || Owner.Work.Signaled));
         // The second wait of a pass gives the thread back to the test.
@@ -2201,9 +2217,12 @@ static void TestInterrupt(void)
     CHECK(Owner.Mode.ChipId == 0x6789 && Owner.Mode.HardwareVersion == 0x8a00 && Owner.Mode.FirmwareVersion == 0x1234);
     CHECK(S.TxDmaBytes && S.Flushes && !Owner.Fifo.Count);
     CHECK(Radio && Owner.Child == Radio && S.ChildAdds == 1 && !S.ChildDrops);
-    // Lines left by the last poll: the RX threshold and the drained TX VFF.
+    // Control exchanges use the IRQ wake and the timed fallback. Traffic
+    // after bring-up must not signal the control event.
+    CHECK(S.ControlWakes && S.ControlTimeouts);
+    Owner.ControlProgress.Signaled = FALSE;
     Settle();
-    CHECK(!Interrupt() && !S.Failed && !Owner.Work.Signaled);
+    CHECK(!Interrupt() && !S.Failed && !Owner.Work.Signaled && !Owner.ControlProgress.Signaled);
 
     UCHAR Data[300];
     memset(Data, 0xa5, sizeof(Data));
@@ -3492,6 +3511,18 @@ static void TestHostReset(void)
           Owner.Child == Radio && !Owner.ResetRequested);
     Settle();
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1);
+    Release();
+
+    StartRunning();
+    Old = Radio;
+    ChildPower(FALSE);
+    CHECK(Owner.Settled.Signaled && !Owner.Child);
+    // WMT can be online for WLAN even when the Bluetooth vendor script failed.
+    Owner.VendorReady = FALSE;
+    CHECK(BtifChildD0Entry(Old, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY &&
+          !Owner.Child && !Owner.ChildLate);
+    Owner.VendorReady = TRUE;
+    CHECK(Stop() == STATUS_SUCCESS);
     Release();
 
     // After a resume the bring-up outlasts the wait of the child, before it runs

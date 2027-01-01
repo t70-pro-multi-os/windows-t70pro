@@ -38,8 +38,8 @@
 #define CONN_PRM_ACQUIRE_BACKOFF_MAX_MS 500U
 #define CONN_PRM_RETRY_POLLS 200U
 #define CONN_ACPI_RETRY_POLLS 20U
-/* Stock MAX_FUNC_ON_TIME (wmt_lib.h:86): a WLAN function-on waits this long
- * for the WMT power-on it triggers. */
+/* Stock wmt_lib.h MAX_FUNC_ON_TIME: whole function-on budget, including
+ * multiple WMT commands and retries. Individual RX waits have a shorter limit. */
 #define CONN_WMT_WAIT_MS 18500U
 #define CONN_RADIO_WLAN 1U
 #define CONN_RADIO_BT 2U
@@ -817,12 +817,17 @@ static NTSTATUS AcquireWlanLease(WDFDEVICE Device, const MTK_CONN_WLAN_CLIENT *C
     CONN_DEVICE *Context = ConnDevice(Device);
     CONN_DRIVER *Driver = DriverFor(Device);
     Client->Reference(Client->Context);
-    if (!Ready) {
-        // Stock wmt_core.c:1322-1341 initializes WMT before function-on.
-        LARGE_INTEGER Timeout = { .QuadPart = -10000LL * CONN_WMT_WAIT_MS };
-        (void)KeWaitForSingleObject(&Context->WmtReady, Executive, KernelMode, FALSE, &Timeout);
-    }
     WdfWaitLockAcquire(Driver->Lock, NULL);
+    if (!Ready && !ConnGone(Context) && Driver->Owner == Device &&
+        (Context->Ready || Context->PrmPending || Context->ResetPending) &&
+        !KeReadStateEvent(&Context->WmtReady)) {
+        /* A deferred provider or reset may still publish WMT. A provider
+         * that has not started, or has already failed, cannot wake us. */
+        LARGE_INTEGER Timeout = { .QuadPart = -10000LL * CONN_WMT_WAIT_MS };
+        WdfWaitLockRelease(Driver->Lock);
+        (void)KeWaitForSingleObject(&Context->WmtReady, Executive, KernelMode, FALSE, &Timeout);
+        WdfWaitLockAcquire(Driver->Lock, NULL);
+    }
     NTSTATUS Status = BtifAvailable(Device, Driver, Context);
     CONN_LEASE_REASON Reason = ConnLeaseNotReady;
     WLAN_WAITER *Waiter = &Context->WlanWaiter;
