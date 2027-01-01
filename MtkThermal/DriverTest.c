@@ -872,12 +872,12 @@ static VOID CheckPowerRecord(VOID) {
     SocFuse[8] = 2750;
     Restart();
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && SensorRecordWrites == 1);
-    CHECK(!PowerFailureRecord && PowerRecord.Stage == 9 && PowerRecord.Flags == 0x6a);
+    CHECK(PowerRecordWrites == WritesBefore + 3 && Device.TrimFromLk && Device.LvtsStarted);
     CHECK(SensorRecord.Golden == 60 && SensorRecord.CountRc[0] == 2750 && !SensorRecord.CountRc[1] &&
           SensorRecord.Monitor[2] == 0x20f && SensorRecord.Monitor[3] == 0x201 &&
           SensorRecord.Sample[0] == LVTS_SAMPLE_VALID + 16384 && SensorRecord.Sample[12] == LVTS_SAMPLE_VALID + 16372);
-    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && PowerRecord.Stage == 10 &&
-          PowerKeyCloses == PowerRecordWrites + 1);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS &&
+          PowerRecordWrites == WritesBefore + 3 && PowerKeyCloses == PowerRecordWrites + 1);
     CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
 }
 
@@ -1230,7 +1230,7 @@ static VOID CheckDevinfo(VOID) {
     SocRegisters[LVTS_FIRST_SAMPLE / 4] = LVTS_SAMPLE_VALID + 14629;
     RawCode = 2560;
     CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
-    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && (PowerRecord.Flags & 64));
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.TrimFromLk);
     ReadSoc(0, STATUS_SUCCESS);
     CHECK(BufferedIo.Reading.RawCode == 14629 && BufferedIo.Reading.MilliCelsius == 56828);
     Read(0, STATUS_SUCCESS);
@@ -1258,7 +1258,7 @@ static VOID CheckDevinfo(VOID) {
         PrimeLvts();
         SocRegisters[LVTS_FIRST_SAMPLE / 4] = LVTS_SAMPLE_VALID + 14629;
         CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && DvinCalls == 1);
-        CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && PowerRecord.Flags == 0x2a);
+        CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.TrimFromLk && Device.LvtsStarted && Device.EnabledPower);
         CHECK(SensorRecord.Golden == 60 && SensorRecord.CountRc[3] == 2750);
         ReadSoc(0, STATUS_SUCCESS);
         CHECK(BufferedIo.Reading.MilliCelsius == 56828);

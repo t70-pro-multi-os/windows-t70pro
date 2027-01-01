@@ -6,18 +6,17 @@ is required by the collector.
 
 - `MtkConnStage`, `MtkConnStatus` and `MtkConnDetail` (from 0.1.16.28)
   hold the start stage (`MTK_CONN_STAGE` in `Bootstrap.h`) that runs or
-  that ended the last start. A stage is written before it runs, with Status
-  0x103 (STATUS_PENDING). Stage 0, Status 0 is a completed start and Detail
+  that ended the last start. Set the Device Parameters DWORD
+  MtkConnBootDiagnostics to 1 to write each stage before it runs with
+  Status 0x103 (STATUS_PENDING). Stage 0, Status 0 is a completed start and Detail
   is the A-die. At Stage 19 (Stop) Detail is the stage that is unwound.
   Stages 20 to 22 are no longer used.
 - `MtkConnInterrupted` (from 0.1.16.28) is the last stage on disk of a
   previous start that hung or bugchecked, 0 if it returned. For Stage 19 the
   unwound stage is in the high 16 bits. It is a record only: CONN starts
-  again in any case. The driver flushes the record once, at Stage 8 before
-  CONN gets power, and does not wait for it; Windows writes the later stages
-  within a few seconds. After a hang the real stage can thus be later than
-  this value, which is 0 if not even the flush ended. A power loss right
-  after a completed start also leaves one here.
+  again in any case. Windows persists this record through its lazy writer.
+  A power loss before the write reaches disk can leave an older stage or no
+  interruption record.
 - `MtkConnStartOriginalStatus` and `MtkConnStartCleanupStatus` are why the
   last hardware start failed and the result of the stop that unwound it.
   An earlier resource or provider failure can leave the previous values.

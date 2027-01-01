@@ -64,9 +64,11 @@ def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
                 "WdfVersionBind", "BCryptHash", "IoGetDeviceObjectPointer", "IoGetDriverDirectory", "ZwReadFile",
-                "IoOpenDeviceRegistryKey", "IoCreateSystemThread", "ZwFlushKey")
+                "IoOpenDeviceRegistryKey")
     if not all(field in info for field in required):
         raise ValueError("Unexpected ARM64 KMDF driver imports or PE flags")
+    if "ZwFlushKey" in info:
+        raise ValueError("CONN diagnostics must use the registry lazy writer")
     if "TERMINAL_SERVER_AWARE" in info:
         raise ValueError("Terminal Server aware flag must be clear")
 

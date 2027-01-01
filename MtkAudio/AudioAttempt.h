@@ -29,10 +29,9 @@
  * the registry: markers, records and MtkRenderDiag are noted in memory
  * (MTK_AUDIO_NOTES, at or below DISPATCH_LEVEL, any lock held) and one
  * system thread per device key, holding no lock, writes what was noted.
- * The registry's lazy writer persists the records by default. Setting
- * MtkAudioBootDiagnostics (Device Parameters REG_DWORD 1) flushes batches
- * with marker/build/retry changes, failed stage records or cleanup status.
- * Successful stages and routine snapshots always use the lazy writer.
+ * The registry's lazy writer persists the records. Setting
+ * MtkAudioBootDiagnostics (Device Parameters REG_DWORD 1) enables attempt
+ * markers and amplifier snapshots. No diagnostic batch forces persistence.
  * A bugcheck before the writes reach storage can leave
  * earlier registry state (the minidump names the place). A hang leaves its
  * current marker, while a reset before a successful end marker is durable can
@@ -79,8 +78,7 @@ void MtkAudioAttemptDecide(ULONG Marker,ULONG Retry,ULONG MarkerBuild,ULONG Buil
  * of the key and starts the thread for the FDO's driver object. Null without
  * the key, the memory or the thread: every call below then does nothing.
  * Release (at or below DISPATCH_LEVEL) waits for nothing; the thread ends
- * after the last release once pending notes are written; recovery and
- * failure batches are flushed by that thread when boot diagnostics are enabled. */
+ * after the last release once pending notes have been handed to Windows. */
 typedef struct MTK_AUDIO_NOTES MTK_AUDIO_NOTES;
 void MtkAudioNotesInitialize(void); /* DriverEntry */
 MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo);

@@ -152,7 +152,7 @@ static VOID FmDiagCollect(FM_DEVICE *D)
     G->RdsGroups = C->Rds.Groups; G->RdsBadBlocks = C->Rds.BadBlocks;
 }
 
-static VOID FmDiagSave(FM_DEVICE *D, BOOLEAN Flush)
+static VOID FmDiagSave(FM_DEVICE *D)
 {
     DECLARE_CONST_UNICODE_STRING(AttemptName, L"Attempt");
     DECLARE_CONST_UNICODE_STRING(StageName, L"Stage");
@@ -167,18 +167,16 @@ static VOID FmDiagSave(FM_DEVICE *D, BOOLEAN Flush)
     (VOID)WdfRegistryAssignULong(D->Key, &StageName, D->Diag.Stage);
     (VOID)WdfRegistryAssignULong(D->Key, &StatusName, D->Diag.Status);
     (VOID)WdfRegistryAssignULong(D->Key, &DetailName, D->Diag.Detail);
-    if (NT_SUCCESS(WdfRegistryAssignValue(D->Key, &DiagName, REG_BINARY, sizeof(D->Diag), &D->Diag)) && Flush)
-        (VOID)RegFlushKey((HKEY)WdfRegistryWdmGetHandle(D->Key));
+    (VOID)WdfRegistryAssignValue(D->Key, &DiagName, REG_BINARY, sizeof(D->Diag), &D->Diag);
 }
 
 /* A stage is about to start. The previous attempt, if still open, ended well. */
-static VOID FmAttempt(FM_DEVICE *D, ULONG Stage, BOOLEAN Flush)
+static VOID FmAttempt(FM_DEVICE *D, ULONG Stage)
 {
     if (D->Diag.Attempt && (D->Diag.Attempt & 0xFFU) != D->Diag.Stage) {
         D->Diag.Stage = D->Diag.Attempt & 0xFFU; D->Diag.Status = 0; D->Diag.Detail = 0;
     }
     D->Diag.Attempt = 0x100U | Stage;
-    if (Flush) FmDiagSave(D, TRUE);
 }
 
 static VOID FmFinish(FM_DEVICE *D, ULONG Stage, NTSTATUS Status, ULONG Detail)
@@ -187,7 +185,7 @@ static VOID FmFinish(FM_DEVICE *D, ULONG Stage, NTSTATUS Status, ULONG Detail)
     if (!NT_SUCCESS(Status) && !D->Diag.FailedStage) {
         D->Diag.FailedStage = Stage; D->Diag.FailedStatus = (uint32_t)Status; D->Diag.FailedDetail = Detail;
     }
-    FmDiagSave(D, TRUE);
+    FmDiagSave(D);
 }
 
 static ULONG FmCoreDetail(const FM_DEVICE *D, FM_STATUS S)
@@ -313,7 +311,7 @@ static NTSTATUS FmWaitReady(FM_DEVICE *D)
 {
     ULONGLONG Start = GetTickCount64();
     NTSTATUS S;
-    FmAttempt(D, FmDiagQuery, TRUE);
+    FmAttempt(D, FmDiagQuery);
     for (;;) {
         if (FmAborted(D)) { S = STATUS_CANCELLED; break; }
         S = FmQuery(D);
@@ -338,7 +336,7 @@ static NTSTATUS FmCloseSession(FM_DEVICE *D)
     ULONG Session = D->Handle.Session;
     NTSTATUS S;
     if (!D->SessionOpen) return STATUS_SUCCESS;
-    FmAttempt(D, FmDiagClose, TRUE);
+    FmAttempt(D, FmDiagClose);
     /* CLOSE ignores Generation, so a session from before a reset still closes.
      * INVALID_HANDLE: the supplier already ended this session. */
     S = FmLower(D, IOCTL_MTK_RADIO_CLOSE, &D->Handle, sizeof(D->Handle), NULL, 0,
@@ -362,7 +360,7 @@ static NTSTATUS FmOpenSession(FM_DEVICE *D)
     RtlZeroMemory(&P, sizeof(P));
     RtlZeroMemory(&Session, sizeof(Session));
     P.Size = sizeof(P); P.Version = MTK_RADIO_IO_VERSION; P.Function = MTK_RADIO_FUNCTION_FM;
-    FmAttempt(D, FmDiagOpen, TRUE);
+    FmAttempt(D, FmDiagOpen);
     S = FmLower(D, IOCTL_MTK_RADIO_OPEN, &P, sizeof(P), &Session, sizeof(Session),
                 MTK_RADIO_OPEN_TIMEOUT_MS + FM_SLACK_MS, &Bytes);
     if (NT_SUCCESS(S)) {
@@ -476,7 +474,7 @@ static void FmLinkStage(void *Context, FM_STAGE Stage)
     FM_DEVICE *D = Context;
     /* Power stages are flushed; tune, search and RDS are frequent and only
      * reach the registry when they fail. */
-    FmAttempt(D, (ULONG)Stage, Stage <= FmStageReady || Stage == FmStagePowerDown);
+    FmAttempt(D, (ULONG)Stage);
 }
 
 /* ---- receiver --------------------------------------------------------------- */
@@ -878,7 +876,7 @@ NTSTATUS FmPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tran
     UNREFERENCED_PARAMETER(Raw);
     UNREFERENCED_PARAMETER(Translated);
     WdfWaitLockAcquire(D->Gate, NULL);
-    FmAttempt(D, FmDiagTarget, TRUE);
+    FmAttempt(D, FmDiagTarget);
     /* Opened by file: the supplier binds sessions to this file object. */
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_FILE(&Open, NULL);
     S = D->TargetOpen ? STATUS_SUCCESS : WdfIoTargetOpen(D->Lower, &Open);
@@ -1000,7 +998,7 @@ NTSTATUS FmDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     D->Device = Device;
     (VOID)WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE | WDF_REGKEY_DEVICE_SUBKEY,
                                    KEY_READ | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &D->Key);
-    FmAttempt(D, FmDiagAdd, TRUE);
+    FmAttempt(D, FmDiagAdd);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&A);
     A.ParentObject = Device;

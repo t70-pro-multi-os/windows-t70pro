@@ -19,7 +19,6 @@ HANDLE TestCreateFile(LPCWSTR Name, DWORD Access, DWORD Share, LPSECURITY_ATTRIB
 BOOL TestFileSize(HANDLE File, PLARGE_INTEGER Size);
 BOOL TestReadFile(HANDLE File, LPVOID Buffer, DWORD Bytes, LPDWORD Read, LPOVERLAPPED Overlapped);
 BOOL TestCloseHandle(HANDLE File);
-LSTATUS TestFlush(HKEY Key);
 #define GetTickCount64 TestClock
 #define Sleep TestSleep
 #define GetModuleFileNameW TestModuleName
@@ -27,7 +26,6 @@ LSTATUS TestFlush(HKEY Key);
 #define GetFileSizeEx TestFileSize
 #define ReadFile TestReadFile
 #define CloseHandle TestCloseHandle
-#define RegFlushKey TestFlush
 /* The emulated harness is deliberately import-free. */
 static VOID TestDebugString(LPCSTR Text) { (void)Text; }
 #define OutputDebugStringA TestDebugString
@@ -55,7 +53,6 @@ static unsigned Failure, Depth, CookieCalls;
 #define T_FILE1 ((WDFFILEOBJECT)(ULONG_PTR)0x7000)
 #define T_FILE2 ((WDFFILEOBJECT)(ULONG_PTR)0x7100)
 #define T_KEY ((WDFKEY)(ULONG_PTR)0x8000)
-#define T_KEYHANDLE ((HANDLE)(ULONG_PTR)0x8100)
 #define T_FWFILE ((HANDLE)(ULONG_PTR)0x9000)
 #define T_INSTANCE ((HINSTANCE)(ULONG_PTR)0xA000)
 
@@ -104,8 +101,7 @@ static NTSTATUS TargetOpenStatus;
 
 /* ---- registry ------------------------------------------------------------------ */
 
-static ULONG RegAttempt, RegStage, RegStatus, RegDetail, Flushes, FlushedAttempt, RegWrites;
-static ULONG FlushLog[64], FlushCount;
+static ULONG RegAttempt, RegStage, RegStatus, RegDetail, RegWrites;
 static MTK_FM_DIAG RegDiag;
 
 static BOOLEAN NameIs(PCUNICODE_STRING Name, const WCHAR *Text)
@@ -140,22 +136,6 @@ static NTSTATUS MockAssignValue(PWDF_DRIVER_GLOBALS G, WDFKEY Key, PCUNICODE_STR
     RegWrites++;
     return STATUS_SUCCESS;
 }
-static HANDLE MockKeyHandle(PWDF_DRIVER_GLOBALS G, WDFKEY Key) { (void)G; CHECK(Key == T_KEY); return T_KEYHANDLE; }
-LSTATUS TestFlush(HKEY Key)
-{
-    CHECK(Key == (HKEY)T_KEYHANDLE && RegDiag.Attempt == RegAttempt);
-    Flushes++; FlushedAttempt = RegAttempt;
-    if (FlushCount < 64 && (!FlushCount || FlushLog[FlushCount - 1] != RegAttempt)) FlushLog[FlushCount++] = RegAttempt;
-    return ERROR_SUCCESS;
-}
-/* The flushed attempt markers include Want in this order. */
-static BOOLEAN Flushed(const ULONG *Want, ULONG Count)
-{
-    ULONG I, J = 0;
-    for (I = 0; I < FlushCount && J < Count; I++) if (FlushLog[I] == Want[J]) J++;
-    return J == Count;
-}
-
 /* ---- clock and files ------------------------------------------------------------- */
 
 ULONGLONG TestClock(void) { return Clock; }
@@ -294,7 +274,7 @@ static NTSTATUS MockLower(PWDF_DRIVER_GLOBALS G, WDFIOTARGET Target, WDFREQUEST 
         CHECK(InBytes == sizeof(*P) && OutBytes == sizeof(*O) && TimeoutMs(Options) &&
               TimeoutMs(Options) <= MTK_RADIO_OPEN_TIMEOUT_MS + FM_SLACK_MS);
         CHECK(P->Size == sizeof(*P) && P->Version == MTK_RADIO_IO_VERSION && P->Function == MTK_RADIO_FUNCTION_FM && !P->Reserved);
-        CHECK(FlushedAttempt == (0x100U | FmDiagOpen));
+        CHECK(Device.Diag.Attempt == (0x100U | FmDiagOpen));
         if (Sup.OpenStatus) return Sup.OpenStatus;
         if (Sup.State != MTK_RADIO_STATE_READY || !(Sup.Functions & (1U << MTK_RADIO_FUNCTION_FM))) return STATUS_DEVICE_NOT_READY;
         if (Sup.Open) return STATUS_SHARING_VIOLATION;
@@ -309,7 +289,7 @@ static NTSTATUS MockLower(PWDF_DRIVER_GLOBALS G, WDFIOTARGET Target, WDFREQUEST 
     }
     case IOCTL_MTK_RADIO_CLOSE:
         CHECK(InBytes == sizeof(MTK_RADIO_HANDLE) && !Out && TimeoutMs(Options) == MTK_RADIO_CLOSE_TIMEOUT_MS + FM_SLACK_MS);
-        CHECK(FlushedAttempt == (0x100U | FmDiagClose));
+        CHECK(Device.Diag.Attempt == (0x100U | FmDiagClose));
         S = Session(Input, TRUE);
         if (!NT_SUCCESS(S)) return S;
         if (Sup.CloseStatus) { S = Sup.CloseStatus; Sup.CloseStatus = 0; return S; }
@@ -332,7 +312,7 @@ static NTSTATUS MockLower(PWDF_DRIVER_GLOBALS G, WDFIOTARGET Target, WDFREQUEST 
         if (!NT_SUCCESS(S)) return S;
         CHECK(H->Length && H->Length <= Sup.MaxWrite && InBytes == sizeof(*H) + H->Length && !H->Reserved);
         if (Sup.BusyWrites) { Sup.BusyWrites--; return STATUS_DEVICE_BUSY; }
-        if (!Sup.WritesSinceOpen++) CHECK(FlushedAttempt == (0x100U | FmDiagClock));
+        if (!Sup.WritesSinceOpen++) CHECK(Device.Diag.Attempt == (0x100U | FmDiagClock));
         if (H->Length > Sup.LongestWrite) Sup.LongestWrite = H->Length;
         Sup.Writes++;
         Clock += Sup.MsPerWrite;
@@ -433,7 +413,7 @@ static NTSTATUS MockTargetCreate(PWDF_DRIVER_GLOBALS G, WDFDEVICE D, PWDF_OBJECT
 }
 static NTSTATUS MockTargetOpen(PWDF_DRIVER_GLOBALS G, WDFIOTARGET T, PWDF_IO_TARGET_OPEN_PARAMS P)
 {
-    (void)G; CHECK(T == T_TARGET && Depth == 1 && FlushedAttempt == (0x100U | FmDiagTarget));
+    (void)G; CHECK(T == T_TARGET && Depth == 1 && Device.Diag.Attempt == (0x100U | FmDiagTarget));
     memcpy(&OpenParams, P, sizeof(OpenParams));
     TargetOpens++;
     return TargetOpenStatus;
@@ -508,7 +488,6 @@ static VOID SetupTable(void)
     SET(WdfTimerCreate, MockTimerCreate); SET(WdfDeviceCreateDeviceInterface, MockInterface);
     SET(WdfDriverCreate, MockDriverCreate); SET(WdfDeviceOpenRegistryKey, MockOpenKey);
     SET(WdfRegistryAssignULong, MockAssignULong); SET(WdfRegistryAssignValue, MockAssignValue);
-    SET(WdfRegistryWdmGetHandle, MockKeyHandle);
 #undef SET
 }
 
@@ -523,7 +502,7 @@ static VOID Blank(void)
     Sup.ChipId = 0x6789; Sup.MaxWrite = MTK_RADIO_V1_MAX_WRITE; Sup.Generation = 5;
     FmMockInit(&Mock, 0x6635);
     Clock = 1000; AddStep = AddFailure = 0; Armed = KeyFails = NoModule = FALSE; TargetOpenStatus = STATUS_SUCCESS;
-    RegAttempt = RegStage = RegStatus = RegDetail = Flushes = FlushedAttempt = RegWrites = FlushCount = 0;
+    RegAttempt = RegStage = RegStatus = RegDetail = RegWrites = 0;
     memset(&RegDiag, 0, sizeof(RegDiag));
     FwPresent = 1U << 1; FwOversize = FALSE; FwOpen = 0; FwOpens = FwCloses = 0;
     TargetOpens = TargetCloses = TimerStarts = WaitStops = 0;
@@ -637,7 +616,6 @@ static VOID DrainEvents(void)
 
 static VOID LifecycleTest(void)
 {
-    static const ULONG AddOrder[] = {0x100U | FmDiagAdd, 0x100U | FmDiagTarget};
     ULONG I;
     Start();
     CHECK(Pnp.EvtDevicePrepareHardware == FmPrepareHardware && Pnp.EvtDeviceReleaseHardware == FmReleaseHardware &&
@@ -647,7 +625,7 @@ static VOID LifecycleTest(void)
     /* opened by file, no name */
     CHECK(OpenParams.Type == WdfIoTargetOpenLocalTargetByFile && OpenParams.Size == sizeof(OpenParams) &&
           !OpenParams.FileName.Length && !OpenParams.FileName.Buffer);
-    CHECK(Flushed(AddOrder, 2) && RegStage == FmDiagTarget && RegStatus == 0 && RegAttempt == (0x100U | FmDiagTarget));
+    CHECK(RegWrites == 2 && RegStage == FmDiagTarget && RegStatus == 0 && RegAttempt == (0x100U | FmDiagTarget));
     CHECK(RegDiag.Magic == MTK_FM_DIAG_MAGIC && RegDiag.Version == MTK_FM_DIAG_VERSION && RegDiag.Size == sizeof(RegDiag) &&
           (RegDiag.Flags & MTK_FM_DIAG_TARGET) && !RegDiag.FailedStage);
     /* the supplier is not touched until the app asks for something */
@@ -666,7 +644,7 @@ static VOID LifecycleTest(void)
     }
     /* no registry key: the driver still works, without a record */
     Blank(); KeyFails = TRUE;
-    CHECK(FmDeviceAdd(NULL, (PWDFDEVICE_INIT)(ULONG_PTR)0x8800) == STATUS_SUCCESS && !RegWrites && !Flushes);
+    CHECK(FmDeviceAdd(NULL, (PWDFDEVICE_INIT)(ULONG_PTR)0x8800) == STATUS_SUCCESS && !RegWrites);
     /* the target cannot be opened */
     Blank(); TargetOpenStatus = STATUS_OBJECT_NAME_NOT_FOUND;
     CHECK(FmDeviceAdd(NULL, (PWDFDEVICE_INIT)(ULONG_PTR)0x8800) == STATUS_SUCCESS);
@@ -680,7 +658,6 @@ static VOID LifecycleTest(void)
 
 static VOID PowerTest(void)
 {
-    static const ULONG UpOrder[] = {0x112, 0x113, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107};
     MTK_FM_POWER_PARAM P;
     MTK_FM_INFO Info;
     MTK_FM_STATUS St;
@@ -717,7 +694,7 @@ static VOID PowerTest(void)
     CHECK(Issue(0, IOCTL_MTK_FM_POWER, &P, sizeof(P), sizeof(MTK_FM_STATUS))->Status == STATUS_INVALID_PARAMETER);
     CHECK(Sup.Queries == Queries && !Sup.Opens);
     /* power up */
-    FlushCount = 0;
+    ULONG BeforePower = RegWrites;
     CHECK(Power(1, MTK_FM_POWER_RDS, 91000) == STATUS_SUCCESS);
     CHECK(Sup.Opens == 1 && Sup.Open && Device.SessionOpen && Device.Handle.Session == Sup.Session &&
           Device.Handle.Generation == 5 && Device.MaxWrite == MTK_RADIO_V1_MAX_WRITE);
@@ -726,7 +703,7 @@ static VOID PowerTest(void)
     CHECK(!(Mock.Fm[0x61] & 0x1000) && !(Mock.Fm[0x75] & 8));
     CHECK(Device.Generation == 1 && Armed && Device.EventCount == 1 && Device.Events[0].Type == MTK_FM_EVENT_TUNED &&
           Device.Events[0].Sequence == 1);
-    CHECK(Flushed(UpOrder, 9) && FwOpens == 2 && FwCloses == 2 && !FwOpen);
+    CHECK(RegWrites == BeforePower + 3 && FwOpens == 2 && FwCloses == 2 && !FwOpen);
     CHECK(RegDiag.AdieId == 0x6635 && RegDiag.ChipId == 0x6789 && RegDiag.State == MTK_RADIO_STATE_READY &&
           RegDiag.Functions == 2 && RegDiag.RadioGeneration == 5 && RegDiag.MaxWrite == 1996);
     CHECK(RegDiag.PatchVersion == 1 && RegDiag.PatchBytes == 1028 && RegDiag.CoeffBytes == 1092 &&

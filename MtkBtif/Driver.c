@@ -25,7 +25,6 @@ EVT_WDF_DEVICE_D0_EXIT BtifD0Exit;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL BtifSurpriseRemoval;
 EVT_WDF_INTERRUPT_ISR BtifInterrupt;
 KSTART_ROUTINE BtifWorker;
-KSTART_ROUTINE BtifFlushKey;
 EVT_WDF_TIMER BtifRetryTimeout;
 EVT_WDF_IO_TARGET_QUERY_REMOVE BtifProviderQueryRemove;
 EVT_WDF_IO_TARGET_REMOVE_COMPLETE BtifProviderRemoved;
@@ -89,7 +88,7 @@ typedef struct {
     NTSTATUS FaultStatus;
     ULONG FaultDetail, Faults;
     BOOLEAN Starting;     // the start record is open
-    BOOLEAN RecordFlushed, FaultRecorded;
+    BOOLEAN FaultRecorded, BootDiagnostics;
     ULONG Stage;
 } BTIF_OWNER;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BTIF_OWNER, BtifContext)
@@ -165,8 +164,9 @@ typedef enum {
  *                  MtkBtifAssert (REG_BINARY) is the text of a firmware
  *                  assert, as far as it had arrived
  * A start that ends at Hci, Radio, Vendor or Child runs without Bluetooth: WMT
- * stays up for WLAN, FM and GPS. Windows writes registry changes to disk every
- * few seconds; BtifFlushRecord does it once, as the first bring-up begins.
+ * stays up for WLAN, FM and GPS. MtkBtifBootDiagnostics (Device Parameters
+ * DWORD 1) also records pending stages. Windows persists these records
+ * through the registry lazy writer.
  */
 static NTSTATUS BtifRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
 {
@@ -214,7 +214,7 @@ static ULONG BtifReadDword(HANDLE Key, PCWSTR Name)
 static VOID BtifRecordStart(WDFDEVICE Device, ULONG Stage, NTSTATUS Status, ULONG Detail)
 {
     HANDLE Key;
-    if (NT_SUCCESS(BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+    if ((Status != STATUS_PENDING || BtifContext(Device)->BootDiagnostics) && NT_SUCCESS(BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
         BtifRecordDword(Key, L"MtkBtifStage", Stage);
         BtifRecordDword(Key, L"MtkBtifStatus", (ULONG)Status);
         BtifRecordDword(Key, L"MtkBtifDetail", Detail);
@@ -233,29 +233,15 @@ static NTSTATUS BtifCreateThread(WDFDEVICE Device, PKSTART_ROUTINE Routine, PVOI
                                 &Attributes, NULL, NULL, Routine, Context);
 }
 
-VOID BtifFlushKey(PVOID Key)
-{
-    (void)ZwFlushKey(Key);
-    ZwClose(Key);
-}
-
-/* The bring-up can take the SoC down without a dump. ZwFlushKey writes the
- * whole hive, up to a minute on a busy card, so nothing waits for it. */
-static VOID BtifFlushRecord(WDFDEVICE Device)
-{
-    HANDLE Key, Thread;
-    if (!NT_SUCCESS(BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) return;
-    ZwClose(NT_SUCCESS(BtifCreateThread(Device, BtifFlushKey, Key, &Thread)) ? Thread : Key);
-}
-
 static VOID BtifRecordInterrupted(WDFDEVICE Device)
 {
     BTIF_OWNER *Owner = BtifContext(Device);
     HANDLE Key;
     Owner->Faults = 0;
-    Owner->FaultRecorded = Owner->RecordFlushed = FALSE;
+    Owner->FaultRecorded = Owner->BootDiagnostics = FALSE;
     if (!NT_SUCCESS(BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_QUERY_VALUE | KEY_SET_VALUE, &Key)))
         return;
+    Owner->BootDiagnostics = BtifReadDword(Key, L"MtkBtifBootDiagnostics") == 1;
     BtifRecordDword(Key, L"MtkBtifInterrupted",
                     BtifReadDword(Key, L"MtkBtifStatus") == (ULONG)STATUS_PENDING ?
                     BtifReadDword(Key, L"MtkBtifStage") : 0);
@@ -1648,8 +1634,6 @@ NTSTATUS BtifD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     UNREFERENCED_PARAMETER(PreviousState);
     BTIF_OWNER *Owner = BtifContext(Device);
     BtifMark(Device, MtkBtifStageLease);
-    if (!Owner->RecordFlushed) BtifFlushRecord(Device);
-    Owner->RecordFlushed = TRUE;
     WdfWaitLockAcquire(Owner->Lock, NULL);
     Owner->Stopped = FALSE;
     KeClearEvent(&Owner->Settled);

@@ -93,7 +93,7 @@ typedef struct {
     PVOID BtifResetContext;
     BOOLEAN WlanStaged;
     ULONG ReadyRadioMask;
-    BOOLEAN PublishOnly, PrmAcquireRecorded, AcpiReadyConfirmed, RecordFlushed;
+    BOOLEAN PublishOnly, PrmAcquireRecorded, AcpiReadyConfirmed, BootDiagnostics;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
     // Queue, token and the physical gate are protected by ScoInterrupt's lock.
@@ -149,7 +149,6 @@ EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED ConnD0ExitPreInterruptsDisabled;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL ConnSurpriseRemoval;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ConnD0EntryPostInterruptsEnabled;
 EVT_WDF_TIMER ConnPrmReadyTimer;
-KSTART_ROUTINE ConnFlushKey;
 EVT_WDF_INTERRUPT_ISR ConnScoInterrupt;
 EVT_WDF_INTERRUPT_ISR ConnWakeInterrupt;
 KSERVICE_ROUTINE ConnWlanInterrupt;
@@ -234,8 +233,7 @@ static CONN_DRIVER *DriverFor(WDFDEVICE Device)
  *   MtkConnDetail  one stage-specific value (Stop: the stage it unwinds)
  *   MtkConnInterrupted  last stage on disk (Stop: | unwound stage << 16) of a
  *                  previous start that hung or bugchecked, 0 if it returned
- * Windows writes registry changes to disk every few seconds; ConnFlushRecord
- * does it once, as the first start is about to power CONN.
+ * Windows persists the record through the registry lazy writer.
  */
 static NTSTATUS ConnRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
 {
@@ -260,7 +258,7 @@ static VOID ConnRecordDword(HANDLE Key, PCWSTR Name, ULONG Value)
 static VOID ConnRecordStart(WDFDEVICE Device, ULONG Stage, NTSTATUS Status, ULONG Detail)
 {
     HANDLE Key;
-    if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+    if ((Status != STATUS_PENDING || ConnDevice(Device)->BootDiagnostics) && NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
         ConnRecordDword(Key, L"MtkConnStage", Stage);
         ConnRecordDword(Key, L"MtkConnStatus", (ULONG)Status);
         ConnRecordDword(Key, L"MtkConnDetail", Detail);
@@ -268,25 +266,6 @@ static VOID ConnRecordStart(WDFDEVICE Device, ULONG Stage, NTSTATUS Status, ULON
     }
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(Status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                "MtkConn: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
-}
-
-VOID ConnFlushKey(PVOID Key)
-{
-    (void)ZwFlushKey(Key);
-    ZwClose(Key);
-}
-
-/* A power-on can take the SoC down without a dump. ZwFlushKey writes the whole
- * hive, up to a minute on a busy card, so nothing waits for it, and it needs a
- * thread of its own (MSDN "System Worker Threads"). */
-static VOID ConnFlushRecord(WDFDEVICE Device)
-{
-    HANDLE Key, Thread;
-    OBJECT_ATTRIBUTES Attributes;
-    if (!NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) return;
-    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    ZwClose(NT_SUCCESS(IoCreateSystemThread(WdfDeviceWdmGetDeviceObject(Device), &Thread, THREAD_ALL_ACCESS,
-                                            &Attributes, NULL, NULL, ConnFlushKey, Key)) ? Thread : Key);
 }
 
 static ULONG ConnReadDword(HANDLE Key, PCWSTR Name)
@@ -305,9 +284,12 @@ static ULONG ConnReadDword(HANDLE Key, PCWSTR Name)
 
 static VOID ConnRecordInterrupted(WDFDEVICE Device)
 {
+    CONN_DEVICE *Context = ConnDevice(Device);
     HANDLE Key;
+    Context->BootDiagnostics = FALSE;
     if (!NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_QUERY_VALUE | KEY_SET_VALUE, &Key)))
         return;
+    Context->BootDiagnostics = ConnReadDword(Key, L"MtkConnBootDiagnostics") == 1;
     ULONG Interrupted = 0;
     if (ConnReadDword(Key, L"MtkConnStatus") == (ULONG)STATUS_PENDING) {
         Interrupted = ConnReadDword(Key, L"MtkConnStage");
@@ -1746,7 +1728,6 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->WlanInterrupt = NULL;
     Context->WlanPending = 0;
     Context->WlanUnsafe = Context->WlanFirmwareReset = Context->ResetPending = FALSE;
-    Context->RecordFlushed = FALSE;
     RtlZeroMemory(&Context->WlanIrqResource, sizeof(Context->WlanIrqResource));
     WdfWaitLockRelease(Driver->Lock);
 
@@ -1937,8 +1918,6 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
     MTK_CONN_PINS_INTERFACE Pins = {0};
     MTK_GPS_LNA_INTERFACE Lna = {0};
     ConnMark(Device, MtkConnStageInterfaces);
-    if (!Context->RecordFlushed) ConnFlushRecord(Device);
-    Context->RecordFlushed = TRUE;
     *Detail = ConnSoc;
     /* Keep WCN0 available while an update still has the old SPM0 loaded.
      * V2 adds a value to the V1 operations. Never probe the register. */

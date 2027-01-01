@@ -73,11 +73,8 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   if(Pending&NOTE_RENDER)RtlCopyMemory(&N->RenderOut,&N->Render,sizeof N->RenderOut);
   KeReleaseSpinLock(&NotesLock,Q);
   if(!Pending)return;
-  BOOLEAN Flush=(Pending&NOTE_CLEANUP)!=0;
   for(ULONG Owner=0;Owner<MtkAudioAttemptOwners;Owner++){
     const ULONG P=Pending>>(4u*Owner);const NOTE_OWNER *O=&Now[Owner];
-    if(P&(NoteMarker|NoteRetry|NoteBuild))Flush=TRUE;
-    if((P&NoteRecord)&&!NT_SUCCESS(O->Status))Flush=TRUE;
     if(P&NoteBuild)(void)SetDword(N->Key,Names[Owner].Build,O->Build);
     if(P&NoteRetry)(void)(O->RetryKept?SetDword(N->Key,Names[Owner].Retry,O->Retry):DeleteValue(N->Key,Names[Owner].Retry));
     if(P&NoteMarker)(void)(O->Marker?SetDword(N->Key,Names[Owner].Marker,O->Marker):DeleteValue(N->Key,Names[Owner].Marker));
@@ -85,11 +82,6 @@ static void WriteNoted(MTK_AUDIO_NOTES *N){
   }
   if(Pending&NOTE_CLEANUP)MtkAudioRecordStartCleanupKey(N->Key,Original,Cleanup);
   if(Pending&NOTE_RENDER)MtkAudioRecordRenderKey(N->Key,&N->RenderOut,sizeof N->RenderOut);
-  /* Successful records and render snapshots use the lazy writer. */
-  if(Flush&&N->BootDiagnostics){
-    const NTSTATUS S=ZwFlushKey(N->Key);
-    if(!NT_SUCCESS(S))DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: notes flush 0x%08lx\n",(ULONG)S);
-  }
 }
 static void NotesThread(void *Context){
   MTK_AUDIO_NOTES *N=(MTK_AUDIO_NOTES *)Context;KIRQL Q;BOOLEAN Last;
@@ -155,6 +147,11 @@ void MtkAudioAttemptOpen(MTK_AUDIO_NOTES *N,ULONG Owner,MTK_AUDIO_ATTEMPT *Out){
   KeAcquireSpinLock(&NotesLock,&Q);
   NOTE_OWNER *O=&N->Owner[Owner];
   MtkAudioAttemptDecide(O->Marker,O->Retry,O->Build,MTK_AUDIO_DRIVER_BUILD,Out);
+  if(!N->BootDiagnostics){
+    if(O->RetryKept){O->Retry=0;O->RetryKept=FALSE;Noted(N,NOTE(Owner,NoteRetry));}
+    KeReleaseSpinLock(&NotesLock,Q);
+    return;
+  }
   /* The build owns every marker written from here on. */
   if(O->Build!=MTK_AUDIO_DRIVER_BUILD){O->Build=MTK_AUDIO_DRIVER_BUILD;Noted(N,NOTE(Owner,NoteBuild));}
   if(Out->Result==MtkAudioAttemptRetried){O->Retry=Out->Retry;O->RetryKept=TRUE;Noted(N,NOTE(Owner,NoteRetry));}
@@ -163,7 +160,7 @@ void MtkAudioAttemptOpen(MTK_AUDIO_NOTES *N,ULONG Owner,MTK_AUDIO_ATTEMPT *Out){
 }
 static void Mark(MTK_AUDIO_NOTES *N,ULONG Owner,ULONG Marker){
   KIRQL Q;
-  if(!N||Owner>=MtkAudioAttemptOwners)return;
+  if(!N||Owner>=MtkAudioAttemptOwners||(Marker&&!N->BootDiagnostics))return;
   KeAcquireSpinLock(&NotesLock,&Q);
   /* A marker that is already absent stays unwritten. */
   if(N->Owner[Owner].Marker!=Marker){N->Owner[Owner].Marker=Marker;Noted(N,NOTE(Owner,NoteMarker));}

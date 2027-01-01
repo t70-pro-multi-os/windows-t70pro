@@ -33,7 +33,6 @@ static size_t RtlCompareMemory(const void *Left, const void *Right, size_t Bytes
 #define TIMER ((WDFTIMER)(uintptr_t)20)
 #define START_LOCK ((WDFWAITLOCK)(uintptr_t)21)
 #define WORKER ((HANDLE)(uintptr_t)22)
-#define FLUSHER ((HANDLE)(uintptr_t)23)
 #define FDO ((PDEVICE_OBJECT)(uintptr_t)24)
 
 #define VFF MTK_BTIF_DMA_VFF_BYTES
@@ -115,7 +114,7 @@ static struct {
     unsigned Ref, PdoRef, Opens, Closes, Deletes, Interrupts, Failed, Relations;
     unsigned Acquires, Access, Releases, Quiesced, Lock, StartLock, Guard, BarrierPending;
     unsigned Paths, BadInterface, RemoveDuringQuery, Lost;
-    unsigned Worker, WorkerWoke, WorkHeld, FlushPending, Threads, Connected, NeedReset, Resets, Boots, WmtReadies;
+    unsigned Worker, WorkerWoke, WorkHeld, Threads, Connected, NeedReset, Resets, Boots, WmtReadies;
     unsigned ControlWakes, ControlTimeouts;
     unsigned TxUsed, TxFrames, Acks, PowerSteps, RejectStep, BtOn;
     unsigned Silent, SilentBoots, RejectMode, DelayAck, RemoveDuringWait, RadioSilent, AssertBoots, AssertStep;
@@ -163,20 +162,19 @@ static struct {
 static WDF_PNPPOWER_EVENT_CALLBACKS Callbacks, ChildCallbacks;
 static WDF_DRIVER_CONFIG DriverConfig;
 
-/* The device's Device Parameters key. Durable is the start record at the last
- * flush. Fresh() starts with an empty key. */
+/* The device's Device Parameters key. */
 typedef struct { ULONG Stage, Status, Detail; } START_RECORD;
 typedef struct {
-    START_RECORD Start, Durable, Fault;
+    START_RECORD Start, Fault;
     ULONG Interrupted, Faults, FaultTxIrqRepeats;
     BOOLEAN WmtDiagPresent;
     MTK_BTIF_WMT_DIAG WmtDiag;
     ULONG AssertBytes;
     UCHAR Assert[1024];
-    unsigned Writes, Flushes, Opens, Closes;
+    unsigned Writes, Opens, Closes;
 } KEY_STATE;
 static KEY_STATE Reg;
-static BOOLEAN KeyFail, SetFail;
+static BOOLEAN KeyFail, SetFail, BootDiagnostics = TRUE;
 static UCHAR TestIrql;
 /* Simulated reset after Windows wrote the record of stage CrashAt to disk. */
 static ULONG CrashAt;
@@ -1058,14 +1056,13 @@ VOID WdfWaitLockRelease(WDFWAITLOCK Lock)
 NTSTATUS IoCreateSystemThread(PVOID Object, HANDLE *Thread, ULONG Access, OBJECT_ATTRIBUTES *Attributes,
                               HANDLE Process, PVOID Client, PKSTART_ROUTINE Routine, PVOID Context)
 {
-    const BOOLEAN Flush = Routine == BtifFlushKey;
     CHECK(Object == FDO && Access == THREAD_ALL_ACCESS && !Process && !Client && !S.Lock && !S.StartLock);
     CHECK(Attributes->Attributes == OBJ_KERNEL_HANDLE && !Attributes->ObjectName && !Attributes->RootDirectory);
-    CHECK(Flush ? Context == KEY && !S.FlushPending : Routine == BtifWorker && Context == DEVICE && !S.Worker);
+    CHECK(Routine == BtifWorker && Context == DEVICE && !S.Worker);
     if (S.ThreadStatus != STATUS_SUCCESS) return S.ThreadStatus;
-    *(Flush ? &S.FlushPending : &S.Worker) = 1;
+    S.Worker = 1;
     ++S.Threads;
-    *Thread = Flush ? FLUSHER : WORKER;
+    *Thread = WORKER;
     return STATUS_SUCCESS;
 }
 
@@ -1104,13 +1101,6 @@ NTSTATUS ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, LARGE_INTEGER *
     CHECK(S.Access == Access && S.Acquires == Acquires && !Owner.Work.Signaled);
     S.Worker = 0;
     return STATUS_SUCCESS;
-}
-
-static void RunFlush(void)
-{
-    if (!S.FlushPending) return;
-    S.FlushPending = 0;
-    BtifFlushKey(KEY);
 }
 
 VOID KeInitializeSpinLock(KSPIN_LOCK *Lock) { *Lock = 0; }
@@ -1638,9 +1628,8 @@ NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, H
 
 NTSTATUS ZwClose(HANDLE Handle)
 {
-    if (Handle == FLUSHER || Handle == WORKER) {
-        // The flush needs no handle; the handle of the worker is kept until it ended.
-        CHECK(S.Threads && !(Handle == WORKER && S.Worker));
+    if (Handle == WORKER) {
+        CHECK(S.Threads && !S.Worker);
         --S.Threads;
         return STATUS_SUCCESS;
     }
@@ -1678,6 +1667,14 @@ NTSTATUS ZwQueryValueKey(HANDLE Key, UNICODE_STRING *Name, KEY_VALUE_INFORMATION
         return STATUS_SUCCESS;
     }
     CHECK(Length == sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG));
+    if (NameIs(Name, L"MtkBtifBootDiagnostics")) {
+        ULONG Enabled = BootDiagnostics ? 1 : 0;
+        Info->Type = REG_DWORD;
+        Info->DataLength = sizeof(Enabled);
+        memcpy(Info->Data, &Enabled, sizeof(Enabled));
+        *Result = Length;
+        return STATUS_SUCCESS;
+    }
     if (!Reg.Writes) return STATUS_OBJECT_NAME_NOT_FOUND;
     Info->Type = REG_DWORD;
     Info->DataLength = sizeof(ULONG);
@@ -1737,15 +1734,6 @@ NTSTATUS ZwDeleteValueKey(HANDLE Key, UNICODE_STRING *Name)
     CHECK(NameIs(Name, L"MtkBtifWmtDiag"));
     if (!Reg.WmtDiagPresent) return STATUS_OBJECT_NAME_NOT_FOUND;
     Reg.WmtDiagPresent = FALSE;
-    return STATUS_SUCCESS;
-}
-
-/* The hive flush can take a minute: nothing may wait for it. */
-NTSTATUS ZwFlushKey(HANDLE Key)
-{
-    CHECK(Key == KEY && !S.Lock && !S.StartLock);
-    ++Reg.Flushes;
-    Reg.Durable = Reg.Start;
     return STATUS_SUCCESS;
 }
 
@@ -1859,7 +1847,6 @@ static NTSTATUS StartOwner(void)
     CHECK(BtifD0EntryPostInterruptsEnabled(DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(S.Access == Access && S.Acquires == Acquires && S.NowMs == Now && Owner.Work.Signaled &&
           !Owner.Settled.Signaled);
-    RunFlush();
     if (Radio) ChildPower(TRUE);
     if (!S.WorkHeld) CHECK(!!RunWork() == !Radio);
     return S.Failed ? (NTSTATUS)Reg.Start.Status : STATUS_SUCCESS;
@@ -2011,11 +1998,11 @@ static void TestThreads(void)
     Recorded(MtkBtifStageDma, STATUS_INSUFFICIENT_RESOURCES, 0);
     Release();
     CHECK(S.EnablerDeletes == 1 && S.Unmaps == 3 && !S.Writes);
-    // The flush only helps the record.
+    // After Prepare, radio startup needs no new thread.
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS);
     S.ThreadStatus = STATUS_INSUFFICIENT_RESOURCES;
-    CHECK(Start() == STATUS_SUCCESS && Radio && !Reg.Flushes);
+    CHECK(Start() == STATUS_SUCCESS && Radio && S.Threads == 1);
     Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
     // A recovery that is still due does not outlive the device.
     static const UCHAR Assert[] = {0x80,0x50,1,0xd1};
@@ -3618,6 +3605,15 @@ static void StartStop(void)
 
 static void TestStartRecord(void)
 {
+    Fresh();
+    BootDiagnostics = FALSE;
+    CrashAt = MtkBtifStageMode;
+    StartStop();
+    CHECK(!Crashed);
+    Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
+    CrashAt = 0;
+    BootDiagnostics = TRUE;
+
     // The stage is on record before its first hardware or WCN0 step.
     static const ULONG FullStart[] = {
         MtkBtifStageResources, MtkBtifStageProvider, MtkBtifStageInterrupts, MtkBtifStageDma,
@@ -3626,22 +3622,19 @@ static void TestStartRecord(void)
     Fresh();
     Track = TRUE;
     SeenCount = 0;
-    CHECK(Prepare() == STATUS_SUCCESS && !Reg.Flushes && Start() == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
     Track = FALSE;
     CHECK(SeenCount >= RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
     CHECK(SeenCount == RTL_NUMBER_OF(FullStart) || (SeenCount == RTL_NUMBER_OF(FullStart) + 1 && !Seen[SeenCount - 1]));
     Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
     CHECK(!Reg.Interrupted && !Reg.Faults);
-    // One flush for each device start, with the first bring-up on record.
-    CHECK(Reg.Flushes == 1 && Reg.Durable.Stage == MtkBtifStageLease && Reg.Durable.Status == (ULONG)STATUS_PENDING);
     // Leaving D0 after a completed start writes nothing.
     unsigned Writes = Reg.Writes;
     CHECK(Stop() == STATUS_SUCCESS && Reg.Writes == Writes);
-    CHECK(Start() == STATUS_SUCCESS && Stop() == STATUS_SUCCESS && Reg.Flushes == 1);
+    CHECK(Start() == STATUS_SUCCESS && Stop() == STATUS_SUCCESS && S.Threads == 1);
     Release();
     S.Maps = S.Unmaps = S.Interrupts = 0;
     StartStop();
-    CHECK(Reg.Flushes == 2);
 
     // KMDF could not connect the interrupts: D0Exit closes the record.
     Fresh();

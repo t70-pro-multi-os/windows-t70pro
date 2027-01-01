@@ -317,6 +317,8 @@ static NTSTATUS NtcRecordPower(WDFDEVICE Handle, const NTC_DEVICE *Device,
     THERMAL_POWER_RECORD Record = {0};
     UNICODE_STRING Name;
     T70_TRACE_STAGE(Stage, Status, DetailStatus);
+    if (NT_SUCCESS(Status) && NT_SUCCESS(DetailStatus) && NT_SUCCESS(CleanupStatus))
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     Record.Version = 1;
     Record.Bytes = sizeof(Record);
     Record.Stage = Stage;
@@ -331,16 +333,11 @@ static NTSTATUS NtcRecordPower(WDFDEVICE Handle, const NTC_DEVICE *Device,
     Record.SystemTime = (ULONGLONG)Time.QuadPart;
     ULONGLONG Counter;
     Record.InterruptTime = KeQueryInterruptTimePrecise(&Counter);
-    BOOLEAN Failed = !NT_SUCCESS(Status) || !NT_SUCCESS(DetailStatus) || !NT_SUCCESS(CleanupStatus);
-    static WCHAR EntryOkName[] = L"MtkThermalD0EntryDiag";
-    static const UNICODE_STRING EntryOk = {sizeof(EntryOkName) - sizeof(WCHAR), sizeof(EntryOkName), EntryOkName};
     static WCHAR EntryFailName[] = L"MtkThermalD0EntryFailDiag";
     static const UNICODE_STRING EntryFail = {sizeof(EntryFailName) - sizeof(WCHAR), sizeof(EntryFailName), EntryFailName};
-    static WCHAR ExitOkName[] = L"MtkThermalD0ExitDiag";
-    static const UNICODE_STRING ExitOk = {sizeof(ExitOkName) - sizeof(WCHAR), sizeof(ExitOkName), ExitOkName};
     static WCHAR ExitFailName[] = L"MtkThermalD0ExitFailDiag";
     static const UNICODE_STRING ExitFail = {sizeof(ExitFailName) - sizeof(WCHAR), sizeof(ExitFailName), ExitFailName};
-    Name = Enter ? (Failed ? EntryFail : EntryOk) : (Failed ? ExitFail : ExitOk);
+    Name = Enter ? EntryFail : ExitFail;
     NtcSave(Handle, &Name, &Record, sizeof(Record));
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }

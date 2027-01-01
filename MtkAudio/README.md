@@ -1120,8 +1120,8 @@ fails Start with Code 10, releases what was acquired, and records the stage):
    powered down. Without the file see "Optional ACF" below. Start normally
    leaves diagnostic registry writes to Windows' lazy writer and skips the
    before/after reset amplifier snapshots. In the audio device's Device
-   Parameters key, MtkAudioBootDiagnostics (REG_DWORD 1) enables both the
-   snapshots and forced registry flushes for an investigation.
+   Parameters key, MtkAudioBootDiagnostics (REG_DWORD 1) enables those
+   snapshots and the per-stage attempt markers.
 4. Board `PowerOn` (`AfeBringup.c`): CLK_AFE, runtime-resume registers, AFE_ON
    with readback, IRQ0 routed to AP (`set_afe_dl_irq_target(0)`), then the
    existing PortCls/IRQ path connects GSIV 266.
@@ -1482,10 +1482,9 @@ power callbacks likewise. So no start, stream, power or teardown path of this
 driver writes or flushes the registry. Markers, records and `MtkRenderDiag`
 are noted in memory (`MTK_AUDIO_NOTES`, callable up to DISPATCH_LEVEL with
 any lock held); one system thread per device key, holding no lock, writes
-what was noted. The registry lazy writer persists these values by default.
-When MtkAudioBootDiagnostics is 1, the thread forces a flush for marker,
-build or retry changes, failed stages and cleanup status. Successful stages
-and routine MtkRenderDiag snapshots always use the lazy writer. A later
+what was noted. Windows' registry lazy writer persists all these records.
+The driver writes new attempt markers only when MtkAudioBootDiagnostics
+is 1. A later
 start of the same device can read notes that are still in memory. The thread
 ends after the last release once pending notes are written. A reset before
 the writes reach disk can leave earlier registry state. If an end marker

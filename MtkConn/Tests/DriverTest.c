@@ -96,25 +96,19 @@ static RESOURCE_LIST Raw = {6, {
 static BOOLEAN FailEmiHandoff;
 static unsigned EmiHandoffReads;
 
-/* Device Parameters key per PDO (Pdos[0], Pdos[4]). DurableRecord is the least
- * a reset keeps: stage, status and detail at the last flush. Windows may have
- * written any later state as well. */
+/* Device Parameters per PDO. The simulated lazy writer may have left the
+ * last completed start on disk or written the stage before a reset. */
 typedef struct {
     BOOLEAN Recorded;
     ULONG Record[3], DurableRecord[3], Interrupted, PmicRecord[4], FailureRecord[2], WlanEmiStatus, MdDirect;
     ULONG LeaseRecord[6];
     ULONG ResetRecord[2];
-    unsigned Writes, Flushes;
+    unsigned Writes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
 static unsigned KeyOpens, KeyCloses;
-static BOOLEAN KeyFail, SetFail, FlushFail;
-/* The flush has a thread of its own, which ends at once or, with FlushLate,
- * only after the start. */
-static BOOLEAN ThreadFail, FlushLate, Flushing;
-static char FlushThread, Fdo;
-static HANDLE FlushKey;
-static unsigned FlushThreads, FlushHandles;
+static BOOLEAN KeyFail, SetFail, BootDiagnostics = TRUE;
+static char Fdo;
 /* Simulated reset once stage CrashAt is recorded, with or without that state on disk. */
 static ULONG CrashAt;
 static BOOLEAN Crashed, CrashWritten;
@@ -127,7 +121,6 @@ static unsigned SeenCount;
 static ULONG StartLast = MtkConnStageCheck;
 #define START_ADIE 0x6635U
 static BOOLEAN StartSawCleared;
-static unsigned PrepareThreads;
 static POWER_ACTION SystemAction;
 static BOOLEAN WakeIsr(VOID);
 
@@ -877,10 +870,6 @@ NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, H
 
 NTSTATUS ZwClose(HANDLE Handle)
 {
-    if (Handle == &FlushThread) {
-        assert(FlushHandles--);
-        return STATUS_SUCCESS;
-    }
     KEY_STATE *Key = KeyOf(Handle);
     assert(KeyCloses < KeyOpens);
     ++KeyCloses;
@@ -898,6 +887,15 @@ NTSTATUS ZwQueryValueKey(HANDLE Handle, UNICODE_STRING *Name, KEY_VALUE_INFORMAT
     static const wchar_t *const Record[] = {L"MtkConnStage", L"MtkConnStatus", L"MtkConnDetail"};
     assert(Class == KeyValuePartialInformation && Output && Result);
     assert(Length == sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG));
+    if (NameIs(Name, L"MtkConnBootDiagnostics")) {
+        KEY_VALUE_PARTIAL_INFORMATION *Info = Output;
+        ULONG Enabled = BootDiagnostics ? 1 : 0;
+        Info->Type = REG_DWORD;
+        Info->DataLength = sizeof(Enabled);
+        memcpy(Info->Data, &Enabled, sizeof(Enabled));
+        *Result = Length;
+        return STATUS_SUCCESS;
+    }
     if (!Key->Recorded) return STATUS_OBJECT_NAME_NOT_FOUND;
     unsigned Index = 0;
     while (!NameIs(Name, Record[Index])) assert(++Index < RTL_NUMBER_OF(Record));
@@ -986,41 +984,6 @@ ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
     return 12340000ULL;
 }
 
-NTSTATUS ZwFlushKey(HANDLE Handle)
-{
-    KEY_STATE *Key = KeyOf(Handle);
-    // It writes the whole hive: nothing waits for it.
-    assert(Flushing);
-    if (FlushFail) return STATUS_INSUFFICIENT_RESOURCES;
-    ++Key->Flushes;
-    memcpy(Key->DurableRecord, Key->Record, sizeof(Key->Record));
-    return STATUS_SUCCESS;
-}
-
-static VOID RunFlush(VOID)
-{
-    HANDLE Key = FlushKey;
-    FlushKey = NULL;
-    Flushing = TRUE;
-    if (Key) ConnFlushKey(Key);
-    Flushing = FALSE;
-}
-
-NTSTATUS IoCreateSystemThread(PVOID Object, HANDLE *Thread, ULONG Access, OBJECT_ATTRIBUTES *Attributes,
-                              HANDLE Process, PVOID Client, PKSTART_ROUTINE Routine, PVOID Context)
-{
-    assert(Object == &Fdo && Access == THREAD_ALL_ACCESS && !Process && !Client && !Lock && !WlanStopLock);
-    assert(Attributes->Attributes == OBJ_KERNEL_HANDLE && !Attributes->ObjectName && !Attributes->RootDirectory);
-    assert(Routine == ConnFlushKey && Context == &Keys[0] && !FlushKey);
-    if (ThreadFail) return STATUS_INSUFFICIENT_RESOURCES;
-    ++FlushThreads;
-    ++FlushHandles;
-    *Thread = &FlushThread;
-    FlushKey = Context;
-    if (!FlushLate) RunFlush();
-    return STATUS_SUCCESS;
-}
-
 /* The next boot sees only what was on disk when the reset hit. */
 static VOID Reboot(VOID)
 {
@@ -1040,7 +1003,7 @@ static VOID Recorded(ULONG Stage, NTSTATUS Status, ULONG Detail)
 static VOID Ended(VOID)
 {
     assert(!DeviceState[0].Starting && Keys[0].Record[1] != (ULONG)STATUS_PENDING);
-    assert(KeyOpens == KeyCloses && !FlushHandles);
+    assert(KeyOpens == KeyCloses);
 }
 
 NTSTATUS WdfDeviceWdmDispatchPreprocessedIrp(WDFDEVICE Device, PIRP Irp)
@@ -1087,9 +1050,6 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     // The driver reports each start stage while it holds the lock.
     assert(Hardware->Progress == ConnProgress && Hardware->ProgressContext == &DeviceState[0]);
     Observe();
-    // The record of this device start is on its way to the disk before CONN
-    // gets power.
-    assert(ThreadFail || KeyFail || FlushThreads == PrepareThreads + 1);
     StartSawCleared = Hardware->EmiCleared;
     Hardware->EmiCleared = TRUE;
     Hardware->StartAdie = 0;
@@ -1379,7 +1339,6 @@ static VOID EndBt(BOOLEAN Quiesced)
 
 static NTSTATUS Prepare(VOID)
 {
-    PrepareThreads = FlushThreads;
     return PowerCallbacks.EvtDevicePrepareHardware(&DeviceState[0], &Raw, &Raw);
 }
 
@@ -1392,7 +1351,6 @@ static NTSTATUS Enter(VOID)
         assert(!WlanConnected);
         Status = PowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled(&DeviceState[0], WdfPowerDeviceD3);
         assert(!WlanConnected);
-        RunFlush();
         if (Status != STATUS_SUCCESS) {
             // KMDF undoes a failed post-interrupt step: disconnect, then D0Exit.
             assert(!DeviceState[0].Ready);
@@ -2022,28 +1980,34 @@ static VOID StartStop(ULONG Interrupted)
 
 static void TestStartRecord(void)
 {
-    // Each stage is recorded as pending before it runs, and flushed once.
-    unsigned Flushes = Keys[0].Flushes;
+    BootDiagnostics = FALSE;
+    CrashWritten = TRUE;
+    CrashAt = MtkConnStageInterfaces;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
+    assert(!Crashed);
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    Release(STATUS_SUCCESS);
+    CrashAt = 0;
+    BootDiagnostics = TRUE;
+
+    // Each stage is recorded as pending before it runs.
     Track = TRUE;
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
     Track = FALSE;
     Ended();
     assert(SeenCount == RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
-    assert(Keys[0].Flushes == Flushes + 1 && Running(Keys[0].DurableRecord) == MtkConnStageInterfaces);
     Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
     // Leaving D0 after a completed start writes nothing.
     unsigned Writes = Keys[0].Writes;
     assert(Exit() == STATUS_SUCCESS && Keys[0].Writes == Writes);
-    // Later starts of the same device do not flush again, and only a resume
-    // from S4, which loses the EMI, clears all of it again.
+    // Only a resume from S4 loses and clears the entire EMI.
     assert(Enter() == STATUS_SUCCESS && StartSawCleared && Exit() == STATUS_SUCCESS);
     SystemAction = PowerActionSleep;
     assert(Enter() == STATUS_SUCCESS && StartSawCleared && Exit() == STATUS_SUCCESS);
     SystemAction = PowerActionHibernate;
     assert(Enter() == STATUS_SUCCESS && !StartSawCleared && Exit() == STATUS_SUCCESS);
     SystemAction = PowerActionNone;
-    assert(Keys[0].Flushes == Flushes + 1);
     Release(STATUS_SUCCESS);
     Ended();
 
@@ -2122,24 +2086,20 @@ static void TestStartRecord(void)
     StartStop(0);
 
     // A reset inside any stage never refuses the next start: that start
-    // reports the stage on disk once and runs. If Windows had not yet written
-    // the stage, that is the flushed one, or none before the flush ended.
+    // reports the stage once if Windows had persisted it before the reset.
     for (ULONG Stage = MtkConnStageResources; Stage <= MtkConnStageCheck; ++Stage) {
-        for (unsigned Case = 0; Case < 3; ++Case) {
+        for (unsigned Case = 0; Case < 2; ++Case) {
             CrashWritten = Case == 1;
-            FlushLate = Case == 2;
             // A completed start is on disk by the time of the next boot.
             memcpy(Keys[0].DurableRecord, Keys[0].Record, sizeof(Keys[0].Record));
             CrashAt = Stage;
             assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
             Release(STATUS_SUCCESS);
             Reboot();
-            StartStop(CrashWritten ? Stage :
-                      Stage > MtkConnStageInterfaces && !FlushLate ? MtkConnStageInterfaces : 0);
+            StartStop(CrashWritten ? Stage : 0);
             StartStop(0);
         }
     }
-    FlushLate = FALSE;
 
     // The registry only keeps the record: its failures never stop a start.
     KeyFail = TRUE;
@@ -2150,16 +2110,6 @@ static void TestStartRecord(void)
     assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
     SetFail = FALSE;
-    // Before the SYSTEM hive reaches its file every flush fails.
-    FlushFail = TRUE;
-    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
-    Release(STATUS_SUCCESS);
-    FlushFail = FALSE;
-    ThreadFail = TRUE;
-    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
-    Release(STATUS_SUCCESS);
-    Ended();
-    ThreadFail = FALSE;
     // Above PASSIVE_LEVEL the registry is never opened.
     unsigned Opens = KeyOpens;
     RaisedIrql = 2;

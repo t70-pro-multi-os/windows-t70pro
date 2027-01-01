@@ -180,7 +180,7 @@ with workdir(B) as d:
     info = run(['xcrun', 'llvm-objdump', '--file-headers', '--private-headers', dll] if Darwin else
                ['llvm-readobj', '--file-headers', '--coff-imports', '--coff-exports', dll], quiet=True)
     assert ('file format coff-arm64' in info if Darwin else 'IMAGE_FILE_MACHINE_ARM64' in info) and 'DLL' in info
-    assert Darwin or ('FxDriverEntryUm' in info and 'RegFlushKey' in info)
+    assert Darwin or ('FxDriverEntryUm' in info and 'RegFlushKey' not in info)
     assert 'ntoskrnl' not in info.lower() and 'wdfldr.sys' not in info.lower()
     test = B / 'MtkFmDriverTests.exe'
     test_objects = []

@@ -71,7 +71,6 @@ static void Run(void){
 typedef struct {char Name[24];ULONG Type,Length,Data;int Present;unsigned At;} VALUE;
 static VALUE Values[12];
 static unsigned Opens,KeyCloses,ThreadCloses,Flushes,Writes,KeyFail,Reads;
-static unsigned Unflushed; /* writes and records since the last flush */
 static const char *QueryFail,*SetFail,*DeleteFail; /* the value whose operation fails */
 static int NameIs(const UNICODE_STRING *N,const char *S){
   size_t L=strlen(S);if(N->Length!=L*2)return 0;for(size_t I=0;I<L;I++)if(N->Buffer[I]!=(WCHAR)S[I])return 0;return 1;
@@ -121,29 +120,29 @@ NTSTATUS ZwSetValueKey(HANDLE K,UNICODE_STRING *N,ULONG Title,ULONG Type,void *D
   WRITER();C(K==KEY&&N&&!Title&&Type==REG_DWORD&&Data&&Size==4);
   if(SetFail&&NameIs(N,SetFail))return STATUS_IO_DEVICE_ERROR;
   char S[24];size_t L=N->Length/2;C(L<sizeof S);for(size_t I=0;I<L;I++)S[I]=(char)N->Buffer[I];S[L]=0;
-  ULONG V;memcpy(&V,Data,4);Writes++;Unflushed++;Put(S,REG_DWORD,4,V);return 0;
+  ULONG V;memcpy(&V,Data,4);Writes++;Put(S,REG_DWORD,4,V);return 0;
 }
 NTSTATUS ZwDeleteValueKey(HANDLE K,UNICODE_STRING *N){
   WRITER();C(K==KEY&&N);
   if(DeleteFail&&NameIs(N,DeleteFail))return STATUS_IO_DEVICE_ERROR;
-  VALUE *V=Find(N,NULL);if(!V)return STATUS_OBJECT_NAME_NOT_FOUND;V->Present=0;Writes++;Unflushed++;return 0;
+  VALUE *V=Find(N,NULL);if(!V)return STATUS_OBJECT_NAME_NOT_FOUND;V->Present=0;Writes++;return 0;
 }
-NTSTATUS ZwFlushKey(HANDLE K){WRITER();C(K==KEY);Flushes++;Unflushed=0;return 0;}
+NTSTATUS ZwFlushKey(HANDLE K){(void)K;Flushes++;C(0);return 0;}
 /* ---- the owners' value writers (AudioDiagnostic.c, CaptureRecord.c,
  * FmRecord.c, each with its own test): what the thread hands them ---- */
 static struct {ULONG Stage,Location,Value,Time;NTSTATUS Status;unsigned Count;} Rec[MtkAudioAttemptOwners];
 static void Recorded(unsigned O,void *Key,ULONG Stage,NTSTATUS S,ULONG L,ULONG V,ULONG T){
-  WRITER();C(Key==KEY);Rec[O].Stage=Stage;Rec[O].Status=S;Rec[O].Location=L;Rec[O].Value=V;Rec[O].Time=T;Rec[O].Count++;Unflushed++;
+  WRITER();C(Key==KEY);Rec[O].Stage=Stage;Rec[O].Status=S;Rec[O].Location=L;Rec[O].Value=V;Rec[O].Time=T;Rec[O].Count++;
 }
 void MtkAudioRecordStartKey(void *K,ULONG Stage,NTSTATUS S,ULONG L,ULONG V,ULONG T){Recorded(0,K,Stage,S,L,V,T);}
 void MtkCaptureRecordKey(void *K,ULONG Stage,NTSTATUS S,ULONG L,ULONG V,ULONG T){Recorded(1,K,Stage,S,L,V,T);}
 void MtkFmCaptureRecordKey(void *K,ULONG Stage,NTSTATUS S,ULONG L,ULONG V,ULONG T){Recorded(2,K,Stage,S,L,V,T);}
 static unsigned Cleanups,Renders;static NTSTATUS CleanupOriginal,CleanupResult;static MTK_RENDER_DIAG_RECORD Rendered;
 void MtkAudioRecordStartCleanupKey(void *K,NTSTATUS Original,NTSTATUS Cleanup){
-  WRITER();C(K==KEY);Cleanups++;CleanupOriginal=Original;CleanupResult=Cleanup;Unflushed++;
+  WRITER();C(K==KEY);Cleanups++;CleanupOriginal=Original;CleanupResult=Cleanup;
 }
 void MtkAudioRecordRenderKey(void *K,const void *R,ULONG Bytes){
-  WRITER();C(K==KEY&&R&&Bytes==sizeof Rendered);memcpy(&Rendered,R,Bytes);Renders++;Unflushed++;
+  WRITER();C(K==KEY&&R&&Bytes==sizeof Rendered);memcpy(&Rendered,R,Bytes);Renders++;
 }
 /* System clock, 100 ns units since 1601; read by the noting caller. */
 static int64_t Now;
@@ -186,7 +185,7 @@ static void Open(void){
 static void Close(void){
   const unsigned E=Ended,K=KeyCloses,L=Live;
   MtkAudioNotesRelease(N);N=NULL;C(Ended==E&&KeyCloses==K&&Live==L); /* the caller frees and closes nothing */
-  Run();C(Ended==E+1&&KeyCloses==K+1&&Live==L-1&&!Unflushed);
+  Run();C(Ended==E+1&&KeyCloses==K+1&&Live==L-1);
 }
 int main(void){
   const ULONG Build=MTK_AUDIO_DRIVER_BUILD;
@@ -201,11 +200,10 @@ int main(void){
   MtkAudioAttemptStage(N,MtkAudioStageAmpIdentify);
   MtkAudioRecordStart(N,MtkAudioStageAmpIdentify,STATUS_IO_TIMEOUT,0,0);
   Run();
-  C(Has("MtkStartAttempt",0x100u|MtkAudioStageAmpIdentify)&&Flushes==DefaultFlushes&&Unflushed);
+  C(Absent("MtkStartAttempt")&&Absent("MtkStartBuild")&&Rec[0].Status==STATUS_IO_TIMEOUT&&Flushes==DefaultFlushes);
   MtkAudioAttemptEnd(N);
   MtkAudioNotesRelease(N);N=NULL;Run();
   C(Absent("MtkStartAttempt")&&Flushes==DefaultFlushes);
-  Unflushed=0; /* Windows' lazy writer persists these records. */
   memset(Rec,0,sizeof Rec);
 
   /* ---- what a marker means ---- */
@@ -241,16 +239,16 @@ int main(void){
     C(Absent(Owned)&&Writes==W&&Flushes==F&&Reads==R+10);
     Irql=DISPATCH_LEVEL;STAGE(StageLater);Irql=PASSIVE_LEVEL;C(Has(Marker,First)&&Writes==W);
     Run();
-    C(Has(Owned,Build)&&Has(Marker,Later)&&Absent(Retry)&&Writes==W+2&&Flushes==F+1&&Find(NULL,Owned)->At<Find(NULL,Marker)->At);
-    Run();C(Flushes==F+1); /* nothing noted: nothing written, no flush */
+    C(Has(Owned,Build)&&Has(Marker,Later)&&Absent(Retry)&&Writes==W+2&&Flushes==F&&Find(NULL,Owned)->At<Find(NULL,Marker)->At);
+    Run();C(Flushes==F); /* nothing noted: nothing written, no flush */
     /* Several notes before the thread runs: the last state, one flush. */
     STAGE(StageFirst);STAGE(StageLater);END();C(Has(Marker,Later));
-    Run();C(Absent(Marker)&&Writes==W+3&&Flushes==F+2);
-    END();Run();C(Writes==W+3&&Flushes==F+2); /* nothing to delete */
-    STAGE(StageFirst);STAGE(StageFirst);Run();C(Has(Marker,First)&&Writes==W+4&&Flushes==F+3);
-    STAGE(StageFirst);Run();C(Writes==W+4&&Flushes==F+3); /* the same marker again */
+    Run();C(Absent(Marker)&&Writes==W+3&&Flushes==F);
+    END();Run();C(Writes==W+3&&Flushes==F); /* nothing to delete */
+    STAGE(StageFirst);STAGE(StageFirst);Run();C(Has(Marker,First)&&Writes==W+4&&Flushes==F);
+    STAGE(StageFirst);Run();C(Writes==W+4&&Flushes==F); /* the same marker again */
     END();Run();
-    BEGIN();Run();C(A.Result==MtkAudioAttemptClean&&!A.Previous&&Writes==W+5&&Flushes==F+4&&Reads==R+10);
+    BEGIN();Run();C(A.Result==MtkAudioAttemptClean&&!A.Previous&&Writes==W+5&&Flushes==F&&Reads==R+10);
 
     /* ---- a start of the same device joins the notes a thread still holds,
      * and reads what was noted, written or not ---- */
@@ -315,16 +313,16 @@ int main(void){
       C(Rec[O].Count==Count);
       Run();
       C(Rec[O].Count==Count+1&&Rec[O].Stage==StageFirst&&Rec[O].Status==STATUS_IO_DEVICE_ERROR&&
-        Rec[O].Location==0x22388u&&Rec[O].Value==0x5441&&Rec[O].Time==1700000000u&&!Unflushed);
+        Rec[O].Location==0x22388u&&Rec[O].Value==0x5441&&Rec[O].Time==1700000000u);
       const unsigned BeforeSuccess=Flushes;
       RECORD(1,STATUS_IO_TIMEOUT,2,3);Now=1;RECORD(StageLater,0,7,8);Now=0;
       Run();C(Rec[O].Count==Count+2&&Rec[O].Stage==StageLater&&!Rec[O].Status&&Rec[O].Value==8&&!Rec[O].Time&&
-        Flushes==BeforeSuccess&&Unflushed==1); /* successful note uses lazy write */
+        Flushes==BeforeSuccess); /* successful note uses lazy write */
       for(unsigned I=O+1;I<MtkAudioAttemptOwners;I++)C(!Rec[I].Count); /* each owner's own writer */
       /* Still written when the last release follows at once. */
       const unsigned BeforeFailure=Flushes;
       RECORD(3,STATUS_DEVICE_NOT_READY,4,5);Close();
-      C(Rec[O].Count==Count+3&&Rec[O].Stage==3&&Flushes==BeforeFailure+1&&!Unflushed); }
+      C(Rec[O].Count==Count+3&&Rec[O].Stage==3&&Flushes==BeforeFailure); }
 
     /* ---- no notes (no key, no memory, no thread, not PASSIVE_LEVEL): the
      * start goes on without them, nothing is kept or leaked ---- */
@@ -358,12 +356,12 @@ int main(void){
     C(!Renders&&!Cleanups);
     Run();
     C(Renders==1&&Rendered.Sequence==10&&Rendered.Magic==MTK_RENDER_DIAG_MAGIC&&Cleanups==1&&
-      CleanupOriginal==STATUS_IO_TIMEOUT&&CleanupResult==STATUS_DEVICE_NOT_READY&&Flushes==F+1);
-    Run();C(Renders==1&&Cleanups==1&&Flushes==F+1);
+      CleanupOriginal==STATUS_IO_TIMEOUT&&CleanupResult==STATUS_DEVICE_NOT_READY&&Flushes==F);
+    Run();C(Renders==1&&Cleanups==1&&Flushes==F);
     D.Sequence=12;MtkAudioRecordRender(N,&D,sizeof D);Run();
-    C(Renders==2&&Rendered.Sequence==12&&Flushes==F+1);
+    C(Renders==2&&Rendered.Sequence==12&&Flushes==F);
     D.Sequence=13;MtkAudioRecordRender(N,&D,sizeof D);Run();
-    C(Renders==3&&Rendered.Sequence==13&&Flushes==F+1); }
+    C(Renders==3&&Rendered.Sequence==13&&Flushes==F); }
 
   /* ---- another device's notes are its own: each thread ends by itself
    * after the last release of its notes ---- */
@@ -375,7 +373,7 @@ int main(void){
     /* The device whose notes ended starts again: new notes, read from the key. */
     Open();C(N!=Other);MtkAudioAttemptBegin(N,&A);C(A.Result==MtkAudioAttemptOtherBuild&&A.Previous==(0x100u|MtkAudioStagePlatform));
     MtkAudioNotesRelease(Other);Run();C(Ended==E+2);Close();C(Ended==E+3&&!Live); }
-  C(Opens==KeyCloses&&Created==ThreadCloses&&!Locked&&!Unflushed);
+  C(Opens==KeyCloses&&Created==ThreadCloses&&!Locked);
   printf("AudioAttemptTest passed (%u checks)\n",Checks);
   return 0;
 }
