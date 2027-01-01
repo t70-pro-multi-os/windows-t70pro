@@ -633,7 +633,8 @@ VOID WdfIoTargetClose(WDFIOTARGET T)
 VOID WdfObjectDelete(WDFOBJECT Object)
 {
     TOBJ *O = Object;
-    CHECK(O->Kind == KTarget && !O->Deleted && !O->Open);
+    CHECK((O->Kind == KTarget || O->Kind == KInterrupt || O->Kind == KFrameDpc) &&
+          !O->Deleted && !O->Open);
     O->Deleted = 1;
 }
 static unsigned OpenTargets(void)
@@ -2020,16 +2021,18 @@ static void TestFirmwareDmaPool(void)
         PMTK_CAMERA_CLIENT Rear = NULL;
         CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
         if (Accepted) {
-            /* The largest mode fits exactly four slices of this reservation. */
+            /* The reservation stays untouched until the first stream. */
             CHECK(Ctx->DmaPool == FirmwarePool && Ctx->DmaPoolBase == FirmwareBase);
+            CHECK(!Ctx->BufferCount && !Ctx->BuffersReserved && !BufferAttempts && !BufferLive);
+            CHECK(FirmwarePool[0] == 0xEE);
+            CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
             CHECK(Ctx->BuffersFromFirmware && Ctx->BuffersReserved && !BufferAttempts && !BufferLive);
             CHECK(Ctx->BufferCount == MTK_HUB_BUFFERS_MIN);
-            CHECK(Ctx->BufferVa[0][0] == 0 && Ctx->BufferVa[3][Ctx->BufferBytes - 1] == 0);
+            CHECK(Ctx->BufferVa[3][0] == 0 && Ctx->BufferVa[3][Ctx->BufferBytes - 1] == 0);
             for (ULONG I = 0; I < Ctx->BufferCount; ++I) {
                 CHECK(Ctx->BufferPa[I].QuadPart == FirmwareBase + I * Ctx->BufferBytes);
                 CHECK(Ctx->BufferVa[I] == FirmwarePool + I * Ctx->BufferBytes);
             }
-            CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
             MTK_CAMERA_FRAME Frame;
             CHECK(SimulateFrame() && Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS);
             CHECK(Frame.Data == Ctx->BufferVa[Frame.Index] && Frame.Data[Frame.Bytes - 1] == 0x3C);
@@ -2611,15 +2614,20 @@ static void TestLargeCamsvResources(void)
 }
 
 #if defined(MTK_CAMERA_NATIVE_ISP)
-/* This fixture exercises idle native controllers, before any VCU buffers
- * have been allocated. A DMA call is an unexpected dependency in this test. */
+/* The native hub can start and resume with the VCU unavailable. */
+static ULONG NativeDmaOpens;
+static BOOLEAN NativeDmaAvailable;
 NTSTATUS MtkCameraDmaOpen(WDFDEVICE Device, PMTK_CAMERA_DMA Dma)
 {
-    (void)Device; (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+    CHECK(Device == Dev && Dma == &Ctx->MainDma);
+    ++NativeDmaOpens;
+    return NativeDmaAvailable ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS MtkCameraDmaAcquire(PMTK_CAMERA_DMA Dma)
 {
-    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+    CHECK(Dma == &Ctx->MainDma && NativeDmaAvailable);
+    Dma->LeaseAcquired = TRUE;
+    return STATUS_SUCCESS;
 }
 NTSTATUS MtkCameraDmaAllocateFrame(PMTK_CAMERA_DMA Dma, ULONG Bytes, MTK_CAMERA_DMA_BUFFER *Buffer)
 {
@@ -2628,7 +2636,8 @@ NTSTATUS MtkCameraDmaAllocateFrame(PMTK_CAMERA_DMA Dma, ULONG Bytes, MTK_CAMERA_
 NTSTATUS MtkCameraDmaAllocateCq(PMTK_CAMERA_DMA Dma, MTK_CAMERA_DMA_BUFFER *Shadow,
                                MTK_CAMERA_DMA_BUFFER *Entries)
 {
-    (void)Dma; (void)Shadow; (void)Entries; CHECK(0); return STATUS_NOT_SUPPORTED;
+    CHECK(Dma == &Ctx->MainDma && Dma->LeaseAcquired && Shadow && Entries);
+    return STATUS_INSUFFICIENT_RESOURCES;
 }
 NTSTATUS MtkCameraDmaFree(PMTK_CAMERA_DMA Dma, PMTK_CAMERA_DMA_BUFFER Buffer)
 {
@@ -2636,11 +2645,14 @@ NTSTATUS MtkCameraDmaFree(PMTK_CAMERA_DMA Dma, PMTK_CAMERA_DMA_BUFFER Buffer)
 }
 NTSTATUS MtkCameraDmaRecover(PMTK_CAMERA_DMA Dma)
 {
-    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+    CHECK(Dma == &Ctx->MainDma && Dma->LeaseAcquired);
+    return STATUS_SUCCESS;
 }
 NTSTATUS MtkCameraDmaClose(PMTK_CAMERA_DMA Dma)
 {
-    (void)Dma; CHECK(0); return STATUS_NOT_SUPPORTED;
+    CHECK(Dma == &Ctx->MainDma && Dma->LeaseAcquired);
+    Dma->LeaseAcquired = FALSE;
+    return STATUS_SUCCESS;
 }
 
 static void PrepareNativeIdle(void)
@@ -2657,6 +2669,36 @@ static void PrepareNativeIdle(void)
     CHECK(MtkCamHubInitialize(&Ctx->HubB, &PeerIo, MTK_CAMERA_SLOT_AUX_REAR) == MtkHubOk);
     Ctx->Hub.MainEnabled = Ctx->HubB.MainEnabled = 1;
     Ctx->MainIspAssigned = Ctx->MainLinked = Ctx->InD0 = TRUE;
+}
+
+static void TestNativeDmaDeferred(void)
+{
+    PrepareNativeIdle();
+    Ctx->MainInterrupt[0] = New(KInterrupt, Dev);
+    Ctx->MainInterrupt[1] = New(KInterrupt, Dev);
+    NativeDmaOpens = 0;
+    NativeDmaAvailable = FALSE;
+    CHECK(HubD0Ready(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && Ctx->MainInterruptsConnected);
+    CHECK(Ctx->InD0 && !Ctx->MainDmaOpened && !Ctx->MainNativeReady[0] &&
+          !Ctx->MainNativeReady[1] && !NativeDmaOpens);
+    CHECK(HubEnsureMainBuffers(Ctx) == STATUS_DEVICE_NOT_READY && NativeDmaOpens == 1);
+    CHECK(Ctx->InD0 && !Ctx->MainDmaOpened && !Ctx->MainQuarantined);
+
+    NativeDmaAvailable = TRUE;
+    CHECK(HubEnsureMainBuffers(Ctx) == STATUS_SUCCESS && NativeDmaOpens == 2);
+    CHECK(Ctx->MainDmaAcquired && Ctx->MainNativeReady[0] && Ctx->MainNativeReady[1]);
+    CHECK(HubEnsureMainBuffers(Ctx) == STATUS_SUCCESS && NativeDmaOpens == 2);
+    CHECK(HubReleaseMainDma(Ctx) == STATUS_SUCCESS && !Ctx->MainDmaOpened);
+
+    /* Discovering a sensor does not allocate its capture ring. If the first
+     * CQ allocation fails, the stream can try again with a clean lease. */
+    Ctx->Hub.Present[MTK_CAMERA_SLOT_REAR] = TRUE;
+    Ctx->Hub.Sensor[MTK_CAMERA_SLOT_REAR].Desc = MtkSensorCandidate(MTK_CAMERA_SLOT_REAR, 0);
+    CHECK(HubEnsureMainBuffers(Ctx) == STATUS_INSUFFICIENT_RESOURCES && NativeDmaOpens == 3);
+    CHECK(!Ctx->MainDmaOpened && !Ctx->MainDmaAcquired && !Ctx->MainQuarantined);
+
+    CHECK(HubD0Stopping(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(HubReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
 static void TestNativePowerTeardown(void)
@@ -2695,6 +2737,7 @@ int main(void)
 {
     (void)Io;
 #if defined(MTK_CAMERA_NATIVE_ISP)
+    TestNativeDmaDeferred();
     TestNativePowerTeardown();
 #else
     TestLargeCamsvResources();

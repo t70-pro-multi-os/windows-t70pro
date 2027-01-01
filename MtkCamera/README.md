@@ -77,11 +77,15 @@ The sensor register tables remain in `Sensors/ov13855.c`,
 Firmware built with `T70_CAMERA_MAIN_ISP=1` assigns the RAW windows and
 GSIV384/385 to `CAMS` under HID `HANA67D1`. Build its matching hub with
 `python3 build.py --main-isp`. The paired hub INF uses version
-`0.0.0.4` and is generated from the checked-in INF. The paired firmware
+`0.0.0.5` and is generated from the checked-in INF. The paired firmware
 depends on `SPM0` for the V2 raw power lease and on `VCU0` for the camera
 IOMMU lease. VCU owns the bank-2 page tables. The hub configures the
 selected CAM LARB's IMGO and CQI ports and pins the frame and CQ pages
-until DMA retirement and IOMMU invalidation have completed.
+until DMA retirement and IOMMU invalidation have completed. The hub
+identifies the sensors during PnP. It acquires the IOMMU lease and prepares
+both engines' DMA buffers when the first stream starts, then reuses them.
+The CAMSV profile also waits for the first stream to initialize buffers
+when the firmware-reserved pool can hold the largest detected mode.
 
 The default hub profile uses HANA67AB/HANA67AF. In that profile CISP
 reserves the primary ISP resources and CAMS.CIRS describes them. In the
