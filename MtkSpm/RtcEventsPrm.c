@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "RtcEventsPrm.h"
-#include "../Tools/T70Delay.h"
 #if defined(MTK_PMIC_PRM_HOST_TEST)
 #include "PmicPrmHostShim.h"
 #else
 #include <ntddk.h>
 #include <prminterface.h>
 #endif
+#include "../Tools/T70Delay.h"
 
 #if !defined(MTK_PMIC_PRM_HOST_TEST) && !defined(ExGetPrmInterface)
 #include "PrmSession.h"
