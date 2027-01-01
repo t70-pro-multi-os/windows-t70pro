@@ -64,6 +64,7 @@ EVT_WIFI_DEVICE_SEND_COMMAND WlanSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER WlanCreateAdapter;
 EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE WlanCreateWifiDirectDevice;
 EVT_WDF_TIMER WlanTick;
+static EVT_WDF_TIMER WlanLifecycleTimer;
 EVT_WDF_WORKITEM WlanWork;
 KDEFERRED_ROUTINE WlanServiceDpc;
 MTK_CONN_WLAN_REVOKE WlanConnRevoke;
@@ -86,6 +87,12 @@ C_ASSERT(FRONT_STATUS_INSUFFICIENT_RESOURCES == STATUS_INSUFFICIENT_RESOURCES);
 static NTSTATUS ExactStatus(NTSTATUS Status)
 {
     return Status != STATUS_SUCCESS && NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
+}
+
+static uint64_t WlanNowUs(void)
+{
+    ULONGLONG Counter;
+    return KeQueryInterruptTimePrecise(&Counter) / 10U;
 }
 
 /* ---- Core lock and deferred delivery ----------------------------------- */
@@ -241,7 +248,7 @@ static VOID WlanScheduleTickLocked(WLAN_DEVICE *Wlan)
      * keeps recurring retry hints from restarting the timer on every packet. */
     if (Wlan->TickArmed && Wlan->TickDueUs <= Due)
         return;
-    const uint64_t Now = KeQueryInterruptTime() / 10U;
+    const uint64_t Now = WlanNowUs();
     uint64_t DelayMs = Due <= Now ? 1U : (Due - Now + 999U) / 1000U;
     if (DelayMs > MAXULONG)
         DelayMs = MAXULONG;
@@ -352,7 +359,7 @@ static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
     ConnectRecordMissingBssData = Wlan->Front.Station.ConnectRecordMissingBssData;
     WlanUnlockCore(Wlan);
     Diag.Interrupts = (uint32_t)InterlockedCompareExchange(&Wlan->Interrupts, 0, 0);
-    ULONG Length = MtkWlanDiagSerialize(&Diag, KeQueryInterruptTime() / 10U, Bytes, sizeof(Bytes));
+    ULONG Length = MtkWlanDiagSerialize(&Diag, WlanNowUs(), Bytes, sizeof(Bytes));
     if (Length && NT_SUCCESS(WlanRecordKey(Wlan, KEY_SET_VALUE, &Key))) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, L"MtkWlanDiag");
@@ -893,13 +900,22 @@ static void PlatformBarrier(void *Context)
     MemoryBarrier();
 }
 
+static VOID WlanLifecycleTimer(WDFTIMER Timer)
+{
+    WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
+    KeSetEvent(&Wlan->LifecycleDelayDone, IO_NO_INCREMENT, FALSE);
+}
+
 static void PlatformStallUs(void *Context, uint32_t Microseconds)
 {
-    UNREFERENCED_PARAMETER(Context);
-    // KeStallExecutionProcessor is for less than 50 us. The core waits longer
-    // only in its start and stop, at PASSIVE_LEVEL and without a spin lock.
+    WLAN_DEVICE *Wlan = Context;
+    // Short DMA waits can run in the DPC. The millisecond waits run in
+    // start/stop/recovery at PASSIVE_LEVEL, serialized by LifeLock.
     if (Microseconds < 50U) {
         KeStallExecutionProcessor(Microseconds);
+    } else if (Wlan->LifecycleTimer) {
+        (void)WdfTimerStart(Wlan->LifecycleTimer, -10LL * Microseconds);
+        (void)KeWaitForSingleObject(&Wlan->LifecycleDelayDone, Executive, KernelMode, FALSE, NULL);
     } else {
         LARGE_INTEGER Interval = {.QuadPart = -10LL * Microseconds};
         (void)KeDelayExecutionThread(KernelMode, FALSE, &Interval);
@@ -909,7 +925,7 @@ static void PlatformStallUs(void *Context, uint32_t Microseconds)
 static uint64_t PlatformNowUs(void *Context)
 {
     UNREFERENCED_PARAMETER(Context);
-    return KeQueryInterruptTime() / 10U;
+    return WlanNowUs();
 }
 
 static MTK_WLAN_STATUS ConnStatus(NTSTATUS Status)
@@ -1050,7 +1066,7 @@ VOID WlanTick(WDFTIMER Timer)
         WlanUnlockCoreAndFlush(Wlan);
         return;
     }
-    const uint64_t Now = KeQueryInterruptTime() / 10U;
+    const uint64_t Now = WlanNowUs();
     if (Wlan->TickArmed && Wlan->TickDueUs > Now) {
         /* If WDF fires early, clear the cached arm so the same absolute
          * deadline is queued again on unlock. */
@@ -1663,6 +1679,20 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (Status != STATUS_SUCCESS) {
         return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
+    /* Firmware polling requests 1-5 ms waits. Keep the optional timer
+     * disarmed after startup and retain the coarse fallback if unavailable. */
+    WDF_TIMER_CONFIG LifecycleTimer;
+    WDF_OBJECT_ATTRIBUTES TimerAttributes;
+    WDF_TIMER_CONFIG_INIT(&LifecycleTimer, WlanLifecycleTimer);
+    LifecycleTimer.AutomaticSerialization = FALSE;
+    LifecycleTimer.UseHighResolutionTimer = WdfTrue;
+    WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
+    TimerAttributes.ParentObject = Device;
+    TimerAttributes.ExecutionLevel = WdfExecutionLevelDispatch;
+    KeInitializeEvent(&Wlan->LifecycleDelayDone, SynchronizationEvent, FALSE);
+    if (!NT_SUCCESS(WdfTimerCreate(&LifecycleTimer, &TimerAttributes, &Wlan->LifecycleTimer)))
+        Wlan->LifecycleTimer = NULL;
+
     Wlan->Platform = (MTK_WLAN_PLATFORM){
         .Context = Wlan, .Read32 = PlatformRead32, .Write32 = PlatformWrite32, .Barrier = PlatformBarrier,
         .StallUs = PlatformStallUs, .NowUs = PlatformNowUs, .EmiWrite = PlatformEmiWrite,
