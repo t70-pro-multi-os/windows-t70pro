@@ -6,6 +6,7 @@
 #include "AwSpbResources.h"
 #include "AwPairProfile.h"
 #include "AwStart.h"
+#include "../Tools/T70Delay.h"
 #define MTK_AMP_TAG 0x706d4154u
 #define MTK_ACF_TAG 0x66634154u
 #define MTK_ACF_MAX 0x10000u
@@ -34,7 +35,7 @@ static int32_t AmpWrite(void *Target,uint16_t Register,uint16_t Value){
 static void AmpDelay(void *Unused,uint32_t Microseconds){
   LARGE_INTEGER Due;(void)Unused;
   Due.QuadPart=-(LONGLONG)Microseconds*10;
-  (void)KeDelayExecutionThread(KernelMode,FALSE,&Due);
+  (void)T70DelayThread(KernelMode,FALSE,&Due);
 }
 static int32_t ObserveRead(void *Target,uint16_t Register,uint16_t *Value){return AmpRead(Target,Register,Value);}
 /* Bounded diagnostic reads of one leased target; never writes. */

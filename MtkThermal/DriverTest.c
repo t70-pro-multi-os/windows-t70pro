@@ -37,6 +37,7 @@ static VOID TestFreePool(PVOID Buffer);
 #define MmUnmapIoSpace TestUnmap
 #define KeQueryInterruptTimePrecise TestTime
 #define KeDelayExecutionThread TestDelay
+#define T70_DELAY_TEST_PRECISE /* the real T70DelayThread on the timer below */
 #define KeStallExecutionProcessor TestStall
 #undef IoGetDeviceInterfaces
 #undef ExFreePool
@@ -289,7 +290,7 @@ static NTSTATUS TestPollWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE 
 }
 
 static PEX_TIMER TestPollAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes) {
-    CHECK(Callback == NtcSamplePollReady && Context && Attributes == EX_TIMER_HIGH_RESOLUTION &&
+    CHECK(Callback == T70DelayExpired && Context && Attributes == EX_TIMER_HIGH_RESOLUTION &&
           !SampleContext);
     ++SampleAllocations;
     if (SampleTimerFail) return NULL;
@@ -1661,7 +1662,7 @@ int TestMain(VOID) {
     CHECK(Registers[AUXADC_MISC / 4] == 0x80);
     RejectPower = FALSE;
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    ULONG BaselineWrites = Writes;
+    ULONG BaselineWrites = Writes, BaselineAllocations = SampleAllocations;
     Request(0, 0, sizeof(MTK_NTC_READING), IOCTL_MTK_READ_NTC, STATUS_INVALID_PARAMETER);
     Request(0, sizeof(ULONG), 4, IOCTL_MTK_READ_NTC, STATUS_BUFFER_TOO_SMALL);
     Request(0, sizeof(ULONG), sizeof(MTK_NTC_READING), 0, STATUS_INVALID_DEVICE_REQUEST);
@@ -1671,7 +1672,7 @@ int TestMain(VOID) {
     Read(0, STATUS_SUCCESS);
     CHECK(BufferedIo.Reading.RawCode == 2048 && BufferedIo.Reading.MilliCelsius == 32263);
     CHECK(BufferedIo.Reading.DeciKelvin == 3054 && LastTrigger == 1 && TriggerMask == 5);
-    CHECK(Writes == BaselineWrites + 2 && ChannelReads == 2 && !SampleAllocations);
+    CHECK(Writes == BaselineWrites + 2 && ChannelReads == 2 && SampleAllocations == BaselineAllocations);
     StaleReady = TRUE;
     Read(1, STATUS_IO_TIMEOUT);
     CHECK(LastTrigger == 1 && TriggerMask == 5);  // No trigger until stale ready clears.

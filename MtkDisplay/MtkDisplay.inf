@@ -5,7 +5,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/30/2026,0.1.4.7
+DriverVer=01/02/2027,0.1.4.8
 CatalogFile=MtkDisplay.cat
 PnpLockdown=1
 [DestinationDirs]

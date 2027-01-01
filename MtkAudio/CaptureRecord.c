@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
 #include "CaptureKernel.h"
+#include "../Tools/T70Delay.h"
 /* Readable without a debugger, next to the speaker's MtkStart* values:
  *   reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AD\0\Device Parameters"
  * MtkCaptureStage is MTK_CAPTURE_STAGE; 0x20 with status 0 means the
@@ -50,5 +51,5 @@ void MtkCaptureSleep(void *Context,uint32_t Microseconds){
   LARGE_INTEGER Delay;(void)Context;
   if(!Microseconds||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
   Delay.QuadPart=-(LONGLONG)Microseconds*10;
-  (void)KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+  (void)T70DelayThread(KernelMode,FALSE,&Delay);
 }

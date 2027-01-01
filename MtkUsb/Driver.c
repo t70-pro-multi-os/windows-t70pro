@@ -37,6 +37,7 @@
 C_ASSERT(sizeof(MTK_USB_STATS)==64);
 #include "../MtkGpio/OutputReadyInterface.h"
 #include "../MtkUsbRole/HostPeer.h"
+#include "../Tools/T70Delay.h"
 
 #define USB_BASE 0x11200000ULL
 #define USB_BYTES 0x10000U
@@ -395,7 +396,7 @@ struct USB_CONTROLLER {
   KSPIN_LOCK CompletionLock;
   LIST_ENTRY Completions;
   KDPC CompletionDpc;
-  KTIMER CompletionTimer;
+  PEX_TIMER CompletionTimer;
   /* Protected by CompletionLock. Ownership covers queueing, execution and
    * the entire timer delay between batches. */
   BOOLEAN CompletionScheduled;
@@ -571,7 +572,7 @@ static void UsbDelay(void *P,unsigned Us) {
   }
   /* These signaling and settling intervals run at PASSIVE_LEVEL. */
   Interval.QuadPart=-(LONGLONG)Us*10;
-  (void)KeDelayExecutionThread(KernelMode,FALSE,&Interval);
+  (void)T70DelayThread(KernelMode,FALSE,&Interval);
 }
 /* Owner 2 is the fast ISO DPC. It holds the lock for one packet and never
  * waits for it; the passive caller waits that packet out. */
@@ -631,7 +632,7 @@ static void UsbCompleteNow(WDFREQUEST R,NTSTATUS Status) {
  * between rounds instead of looping here. */
 static void UsbCompletionDpc(PKDPC Dpc,PVOID Context,PVOID A,PVOID B) {
   USB_CONTROLLER *D=Context; PLIST_ENTRY Link; USB_REQUEST *R; LIST_ENTRY Batch;
-  LARGE_INTEGER Due; ULONG Count;
+  ULONG Count;
   ULONGLONG Start=UsbNow(NULL),Elapsed=0;
   UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(A); UNREFERENCED_PARAMETER(B);
   InitializeListHead(&Batch);
@@ -668,13 +669,17 @@ static void UsbCompletionDpc(PKDPC Dpc,PVOID Context,PVOID A,PVOID B) {
     }
   }
   if(!IsListEmpty(&D->Completions)) {
-    Due.QuadPart=-10000LL; // 1 ms, relative
-    (void)KeSetTimer(&D->CompletionTimer,Due,&D->CompletionDpc);
+    (void)ExSetTimer(D->CompletionTimer,-10000LL,0,NULL); // 1 ms, relative
   } else {
     D->CompletionScheduled=FALSE;
     KeSetEvent(&D->CompletionDrained,IO_NO_INCREMENT,FALSE);
   }
   KeReleaseSpinLockFromDpcLevel(&D->CompletionLock);
+}
+static EXT_CALLBACK UsbCompletionTimer;
+static VOID UsbCompletionTimer(PEX_TIMER Timer,PVOID Context) {
+  UNREFERENCED_PARAMETER(Timer);
+  UsbCompletionDpc(&((USB_CONTROLLER *)Context)->CompletionDpc,Context,NULL,NULL);
 }
 static void UsbFinish(USB_REQUEST *R,NTSTATUS S,USBD_STATUS U,ULONG Bytes) {
   USB_CONTROLLER *D=R->Controller; KIRQL Old; BOOLEAN Queue;
@@ -3445,7 +3450,7 @@ static int UsbTcDelay(void *Context,uint32_t Milliseconds) {
   // cleanup owned for the next D0 worker.
   if(D->Tc.Stopping && D->Tc.State==UsbTcFaulted && D->TcPinBlocked) return 1;
   Interval.QuadPart=-(LONGLONG)Milliseconds*10000;
-  return KeDelayExecutionThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS?0:1;
+  return T70DelayThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS?0:1;
 }
 /* Written when the state, the last error, an event or a start-up changes;
  * throttle bus faults and retries, ignore probe counts and timing peaks. */
@@ -6672,7 +6677,8 @@ static void UsbCleanup(WDFOBJECT Object) {
    * KeFlushQueuedDpcs alone cannot see a future timer expiration. Let the
    * owning DPC finish its last batch before freeing its embedded objects. */
   (void)KeWaitForSingleObject(&D->CompletionDrained,Executive,KernelMode,FALSE,NULL);
-  (void)KeCancelTimer(&D->CompletionTimer);
+  if(D->CompletionTimer) (void)ExDeleteTimer(D->CompletionTimer,TRUE,TRUE,NULL);
+  D->CompletionTimer=NULL;
   KeFlushQueuedDpcs();
 }
 static BOOLEAN UsbIsUrsHostId(PCWSTR Ids,size_t Bytes) {
@@ -6731,7 +6737,9 @@ static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   KeInitializeEvent(&D->ResetDrained,NotificationEvent,TRUE);
   KeInitializeEvent(&D->Charger.Gate,SynchronizationEvent,TRUE);
   KeInitializeDpc(&D->CompletionDpc,UsbCompletionDpc,D);
-  KeInitializeTimer(&D->CompletionTimer);
+  /* KeSetTimer would round the 1 ms between rounds up to a clock tick. */
+  D->CompletionTimer=ExAllocateTimer(UsbCompletionTimer,D,EX_TIMER_HIGH_RESOLUTION);
+  if(!D->CompletionTimer) return STATUS_INSUFFICIENT_RESOURCES;
   WDF_OBJECT_ATTRIBUTES_INIT(&A);A.ParentObject=Device;
   S=WdfSpinLockCreate(&A,&D->EndpointLock);if(!NT_SUCCESS(S)) return S;
   WDF_WORKITEM_CONFIG_INIT(&W,UsbWork);W.AutomaticSerialization=FALSE;

@@ -6,6 +6,7 @@
 #include <ntddscsi.h>
 #include <Library/MtkUfsPower.h>
 #include "PrmClient.h"
+#include "../Tools/T70Delay.h"
 
 #define UFS_POWER_DEVICE_SIGNATURE 0x50554637U
 #define UFS_POWER_TAG '7FUM'
@@ -281,50 +282,17 @@ static NTSTATUS MtkUfsMiniQuery(MTK_UFS_POWER_DEVICE *Device,
   return STATUS_SUCCESS;
 }
 
-/* The pause between PRM and miniport power steps. KeDelayExecutionThread
- * rounds 1 ms up to the clock tick (15.6 ms by default), longer than the
- * per-step hardware limits the PRM handler measures across calls (PMIC 10 ms,
- * Hibernate8 15 ms, reference clock 3 ms): a step the hardware had finished
- * was then reported as timed out, and D3 for shutdown, restart or hibernation
- * failed. A high-resolution timer (Windows 8.1, "High-Resolution Timers")
- * keeps the pause at 1 ms; KeDelayExecutionThread is only the fallback when
- * none can be allocated. PASSIVE_LEVEL. */
-typedef struct {
-  PEX_TIMER Timer;
-  BOOLEAN Attempted;
-  KEVENT Done;
-} UFS_POWER_PAUSE;
-static EXT_CALLBACK MtkUfsPauseDone;
-static VOID MtkUfsPauseDone(PEX_TIMER Timer,PVOID Context) {
-  UNREFERENCED_PARAMETER(Timer);
-  KeSetEvent(&((UFS_POWER_PAUSE *)Context)->Done,IO_NO_INCREMENT,FALSE);
-}
-static VOID MtkUfsPauseOpen(UFS_POWER_PAUSE *Pause) {
-  Pause->Timer=NULL;
-  Pause->Attempted=FALSE;
-}
-static VOID MtkUfsPause(UFS_POWER_PAUSE *Pause) {
+/* The pause between PRM and miniport power steps. It has to stay near 1 ms:
+ * the PRM handler measures per-step hardware limits across calls (PMIC 10 ms,
+ * Hibernate8 15 ms, reference clock 3 ms), and a pause rounded up to a 15.6 ms
+ * clock tick reported finished steps as timed out. PASSIVE_LEVEL. */
+static VOID MtkUfsPause(VOID) {
   LARGE_INTEGER Delay;
-  if(!Pause->Attempted) {
-    Pause->Attempted=TRUE;
-    KeInitializeEvent(&Pause->Done,SynchronizationEvent,FALSE);
-    Pause->Timer=ExAllocateTimer(MtkUfsPauseDone,Pause,EX_TIMER_HIGH_RESOLUTION);
-  }
-  if(Pause->Timer) {
-    (void)ExSetTimer(Pause->Timer,-UFS_POWER_POLL_DELAY_100NS,0,NULL);
-    (void)KeWaitForSingleObject(&Pause->Done,Executive,KernelMode,FALSE,NULL);
-    return;
-  }
   Delay.QuadPart=-UFS_POWER_POLL_DELAY_100NS;
-  (void)KeDelayExecutionThread(KernelMode,FALSE,&Delay);
-}
-/* Waits for a callback still running before the stack event goes away. */
-static VOID MtkUfsPauseClose(UFS_POWER_PAUSE *Pause) {
-  if(Pause->Timer) (void)ExDeleteTimer(Pause->Timer,TRUE,TRUE,NULL);
-  Pause->Timer=NULL;
+  (void)T70DelayThread(KernelMode,FALSE,&Delay);
 }
 
-static NTSTATUS MtkUfsMiniSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
+static NTSTATUS MtkUfsMiniSteps(MTK_UFS_POWER_DEVICE *Device,
                                     MTK_UFS_POWER_REQUEST *Request,
                                     MTK_UFS_MINIPORT_POWER_OPERATION Operation,
                                     ULONGLONG Generation,
@@ -350,7 +318,7 @@ static NTSTATUS MtkUfsMiniSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pa
       if(!Request->Generation || Request->Generation<Generation ||
          KeQueryInterruptTime()-Started>=UFS_POWER_OPERATION_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
       Generation=Request->Generation;
-      MtkUfsPause(Pause);
+      MtkUfsPause();
       continue;
     }
     if(!NT_SUCCESS(Status)) return Status;
@@ -366,17 +334,14 @@ static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
                                     ULONGLONG Generation,
                                     MTK_UFS_MINIPORT_POWER_STATE ExpectedState,
                                     ULONG ExpectedFlags) {
-  UFS_POWER_PAUSE Pause;
   NTSTATUS Status;
-  MtkUfsPauseOpen(&Pause);
   ULONG Raw=MAXULONG;
-  Status=MtkUfsMiniSteps(Device,&Pause,Request,Operation,Generation,ExpectedState,ExpectedFlags,&Raw);
-  MtkUfsPauseClose(&Pause);
+  Status=MtkUfsMiniSteps(Device,Request,Operation,Generation,ExpectedState,ExpectedFlags,&Raw);
   return MtkUfsPowerTrace("miniport operation",(ULONG)Operation,
                           MtkUfsObserve(Device,UfsDiagMiniOperation,(ULONG)Operation,Raw,Status));
 }
 
-static NTSTATUS MtkUfsPrmStepsCore(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
+static NTSTATUS MtkUfsPrmStepsCore(MTK_UFS_POWER_DEVICE *Device,
                                      MTK_UFS_POWER_OPERATION Operation,
                                      ULONG Flags,ULONGLONG InputGeneration,
                                      ULONG ExpectedState,
@@ -421,7 +386,7 @@ static NTSTATUS MtkUfsPrmStepsCore(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE 
       ULONGLONG Now=KeQueryInterruptTime();
       if(!Busy) { Busy=TRUE; BusySince=Now; }
       if(Now-BusySince>=UFS_POWER_BUSY_RETRY_100NS) return STATUS_DEVICE_BUSY;
-      MtkUfsPause(Pause);
+      MtkUfsPause();
       continue;
     }
     Busy=FALSE;
@@ -431,7 +396,7 @@ static NTSTATUS MtkUfsPrmStepsCore(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE 
         Generation=Request.Generation;
       }
       if(KeQueryInterruptTime()-Started>=UFS_POWER_OPERATION_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
-      MtkUfsPause(Pause);
+      MtkUfsPause();
       continue;
     }
     if(!NT_SUCCESS(Status)) return Status;
@@ -446,12 +411,12 @@ static NTSTATUS MtkUfsPrmStepsCore(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE 
   }
   return STATUS_IO_TIMEOUT;
 }
-static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
+static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,
                                      MTK_UFS_POWER_OPERATION Operation,ULONG Flags,
                                      ULONGLONG InputGeneration,ULONG ExpectedState,
                                      ULONGLONG *OutputGeneration,PBOOLEAN PreflightDeclined) {
   ULONG Raw=MAXULONG;
-  NTSTATUS Status=MtkUfsPrmStepsCore(Device,Pause,Operation,Flags,InputGeneration,
+  NTSTATUS Status=MtkUfsPrmStepsCore(Device,Operation,Flags,InputGeneration,
                                    ExpectedState,OutputGeneration,PreflightDeclined,&Raw);
   return MtkUfsObserve(Device,UfsDiagPrm,(ULONG)Operation,Raw,Status);
 }
@@ -461,11 +426,8 @@ static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
                                      ULONG Flags,ULONGLONG InputGeneration,
                                      ULONG ExpectedState,
                                      ULONGLONG *OutputGeneration) {
-  UFS_POWER_PAUSE Pause;
   NTSTATUS Status;
-  MtkUfsPauseOpen(&Pause);
-  Status=MtkUfsPrmSteps(Device,&Pause,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration,NULL);
-  MtkUfsPauseClose(&Pause);
+  Status=MtkUfsPrmSteps(Device,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration,NULL);
   return MtkUfsPowerTrace("PRM transaction",(ULONG)Operation,Status);
 }
 
@@ -505,17 +467,14 @@ static NTSTATUS MtkUfsPrmQuery(MTK_UFS_POWER_DEVICE *Device,
 static NTSTATUS MtkUfsD3Preflight(MTK_UFS_POWER_DEVICE *Device,
                                   MTK_UFS_POWER_REQUEST *Mini,
                                   ULONGLONG *PrmGeneration,PBOOLEAN Declined) {
-  UFS_POWER_PAUSE Pause;
   NTSTATUS Status;
   *Declined=FALSE;
   Status=MtkUfsMiniQuery(Device,Mini);
   if(!NT_SUCCESS(Status)) return MtkUfsObserve(Device,UfsDiagPreflight,0,MAXULONG,Status);
   if(Mini->State!=MtkUfsMiniPowerActive)
     return MtkUfsObserve(Device,UfsDiagPreflight,1,Mini->State,STATUS_INVALID_DEVICE_STATE);
-  MtkUfsPauseOpen(&Pause);
-  Status=MtkUfsPrmSteps(Device,&Pause,MtkUfsPowerQuery,0,0,MtkUfsPowerActive,
+  Status=MtkUfsPrmSteps(Device,MtkUfsPowerQuery,0,0,MtkUfsPowerActive,
                         PrmGeneration,Mini->Flags==0?Declined:NULL);
-  MtkUfsPauseClose(&Pause);
   return MtkUfsObserve(Device,UfsDiagPreflight,2,(ULONG)*Declined,Status);
 }
 

@@ -12,7 +12,8 @@ typedef struct {
     PDEVICE_OBJECT Device,Pdo,Lower;
     IO_REMOVE_LOCK RemoveLock;
     PIO_WORKITEM Reap;
-    volatile LONG InterfacePins,Removing,RemoveDone,ReapState,PnpActive;
+    volatile LONG InterfacePins,Removing,RemoveDone,ReapState;
+    KEVENT PnpIdle; /* set while no PnP state change runs */
     volatile LONG Published;
     UNICODE_STRING ConnLink,MfgLink,CamLink,VcodecLink,MdLink,ScpAwakeLink;
     ULONG SpmInitialized,Quarantined;
@@ -240,11 +241,6 @@ static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE L
     }
     return STATUS_NOT_SUPPORTED;
 }
-static void ShPnpWait(MTK_SPM_HOST *H) {
-    LARGE_INTEGER Delay;Delay.QuadPart=-10000;
-    while(InterlockedCompareExchange(&H->PnpActive,1,0))
-        KeDelayExecutionThread(KernelMode,FALSE,&Delay);
-}
 /* Shared nonalertable lower-PnP completion drain; caller validates/pins IRP and lower. */
 static NTSTATUS ShForwardComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
     (void)Device;(void)Irp;KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
@@ -261,7 +257,7 @@ static NTSTATUS ShForwardPnp(PDEVICE_OBJECT Lower,PIRP Irp) {
 static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
     PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);UCHAR Minor=Stack->MinorFunction;
     int Forced=Minor==IRP_MN_REMOVE_DEVICE || Minor==IRP_MN_SURPRISE_REMOVAL;
-    ShPnpWait(H);
+    (void)KeWaitForSingleObject(&H->PnpIdle,Executive,KernelMode,FALSE,0);
     NTSTATUS S=STATUS_SUCCESS;
     NTSTATUS Cleanup=STATUS_PENDING;
     ULONG StartStage=1,StartDetail=0;
@@ -327,7 +323,7 @@ static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
     else if(Forced || Minor==IRP_MN_STOP_DEVICE)
         DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_INFO_LEVEL,
                    "MtkSpm: PnP stop/withdraw minor %u status 0x%08lx\n",(unsigned)Minor,(ULONG)S);
-    InterlockedExchange(&H->PnpActive,0);Irp->IoStatus.Status=S;return S;
+    KeSetEvent(&H->PnpIdle,IO_NO_INCREMENT,FALSE);Irp->IoStatus.Status=S;return S;
 }
 static NTSTATUS ShPowerComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
     (void)Device;(void)Irp;KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
@@ -611,6 +607,7 @@ NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     MTK_SPM_HOST *H=Device->DeviceExtension;RtlZeroMemory(H,sizeof(*H));
     H->Signature=SH_SIGNATURE;H->Device=Device;H->Pdo=Pdo;ObReferenceObject(Pdo);
     IoInitializeRemoveLock(&H->RemoveLock,SH_TAG,0,0);
+    KeInitializeEvent(&H->PnpIdle,SynchronizationEvent,TRUE);
     H->Reap=IoAllocateWorkItem(Device);
     if(!H->Reap){S=STATUS_INSUFFICIENT_RESOURCES;goto Fail;}
     {

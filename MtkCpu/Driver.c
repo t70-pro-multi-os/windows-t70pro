@@ -9,6 +9,7 @@
 #include "CpuPpmCore.h"
 #include "DeepIdleCore.h"
 #include "../Tools/T70SystemHive.h"
+#include "../Tools/T70Delay.h"
 
 // The two domain windows and the CSRAM range come from the effective MT6789 DTB.
 static const struct {
@@ -389,7 +390,7 @@ static VOID CpuDvfsStart(CPU_DEVICE *Device, CPU_DVFS_RECORD *Record, ULONG Mask
             Record->Domain[Domain].HighestMhz = Tables[Domain].FrequencyKhz[0] / 1000;
         }
         if (Pending != 0) {
-            KeDelayExecutionThread(KernelMode, FALSE, &Poll);
+            T70DelayThread(KernelMode, FALSE, &Poll);
             Expired = KeQueryInterruptTime() >= End;
         }
     }

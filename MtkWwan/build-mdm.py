@@ -97,7 +97,7 @@ def main():
     sources = [PORT / f"{name}.c" for name in SOURCES]
     net_source = PORT / "MdmNet.c"
     inputs = [*sources, net_source, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
-              WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70NetTx.h",
+              WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70Delay.h", WINDOWS / "Tools/T70NetTx.h",
               *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmDiskTest", "MdmControlTest",
                                                        "MdmDeviceTest", "MdmNetTest", "MbimCapsTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in

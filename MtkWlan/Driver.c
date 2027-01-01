@@ -36,6 +36,7 @@
 #define T70_TRACE_DRIVER "MtkWlan"
 #define T70_TRACE_FAILURES_ONLY
 #include "../Tools/T70DriverTrace.h"
+#include "../Tools/T70Delay.h"
 
 #define WLAN_FIRMWARE_MAX_BYTES (4U * 1024U * 1024U)
 
@@ -65,7 +66,6 @@ EVT_WIFI_DEVICE_SEND_COMMAND WlanSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER WlanCreateAdapter;
 EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE WlanCreateWifiDirectDevice;
 EVT_WDF_TIMER WlanTick;
-static EVT_WDF_TIMER WlanLifecycleTimer;
 EVT_WDF_WORKITEM WlanWork;
 KDEFERRED_ROUTINE WlanServiceDpc;
 MTK_CONN_WLAN_REVOKE WlanConnRevoke;
@@ -921,25 +921,16 @@ static void PlatformBarrier(void *Context)
     MemoryBarrier();
 }
 
-static VOID WlanLifecycleTimer(WDFTIMER Timer)
-{
-    WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
-    KeSetEvent(&Wlan->LifecycleDelayDone, IO_NO_INCREMENT, FALSE);
-}
-
 static void PlatformStallUs(void *Context, uint32_t Microseconds)
 {
-    WLAN_DEVICE *Wlan = Context;
+    UNREFERENCED_PARAMETER(Context);
     // Short DMA waits can run in the DPC. The millisecond waits run in
     // start/stop/recovery at PASSIVE_LEVEL, serialized by LifeLock.
     if (Microseconds < 50U) {
         KeStallExecutionProcessor(Microseconds);
-    } else if (Wlan->LifecycleTimer) {
-        (void)WdfTimerStart(Wlan->LifecycleTimer, -10LL * Microseconds);
-        (void)KeWaitForSingleObject(&Wlan->LifecycleDelayDone, Executive, KernelMode, FALSE, NULL);
     } else {
         LARGE_INTEGER Interval = {.QuadPart = -10LL * Microseconds};
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+        (void)T70DelayThread(KernelMode, FALSE, &Interval);
     }
 }
 
@@ -1694,6 +1685,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (Status == STATUS_SUCCESS) {
         WDF_TIMER_CONFIG Timer;
         WDF_TIMER_CONFIG_INIT(&Timer, WlanTick);
+        Timer.UseHighResolutionTimer = WdfTrue; // 1 ms transmit retries
         Timer.AutomaticSerialization = FALSE;
         Status = WdfTimerCreate(&Timer, &Attributes, &Wlan->Tick);
     }
@@ -1710,20 +1702,6 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (Status != STATUS_SUCCESS) {
         return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
-    /* Firmware polling requests 1-5 ms waits. Keep the optional timer
-     * disarmed after startup and retain the coarse fallback if unavailable. */
-    WDF_TIMER_CONFIG LifecycleTimer;
-    WDF_OBJECT_ATTRIBUTES TimerAttributes;
-    WDF_TIMER_CONFIG_INIT(&LifecycleTimer, WlanLifecycleTimer);
-    LifecycleTimer.AutomaticSerialization = FALSE;
-    LifecycleTimer.UseHighResolutionTimer = WdfTrue;
-    WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
-    TimerAttributes.ParentObject = Device;
-    TimerAttributes.ExecutionLevel = WdfExecutionLevelDispatch;
-    KeInitializeEvent(&Wlan->LifecycleDelayDone, SynchronizationEvent, FALSE);
-    if (!NT_SUCCESS(WdfTimerCreate(&LifecycleTimer, &TimerAttributes, &Wlan->LifecycleTimer)))
-        Wlan->LifecycleTimer = NULL;
-
     Wlan->Platform = (MTK_WLAN_PLATFORM){
         .Context = Wlan, .Read32 = PlatformRead32, .Write32 = PlatformWrite32, .Barrier = PlatformBarrier,
         .StallUs = PlatformStallUs, .NowUs = PlatformNowUs, .EmiWrite = PlatformEmiWrite,

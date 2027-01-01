@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PmicLease.h"
 #include <Library/MtkPmicBroker.h>
+#include "../Tools/T70Delay.h"
 #if !defined(MTK_PMIC_PRM_HOST_TEST) && !defined(ExGetPrmInterface)
 #include "PrmSession.h"
 #define ExGetPrmInterface MtkPrmScopedInterface
@@ -88,7 +89,7 @@ static VOID PmicPollWait(PMIC_LEASE_POLL *Poll)
     }
     LARGE_INTEGER Delay;
     Delay.QuadPart = -PMIC_LEASE_SLEEP_100NS;
-    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    (VOID)T70DelayThread(KernelMode, FALSE, &Delay);
 }
 
 /* The caller runs inside the module lock (PrmSession.c), which also waits out

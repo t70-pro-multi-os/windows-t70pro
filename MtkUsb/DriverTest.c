@@ -48,8 +48,9 @@ static VOID UsbTestReleaseSpinLockFromDpc(PKSPIN_LOCK Lock);
 static BOOLEAN UsbTestInsertQueueDpc(PKDPC Dpc,PVOID Arg1,PVOID Arg2);
 static VOID UsbTestFlushDpcs(VOID);
 static VOID UsbTestInitializeTimer(PKTIMER Timer);
-static BOOLEAN UsbTestSetTimer(PKTIMER Timer,LARGE_INTEGER Due,PKDPC Dpc);
-static BOOLEAN UsbTestCancelTimer(PKTIMER Timer);
+static PEX_TIMER UsbTestAllocateTimer(PEXT_CALLBACK Callback,PVOID Context,ULONG Attributes);
+static BOOLEAN UsbTestSetTimer(PEX_TIMER Timer,LONGLONG Due,LONGLONG Period,PEXT_SET_PARAMETERS Parameters);
+static BOOLEAN UsbTestDeleteTimer(PEX_TIMER Timer,BOOLEAN Cancel,BOOLEAN Wait,PEXT_DELETE_PARAMETERS Parameters);
 static LONG UsbTestCompareExchange(volatile LONG *Target,LONG Exchange,LONG Compare);
 static LONG UsbTestExchange(volatile LONG *Target,LONG Value);
 static LONG UsbTestIncrement(volatile LONG *Target);
@@ -96,9 +97,9 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #undef KeReleaseSpinLockFromDpcLevel
 #undef KeInsertQueueDpc
 #undef KeFlushQueuedDpcs
-#undef KeInitializeTimer
-#undef KeSetTimer
-#undef KeCancelTimer
+#undef ExAllocateTimer
+#undef ExSetTimer
+#undef ExDeleteTimer
 #undef PsGetCurrentThread
 #undef PsIsSystemThread
 #undef YieldProcessor
@@ -146,9 +147,9 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define KeReleaseSpinLockFromDpcLevel UsbTestReleaseSpinLockFromDpc
 #define KeInsertQueueDpc UsbTestInsertQueueDpc
 #define KeFlushQueuedDpcs UsbTestFlushDpcs
-#define KeInitializeTimer UsbTestInitializeTimer
-#define KeSetTimer UsbTestSetTimer
-#define KeCancelTimer UsbTestCancelTimer
+#define ExAllocateTimer UsbTestAllocateTimer
+#define ExSetTimer UsbTestSetTimer
+#define ExDeleteTimer UsbTestDeleteTimer
 #define PsGetCurrentThread UsbTestGetCurrentThread
 #define PsIsSystemThread UsbTestIsSystemThread
 #define YieldProcessor UsbTestYield
@@ -1406,14 +1407,19 @@ static BOOLEAN UsbTestInsertQueueDpc(PKDPC Dpc,PVOID Arg1,PVOID Arg2) {
   UsbTestDpcQueued++;return TRUE;
 }
 static VOID UsbTestFlushDpcs(VOID) { UsbTestDpcFlushes++; }
-static VOID UsbTestInitializeTimer(PKTIMER Timer) { memset(Timer,0,sizeof(*Timer)); }
+#define TEST_COMPLETION_TIMER ((PEX_TIMER)(ULONG_PTR)0x7e0)
+static PEX_TIMER UsbTestAllocateTimer(PEXT_CALLBACK Callback,PVOID Context,ULONG Attributes) {
+  CHECK(Callback==UsbCompletionTimer&&Context==&UsbTestController&&Attributes==EX_TIMER_HIGH_RESOLUTION);
+  return TEST_COMPLETION_TIMER;
+}
 /* The deferred completion round: model the timer expiry as a queued DPC. */
-static BOOLEAN UsbTestSetTimer(PKTIMER Timer,LARGE_INTEGER Due,PKDPC Dpc) {
-  UNREFERENCED_PARAMETER(Timer);
-  CHECK(Due.QuadPart<0&&Dpc==&UsbTestController.CompletionDpc&&UsbTestIrql==DISPATCH_LEVEL);
+static BOOLEAN UsbTestSetTimer(PEX_TIMER Timer,LONGLONG Due,LONGLONG Period,PEXT_SET_PARAMETERS Parameters) {
+  CHECK(Timer==UsbTestController.CompletionTimer&&Due==-10000&&!Period&&!Parameters&&UsbTestIrql==DISPATCH_LEVEL);
   UsbTestTimerArms++;UsbTestDpcQueued++;return FALSE;
 }
-static BOOLEAN UsbTestCancelTimer(PKTIMER Timer) { UNREFERENCED_PARAMETER(Timer);return FALSE; }
+static BOOLEAN UsbTestDeleteTimer(PEX_TIMER Timer,BOOLEAN Cancel,BOOLEAN Wait,PEXT_DELETE_PARAMETERS Parameters) {
+  CHECK(Timer==TEST_COMPLETION_TIMER&&Cancel&&Wait&&!Parameters&&UsbTestIrql==PASSIVE_LEVEL);return FALSE;
+}
 static LONG UsbTestCompareExchange(volatile LONG *Target,LONG Exchange,LONG Compare) {
   LONG Old=*Target;if(Old==Compare)*Target=Exchange;return Old;
 }

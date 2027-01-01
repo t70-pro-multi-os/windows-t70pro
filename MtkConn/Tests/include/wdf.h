@@ -35,8 +35,9 @@ typedef VOID EVT_WDF_TIMER(WDFTIMER);
 typedef struct {
     EVT_WDF_TIMER *Callback;
     BOOLEAN AutomaticSerialization;
+    int UseHighResolutionTimer;
 } WDF_TIMER_CONFIG;
-#define WDF_TIMER_CONFIG_INIT(Config, Func) (*(Config) = (WDF_TIMER_CONFIG){Func, TRUE})
+#define WDF_TIMER_CONFIG_INIT(Config, Func) (*(Config) = (WDF_TIMER_CONFIG){Func, TRUE, FALSE})
 #define WDF_REL_TIMEOUT_IN_MS(Ms) (-((LONGLONG)(Ms) * 10000))
 BOOLEAN WdfTimerStart(WDFTIMER, LONGLONG);
 BOOLEAN WdfTimerStop(WDFTIMER, BOOLEAN);

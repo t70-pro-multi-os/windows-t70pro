@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
 #include "RadioPdo.h"
+#include "../Tools/T70Delay.h"
 
 C_ASSERT(sizeof(MTK_CONN_RADIO_HANDLE) == sizeof(MTK_RADIO_HANDLE));
 C_ASSERT(MTK_STP_TX_MAX == MTK_RADIO_V1_MAX_WRITE);
@@ -110,6 +111,9 @@ static NTSTATUS WaitJob(MTK_CONN_RADIO_PDOS *Pdos, WDFFILEOBJECT File, WDFREQUES
     const MTK_CONN_RADIO_HANDLE *Handle, uint64_t Ticket, ULONG Timeout, BOOLEAN Opening)
 {
     ULONGLONG Start = RadioNow();
+    /* The firmware usually answers within a few milliseconds: look after 1, 2,
+     * 4 and 8 ms, then every 10 ms. */
+    LONGLONG Pause = 10000;
     for (;;) {
         WdfWaitLockAcquire(Pdos->Lock, NULL);
         MTK_RADIO_RESULT Result = MtkRadioGetResult(Pdos->Channels, File, Handle, Ticket);
@@ -121,8 +125,9 @@ static NTSTATUS WaitJob(MTK_CONN_RADIO_PDOS *Pdos, WDFFILEOBJECT File, WDFREQUES
         if (Done) return RadioStatus(Result);
         if (Cancel) return STATUS_CANCELLED;
         if (Expired) return Timeout == MTK_RADIO_WRITE_TIMEOUT_MS ? STATUS_DEVICE_BUSY : STATUS_IO_TIMEOUT;
-        LARGE_INTEGER Delay = { .QuadPart = -100000 }; // 10 ms
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        LARGE_INTEGER Delay = { .QuadPart = -Pause };
+        (void)T70DelayThread(KernelMode, FALSE, &Delay);
+        Pause = Pause < 50000 ? Pause * 2 : Pause < 80000 ? 80000 : 100000;
     }
 }
 

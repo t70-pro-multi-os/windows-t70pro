@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PrmSession.h"
 #include <Library/MtkPmicBroker.h>
+#include "../Tools/T70Delay.h"
 
 /* prm.sys never waits: it returns STATUS_PRM_CONCURRENT_OPERATION while
  * another caller is inside the module and STATUS_PRM_MODULE_LOCKED while
@@ -32,7 +33,7 @@ static BOOLEAN Again(NTSTATUS Status, ULONGLONG Since)
 {
     if (!Refused(Status) || Now() - Since >= PRM_LIMIT_100NS) return FALSE;
     LARGE_INTEGER Pause = {.QuadPart = -PRM_PAUSE_100NS};
-    (void)KeDelayExecutionThread(KernelMode, FALSE, &Pause);
+    (void)T70DelayThread(KernelMode, FALSE, &Pause);
     return TRUE;
 }
 

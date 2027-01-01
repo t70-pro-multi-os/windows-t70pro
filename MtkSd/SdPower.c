@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SdPower.h"
 #include <Library/MtkPmicBroker.h>
+#include "../Tools/T70Delay.h"
 
 /* Broker polls: about 1 ms of 10 us polls, then 1 ms sleeps (the callers run
  * at or below APC_LEVEL). The firmware lock is also held by EFI runtime RTC
@@ -82,7 +83,7 @@ SdPollWait(SD_POWER_POLL *Poll)
     }
     LARGE_INTEGER Delay;
     Delay.QuadPart = -SD_POWER_SLEEP_100NS;
-    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    (VOID)T70DelayThread(KernelMode, FALSE, &Delay);
 }
 
 /*
@@ -120,7 +121,7 @@ SdPrmContended(SD_PRM_CONTENTION *Contention, NTSTATUS Status)
     }
     LARGE_INTEGER Delay;
     Delay.QuadPart = -SD_PRM_CONTENDED_PAUSE_100NS;
-    return KeDelayExecutionThread(KernelMode, FALSE, &Delay) == STATUS_SUCCESS;
+    return T70DelayThread(KernelMode, FALSE, &Delay) == STATUS_SUCCESS;
 }
 
 /* A session call's result; STATUS_PRM_INTERFACE_INACCESSIBLE stays for
@@ -574,7 +575,7 @@ SdWaitSettled(MTK_SD_POWER *Power)
         }
         LARGE_INTEGER Delay;
         Delay.QuadPart = -(LONGLONG)(SD_POWER_SETTLE_100NS - Elapsed);
-        NTSTATUS Status = SdExactStatus(KeDelayExecutionThread(KernelMode, FALSE, &Delay));
+        NTSTATUS Status = SdExactStatus(T70DelayThread(KernelMode, FALSE, &Delay));
         if (Status != STATUS_SUCCESS) {
             return Status;
         }

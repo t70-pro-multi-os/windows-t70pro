@@ -13,6 +13,7 @@
 #endif
 
 #include <Library/MtkGaugeCore.h>
+#include "../Tools/T70Delay.h"
 
 /* Measure broker deadlines with the precise counter. The coarse clock can
  * report a whole tick after a short invocation. Tests substitute the clock
@@ -326,7 +327,7 @@ static BOOLEAN PmicPollPause(ULONGLONG Started,uint32_t *Polls,ULONGLONG Budget)
         return TRUE;
     }
     Delay.QuadPart=-PMIC_PRM_SLEEP_100NS;
-    return KeDelayExecutionThread(KernelMode,FALSE,&Delay)==STATUS_SUCCESS;
+    return T70DelayThread(KernelMode,FALSE,&Delay)==STATUS_SUCCESS;
 }
 /* Asks the firmware to re-arm the deadline of the unfinished v1 job this
  * driver owns. Nothing is replayed: the job continues from its journal on
@@ -1165,34 +1166,16 @@ static BOOLEAN PmicBatteryAdcParameters(
 #define PMIC_ADC_FAST_POLL_100NS 10000ULL
 #define PMIC_ADC_SLEEP_US 1000U
 
-#ifndef PMIC_ADC_SLEEP
-static EXT_CALLBACK PmicAdcDelayDone;
-
-static VOID PmicAdcDelayDone(PEX_TIMER Timer, PVOID Context) {
-    UNREFERENCED_PARAMETER(Timer);
-    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
-}
-
 static BOOLEAN PmicAdcSleep(ULONG Microseconds) {
     LARGE_INTEGER Interval = {.QuadPart = -(LONGLONG)Microseconds * 10};
-    KEVENT Done;
-    KeInitializeEvent(&Done, SynchronizationEvent, FALSE);
-    PEX_TIMER Timer = ExAllocateTimer(PmicAdcDelayDone, &Done, EX_TIMER_HIGH_RESOLUTION);
-    if (!Timer)
-        return KeDelayExecutionThread(KernelMode, FALSE, &Interval) == STATUS_SUCCESS;
-    (VOID)ExSetTimer(Timer, Interval.QuadPart, 0, NULL);
-    NTSTATUS Status = KeWaitForSingleObject(&Done, Executive, KernelMode, FALSE, NULL);
-    (VOID)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
-    return Status == STATUS_SUCCESS;
+    return T70DelayThread(KernelMode, FALSE, &Interval) == STATUS_SUCCESS;
 }
-#define PMIC_ADC_SLEEP PmicAdcSleep
-#endif
 
 /* Linux's mt635x ADC and efuse delays are in microseconds. A coarse thread
  * sleep for 13-80 us can hold the gauge lease for a whole scheduler tick.
  * Keep each stall short. Sleep on a precise timer for millisecond waits. */
 static BOOLEAN PmicBatteryAdcDelay(ULONG Microseconds) {
-    if (Microseconds > PMIC_SHORT_SETTLE_US) return PMIC_ADC_SLEEP(Microseconds);
+    if (Microseconds > PMIC_SHORT_SETTLE_US) return PmicAdcSleep(Microseconds);
     if (Microseconds > 40U) {
         KeStallExecutionProcessor(40U);
         Microseconds -= 40U;

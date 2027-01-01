@@ -2,6 +2,7 @@
 #include "bdd.hxx"
 #include "BacklightPwm.h"
 #include "../MtkSpm/ResourceList.h"
+#include "../Tools/T70Delay.h"
 
 VOID BASIC_DISPLAY_DRIVER::Reference()
 {
@@ -360,7 +361,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetBrightness(UCHAR Level)
     Delay.QuadPart=-80000; // 8 ms, at most fifteen waits
     for (ULONG Step=1;Step<=Steps;Step++) {
         if (Step>1) {
-            NTSTATUS Status=KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+            NTSTATUS Status=T70DelayThread(KernelMode,FALSE,&Delay);
             if (!NT_SUCCESS(Status)) return Status;
         }
         MTK_DISPLAY_GUARD Guard(&m_PresentMutex);

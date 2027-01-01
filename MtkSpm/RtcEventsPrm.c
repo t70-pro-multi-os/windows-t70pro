@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "RtcEventsPrm.h"
+#include "../Tools/T70Delay.h"
 #if defined(MTK_PMIC_PRM_HOST_TEST)
 #include "PmicPrmHostShim.h"
 #else
@@ -75,7 +76,7 @@ static NTSTATUS RtcInvoke(PPRM_INTERFACE Interface,void *Request,uint32_t *Step,
         if (Calls >= RTC_FAST_STEPS) {
             LARGE_INTEGER Pause;
             Pause.QuadPart = -10000;
-            (void)KeDelayExecutionThread(KernelMode, FALSE, &Pause);
+            (void)T70DelayThread(KernelMode, FALSE, &Pause);
         }
     }
 }

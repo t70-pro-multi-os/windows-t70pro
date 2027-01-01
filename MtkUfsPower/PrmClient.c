@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PrmClient.h"
 #include <prminterface.h>
+#include "../Tools/T70Delay.h"
 
 /* Three PRM statuses say a call did not run. The kernel returns
  * STATUS_PRM_INTERFACE_INACCESSIBLE until it opens the PRM interface, once,
@@ -65,7 +66,7 @@ static BOOLEAN MtkUfsPrmContended(NTSTATUS Status,ULONGLONG *Since) {
   if(*Since==MAXULONGLONG) *Since=Now;
   if(Now<*Since || Now-*Since>=MTK_UFS_PRM_CONTENDED_LIMIT_100NS) return FALSE;
   Delay.QuadPart=-MTK_UFS_PRM_CONTENDED_PAUSE_100NS;
-  return KeDelayExecutionThread(KernelMode,FALSE,&Delay)==STATUS_SUCCESS;
+  return T70DelayThread(KernelMode,FALSE,&Delay)==STATUS_SUCCESS;
 }
 
 /* Caller owns mClientBusy and is at PASSIVE_LEVEL. Never operate on

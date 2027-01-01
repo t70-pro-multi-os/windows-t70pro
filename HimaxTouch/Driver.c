@@ -12,6 +12,7 @@
 #include <Library/HimaxCore.h>
 #include "InputReport.h"
 #include "ReportDescriptor.h"
+#include "../Tools/T70Delay.h"
 
 #define EVENT_BYTES HM_EVENT_BYTES /* finger report + pen block */
 #define HM_FRAME_QUEUE_DEPTH 4
@@ -639,7 +640,7 @@ static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
 static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
   LARGE_INTEGER Interval; UNREFERENCED_PARAMETER(Context); UNREFERENCED_PARAMETER(MaximumUs);
   Interval.QuadPart=-((LONGLONG)MinimumUs*10);
-  (VOID)KeDelayExecutionThread(KernelMode,FALSE,&Interval);
+  (VOID)T70DelayThread(KernelMode,FALSE,&Interval);
 }
 
 /* himax_mcu_tp_info_check reads these live fields once, at probe. A failed

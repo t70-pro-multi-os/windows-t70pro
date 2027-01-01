@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "AudioCodecPower.h"
 #include "../MtkSpm/PmicLease.h"
+#include "../Tools/T70Delay.h"
 
 #define MTK_CODEC_POOL_TAG 0x77633754U
 
@@ -45,7 +46,7 @@ static NTSTATUS CodecSettle(USHORT Us)
   if (!Us) return STATUS_SUCCESS;
   LARGE_INTEGER Interval;
   Interval.QuadPart=-((LONGLONG)Us*10);
-  return KeDelayExecutionThread(KernelMode,FALSE,&Interval);
+  return T70DelayThread(KernelMode,FALSE,&Interval);
 }
 
 static NTSTATUS PowerShared(MTK_AUDIO_CODEC_POWER *Owner)

@@ -675,7 +675,7 @@ if '--test' in sys.argv and display:
     objects=[]
     for src in [*sources,w/'MtkDisplay/DriverTest.cxx']:
         obj=b/(src.stem+'-display-test.obj')
-        run([x for x in flags if src.suffix != '.c' or x != '/std:c++17']+['/GS-','/D_NTOSKRNL_','/DNTKERNELAPI=',str(src),'/Fo'+str(obj)],src.stem+'-display-test')
+        run([x for x in flags if src.suffix != '.c' or x != '/std:c++17']+['/GS-','/DT70_DELAY_TEST_PLAIN','/D_NTOSKRNL_','/DNTKERNELAPI=',str(src),'/Fo'+str(obj)],src.stem+'-display-test')
         objects.append(str(obj))
     exe=b/'MtkDisplayDriverTests.exe'
     run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain','/nodefaultlib',

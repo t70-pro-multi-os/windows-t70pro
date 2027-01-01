@@ -5,6 +5,7 @@
 #include <winioctl.h>
 #include <wdf.h>
 #include "Lower.h"
+#include "../Tools/T70UserDelay.h"
 
 EVT_WDF_REQUEST_COMPLETION_ROUTINE GnLowerEventDone;
 
@@ -376,7 +377,7 @@ static long GnLowerMnlWrite(void *Context,uint32_t Function,const void *Data,uin
       WdfSpinLockAcquire(L->Lock); L->Stats.WriteBusy++; WdfSpinLockRelease(L->Lock);
       Now=GetTickCount64();
       if (Now<Start || Now-Start>=Wait) { S=STATUS_IO_TIMEOUT; break; }
-      Sleep((DWORD)GnLowerMin(Backoff,(ULONG)(Wait-(Now-Start))));
+      T70UserDelayMs((DWORD)GnLowerMin(Backoff,(ULONG)(Wait-(Now-Start))));
       Backoff=GnLowerMin(Backoff*2U,GN_LOWER_BACKOFF_MAX_MS);
     }
     WdfSpinLockAcquire(L->Lock);

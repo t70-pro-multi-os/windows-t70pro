@@ -17,6 +17,7 @@
 #include <gpio.h>
 #include "Charger.h"
 #include "../MtkGpio/OutputReadyInterface.h"
+#include "../Tools/T70Delay.h"
 
 #define CHG_IO_TIMEOUT_MS 50
 #define CHG_MIN_BUDGET_MS 100U
@@ -340,7 +341,7 @@ ChgDelay (void *Context, uint32_t Milliseconds)
   LARGE_INTEGER Interval;
   UNREFERENCED_PARAMETER(Context);
   Interval.QuadPart = -(LONGLONG)Milliseconds * 10000LL;
-  return NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &Interval)) ? 0 : 1;
+  return NT_SUCCESS(T70DelayThread(KernelMode, FALSE, &Interval)) ? 0 : 1;
 }
 
 static uint64_t

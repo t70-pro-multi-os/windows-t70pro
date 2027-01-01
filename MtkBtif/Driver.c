@@ -15,6 +15,7 @@
 #include "../MtkConn/BtifInterface.h"
 #include "../MtkNvData/MtkNvData.h"
 #include "../MtkConn/RadioNvramInterface.h"
+#include "../Tools/T70Delay.h"
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD BtifDeviceAdd;
@@ -833,7 +834,7 @@ static VOID BtifWaitForControl(BTIF_OWNER *Owner)
      * still serves short tails below the RX threshold and advances deadlines
      * when the peer sends nothing. The event latches an IRQ before the wait. */
     LARGE_INTEGER Timeout = { .QuadPart = -10000 };
-    (void)KeWaitForSingleObject(&Owner->ControlProgress, Executive, KernelMode, FALSE, &Timeout);
+    T70WaitEvent(&Owner->ControlProgress, &Timeout);
 }
 
 static VOID NTAPI BtifWakeSharedRadio(PVOID Context)
@@ -2161,7 +2162,7 @@ static NTSTATUS BtifThermalStep(BTIF_OWNER *Owner, UCHAR Command)
         }
         WdfWaitLockRelease(Owner->Lock);
         LARGE_INTEGER Delay = { .QuadPart = -10000 };
-        NTSTATUS Wait = KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        NTSTATUS Wait = T70DelayThread(KernelMode, FALSE, &Delay);
         WdfWaitLockAcquire(Owner->Lock, NULL);
         if (Wait != STATUS_SUCCESS) return ExactStatus(Wait);
     }
@@ -2266,6 +2267,7 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     WDF_TIMER_CONFIG Timer;
     WDF_TIMER_CONFIG_INIT(&Timer, BtifRetryTimeout);
+    Timer.UseHighResolutionTimer = WdfTrue; // 1 ms retries; idle while nothing is due
     Timer.AutomaticSerialization = FALSE;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfTimerCreate(&Timer, &Attributes, &Owner->RetryTimer);

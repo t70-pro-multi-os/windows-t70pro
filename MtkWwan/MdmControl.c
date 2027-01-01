@@ -9,6 +9,7 @@
 #include <ntddstor.h>
 #include "AtEngine.h"
 #include "../MtkSpm/PmicInterface.h"
+#include "../Tools/T70Delay.h"
 
 #define MDM_TAG 'mDkM'
 #define MDM_AT_QUEUE 5U
@@ -94,7 +95,7 @@ static void DelayUs(void *Context, uint32_t Microseconds)
         KeStallExecutionProcessor(Microseconds);
     else {
         LARGE_INTEGER Interval = {.QuadPart = -(LONGLONG)Microseconds * 10};
-        KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+        T70DelayThread(KernelMode, FALSE, &Interval);
     }
 }
 

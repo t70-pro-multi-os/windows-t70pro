@@ -58,6 +58,7 @@ def shared_headers(here):
     return [windows / 'MtkButtons/HeadsetRouteInterface.h',
             *[windows / 'MtkConn' / name for name in ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')],
             windows / 'Tools/T70DriverTrace.h',
+            windows / 'Tools/T70Delay.h',
             *[windows / 'MtkSpm' / name for name in pmic],
             *[silicon / name for name in ('MtkPmicBroker.h', 'MtkConnPower.h', 'MtkRtcEventWire.h')]]
 

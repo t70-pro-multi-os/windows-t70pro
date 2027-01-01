@@ -11,6 +11,7 @@
 #include "../MtkBtif/Thermal.h"
 #include "../MtkSpm/PmicPrm.h"
 #include "../MtkSpm/PmicWdfClient.h"
+#include "../Tools/T70Delay.h"
 
 #define AUXADC_TRIGGER_SET 0x08
 #define AUXADC_TRIGGER_CLEAR 0x0c
@@ -221,7 +222,7 @@ static NTSTATUS NtcEvalInteger(const NTC_DEVICE *Device, const char Name[4], PUL
 static VOID NtcDelayMs(VOID) {
     LARGE_INTEGER Interval;
     Interval.QuadPart = -10000;
-    KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+    T70DelayThread(KernelMode, FALSE, &Interval);
 }
 
 static VOID NtcUnmap(NTC_DEVICE *Device) {
@@ -399,7 +400,7 @@ static void LvtsInitDelay(void *Context, unsigned int Microseconds) {
     } else {
         LARGE_INTEGER Interval;
         Interval.QuadPart = -10LL * Microseconds;
-        KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+        T70DelayThread(KernelMode, FALSE, &Interval);
     }
 }
 
@@ -550,44 +551,21 @@ NTSTATUS NtcD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Target) {
         STATUS_SUCCESS, STATUS_SUCCESS, Cleanup);
 }
 
-static EXT_CALLBACK NtcSamplePollReady;
-
-static VOID NtcSamplePollReady(PEX_TIMER Timer, PVOID Context) {
-    UNREFERENCED_PARAMETER(Timer);
-    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
-}
-
-/* Like Linux readl_poll_timeout, take a final sample at the deadline. A
- * coarse Windows sleep may overshoot the entire hardware budget. Allocate
- * a high-resolution timer only if the first register read needs a retry. */
+/* Like Linux readl_poll_timeout, take a final sample at the deadline. */
 static NTSTATUS NtcWaitSample(PULONG Register, BOOLEAN Ready, PULONG Value) {
     ULONGLONG Counter;
     ULONGLONG Start = KeQueryInterruptTimePrecise(&Counter);
-    PEX_TIMER Timer = NULL;
-    BOOLEAN TimerAttempted = FALSE;
-    KEVENT Poll;
-    NTSTATUS Status;
+    LARGE_INTEGER Pause;
 
     for (;;) {
         ULONGLONG Elapsed = KeQueryInterruptTimePrecise(&Counter) - Start;
         *Value = READ_REGISTER_ULONG(Register);
-        if (*Value == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; break; }
-        if (((*Value & AUXADC_READY) != 0) == Ready) { Status = STATUS_SUCCESS; break; }
-        if (Elapsed >= AUXADC_TIMEOUT_100NS) { Status = STATUS_IO_TIMEOUT; break; }
-        if (!TimerAttempted) {
-            TimerAttempted = TRUE;
-            KeInitializeEvent(&Poll, SynchronizationEvent, FALSE);
-            Timer = ExAllocateTimer(NtcSamplePollReady, &Poll, EX_TIMER_HIGH_RESOLUTION);
-        }
-        if (Timer) {
-            (void)ExSetTimer(Timer, -(LONGLONG)min(10000ULL, AUXADC_TIMEOUT_100NS - Elapsed), 0, NULL);
-            (void)KeWaitForSingleObject(&Poll, Executive, KernelMode, FALSE, NULL);
-        } else {
-            NtcDelayMs();
-        }
+        if (*Value == MAXULONG) return STATUS_DEVICE_DATA_ERROR;
+        if (((*Value & AUXADC_READY) != 0) == Ready) return STATUS_SUCCESS;
+        if (Elapsed >= AUXADC_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
+        Pause.QuadPart = -(LONGLONG)min(10000ULL, AUXADC_TIMEOUT_100NS - Elapsed);
+        (void)T70DelayThread(KernelMode, FALSE, &Pause);
     }
-    if (Timer) (void)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
-    return Status;
 }
 
 /* Stock mt6577_auxadc_read (mt6577_auxadc.c:253-323), serialized by the queue. */

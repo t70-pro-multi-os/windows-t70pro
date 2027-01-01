@@ -5,6 +5,7 @@
 #include <reshub.h>
 #include <initguid.h>
 #include "../MtkGpio/OutputReadyInterface.h"
+#include "../Tools/T70Delay.h"
 
 #define ROLE_PHY_ACR5 0x314U
 #define ROLE_PHY_CALIBRATING 0x8000U
@@ -118,7 +119,7 @@ int RoleBoardDelay(void *Context, uint32_t Microseconds)
   }
   LARGE_INTEGER Interval;
   Interval.QuadPart=-(LONGLONG)Microseconds*10;
-  return KeDelayExecutionThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS;
+  return T70DelayThread(KernelMode,FALSE,&Interval)==STATUS_SUCCESS;
 }
 
 #define ROLE_MAC_IO(Bits, Type, RegisterType) \

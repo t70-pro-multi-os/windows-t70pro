@@ -69,8 +69,6 @@ typedef struct {
     volatile LONG Interrupts;
     KDPC ServiceDpc;
     WDFTIMER Tick;
-    WDFTIMER LifecycleTimer;
-    KEVENT LifecycleDelayDone;
     BOOLEAN TickArmed, TickStopping;
     ULONGLONG TickDueUs;
     WDFWORKITEM Worker;

@@ -1962,6 +1962,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     WDF_TIMER_CONFIG Timer;
     WDF_TIMER_CONFIG_INIT(&Timer, PollTimer);
+    Timer.UseHighResolutionTimer = WdfTrue; // 10 ms uplink reclaim, armed only with sends pending
     Timer.AutomaticSerialization = FALSE;
     // One shot, only when work needs a recheck.
     Attr.ExecutionLevel = WdfExecutionLevelDispatch;

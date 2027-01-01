@@ -28,6 +28,7 @@ static KIRQL TestIrql;
 #define KeQueryInterruptTimePrecise TestPrecise
 #define KeStallExecutionProcessor TestStall
 #define KeDelayExecutionThread TestDelay
+#define T70_DELAY_TEST_PRECISE /* the real T70DelayThread on the timer below */
 #include "PrmSession.c"
 /* The clients are compiled against the scoped interface, as in the driver. */
 #undef ExGetPrmInterface
@@ -79,7 +80,7 @@ static BOOLEAN TimerFail, TimerSignaled;
 
 static PEX_TIMER TestTimerAllocate(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes)
 {
-    CHECK(Callback==PmicAdcDelayDone && Context && Attributes==EX_TIMER_HIGH_RESOLUTION);
+    CHECK(Callback==T70DelayExpired && Context && Attributes==EX_TIMER_HIGH_RESOLUTION);
     if (TimerFail) return NULL;
     AdcTimerCallback=Callback;
     AdcTimerContext=Context;

@@ -29,6 +29,7 @@
 #include "MtkFmIo.h"
 #include "FmCore.h"
 #include "Diagnostics.h"
+#include "../Tools/T70UserDelay.h"
 
 EVT_WDF_DRIVER_DEVICE_ADD FmDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE FmPrepareHardware;
@@ -427,7 +428,7 @@ static FM_STATUS FmLinkRead(void *Context, uint8_t *Data, uint32_t Capacity, uin
 static void FmLinkDelay(void *Context, uint32_t Us)
 {
     UNREFERENCED_PARAMETER(Context);
-    Sleep((Us + 999U) / 1000U);
+    T70UserDelayMs((Us + 999U) / 1000U);
 }
 
 static uint64_t FmLinkNow(void *Context)

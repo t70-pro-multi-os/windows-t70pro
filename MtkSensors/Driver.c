@@ -31,6 +31,7 @@
 #include "ScpHub.h"
 #include "SensorReport.h"
 #include "Diagnostics.h"
+#include "../Tools/T70UserDelay.h"
 
 #define SNS_CFG_BYTES 0x1000U
 #define SNS_DATA_BYTES 0x100000U
@@ -572,7 +573,7 @@ static NTSTATUS SnsPostHeld(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
             SnsQueueService(D);
             if (D->RestartPending) return STATUS_DEVICE_NOT_READY;
         }
-        Sleep(1);
+        T70UserDelayMs(1);
     }
     if (NT_SUCCESS(Status)) {
         for (size_t Index = 0; Index < Bytes / 4U; ++Index) {
@@ -635,7 +636,7 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
             const BOOLEAN Received = SnsPollPins(D, &Status);
             if (D->RestartPending) { Status = STATUS_DEVICE_NOT_READY; break; }
             if (Status != STATUS_IO_TIMEOUT || GetTickCount64() - Start >= SNS_ACK_MS) break;
-            if (!Received) Sleep(1);
+            if (!Received) T70UserDelayMs(1);
         }
         SnsReleaseAwake(D);
         if (NT_SUCCESS(Status)) return Status;
@@ -1361,7 +1362,7 @@ static BOOLEAN SnsWaitFlag(SNS_DEVICE *D, BOOLEAN *Flag, ULONG Ms)
         BOOLEAN Received = SnsPoll(D);
         if (*Flag) return TRUE;
         if (GetTickCount64() - Start >= Ms) return FALSE;
-        if (!Received) Sleep(1);
+        if (!Received) T70UserDelayMs(1);
     }
 }
 

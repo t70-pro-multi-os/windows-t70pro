@@ -70,6 +70,7 @@ PACKAGES = {
 }
 # The INFs of the checkout that this set leaves out, and why.
 EXCLUDED = {
+    "MtkSdFilter": "optional disk filter for SD transfer sizes, installed by hand (MtkSd/README.md)",
     "MtkSystTimer": "optional HAL extension selected by --with-systimer",
     "MtkUsbMtpFunction": "installed with its responder T70UsbMtp.exe by the release kit "
                          "(make-kit.py check_mtp_package)",

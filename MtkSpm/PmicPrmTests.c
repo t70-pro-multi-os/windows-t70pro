@@ -34,8 +34,6 @@ static NTSTATUS TestDelayExecutionThread(KPROCESSOR_MODE WaitMode,BOOLEAN Alerta
 #define PMIC_PRM_NOW TestQueryInterruptTime
 #define KeStallExecutionProcessor TestStall
 #define KeDelayExecutionThread TestDelayExecutionThread
-static BOOLEAN TestPreciseAdcSleep(ULONG Microseconds);
-#define PMIC_ADC_SLEEP TestPreciseAdcSleep
 #include "PmicPrm.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c"
@@ -335,11 +333,6 @@ static NTSTATUS TestDelayExecutionThread(KPROCESSOR_MODE WaitMode,BOOLEAN Alerta
     Time100ns+=(ULONGLONG)(-Interval->QuadPart);
     TestClockAdvanced();
     return STATUS_SUCCESS;
-}
-
-static BOOLEAN TestPreciseAdcSleep(ULONG Microseconds) {
-    LARGE_INTEGER Interval = {.QuadPart = -(LONGLONG)Microseconds * 10};
-    return TestDelayExecutionThread(KernelMode, FALSE, &Interval) == STATUS_SUCCESS;
 }
 
 static void Reset(void) {

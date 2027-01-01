@@ -4,6 +4,7 @@
 #include "PmicInterface.h"
 #include "ResourceList.h"
 #include <Library/MtkDvfsrc.h>
+#include "../Tools/T70Delay.h"
 #define SPM_SIGNATURE 0x53504d30u
 static const uint64_t SpmBases[MTK_SPM_REGIONS]={0x10006000,0x10001000,0x10000000,0x1000c000,MTK_DVFSRC_BASE};
 static NTSTATUS SpmExact(NTSTATUS S) {return S!=STATUS_SUCCESS && NT_SUCCESS(S)?STATUS_UNSUCCESSFUL:S;}
@@ -59,7 +60,7 @@ static NTSTATUS SpmScpRequest(MTK_SPM_PROVIDER *S, ULONG Operation)
             Status = STATUS_IO_TIMEOUT;
             break;
         }
-        Status = KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        Status = T70DelayThread(KernelMode, FALSE, &Delay);
         if (Status != STATUS_SUCCESS) break;
     }
     WRITE_REGISTER_ULONG(Clear, Command);
@@ -203,7 +204,7 @@ static int SpmConnOffWait(void *Context,unsigned Microseconds) {
         return 1;
     }
     LARGE_INTEGER Delay={.QuadPart=-10000};
-    Off->WaitStatus=KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+    Off->WaitStatus=T70DelayThread(KernelMode,FALSE,&Delay);
     return Off->WaitStatus!=STATUS_SUCCESS;
 }
 static void SpmConnOffBarrier(void *Context) {

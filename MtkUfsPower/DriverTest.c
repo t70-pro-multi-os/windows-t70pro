@@ -52,6 +52,7 @@ static NTSTATUS TestKeWaitForSingleObject(PVOID,KWAIT_REASON,KPROCESSOR_MODE,BOO
 static NTSTATUS TestKeWaitForMultipleObjects(ULONG,PVOID *,WAIT_TYPE,KWAIT_REASON,
                                               KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER,PKWAIT_BLOCK);
 static NTSTATUS TestKeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+static VOID TestKeStallExecutionProcessor(ULONG);
 static PEX_TIMER TestExAllocateTimer(PEXT_CALLBACK,PVOID,ULONG);
 static BOOLEAN TestExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PEXT_SET_PARAMETERS);
 static BOOLEAN TestExDeleteTimer(PEX_TIMER,BOOLEAN,BOOLEAN,PEXT_DELETE_PARAMETERS);
@@ -146,6 +147,8 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #define KeWaitForSingleObject TestKeWaitForSingleObject
 #define KeWaitForMultipleObjects TestKeWaitForMultipleObjects
 #define KeDelayExecutionThread TestKeDelayExecutionThread
+#define T70_DELAY_TEST_PRECISE /* the real T70DelayThread on the timer below */
+#define KeStallExecutionProcessor TestKeStallExecutionProcessor
 #undef ExAllocateTimer
 #undef ExSetTimer
 #undef ExDeleteTimer
@@ -191,7 +194,7 @@ static ULONGLONG FakeTime=1;
 static UCHAR TimerToken;
 static PEXT_CALLBACK TimerCallback;
 static PVOID TimerContext;
-static ULONG TimersAllocated,TimersDeleted,TimerSets,Delays;
+static ULONG TimersAllocated,TimersDeleted,TimerSets,Delays,Pauses; /* Pauses: by timer or by delay */
 static BOOLEAN TimerAllocFail;
 static NTSTATUS LowerPowerStatus=STATUS_SUCCESS,LowerPowerReturnStatus=STATUS_SUCCESS;
 static NTSTATUS PrmApiFailure=STATUS_SUCCESS,PrmLockFailure=STATUS_SUCCESS;
@@ -794,10 +797,10 @@ static VOID TestPrmNotRun(VOID) {
   ULONGLONG Since=MAXULONGLONG,Before;
 
   /* The interface closed: LockModule not run, not ready at once. */
-  PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmQueryRequest(&Request); Pauses=0; Before=FakeTime;
   PrmRefuseLock=1;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone && !Delays && FakeTime==Before && PrmGetCount==1 && !PrmCallCount);
+        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone && !Pauses && FakeTime==Before && PrmGetCount==1 && !PrmCallCount);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
         Request.Result==MtkUfsPowerSuccess && PrmCallCount==1 && PrmModuleLockDepth==0 &&
         PrmLockCount==1 && PrmUnlockCount==1);
@@ -833,43 +836,43 @@ static VOID TestPrmNotRun(VOID) {
         PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone);
 
   /* Contention (STATUS_PRM_CONCURRENT_OPERATION): 1 ms pauses, then on and unlocked. */
-  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  ResetModel(); PrmQueryRequest(&Request); Pauses=0; Before=FakeTime;
   PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
   PrmRefuseLock=PrmRefuseQuery=PrmRefuseInvoke=PrmRefuseUnlock=2;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess &&
         Request.State==PrmState && mClientState==MtkUfsPrmClientReady && PrmCallCount==1 &&
         PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone);
-  CHECK(Delays==8 && LastDelay==-MTK_UFS_PRM_CONTENDED_PAUSE_100NS &&
+  CHECK(Pauses==8 && LastDelay==-MTK_UFS_PRM_CONTENDED_PAUSE_100NS &&
         FakeTime-Before==8*MTK_UFS_PRM_CONTENDED_PAUSE_100NS);
   /* Contention (STATUS_PRM_MODULE_ALREADY_LOCKED from sibling driver): 1 ms pauses, then succeeds. */
-  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  ResetModel(); PrmQueryRequest(&Request); Pauses=0; Before=FakeTime;
   PrmRefuseStatus=STATUS_PRM_MODULE_ALREADY_LOCKED; PrmRefuseLock=3;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess &&
-        Delays==3 && PrmModuleLockDepth==0 && PrmLockCount==1 && PrmUnlockCount==1 &&
+        Pauses==3 && PrmModuleLockDepth==0 && PrmLockCount==1 && PrmUnlockCount==1 &&
         FakeTime-Before==3*MTK_UFS_PRM_CONTENDED_PAUSE_100NS);
   /* Persistent STATUS_PRM_MODULE_ALREADY_LOCKED: up to 50 ms, then busy, nothing pinned. */
-  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  ResetModel(); PrmQueryRequest(&Request); Pauses=0; Before=FakeTime;
   PrmRefuseStatus=STATUS_PRM_MODULE_ALREADY_LOCKED; PrmRefuseLock=MAXULONG;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && Delays==50 && PrmRefusals==51 &&
+        PrmModuleLockDepth==0 && Pauses==50 && PrmRefusals==51 &&
         FakeTime-Before==MTK_UFS_PRM_CONTENDED_LIMIT_100NS);
   /* For up to 50 ms on CONCURRENT_OPERATION, then busy: nothing pinned or quarantined. */
-  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  ResetModel(); PrmQueryRequest(&Request); Pauses=0; Before=FakeTime;
   PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseLock=MAXULONG;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && Delays==50 && PrmRefusals==51 &&
+        PrmModuleLockDepth==0 && Pauses==50 && PrmRefusals==51 &&
         FakeTime-Before==MTK_UFS_PRM_CONTENDED_LIMIT_100NS);
   ResetModel(); PrmQueryRequest(&Request);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmModuleLockDepth==0);
   PrmQueryRequest(&Request);
-  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseInvoke=MAXULONG; Delays=0;
+  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseInvoke=MAXULONG; Pauses=0;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && Delays==50 && PrmCallCount==1 && Request.Operation==MtkUfsPowerQuery);
+        PrmModuleLockDepth==0 && Pauses==50 && PrmCallCount==1 && Request.Operation==MtkUfsPowerQuery);
   PrmRefuseInvoke=0; PrmQueryRequest(&Request);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==2 && PrmModuleLockDepth==0);
 
   /* No pause above PASSIVE_LEVEL, after 50 ms or for another status. */
-  ResetModel(); Delays=0;
+  ResetModel(); Pauses=0;
   CurrentIrql=APC_LEVEL;
   CHECK(!MtkUfsPrmContended(STATUS_PRM_CONCURRENT_OPERATION,&Since) && Since==MAXULONGLONG);
   CHECK(!MtkUfsPrmContended(STATUS_PRM_MODULE_ALREADY_LOCKED,&Since) && Since==MAXULONGLONG);
@@ -877,10 +880,10 @@ static VOID TestPrmNotRun(VOID) {
   CHECK(!MtkUfsPrmContended(STATUS_PRM_INTERFACE_INACCESSIBLE,&Since) &&
         !MtkUfsPrmContended(STATUS_DEVICE_BUSY,&Since) && !MtkUfsPrmContended(STATUS_SUCCESS,&Since));
   FakeTime=MTK_UFS_PRM_CONTENDED_LIMIT_100NS+1; Since=1;
-  CHECK(!MtkUfsPrmContended(STATUS_PRM_CONCURRENT_OPERATION,&Since) && !Delays);
-  CHECK(!MtkUfsPrmContended(STATUS_PRM_MODULE_ALREADY_LOCKED,&Since) && !Delays);
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_CONCURRENT_OPERATION,&Since) && !Pauses);
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_MODULE_ALREADY_LOCKED,&Since) && !Pauses);
   PrmQueryRequest(&Request); PrmLockFailure=STATUS_DEVICE_BUSY;
-  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && PrmLockCount==1 && !Delays);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && PrmLockCount==1 && !Pauses);
 }
 
 static VOID TestPowerWorkAdmission(VOID) {
@@ -1134,9 +1137,9 @@ static VOID TestRetainedUnlockCleanup(VOID) {
   ResetModel(); PrmQueryRequest(&Req); PrmRefuseUnlock=1;
   CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS && PrmModuleLockDepth==1);
   PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseUnlock=MAXULONG;
-  Before=Delays;
+  Before=Pauses;
   MtkUfsPrmCleanup();
-  CHECK(Delays-Before==50 && PrmModuleLockDepth==1 && PrmCallCount==1 && !PrmUnlockCount);
+  CHECK(Pauses-Before==50 && PrmModuleLockDepth==1 && PrmCallCount==1 && !PrmUnlockCount);
   PrmRefuseUnlock=0;
   MtkUfsPowerUnload(&DriverObject);
   CHECK(!PrmModuleLockDepth && PrmUnlockCount==1 && PrmCallCount==1);
@@ -1255,18 +1258,6 @@ ULONG TestMain(VOID) {
   TestMiniportDeadline();
   TestRemoveDuringWait();
   ResetModel(); TestPrmClient();
-  {
-    UFS_POWER_PAUSE Pause;
-    ULONG Before=TimersAllocated;
-    MtkUfsPauseOpen(&Pause);
-    MtkUfsPauseClose(&Pause);
-    CHECK(TimersAllocated==Before);
-    MtkUfsPauseOpen(&Pause);
-    MtkUfsPause(&Pause);
-    MtkUfsPause(&Pause);
-    CHECK(TimersAllocated==Before+1);
-    MtkUfsPauseClose(&Pause);
-  }
   ResetModel(); TimersAllocated=TimersDeleted=TimerSets=Delays=0; TestPowerTransitions();
   /* Every pause between power steps was a high-resolution 1 ms timer, each
    * allocated timer was deleted, and the tick-rounded delay was not used. */
@@ -1684,7 +1675,7 @@ static PEX_TIMER TestExAllocateTimer(PEXT_CALLBACK Callback,PVOID Context,ULONG 
 }
 static BOOLEAN TestExSetTimer(PEX_TIMER Timer,LONGLONG DueTime,LONGLONG Period,PEXT_SET_PARAMETERS Parameters) {
   CHECK(Timer==(PEX_TIMER)&TimerToken && DueTime==-10000 && !Period && !Parameters);
-  TimerSets++; FakeTime+=(ULONGLONG)(-DueTime);
+  TimerSets++; Pauses++; LastDelay=DueTime; FakeTime+=(ULONGLONG)(-DueTime);
   TimerCallback(Timer,TimerContext);
   return FALSE;
 }
@@ -1693,8 +1684,9 @@ static BOOLEAN TestExDeleteTimer(PEX_TIMER Timer,BOOLEAN Cancel,BOOLEAN Wait,PEX
   TimersDeleted++;
   return FALSE;
 }
+static VOID TestKeStallExecutionProcessor(ULONG Microseconds) { FakeTime+=Microseconds*10ULL; }
 static NTSTATUS TestKeDelayExecutionThread(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Interval) {
-  Delays++;
+  Delays++; Pauses++;
   CHECK(Mode==KernelMode && !Alertable && CurrentIrql<=APC_LEVEL);
   if(Interval) LastDelay=Interval->QuadPart;
   if(Interval && Interval->QuadPart<0) FakeTime+=(ULONGLONG)(-Interval->QuadPart);

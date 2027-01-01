@@ -29,6 +29,7 @@
 #include "CameraHubCore.h"
 #include "../../MtkSpm/CamPowerInterface.h"
 #include "HubDiag.h"
+#include "../../Tools/T70Delay.h"
 #if defined(MTK_CAMERA_NATIVE_ISP)
 #include "CameraDma.h"
 #include "../CameraMainIsp.h"
@@ -758,7 +759,7 @@ static VOID HubDelay(uint32_t Microseconds) {
   } else {
     LARGE_INTEGER Interval;
     Interval.QuadPart = -(LONGLONG)Microseconds * 10;
-    KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+    T70DelayThread(KernelMode, FALSE, &Interval);
   }
 }
 static void HubSocDelay(void *C, unsigned Microseconds) { UNREFERENCED_PARAMETER(C); HubDelay(Microseconds); }

@@ -4,6 +4,7 @@
 #include "../Tools/T70DriverTrace.h"
 #include "RadioChannels.h"
 #include <bcrypt.h>
+#include "../Tools/T70Delay.h"
 
 #define CONN_WINDOW_BASE 0x18000000ULL
 #define CONN_WINDOW_SIZE 0x100000U
@@ -341,7 +342,7 @@ static int WaitUs(void *Context, unsigned Microseconds)
         return STATUS_SUCCESS;
     }
     LARGE_INTEGER Delay = { .QuadPart = -(LONGLONG)Microseconds * 10 };
-    return KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    return T70DelayThread(KernelMode, FALSE, &Delay);
 }
 
 static void OrderIo(void *Context)

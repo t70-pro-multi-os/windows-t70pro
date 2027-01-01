@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "HeadphoneCodec.h"
 #include "../MtkSpm/PmicLease.h"
+#include "../Tools/T70Delay.h"
 
 #define HP_POOL_TAG 0x70683754U
 struct _MTK_HEADPHONE_CODEC {
@@ -24,7 +25,7 @@ static NTSTATUS Delay(USHORT Us)
 {
   LARGE_INTEGER Interval;
   Interval.QuadPart=-((LONGLONG)Us*10);
-  return KeDelayExecutionThread(KernelMode,FALSE,&Interval);
+  return T70DelayThread(KernelMode,FALSE,&Interval);
 }
 static NTSTATUS Set(MTK_HEADPHONE_CODEC *Codec,USHORT Address,USHORT Mask,USHORT Value)
 {

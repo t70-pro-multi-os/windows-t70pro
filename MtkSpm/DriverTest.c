@@ -204,12 +204,17 @@ static PKTHREAD MockThreadNow(void) {return (PKTHREAD)(uintptr_t)(0x7000u+MockTh
 static void MockMutexInit(PRKMUTEX Mutex,ULONG Level) {
     CHECK(Mutex && !Level);RtlZeroMemory(Mutex,sizeof(*Mutex));Mutex->Header.SignalState=1;
 }
+static unsigned PnpWaits;
 static NTSTATUS MockWait(void *Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Timeout) {
     CHECK(Reason==Executive && Mode==KernelMode && !Alert && !Timeout);
     if(Store && (Object==&Store->Spm.Mutex || Object==&Store->Spm.PmicMutex)) {
         PRKMUTEX Mutex=Object;
         CHECK(Mutex->Header.SignalState==1 || Mutex->OwnerThread==MockThreadNow());
         --Mutex->Header.SignalState;Mutex->OwnerThread=MockThreadNow();return STATUS_SUCCESS;
+    }
+    if(Store && Object==&Store->PnpIdle) { /* a synchronization event: the wait takes it */
+        if(!Store->PnpIdle.Header.SignalState)++PnpWaits;
+        Store->PnpIdle.Header.SignalState=0;return STATUS_SUCCESS;
     }
     CHECK(Object==CurrentEvent);
     if(LowerOutstanding) {
@@ -227,10 +232,11 @@ static LONG MockMutexRelease(PRKMUTEX Mutex,BOOLEAN Wait) {
     if(Mutex->Header.SignalState==1)Mutex->OwnerThread=0;return Previous;
 }
 static void MockEvent(PRKEVENT Event,EVENT_TYPE Type,BOOLEAN State) {
+    if(Type==SynchronizationEvent) { CHECK(State);Event->Header.SignalState=1;return; }
     CHECK(Type==NotificationEvent && !State);CurrentEvent=Event;Event->Header.SignalState=0;
 }
 static LONG MockSetEvent(PRKEVENT Event,KPRIORITY Increment,BOOLEAN Wait) {
-    CHECK(Event==CurrentEvent && !Increment && !Wait);LONG Old=Event->Header.SignalState;
+    CHECK((Event==CurrentEvent || (Store && Event==&Store->PnpIdle && !Event->Header.SignalState)) && !Increment && !Wait);LONG Old=Event->Header.SignalState;
     Event->Header.SignalState=1;return Old;
 }
 static ULONGLONG MockInterruptTime(PULONGLONG Stamp) {
@@ -240,8 +246,7 @@ static ULONGLONG MockInterruptTime(PULONGLONG Stamp) {
 }
 static NTSTATUS MockDelay(KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Timeout) {
     CHECK(Mode==KernelMode && !Alert && Timeout && Timeout->QuadPart==-10000 && Store);
-    if(Store->PnpActive)InterlockedExchange(&Store->PnpActive,0);
-    else CHECK(((ConnModel && (ColdAckStuck || SwitchStuck)) || (AwakeCommand && AwakeStuck)) &&
+    CHECK(((ConnModel && (ColdAckStuck || SwitchStuck)) || (AwakeCommand && AwakeStuck)) &&
                Store->Spm.Mutex.OwnerThread==MockThreadNow());
     MockTime+=10000;
     return STATUS_SUCCESS;
@@ -788,15 +793,15 @@ static void PnpPassThrough(void) {
     for(UCHAR Minor=IRP_MN_QUERY_DEVICE_RELATIONS;Minor<=IRP_MN_DEVICE_ENUMERATED;Minor++) {
         if(Minor==IRP_MN_QUERY_INTERFACE || Minor==IRP_MN_SURPRISE_REMOVAL)continue;
         unsigned Before=Completed;
-        Store->PnpActive=1;
+        Store->PnpIdle.Header.SignalState=0;
         CHECK(Pnp(Minor,FALSE,STATUS_MORE_ENTRIES)==STATUS_MORE_ENTRIES && LowerCalls==1 && LowerSawStatus==STATUS_NOT_SUPPORTED);
         CHECK(PnpIrp.IoStatus.Status==STATUS_MORE_ENTRIES && PnpIrp.IoStatus.Information==123 &&
-              Completed==Before && LockCount==1 && Store->PnpActive==1 && Enabled[0] && MapMask==SPM_MAP_ALL);
-        Store->PnpActive=0;
+              Completed==Before && LockCount==1 && !Store->PnpIdle.Header.SignalState && Enabled[0] && MapMask==SPM_MAP_ALL);
+        Store->PnpIdle.Header.SignalState=1;
     }
     /* A state change waits for the one before it. */
-    Store->PnpActive=1;MockTime=0;
-    CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MockTime==10000 && !Store->PnpActive);
+    Store->PnpIdle.Header.SignalState=0;PnpWaits=0;
+    CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && PnpWaits==1 && Store->PnpIdle.Header.SignalState==1);
     /* The registers are unmapped before the lower drivers can move them. */
     CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && LowerSawStatus==STATUS_SUCCESS && !LowerSawMap && !Enabled[0]);
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !LowerSawMap && MapMask==SPM_MAP_ALL);
