@@ -1,0 +1,4 @@
+[submodule "wddm-mali-g52"]
+	path = wddm-mali-g52
+	url = https://github.com/t70-pro-multi-os/wddm-mali-g52.git
+	branch = t70pro

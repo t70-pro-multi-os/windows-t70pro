@@ -16,9 +16,12 @@ microSD에 Windows를 이미 설치한 기기는 위 명령에 `--sd-protection`
 MtkUfs와 EmuTpmNv만 묶는다. 이 두 드라이버용 `Install.cmd`는 CPU 전원 정책과
 그래픽·시계 설정 단계를 건너뛴다. TPM 시작에는 PRM을 승인하는 펌웨어도 필요하다.
 
-Pass `--gpu-drivers <directory>` to include the T70 packages from the same
-wddm-mali-g52 CI build. Place the `maliwddm` and `mtkvcu` directories in that
-directory. The update uses this project's signing certificate for both packages.
+그래픽 쌍(`maliwddm`, `mtkvcu`)은 이 저장소의 하위 모듈 `wddm-mali-g52`에서 함께
+빌드하고 시작·인계 검사를 거쳐 넣는다. 하위 모듈이나 Mesa 입력(`~/out/mesa-umd`,
+`~/work/mesa-umd`, 그 저장소의 RECOVERY.md. 검토한 Vulkan 빌드는
+`~/out/mesa-umd/inputs/vulkan-arm64`)이 없으면 세트를 만들지 않고 멈춘다. 빌드
+번호는 알려진 가장 큰 번호의 다음이며 `--gpu-build`로 바꾼다. 이미 만든 꾸러미는 두
+폴더가 든 디렉터리를 `--gpu-drivers`로 준다. 두 꾸러미도 이 프로젝트의 인증서로 서명한다.
 
 GNSS 꾸러미의 순정 파일(`libmnl.so`, `MNL_Config.xml`)은 순정 vendor_a 이미지에서
 꺼내 SHA-256을 확인한다. 이미지 위치는 `--stock-vendor`로 바꾼다. 세트 이름과
@@ -26,7 +29,6 @@ GNSS 꾸러미의 순정 파일(`libmnl.so`, `MNL_Config.xml`)은 순정 vendor_
 
 결과는 빌더의 `~/out/<name>/WoaUpdate`와 `build-report.json`(커밋, 패키지 버전)이다.
 빌드 중간물과 서명 작업 폴더는 성공하면 지우고, 실패하면 원인 확인용으로 남긴다.
-Mali 쌍(maliwddm, mtkvcu)은 wddm-mali-g52 CI의 Mesa UMD 묶음이 필요해서 넣지 않는다.
 아래는 이 명령이 쓰는 단계와 새 CA로 서명하는 옛 방법이다.
 
 ### 그래픽 드라이버의 페이지 해시

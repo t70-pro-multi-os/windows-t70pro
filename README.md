@@ -9,8 +9,12 @@
 
 ```sh
 git clone --recursive -b t70pro https://github.com/t70-pro-multi-os/Mu-Silicium
-git -C Mu-Silicium submodule update --init Windows   # 이미 받은 클론
+git -C Mu-Silicium submodule update --init --recursive Windows   # 이미 받은 클론
 ```
+
+GPU 드라이버(`maliwddm`, `mtkvcu`)는 이 저장소의 하위 모듈 `wddm-mali-g52/`(갈래 `t70pro`)이다.
+`Setup/build-signed-update.py`가 다른 드라이버와 함께 빌드하며, 하위 모듈이 없으면 세트를 만들지
+않는다. GPU 변경은 `wddm-mali-g52`에 커밋해 올린 뒤 여기서 가리키는 커밋을 올린다.
 
 변경은 이 저장소에 커밋해 `main`에 올린 뒤, Mu-Silicium에서 `Windows`가 가리키는 커밋을
 올린다. WDK·MSVC 헤더 같은 `Toolchain/`은 저장소에 넣지 않는다.

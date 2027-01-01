@@ -41,7 +41,7 @@ HUB_VERSION = "01/02/2027,0.2.0.4"
 NATIVE_HUB_VERSION = "01/02/2027,0.0.0.5"
 HUB_TARGET = "NTarm64.10.0...26100"
 MODELS = f"Models.{HUB_TARGET}"
-VCU_HEADERS = wdk.ROOT.parent / "wddm-mali-g52" / "drivers" / "common"
+VCU_HEADERS = wdk.WINDOWS / "wddm-mali-g52" / "drivers" / "common"
 DECODER = wdk.ROOT / "Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py"
 
 
@@ -176,7 +176,7 @@ def main():
     extra = ["/I" + str(HUB)]
     if args.main_isp:
         if not (VCU_HEADERS / "MtkMmIommuInterface.h").is_file():
-            parser.error("the paired build requires the wddm-mali-g52 IOMMU interface in the sibling checkout")
+            parser.error("the paired build requires the IOMMU interface: git -C Windows submodule update --init wddm-mali-g52")
         sources += [HUB / "CameraDma.c"]
         extra += ["/DMTK_CAMERA_NATIVE_ISP=1", "/I" + str(VCU_HEADERS)]
     hub_ids = (NATIVE_HUB_ID,) if args.main_isp else HUB_IDS

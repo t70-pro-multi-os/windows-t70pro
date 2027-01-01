@@ -131,6 +131,20 @@ class SetRuleTests(unittest.TestCase):
         self.assertIn('MtkSd 12/21/2026,0.2.1.2 was shipped with other bytes of MtkSd.sys',
                       self.refused(BUILDER['check_shipped'], shipped, BUILDER['set_versions'](new)))
 
+    def test_gpu_build_number_is_above_every_known_one(self):
+        out = self.tmp / 'out'
+        (out / 'mesa-umd/mt6789-95').mkdir(parents=True)
+        record = self.tmp / 'shipped.json'
+        record.write_text(json.dumps({'maliwddm': {'12/20/2026,1.0.93.0': {}}}))
+        with patch.dict(GLOBALS, SHIPPED=record):
+            self.assertEqual(BUILDER['next_gpu_build'](out), 96)
+            self.package(out / 't70-woaupdate-b/WoaUpdate/Drivers', 'mtkvcu', '12/21/2026,1.0.99.0', b'vcu')
+            self.assertEqual(BUILDER['next_gpu_build'](out), 100)
+
+    def test_set_without_the_gpu_checkout_is_refused(self):
+        with patch.dict(GLOBALS, GPU_REPO=self.tmp / 'empty'):
+            self.assertIn('submodule update --init wddm-mali-g52', self.refused(BUILDER['gpu_build'], self.tmp, 'python3', 1))
+
     def test_every_driver_of_the_checkout_is_in_the_set_or_excluded_with_a_reason(self):
         BUILDER['check_tree']()
         stems = {inf.stem for inf in tree_infs()}

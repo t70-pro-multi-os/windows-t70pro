@@ -17,9 +17,12 @@ set is copied to the tablet's shared partition and checked there.
 repository, the USB stick and the tablet. <out> is ~/out/<name> on the builder.
 The GNSS package takes libmnl.so and MNL_Config.xml from the stock vendor image
 (--stock-vendor, checked by SHA-256 in stage-gnss-package.py).
-Use --gpu-drivers with a directory containing the two T70 packages (maliwddm and
-mtkvcu) from wddm-mali-g52. Use one build or the hardware-tested display 114 and
-VCU 117 pair. The display's source.json goes into Set.txt and the report.
+The graphics pair (maliwddm and mtkvcu) is built from the wddm-mali-g52 submodule
+with the Mesa inputs in ~/out/mesa-umd and ~/work/mesa-umd (its RECOVERY.md), under
+the next unused build number or --gpu-build. --gpu-drivers takes a directory with
+both packages instead: one build or the hardware-tested display 114 and VCU 117
+pair. No full set is made without them. The display's source.json goes into
+Set.txt and the report.
 With --graphics-only the set is these two packages alone, for a Windows that
 has the other drivers.
 Use --sd-protection for an existing SD installation. It builds just the UFS
@@ -74,7 +77,7 @@ EXCLUDED = {
     "MtkSystTimer": "optional HAL extension selected by --with-systimer",
     "MtkUsbMtpFunction": "installed with its responder T70UsbMtp.exe by the release kit "
                          "(make-kit.py check_mtp_package)",
-    "MtkDisplay": "GPU0 takes one driver, maliwddm of --gpu-drivers or this one (index-update.py "
+    "MtkDisplay": "GPU0 takes one driver, maliwddm of wddm-mali-g52 or this one (index-update.py "
                   "build_index); the graphics track decides",
     "MtkWwan": "the HANA6797/HANA6798 miniport (build.py --wwan-driver) is in no set since m; the set's "
                "modem driver is MtkMdm of the same folder; the modem track decides",
@@ -82,6 +85,7 @@ EXCLUDED = {
 SYSTIMER_CERTS = ("T70HALROOT.cer", "T70HALEXT.cer")
 SHIPPED = SETUP / "shipped-versions.json"
 GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
+GPU_REPO = SETUP.parent / "wddm-mali-g52"
 
 
 def die(message):
@@ -264,6 +268,42 @@ def gpu_packages(root):
     return packages
 
 
+def next_gpu_build(sets):
+    """One above every graphics build number on record, in a set or in the Mesa output."""
+    record = json.loads(SHIPPED.read_text())
+    versions = [version for name in GPU_IDS for version in record.get(name, {})]
+    for name in GPU_IDS:
+        for inf in sets.glob(f"*/WoaUpdate/Drivers/{name}/{name}.inf"):
+            versions.append(driver_version(inf) or "")
+    numbers = [int(m[1]) for m in (re.search(r",\d+\.\d+\.(\d+)\.\d+$", v) for v in versions) if m]
+    numbers += [int(m[1]) for m in (re.fullmatch(r"mt6789-(\d+)", p.name)
+                                    for p in (sets / "mesa-umd").glob("mt6789-*")) if m]
+    return max(numbers, default=0) + 1
+
+
+def gpu_build(out, python, number):
+    """Build and check the graphics pair from the submodule; its folder of packages."""
+    if not (GPU_REPO / "tools/build-mt6789-arm64.py").is_file():
+        die("wddm-mali-g52 is not checked out: git -C Windows submodule update --init wddm-mali-g52")
+    target, toolchain = out / "build/gpu", on_builder(REPO) + "/Windows/Toolchain"
+    image = on_builder(target) + "/maliwddm/maliwddm.sys"
+    # A Vulkan build of other PanVK inputs than the checkout has is refused there.
+    steps = [f"cd {shlex.quote(on_builder(GPU_REPO))}", "mesa=$HOME/out/mesa-umd",
+             'python3 -B tools/umd_local.py --work "$HOME/work/mesa-umd" --out "$mesa"',
+             f"python3 -B tools/build-mt6789-arm64.py --toolchain {shlex.quote(toolchain)} --build {number} "
+             f"--out {shlex.quote(on_builder(target))} --package-dir {shlex.quote(on_builder(target / 'packages'))} "
+             '--mesa-bundle "$mesa/inputs/maliwddm-arm64" --local-d3d "$mesa" '
+             '--local-vulkan "$mesa/inputs/vulkan-arm64"']
+    steps += [shlex.join([python, "-B", f"tests/mt6789-host/verify-{phase}.py", "--wdk", on_builder(target),
+                          "--mu", on_builder(REPO), "--image", image,
+                          "--report", f"{on_builder(target)}/verify-{phase}.json"]) for phase in ("start", "post")]
+    result = builder(" && ".join(steps), out / "build/gpu.log")
+    print(f"build wddm-mali-g52 {number}: rc={result.returncode}", flush=True)
+    if result.returncode:
+        die(f"wddm-mali-g52 failed; see {out / 'build/gpu.log'}\n" + "\n".join(result.stdout.splitlines()[-8:]))
+    return target / "packages"
+
+
 def gpu_source(root):
     """The line for Set.txt from the source.json beside the packages, if there is one."""
     path = root / "source.json"
@@ -418,21 +458,25 @@ def main():
                         default=REPO.parents[1] / "work/halium-16/vendor/teclast/t70pro/images/vendor.img",
                         help="stock vendor_a erofs image with the GNSS engine files")
     parser.add_argument("--gpu-drivers", type=Path,
-                        help="directory containing compatible T70 maliwddm and mtkvcu packages")
+                        help="directory containing compatible T70 maliwddm and mtkvcu packages, "
+                             "instead of a build of the wddm-mali-g52 submodule")
+    parser.add_argument("--gpu-build", type=int,
+                        help="build number of the graphics pair, higher than any installed one "
+                             "(default: one above the highest known)")
     parser.add_argument("--sd-protection", action="store_true",
                         help="only MtkUfs and EmuTpmNv for Windows already installed on the SD card")
     parser.add_argument("--graphics-only", action="store_true",
-                        help="only the --gpu-drivers packages, for a Windows that has the other drivers")
+                        help="only the graphics packages, for a Windows that has the other drivers")
     parser.add_argument("--with-systimer", action="store_true",
                         help="include MtkSystTimer with its HAL extension test signer")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.name):
         parser.error("--name must be a plain folder name")
-    if args.sd_protection and (args.graphics_only or args.gpu_drivers):
+    if args.sd_protection and (args.graphics_only or args.gpu_drivers or args.gpu_build):
         parser.error("--sd-protection only builds the SD protection pair")
-    if args.graphics_only and not args.gpu_drivers:
-        parser.error("--graphics-only needs --gpu-drivers")
+    if args.gpu_drivers and args.gpu_build:
+        parser.error("--gpu-drivers are built already: --gpu-build does not apply")
     if args.with_systimer and (args.sd_protection or args.graphics_only):
         parser.error("--with-systimer requires a full driver set")
     home = builder("echo $HOME").stdout.strip()
@@ -449,8 +493,7 @@ def main():
     if args.with_systimer:
         packages["MtkSystTimer"] = ("systimer/MtkSystTimer", None)
     if args.gpu_drivers:
-        packages.update(gpu_packages(args.gpu_drivers.resolve()))
-        graphics = gpu_source(args.gpu_drivers.resolve())
+        gpu_packages(args.gpu_drivers.resolve())    # refused before anything is built
     sign_inputs = ["T70TEST.pfx", "tools/signtool.exe"]
     if args.with_systimer:
         sign_inputs.extend((*SYSTIMER_CERTS, "T70HALEXT.pfx", "T70HALEXT.pass"))
@@ -478,6 +521,11 @@ def main():
         folders = BUILDS.keys() if args.with_systimer else BUILDS.keys() - {"systimer"}
         build(out, args.builder_python, stock, folders)
         stage_gnss(out, args.builder_python, args.stock_vendor)
+    if not args.sd_protection:
+        root = (args.gpu_drivers.resolve() if args.gpu_drivers else
+                gpu_build(out, args.builder_python, args.gpu_build or next_gpu_build(out.parent)))
+        packages.update(gpu_packages(root))
+        graphics = gpu_source(root)
     versions = assemble(out, stock, packages)
     check_shipped(shipped(out.parent), set_versions(out / "unsigned"))
     signed = sign(out, args.iso.resolve(), args.sign_dir.resolve(), packages)
