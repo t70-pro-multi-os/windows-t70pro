@@ -362,23 +362,23 @@ static void TestGuard(uint32_t Block) {
   free(P); free(B); free(Zero); free(D.Disk);
 }
 /* Stock MTK LU2 table has 61 entries (2 blocks of 4 KiB = 64 slots) with
- * FirstUsable=8 and LastUsable=Last-3:
+ * FirstUsable=8, with spare sectors at the end of the usable span:
  *  - CheckLayout computes the 64-entry padded CRC;
  *  - Read presents 64 entries on both headers with trailing slots zeroed so
  *    Windows has enough slots for ESP+MSR+OS+WinRE and writes exact CRCs;
  *  - A raw 61-entry write carrying Windows' 64-entry sector-padded CRC is
  *    also accepted and repaired to Count=64 (and Primary EntryLBA=2) on both
- *    primary and backup headers;
+ *    primary and backup headers, restoring the stored LastUsable;
  *  - Deleting super+userdata and adding 4 Windows partitions (63 total)
  *    passes while deleting or overlapping any of the 59 firmware entries fails. */
 static void TestStock61To64(void) {
-  DISK D; MTK_GPT_VIEW V; uint64_t Last,FirstUsable=8,LastUsable,Lba;
+  DISK D; MTK_GPT_VIEW V; uint64_t Last,FirstUsable=8,LastUsable,WindowsLast,Lba;
   uint32_t I,AB,Refused=0,PerBlock=4096/MTK_GPT_ENTRY_BYTES;
   uint8_t *P,*B,*H; size_t Bytes;
   D.Block=4096; D.Count=61; D.Blocks=4096; Last=D.Blocks-1;
   D.ArrayBlocks=(D.Count*MTK_GPT_ENTRY_BYTES+D.Block-1)/D.Block; AB=D.ArrayBlocks;
   CHECK(AB==2 && PerBlock==32);
-  LastUsable=Last-1-AB;
+  LastUsable=Last-8; WindowsLast=Last-1-AB;
   D.Disk=calloc((size_t)D.Blocks,D.Block);
   Lba=FirstUsable;
   for(I=0;I<61;I++) {
@@ -395,6 +395,7 @@ static void TestStock61To64(void) {
   At(&D,3)[29*MTK_GPT_ENTRY_BYTES]=0xaa;
   memcpy(At(&D,Last-AB),At(&D,2),(size_t)AB*D.Block);
   Header(&D,1,Last,2); Header(&D,Last,1,Last-AB);
+  P64(At(&D,1)+48,LastUsable); P64(At(&D,Last)+48,LastUsable);
   SetFirst(&D,FirstUsable);
   MtkGptViewInit(&V,D.Block);
   MtkGptViewRead(&V,1,1,At(&D,1));
@@ -419,11 +420,12 @@ static void TestStock61To64(void) {
     memcpy(RawP,P,Bytes); memcpy(RawB,B,Bytes);
     Drop(RawP+D.Block,64,58); /* delete super */
     Drop(RawB,64,58);
-    P32(RawP+80,61); P64(RawP+72,FirstUsable-AB);
+    P32(RawP+80,61); P64(RawP+72,FirstUsable-AB); P64(RawP+48,WindowsLast);
     P32(RawP+88,MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES));
     P32(RawP+16,0); P32(RawP+16,MtkGptCrc32(RawP,92));
     H=RawB+(size_t)AB*D.Block;
-    P32(H+80,61); P32(H+88,MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES));
+    P32(H+80,61); P64(H+48,WindowsLast);
+    P32(H+88,MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES));
     P32(H+16,0); P32(H+16,MtkGptCrc32(H,92));
     CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,RawP));
     CHECK(MtkGptViewWriteAllowed(&V,Last-AB,1+AB,RawB));
@@ -437,11 +439,12 @@ static void TestStock61To64(void) {
     P32(RawP+88,MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES));
     P32(RawP+16,0); P32(RawP+16,MtkGptCrc32(RawP,92));
     CHECK(MtkGptViewWrite(&V,1,1+AB,RawP)==59 && V.HeadersFixed==1);
-    CHECK(G32(RawP+80)==64 && G64(RawP+72)==2 &&
+    CHECK(G32(RawP+80)==64 && G64(RawP+72)==2 && G64(RawP+48)==LastUsable &&
+          V.LastUsable==LastUsable &&
           MtkGptCrc32(RawP+D.Block,64*MTK_GPT_ENTRY_BYTES)==G32(RawP+88));
     CHECK(MtkGptViewWrite(&V,Last-AB,1+AB,RawB)==59 && V.HeadersFixed==2);
-    CHECK(G32(H+80)==64 && G64(H+72)==Last-AB &&
-          MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES)==G32(H+88));
+    CHECK(G32(H+80)==64 && G64(H+72)==Last-AB && G64(H+48)==LastUsable &&
+          V.Array[1].Known && MtkGptCrc32(RawB,64*MTK_GPT_ENTRY_BYTES)==G32(H+88));
     free(RawP); free(RawB);
   }
   /* Delete both super and userdata, then create 4 Windows partitions (ESP+MSR+OS+WinRE = 63). */
@@ -452,16 +455,26 @@ static void TestStock61To64(void) {
     Entry(P+D.Block+60*MTK_GPT_ENTRY_BYTES,BasicData,202,Base+4,Base+7,0,"Microsoft reserved partition");
     Entry(P+D.Block+61*MTK_GPT_ENTRY_BYTES,BasicData,203,Base+8,Base+23,0,"Basic data partition");
     Entry(P+D.Block+62*MTK_GPT_ENTRY_BYTES,BasicData,204,Base+24,Base+31,0,"Basic data partition");
-    P64(P+72,FirstUsable-AB);
+    P64(P+72,FirstUsable-AB); P64(P+48,WindowsLast-1);
+    Reseal(P,P+D.Block,64);
+    CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P) &&
+          V.WriteReject==MtkGptWriteLastUsable); Refused++;
+    P64(P+48,WindowsLast);
     Reseal(P,P+D.Block,64);
     CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,P));
+    /* A Windows partition cannot claim the reserved tail or flashinfo. */
+    P64(P+D.Block+62*MTK_GPT_ENTRY_BYTES+40,LastUsable+1);
+    Reseal(P,P+D.Block,64);
+    CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P) &&
+          V.WriteReject==MtkGptWriteBadExtent); Refused++;
     /* Overlapping flashinfo (Base+32) must still be refused. */
     P64(P+D.Block+62*MTK_GPT_ENTRY_BYTES+40,Base+32);
     Reseal(P,P+D.Block,64);
     CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,P)); Refused++;
     P64(P+D.Block+62*MTK_GPT_ENTRY_BYTES+40,Base+31);
     Reseal(P,P+D.Block,64);
-    CHECK(MtkGptViewWrite(&V,1,1+AB,P)==59 && G32(P+80)==64 && G64(P+72)==2);
+    CHECK(MtkGptViewWrite(&V,1,1+AB,P)==59 && G32(P+80)==64 &&
+          G64(P+72)==2 && G64(P+48)==LastUsable);
   }
   CHECK(V.Refused==Refused);
   free(P); free(B); free(D.Disk);
