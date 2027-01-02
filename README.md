@@ -22,6 +22,8 @@ Teclast T70 Pro **G3D1 · MediaTek Helio G100 (MT6789) · 순정 Android 16 V1.0
 | [`tee_b.img`](https://github.com/t70-pro-multi-os/lk/releases/download/t70pro-g3d1-20270102/tee_b.img) | 순정 TEE와 함께 들어 있는 OP-TEE | **선택 사항**. 이 릴리스의 LK·UEFI와 함께 OP-TEE 기반 fTPM을 시험할 때만 필요합니다. 기본 에뮬레이션 TPM을 쓴다면 순정 TEE를 유지하세요. |
 
 > [!WARNING]
+> **설치와 플래시는 사용자 본인의 판단과 책임으로 진행합니다. 이로 인한 데이터 손실, 부팅 불가, 기기 손상 및 복구 비용은 사용자 본인이 부담합니다.**
+>
 > 위 표는 파일의 역할을 설명합니다. 세 파일을 순서대로 쓰거나 양쪽 슬롯에 모두 적용하지 마세요. 파티션 구성이 다르면 부팅할 수 없게 됩니다. TPM을 바꾸면 BitLocker 복구 키가 필요할 수 있습니다.
 >
 > 이 개발용 UEFI는 제조사 서명이 없습니다. 세 이미지 조합의 실기 부팅과 fTPM 동작은 아직 확인되지 않았습니다. [릴리스 검증 내역](https://github.com/t70-pro-multi-os/lk/releases/tag/t70pro-g3d1-20270102)을 먼저 확인하세요.
